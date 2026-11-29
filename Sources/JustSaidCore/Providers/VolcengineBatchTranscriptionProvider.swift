@@ -89,6 +89,33 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
     }
   }
 
+  /// 日语、韩语会议的组合任务里,先转完的那几笔在等主稿期间不再重复下载结果。
+  /// 进程内存,组合任务整体到终态就清掉;重启后照常重新查询。
+  // Safety invariant: lock-protected state(`statuses` 只在 `lock` 内读写)。
+  private final class CompletedPartCache: @unchecked Sendable {
+    static let shared = CompletedPartCache()
+    private let lock = NSLock()
+    private var statuses: [String: BatchTranscriptionStatus] = [:]
+
+    func status(for requestID: String) -> BatchTranscriptionStatus? {
+      lock.lock()
+      defer { lock.unlock() }
+      return statuses[requestID]
+    }
+
+    func store(_ status: BatchTranscriptionStatus, for requestID: String) {
+      lock.lock()
+      statuses[requestID] = status
+      lock.unlock()
+    }
+
+    func forget(_ requestIDs: [String]) {
+      lock.lock()
+      for requestID in requestIDs { statuses.removeValue(forKey: requestID) }
+      lock.unlock()
+    }
+  }
+
   public let providerID = "volcengine-doubao-asr"
   public let model: String
 
@@ -128,6 +155,91 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
   /// `requestID` 非 nil 时复用管线预生成并已落盘的任务身份(08-13 可观测单 R2);
   /// nil 时自生成,行为与旧签名逐字节等同。
   public func submit(
+    audioFiles: [URL],
+    language: BatchLanguageDecision,
+    enableChannelSplit: Bool,
+    audioFormat: String,
+    requestID injectedRequestID: String?
+  ) async throws -> BatchTranscriptionJob {
+    try await submit(
+      audioFiles: audioFiles,
+      language: language,
+      enableChannelSplit: enableChannelSplit,
+      audioFormat: audioFormat,
+      requestID: injectedRequestID,
+      detectionChunks: []
+    )
+  }
+
+  /// `.autoLang`(日语、韩语)整场不传 language 转一遍作主稿(用注入的 request_id),
+  /// 再开 `enable_auto_lang` 逐段各转一遍(没有分段时整场一笔)。返回的任务身份是
+  /// `段1@起点秒+段2@起点秒+…+主稿`,管线照常落盘,跨重启续查拿回同一串即可全查。
+  /// 主稿放最后:界面、阶段记录与诊断包都取任务身份的后 8 位,显示的就是主稿的。
+  /// 查询时全部到终态才合并(`MixedLanguageTranscriptMerger`)。自动判语种那几笔提交失败时
+  /// 只用主稿,不让已计费的主稿白跑。
+  public func submit(
+    audioFiles: [URL],
+    language: BatchLanguageDecision,
+    enableChannelSplit: Bool,
+    audioFormat: String,
+    requestID injectedRequestID: String?,
+    detectionChunks: [BatchDetectionChunk]
+  ) async throws -> BatchTranscriptionJob {
+    guard language == .autoLang else {
+      return try await submitSingle(
+        audioFiles: audioFiles,
+        language: language,
+        enableChannelSplit: enableChannelSplit,
+        audioFormat: audioFormat,
+        requestID: injectedRequestID
+      )
+    }
+    let primary = try await submitSingle(
+      audioFiles: audioFiles,
+      language: .auto,
+      enableChannelSplit: enableChannelSplit,
+      audioFormat: audioFormat,
+      requestID: injectedRequestID
+    )
+    let chunks =
+      detectionChunks.isEmpty
+      ? audioFiles.first.map { [BatchDetectionChunk(url: $0, offset: 0)] } ?? []
+      : detectionChunks
+    var parts: [String] = []
+    do {
+      for chunk in chunks {
+        let detected = try await submitSingle(
+          audioFiles: [chunk.url],
+          language: .autoLang,
+          enableChannelSplit: enableChannelSplit,
+          audioFormat: detectionChunks.isEmpty ? audioFormat : "m4a",
+          requestID: nil
+        )
+        parts.append(
+          detected.submissionRequestID + Self.offsetSeparator
+            + String(format: "%.3f", chunk.offset)
+        )
+      }
+    } catch {
+      // 已提交的分段照样查;一段都没交上就只用主稿。
+      Self.logger.error(
+        "自动判语种分段提交失败 request_id=\(primary.submissionRequestID, privacy: .public) submitted=\(parts.count, privacy: .public)/\(chunks.count, privacy: .public) error=\(Self.summarize(error), privacy: .private)"
+      )
+      if parts.isEmpty { return primary }
+    }
+    let compositeID = (parts + [primary.submissionRequestID])
+      .joined(separator: Self.compositeSeparator)
+    return BatchTranscriptionJob(
+      id: compositeID,
+      submissionRequestID: compositeID,
+      billedAudioPasses: 2
+    )
+  }
+
+  private static let compositeSeparator = "+"
+  private static let offsetSeparator = "@"
+
+  private func submitSingle(
     audioFiles: [URL],
     language: BatchLanguageDecision,
     enableChannelSplit: Bool,
@@ -228,6 +340,94 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
   }
 
   public func status(
+    for job: BatchTranscriptionJob
+  ) async throws -> BatchTranscriptionStatus {
+    let parts = job.id.components(separatedBy: Self.compositeSeparator)
+    guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty }) else {
+      return try await singleStatus(for: job)
+    }
+    let requestIDs = parts.map { $0.components(separatedBy: Self.offsetSeparator)[0] }
+    func partStatus(_ requestID: String) async throws -> BatchTranscriptionStatus {
+      if let cached = CompletedPartCache.shared.status(for: requestID) { return cached }
+      let status = try await singleStatus(for: BatchTranscriptionJob(id: requestID))
+      switch status {
+      case .completed, .failed: CompletedPartCache.shared.store(status, for: requestID)
+      case .pending, .processing: break
+      }
+      return status
+    }
+    let primary = try await partStatus(requestIDs[requestIDs.count - 1])
+    var detected: [(status: BatchTranscriptionStatus, offset: TimeInterval)] = []
+    for part in parts.dropLast() {
+      let pieces = part.components(separatedBy: Self.offsetSeparator)
+      let offset = pieces.count == 2 ? TimeInterval(pieces[1]) ?? 0 : 0
+      detected.append((try await partStatus(pieces[0]), offset))
+    }
+    let statuses = [primary] + detected.map(\.status)
+    let terminal = statuses.filter {
+      switch $0 {
+      case .completed, .failed: return true
+      case .pending, .processing: return false
+      }
+    }
+    guard terminal.count == statuses.count else {
+      return statuses.allSatisfy({ $0 == .pending }) ? .pending : .processing
+    }
+    CompletedPartCache.shared.forget(requestIDs)
+    var detectedSegments: [BatchTranscriptSegment] = []
+    var failedChunks = 0
+    for (index, (status, offset)) in detected.enumerated() {
+      guard case .completed(let segments) = status else {
+        failedChunks += 1
+        continue
+      }
+      // 各段各自做说话人分离,段 1 的「1」和段 2 的「1」不是同一个人:编号加段号前缀,
+      // 合并时再按重叠对到主稿编号。
+      detectedSegments += segments.map {
+        BatchTranscriptSegment(
+          t0: $0.t0 + offset,
+          t1: $0.t1 + offset,
+          speaker: "\(index + 1)#\($0.speaker)",
+          text: $0.text,
+          source: $0.source,
+          volumeDB: $0.volumeDB,
+          gender: $0.gender
+        )
+      }
+    }
+    if failedChunks > 0 {
+      Self.logger.error(
+        "自动判语种分段失败 \(failedChunks, privacy: .public)/\(detected.count, privacy: .public),失败段只用主稿 request_id=\(job.id, privacy: .public)"
+      )
+    }
+    switch primary {
+    case .completed(let primarySegments):
+      let merged = MixedLanguageTranscriptMerger.merge(
+        primary: primarySegments,
+        detected: detectedSegments
+      )
+      Self.logger.notice(
+        "主稿与自动判语种合并 request_id=\(job.id, privacy: .public) primary=\(primarySegments.count, privacy: .public) detected=\(detectedSegments.count, privacy: .public) merged=\(merged.count, privacy: .public)"
+      )
+      return .completed(merged)
+    case .failed(let detail):
+      guard failedChunks == 0, !detectedSegments.isEmpty else {
+        return .failed(detail)
+      }
+      Self.logger.error(
+        "主稿任务失败,只用自动判语种结果 request_id=\(job.id, privacy: .public)"
+      )
+      return .completed(
+        MixedLanguageTranscriptMerger.renumberingSpeakers(
+          detectedSegments.sorted { $0.t0 < $1.t0 }
+        )
+      )
+    case .pending, .processing:
+      return .processing
+    }
+  }
+
+  private func singleStatus(
     for job: BatchTranscriptionJob
   ) async throws -> BatchTranscriptionStatus {
     guard configuration.endpoint.scheme?.lowercased() == "https" else {

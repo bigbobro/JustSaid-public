@@ -53,9 +53,12 @@ public struct PostMeetingInput: Sendable {
     self.channelOffsets = channelOffsets
   }
 
+  /// `redetectingLanguage`:全量重跑(会重新提交)传 true。续查与只重生成纪要沿用存下的决定,
+  /// 那份决定就是火山任务提交时用的语种。
   public static func rebuild(
     from paths: MeetingPaths,
-    meetingStore: MeetingStore = MeetingStore()
+    meetingStore: MeetingStore = MeetingStore(),
+    redetectingLanguage: Bool = false
   ) throws -> PostMeetingInput {
     let metadata = try meetingStore.read(from: paths)
     let liveTranscript = try LiveTranscriptWriter.read(from: paths.liveTranscript)
@@ -64,10 +67,12 @@ public struct PostMeetingInput: Sendable {
       fromHistorySnapshots: snapshots
     )
     // D3:导入表单写入的 batchLanguageDecision 必须优先,否则无 live 转写时恒回落 auto。
-    // 正常录制会议该字段由 run() 写入,与检测一致,行为不变。
+    // 全量重跑有速记时按速记重判:存下的是当时那版检测规则的结论,1.7.3 判成 auto 的
+    // 日语会议在 1.7.4「重新精转」仍按中英提交(2026-11-29 实测)。
     let decision =
-      metadata.batchLanguageDecision
-      ?? MeetingLanguageDetector.detect(liveTranscript)
+      redetectingLanguage && !liveTranscript.isEmpty
+      ? MeetingLanguageDetector.detect(liveTranscript)
+      : metadata.batchLanguageDecision ?? MeetingLanguageDetector.detect(liveTranscript)
     return PostMeetingInput(
       paths: paths,
       language: metadata.language,
@@ -363,7 +368,9 @@ public struct PostMeetingPipeline: Sendable {
         audioDurations: audioTiming.durations,
         context: context
       )
-      pendingRemoteObjects = uploads.compactMap(\.object)
+      pendingRemoteObjects = uploads.flatMap { upload in
+        (upload.object.map { [$0] } ?? []) + upload.auxiliaryObjects
+      }
       report(.writingTranscript)
       recordStage("writingTranscript", context: context, paths: input.paths)
       let merged = try commitTranscript(
@@ -1320,17 +1327,48 @@ public struct PostMeetingPipeline: Sendable {
       }
       throw error
     }
+    await tracker.insert(object)
+    let detectionObjects: [(object: StoredObject, offset: TimeInterval)]
+    do {
+      detectionObjects =
+        language == .autoLang
+        ? try await uploadDetectionSlices(
+          of: uploadFileURL,
+          objectName: objectName,
+          tracker: tracker,
+          context: context
+        )
+        : []
+    } catch {
+      if uploadFileURL != fileURL {
+        try? FileManager.default.removeItem(at: uploadFileURL)
+      }
+      try? await storage.delete(object)
+      await tracker.remove(object)
+      throw error
+    }
     if uploadFileURL != fileURL {
       try? FileManager.default.removeItem(at: uploadFileURL)
     }
-    await tracker.insert(object)
     do {
       let readURL: URL
+      var detectionChunks: [BatchDetectionChunk] = []
       do {
         readURL = try await storage.signedReadURL(
           for: object,
           expiresIn: configuration.signedURLLifetime
         )
+        for detection in detectionObjects {
+          detectionChunks.append(
+            BatchDetectionChunk(
+              url: try await storage.signedReadURL(
+                for: detection.object,
+                expiresIn: configuration.signedURLLifetime
+              ),
+              offset: detection.offset
+            )
+          )
+        }
       } catch {
         context.failureCause.record(error, step: .storage)
         throw error
@@ -1346,7 +1384,8 @@ public struct PostMeetingPipeline: Sendable {
           language: language,
           enableChannelSplit: enableChannelSplit,
           audioFormat: audioFormat,
-          requestID: requestID
+          requestID: requestID,
+          detectionChunks: detectionChunks
         )
       } catch {
         context.failureCause.record(error, step: .transcription)
@@ -1361,15 +1400,18 @@ public struct PostMeetingPipeline: Sendable {
         at: meetingPaths
       )
       // 时长未知记 nil 不记 0:「没查到」与「没花钱」必须可区分。
-      _ = try meetingStore.appendUsage(
-        CloudUsageRecord(
-          role: .batchASR,
-          provider: batchTranscriber.providerID,
-          model: batchTranscriber.model,
-          audioDurationSeconds: usageDuration
-        ),
-        to: meetingPaths
-      )
+      // 日语、韩语会议一次提交是两笔火山任务,各记一笔。
+      for _ in 0..<max(1, job.billedAudioPasses) {
+        _ = try meetingStore.appendUsage(
+          CloudUsageRecord(
+            role: .batchASR,
+            provider: batchTranscriber.providerID,
+            model: batchTranscriber.model,
+            audioDurationSeconds: usageDuration
+          ),
+          to: meetingPaths
+        )
+      }
       do {
         let segments = try await poll(
           job,
@@ -1380,7 +1422,8 @@ public struct PostMeetingPipeline: Sendable {
         return TranscribedUpload(
           object: object,
           source: source,
-          segments: segments
+          segments: segments,
+          auxiliaryObjects: detectionObjects.map(\.object)
         )
       } catch let error as PostMeetingPipelineError {
         guard case .batchFailed(let detail) = error else {
@@ -1395,14 +1438,71 @@ public struct PostMeetingPipeline: Sendable {
         throw error
       }
     } catch {
-      do {
-        try await storage.delete(object)
-        await tracker.remove(object)
-      } catch {
-        // The outer task-group cleanup retries every still-tracked object.
+      for stored in [object] + detectionObjects.map(\.object) {
+        do {
+          try await storage.delete(stored)
+          await tracker.remove(stored)
+        } catch {
+          // The outer task-group cleanup retries every still-tracked object.
+        }
       }
       throw error
     }
+  }
+
+  /// 日语、韩语会议:上传副本按 20 分钟切段上传,供自动判语种那一遍逐段提交。切段或上传失败
+  /// 只记日志、删掉已传的分段、返回空数组,provider 没拿到分段时整场提交一笔。
+  private func uploadDetectionSlices(
+    of fileURL: URL,
+    objectName: String,
+    tracker: UploadedObjectTracker,
+    context: RunLogContext
+  ) async throws -> [(object: StoredObject, offset: TimeInterval)] {
+    guard let storage else { return [] }
+    let slices: [PostMeetingAudioSlicer.Slice]
+    do {
+      slices = try await PostMeetingAudioSlicer.slices(of: fileURL)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      Self.storageLogger.error(
+        "自动判语种切段失败,整场提交 meeting=\(context.meetingShortID, privacy: .public) error=\(error.localizedDescription, privacy: .private)"
+      )
+      return []
+    }
+    defer {
+      for slice in slices {
+        try? FileManager.default.removeItem(at: slice.url)
+      }
+    }
+    let baseName = (objectName as NSString).deletingPathExtension
+    var uploaded: [(object: StoredObject, offset: TimeInterval)] = []
+    do {
+      for (index, slice) in slices.enumerated() {
+        let stored = try await storage.upload(
+          fileURL: slice.url,
+          objectName: "\(baseName)-lang-\(index + 1).m4a"
+        )
+        await tracker.insert(stored)
+        uploaded.append((stored, slice.offset))
+      }
+    } catch {
+      Self.storageLogger.error(
+        "自动判语种分段上传失败,整场提交 meeting=\(context.meetingShortID, privacy: .public) uploaded=\(uploaded.count, privacy: .public)/\(slices.count, privacy: .public) error=\(error.localizedDescription, privacy: .private)"
+      )
+      for item in uploaded {
+        try? await storage.delete(item.object)
+        await tracker.remove(item.object)
+      }
+      if error is CancellationError { throw error }
+      return []
+    }
+    if !uploaded.isEmpty {
+      Self.storageLogger.notice(
+        "自动判语种分段上传完成 meeting=\(context.meetingShortID, privacy: .public) slices=\(uploaded.count, privacy: .public)"
+      )
+    }
+    return uploaded
   }
 
   /// 中文:触发生成即建 `.md.partial`,模型返回内容流式写入;成功后再定稿进版本历史 + minutes.md。
@@ -1901,6 +2001,8 @@ private struct TranscribedUpload: Sendable {
   let object: StoredObject?
   let source: AudioSource
   let segments: [BatchTranscriptSegment]
+  /// 日语、韩语会议自动判语种那一遍的分段对象,与 `object` 一起清理。
+  var auxiliaryObjects: [StoredObject] = []
 }
 
 /// 每轮最多一个任务占用各 upload.source 槽，恢复路径也由这两个持久化槽重建。

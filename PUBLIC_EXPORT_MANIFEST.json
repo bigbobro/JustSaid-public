@@ -18,7 +18,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "c547ea431d6074165b5ce67b3e9d83a5687b0cf1b18969cfa6184389ce342c05"
+      "sha256": "95f218b3eac43d6c321ea1a2d7775f18c3ae11abbfe81f2065fc15b7aeaea1e0"
     },
     {
       "path": "LICENSE",
@@ -429,6 +429,10 @@
       "sha256": "9cb8cef369f502689c09025a1b8dc53a047582d2cbff623e303ad094a52ec41e"
     },
     {
+      "path": "Sources/JustSaidCore/PostMeeting/PostMeetingAudioSlicer.swift",
+      "sha256": "3871dffc653d921e1fd9cc92b33c41cc19a4df9fd304386f315e457626dce0e0"
+    },
+    {
       "path": "Sources/JustSaidCore/PostMeeting/PostMeetingMicrophoneAEC.swift",
       "sha256": "f6afecd329cbef323f57ae9d87fd8243ea9a2e8eda768052f2509a43d2b67094"
     },
@@ -438,7 +442,7 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/PostMeetingPipeline.swift",
-      "sha256": "1ec6930881e0d88ad60d8985534f04711d5ffd0a7c4e405a56f67361a2705dcd"
+      "sha256": "d20a02d0eed8757e57d66be9d7465e88ca0ab1fbe1b94dd33dbc618749668419"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/PostMeetingProgress.swift",
@@ -454,7 +458,7 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/PostMeetingTaskCoordinator.swift",
-      "sha256": "d5ffa7921d0b426f015a741b7843ef959eaa156b4e80e1f92641296025a13e49"
+      "sha256": "69844b8c287b4ef918105630d12b97a533fe020f07079402f827472f09261547"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/RemoteObjectCleanupService.swift",
@@ -477,12 +481,16 @@
       "sha256": "ddb976cec54813429051a852d35f2d225a8ee9a7c2dbe21b7fac9c08439c12b1"
     },
     {
+      "path": "Sources/JustSaidCore/Providers/MixedLanguageTranscriptMerger.swift",
+      "sha256": "7d816990fc5f0aa29810c72ea0cabb50f655dd4e9eea1e74f89ace74a7f233f9"
+    },
+    {
       "path": "Sources/JustSaidCore/Providers/OpenAICompatibleLLMClient.swift",
       "sha256": "a1439be8c484e5303fb8ea47ce9e18d47c16c8b2c536b99daa64765c394a0e48"
     },
     {
       "path": "Sources/JustSaidCore/Providers/ProviderContracts.swift",
-      "sha256": "c13a58eef7552bae41db816b4c426d4bfb7f3861ca935de0f5a4966a22d4a785"
+      "sha256": "318264186f67dd0ef5ce67dd9aa66788c6610eba7ffe6af8fa461826e795d7db"
     },
     {
       "path": "Sources/JustSaidCore/Providers/ProviderRegistry.swift",
@@ -498,7 +506,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Providers/VolcengineBatchTranscriptionProvider.swift",
-      "sha256": "7ba23e2b3978a2437805172137c27b62f3c4d0515f5b27143bd85b878fd6dd62"
+      "sha256": "d32398a74c104b644fcf44ecc02b2c73035806a48a98a6e3a9ea8642976bc432"
     },
     {
       "path": "Sources/JustSaidCore/Security/KeychainStore.swift",
@@ -1218,7 +1226,7 @@
     },
     {
       "path": "docs/publication/CHANGELOG.public.md",
-      "sha256": "c547ea431d6074165b5ce67b3e9d83a5687b0cf1b18969cfa6184389ce342c05"
+      "sha256": "95f218b3eac43d6c321ea1a2d7775f18c3ae11abbfe81f2065fc15b7aeaea1e0"
     },
     {
       "path": "docs/publication/PUBLIC_SCOPE.md",
@@ -1312,6 +1320,6 @@
   },
   "policy_revision": "2026-09-04.2",
   "source_mode": "private_canonical",
-  "source_sha": "6f211194fc5cfcc160130c1254e3b338de02dfd5",
+  "source_sha": "4c3c52a5a3385885b70a17b88b156c9d129c3523",
   "source_status": "clean"
 }

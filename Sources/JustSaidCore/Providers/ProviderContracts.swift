@@ -159,10 +159,26 @@ public struct BatchTranscriptionJob: Equatable, Sendable {
   /// 提交时客户端发送的 request-id。服务端未来若返回独立 task_id，`id` 会用于轮询，
   /// 但排障与跨重启续查仍必须保留这个客户端 request-id。
   public let submissionRequestID: String
+  /// 这次提交让整场音频被计费的遍数。日语、韩语会议整场转一遍、再分段开自动判语种
+  /// 转一遍(见 `MixedLanguageTranscriptMerger`),管线据此记两笔 batchASR 用量。
+  public let billedAudioPasses: Int
 
-  public init(id: String, submissionRequestID: String? = nil) {
+  public init(id: String, submissionRequestID: String? = nil, billedAudioPasses: Int = 1) {
     self.id = id
     self.submissionRequestID = submissionRequestID ?? id
+    self.billedAudioPasses = billedAudioPasses
+  }
+}
+
+/// 日语、韩语会议开自动判语种的那一遍按段提交:火山小语种模型处理 78 分钟音频约 12 分钟,
+/// 三次里两次在约 13.6 分钟时报 55001010 超时(2026-11-29)。`offset` 是这段在整场里的起点。
+public struct BatchDetectionChunk: Equatable, Sendable {
+  public let url: URL
+  public let offset: TimeInterval
+
+  public init(url: URL, offset: TimeInterval) {
+    self.url = url
+    self.offset = offset
   }
 }
 
@@ -231,6 +247,15 @@ public protocol BatchTranscriptionProvider: Sendable {
     audioFormat: String,
     requestID: String?
   ) async throws -> BatchTranscriptionJob
+  /// `.autoLang` 会议额外带上分段音频;同上,必须是协议要求。默认实现忽略分段。
+  func submit(
+    audioFiles: [URL],
+    language: BatchLanguageDecision,
+    enableChannelSplit: Bool,
+    audioFormat: String,
+    requestID: String?,
+    detectionChunks: [BatchDetectionChunk]
+  ) async throws -> BatchTranscriptionJob
   func status(for job: BatchTranscriptionJob) async throws -> BatchTranscriptionStatus
 }
 
@@ -262,6 +287,23 @@ extension BatchTranscriptionProvider {
       language: language,
       enableChannelSplit: enableChannelSplit,
       audioFormat: audioFormat
+    )
+  }
+
+  public func submit(
+    audioFiles: [URL],
+    language: BatchLanguageDecision,
+    enableChannelSplit: Bool,
+    audioFormat: String,
+    requestID: String?,
+    detectionChunks: [BatchDetectionChunk]
+  ) async throws -> BatchTranscriptionJob {
+    try await submit(
+      audioFiles: audioFiles,
+      language: language,
+      enableChannelSplit: enableChannelSplit,
+      audioFormat: audioFormat,
+      requestID: requestID
     )
   }
 }

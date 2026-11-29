@@ -376,7 +376,11 @@ public final class PostMeetingTaskCoordinator {
         _ = try? store.failPostMeetingProcessing(reason: reason, cause: cause, at: paths)
       },
       body: { pipeline in
-        let input = try PostMeetingInput.rebuild(from: paths, meetingStore: store)
+        let input = try PostMeetingInput.rebuild(
+          from: paths,
+          meetingStore: store,
+          redetectingLanguage: true
+        )
         return try await pipeline.run(input).notice
       }
     )
