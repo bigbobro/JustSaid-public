@@ -18,7 +18,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "a5995714adf512536e0e1e2827e57d1f17bcf12982ae398b7c028afe03c6a838"
+      "sha256": "c547ea431d6074165b5ce67b3e9d83a5687b0cf1b18969cfa6184389ce342c05"
     },
     {
       "path": "LICENSE",
@@ -278,7 +278,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Models/ProviderModels.swift",
-      "sha256": "bd2d29c4363de83bd6bce1a3232103136a9ad55823a129ad30759c57a3675600"
+      "sha256": "1edb562dcb0ffbbd31d5f554a316103426d829403061e30f1c197eb6f5ae1198"
     },
     {
       "path": "Sources/JustSaidCore/NameAlerts/NameAlertAliasSet.swift",
@@ -342,7 +342,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Persistence/ExternalRecordingImport.swift",
-      "sha256": "386daeea538e661f117b3fb9a82d6347e40ac9cb8de61d7286a445ec9a3cd473"
+      "sha256": "8998f101925072684330850b11c7de6fadb7cbaa56919d8af9585853063cacf3"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/HarvestIgnoreStore.swift",
@@ -406,7 +406,7 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/MeetingLanguageDetector.swift",
-      "sha256": "9585a7b3e47ba4c91803572e348773a17987745f58ee171c045540576abaee5a"
+      "sha256": "7680d825171e64c71c0935e307bae20ea287ab26f7a314885f79d2045d8c8e97"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/MeetingMinutesDocument.swift",
@@ -498,7 +498,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Providers/VolcengineBatchTranscriptionProvider.swift",
-      "sha256": "c88bf7e6b79996ba06c1e8b8da46f0623449f353067244d56cff32e007362a22"
+      "sha256": "7ba23e2b3978a2437805172137c27b62f3c4d0515f5b27143bd85b878fd6dd62"
     },
     {
       "path": "Sources/JustSaidCore/Security/KeychainStore.swift",
@@ -842,7 +842,7 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/LanguageMismatchBanner.swift",
-      "sha256": "7cad9a80d45d1137f1469403976ec069f790d3f96dc7402467395c845835e8ec"
+      "sha256": "43b0c17baae54b8fa69d21d19f66ff36021cfae0d24295f1bc0a96d078cf2f2b"
     },
     {
       "path": "Sources/JustSaidUI/Views/LibraryBadges.swift",
@@ -850,7 +850,7 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/LibraryChrome.swift",
-      "sha256": "fcc4ae73e129124177003d5f919a7ad937c373cb58a83a85ed5af62c4fc0b7c4"
+      "sha256": "86988f3dc797d5cdad12f839de294152ffe316699865e848bb82cc54c7c0d65a"
     },
     {
       "path": "Sources/JustSaidUI/Views/LibraryEditFields.swift",
@@ -1218,7 +1218,7 @@
     },
     {
       "path": "docs/publication/CHANGELOG.public.md",
-      "sha256": "a5995714adf512536e0e1e2827e57d1f17bcf12982ae398b7c028afe03c6a838"
+      "sha256": "c547ea431d6074165b5ce67b3e9d83a5687b0cf1b18969cfa6184389ce342c05"
     },
     {
       "path": "docs/publication/PUBLIC_SCOPE.md",
@@ -1312,6 +1312,6 @@
   },
   "policy_revision": "2026-09-04.2",
   "source_mode": "private_canonical",
-  "source_sha": "aed9ad18007f245ea8c398ef9ee1e053fc3ce042",
+  "source_sha": "6f211194fc5cfcc160130c1254e3b338de02dfd5",
   "source_status": "clean"
 }

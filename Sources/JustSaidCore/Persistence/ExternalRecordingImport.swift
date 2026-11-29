@@ -122,8 +122,7 @@ public enum ExternalRecordingImport {
     let rawTitle = request.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     // 空标题落「会议」二字,否则 applySuggestedTitleIfNeeded 静默不生效(B5)。
     let title = rawTitle.isEmpty ? "会议" : rawTitle
-    let batchDecision: BatchLanguageDecision =
-      request.language == .chinese ? .chinese : .english
+    let batchDecision = batchLanguage(from: request.language)
     let endedAt: Date? = {
       guard let duration = probe.durationSeconds, duration > 0 else { return nil }
       return request.startedAt.addingTimeInterval(duration)
@@ -205,8 +204,8 @@ public enum ExternalRecordingImport {
     switch language {
     case .chinese: return .chinese
     case .english: return .english
-    // auto 直通:精转语言交给转写内容检测,与「自动识别」语义一致。
-    case .auto: return .auto
+    // 导入没有速记可供检测语种,Auto 直接交给火山自动判语种(日语等,owner 2026-11-29)。
+    case .auto: return .autoLang
     }
   }
 }

@@ -135,10 +135,14 @@ struct ImportRecordingForm: View {
           .labelsHidden()
       }
       LabeledContent("会议语言") {
-        // 用词和首页、驾驶舱统一为 中 / 英(owner 2026-09-21);导入没有 Auto 这一档。
+        // 用词和首页统一为 Auto / 中 / 英(owner 2026-09-21)。导入的 Auto 交给火山自动判语种,
+        // 日语等中英以外的录音选它(2026-11-29)。
         V1SegmentedPicker(
           "会议语言", selection: $language,
-          options: [.init(MeetingLanguage.chinese, "中"), .init(MeetingLanguage.english, "英")]
+          options: [
+            .init(MeetingLanguage.auto, "Auto"), .init(MeetingLanguage.chinese, "中"),
+            .init(MeetingLanguage.english, "英"),
+          ]
         )
         .fixedSize()
       }

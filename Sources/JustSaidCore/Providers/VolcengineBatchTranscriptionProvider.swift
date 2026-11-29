@@ -180,6 +180,8 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
           vadSegment: true,
           enableITN: true,
           enableDDC: false,
+          // 只在 .autoLang 时出现;其余语种的提交体与改动前逐字节相同。
+          enableAutoLanguage: language.enablesProviderLanguageDetection ? true : nil,
           corpus: Corpus.make(
             hotwords: hotwords,
             encoding: configuration.hotwordContextEncoding
@@ -433,6 +435,7 @@ private struct RecognitionRequest: Encodable {
   let vadSegment: Bool
   let enableITN: Bool
   let enableDDC: Bool
+  let enableAutoLanguage: Bool?
   let corpus: Corpus?
 
   enum CodingKeys: String, CodingKey {
@@ -446,6 +449,7 @@ private struct RecognitionRequest: Encodable {
     case vadSegment = "vad_segment"
     case enableITN = "enable_itn"
     case enableDDC = "enable_ddc"
+    case enableAutoLanguage = "enable_auto_lang"
     case corpus
   }
 }

@@ -52,7 +52,7 @@ public struct LanguageMismatchBanner: View {
       detected = .english
     case .chinese:
       detected = .chinese
-    case .auto:
+    case .auto, .autoLang:
       detected = nil
     }
     guard let detected, detected != selected else {

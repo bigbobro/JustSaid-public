@@ -199,15 +199,23 @@ public enum MeetingLanguage: String, Codable, CaseIterable, Identifiable, Sendab
 public enum BatchLanguageDecision: String, Codable, Equatable, Sendable {
   case english = "en-US"
   case chinese = "zh-CN"
+  /// 中英混说:不传 language,火山默认模型认中文、英文与方言。
   case auto
+  /// 中英以外的语言(日语、韩语等):不传 language,开 `enable_auto_lang`,由火山在它支持的
+  /// 25 个语种里自己判(owner 2026-11-29 定)。不传 language 的默认模型不认日语,传 zh-CN 更错。
+  case autoLang = "auto_lang"
 
   public var apiLanguage: String? {
     switch self {
     case .english, .chinese:
       return rawValue
-    case .auto:
+    case .auto, .autoLang:
       return nil
     }
+  }
+
+  public var enablesProviderLanguageDetection: Bool {
+    self == .autoLang
   }
 }
 
