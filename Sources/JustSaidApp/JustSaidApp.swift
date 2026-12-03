@@ -89,8 +89,13 @@ struct JustSaidApp: App {
       },
       failureContextResolver: {
         providerSettings.failureContext(feature: .minutes, lane: .minutes)
+      },
+      remoteCleanupStorageResolver: {
+        try providerSettings.makeConfiguredStorageProvider(transport: transport)
       }
     )
+    // 云端临时录音还没删掉的会议:存储设置保存并连通后再删一次(启动时那次挂在续查入口旁边)。
+    postMeetingTasks.retryPendingRemoteAudioCleanups(on: providerSettings.storageConnectionVerified)
     self.registry = registry
     _providerSettings = StateObject(
       wrappedValue: providerSettings

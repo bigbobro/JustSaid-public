@@ -130,9 +130,11 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
         "本机录制的会议出现这条时，导出本场诊断包发给 JustSaid 开发者。",
       ]
     case .remoteCleanup:
+      // 2026-12-03 起清理不再让会后处理失败,这条只剩旧会议。删掉是 App 的事,不让用户去存储后台。
       return [
-        "到对象存储控制台删掉这场会留下的临时录音（对象名以会议编号开头），免得一直占用空间。",
-        "点「重新精转…」会重新上传并按全长计费，只为删文件不必重转。",
+        "转写已经写好，可以照常阅读。",
+        "JustSaid 启动时会自动续查这场会，取回结果后再删一次云端临时录音，不需要你处理。",
+        "只为删文件不必点「重新精转…」。",
       ]
     case .unknown:
       return ["可以先点「重新精转…」再试一次。", diagnostics]
@@ -152,7 +154,6 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
       case .transcriptionNotConfigured: return .configuration
       case .batchFailed(let detail): return volcengine(code: volcengineCode(in: detail))
       case .pollingTimedOut: return .transcriptionTimedOut
-      case .remoteCleanupFailed: return .remoteCleanup
       case .finalized, .minutesGenerationFailed: return .unknown
       }
     }

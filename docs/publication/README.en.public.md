@@ -89,7 +89,7 @@ Step-by-step guides (in Chinese) for Doubao recording-file recognition and Cloud
 | Echo cancellation | Your Mac | Applied live and again after the meeting; the original recording is kept |
 | Meeting files | Your Mac, `~/JustSaid/meetings` | Audio, transcripts, minutes and notes, one folder per meeting; back up or delete freely |
 | Live summaries and minutes | Your model service or ChatGPT | Transcript text is sent |
-| Post-meeting transcription | Your R2 bucket and recognition service | The recording is uploaded temporarily; the transfer copy is deleted when recognition finishes, and a failed deletion is reported |
+| Post-meeting transcription | Your R2 bucket and recognition service | The recording is uploaded temporarily and JustSaid deletes the transfer copy when recognition finishes. If deletion fails, the meeting still completes, the meeting page shows a notice, and the app retries at launch and after you save storage settings |
 | API keys and ChatGPT sign-in | Your Mac's keychain | Stored separately |
 | Update checks | This repository's public update feed | No meeting content or system information is sent |
 

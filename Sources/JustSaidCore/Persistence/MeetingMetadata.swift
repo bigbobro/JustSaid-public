@@ -168,6 +168,60 @@ public struct PostMeetingStageEvent: Codable, Equatable, Sendable {
   }
 }
 
+/// 账本里的一个会后临时音频。`objectURL` 是上传时存储给出的完整地址(主机加桶或容器,不含凭证),
+/// 认出它在哪个存储上;凭证仍只从钥匙串按当前存储配置取。
+public struct PostMeetingRemoteObject: Codable, Equatable, Hashable, Sendable {
+  public enum CleanupState: String, Codable, Sendable {
+    case pending
+    case deleted
+  }
+
+  /// 最近一次没删掉的原因类别,给会议页提示与自动重试用。
+  public enum CleanupFailure: String, Codable, Sendable {
+    /// 网络或服务出错,再试可能成功。
+    case transient
+    /// 原地址拒绝(401/403),且地址和当前存储一样:密钥失效或权限不够。
+    case credentials
+    /// 在之前用的存储里,当前凭证删不到:别的账号(没发请求),或同一账号换了桶、原桶拒绝。
+    case unreachableTarget
+  }
+
+  public let storageProviderID: String
+  public let identifier: String
+  public let objectURL: URL
+  public var state: CleanupState
+  public var lastFailure: CleanupFailure?
+
+  public init(
+    storageProviderID: String,
+    identifier: String,
+    objectURL: URL,
+    state: CleanupState = .pending,
+    lastFailure: CleanupFailure? = nil
+  ) {
+    self.storageProviderID = storageProviderID
+    self.identifier = identifier
+    self.objectURL = objectURL
+    self.state = state
+    self.lastFailure = lastFailure
+  }
+
+  public func refers(to object: StoredObject) -> Bool {
+    identifier == object.identifier && objectURL == object.objectURL
+  }
+
+  /// 桶名或容器名,给会议页提示说「还在哪个存储里」。R2、Azure 的桶在路径第一段;
+  /// 火山 TOS 的桶在主机名第一段(此时路径就是对象名)。
+  public var storageLocationName: String {
+    let path = objectURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    let name = identifier.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    if path == name {
+      return objectURL.host?.split(separator: ".").first.map(String.init) ?? ""
+    }
+    return path.split(separator: "/").first.map(String.init) ?? ""
+  }
+}
+
 /// 已提交精转任务的稳定身份。F 单后的正常形态只有一条 system job（单文件立体声）；
 /// 历史双单声道兜底会同时留下 microphone/system 两条。恢复逻辑只消费这份统一投影，
 /// 不假设一场会议固定有几单。
@@ -451,6 +505,10 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   /// 精转阶段迁移史(08-13 可观测单 R2):事后可还原整条时间线,成功后长期保留。
   /// 旧档案缺字段解码为 nil。
   public var postMeetingStageHistory: [PostMeetingStageEvent]?
+  /// 会后上传到对象存储的临时音频账本(2026-12-03 #257)。上传前记一笔「待清理」,原存储确认删掉
+  /// (删除成功或不存在)才改「已删除」;重新精转不清。清理只凭它:不靠本地录音时长,也不靠当前存储配置。
+  /// nil = 旧档(升级前上传)或从没上传过。
+  public var postMeetingRemoteObjects: [PostMeetingRemoteObject]?
   public var speakerNames: [String: String]?
   /// 单段说话人更正(N2):键 = `TranscriptSpeakerNaming.overrideKey`(时间戳 + 行序),
   /// 值 = 这一段真正的说话人。全局改名覆盖不了「分错人」的段落,用户实测约 40% 的

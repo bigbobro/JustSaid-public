@@ -226,6 +226,14 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
         "自动判语种分段提交失败 request_id=\(primary.submissionRequestID, privacy: .public) submitted=\(parts.count, privacy: .public)/\(chunks.count, privacy: .public) error=\(Self.summarize(error), privacy: .private)"
       )
       if parts.isEmpty { return primary }
+      // 没交上的段留占位,查询时按失败段处理:那段用主稿;主稿也失败时整体失败,
+      // 不拿已交的几段冒充整场。
+      for chunk in chunks.dropFirst(parts.count) {
+        parts.append(
+          Self.unsubmittedChunkID + Self.offsetSeparator
+            + String(format: "%.3f", chunk.offset)
+        )
+      }
     }
     let compositeID = (parts + [primary.submissionRequestID])
       .joined(separator: Self.compositeSeparator)
@@ -238,6 +246,7 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
 
   private static let compositeSeparator = "+"
   private static let offsetSeparator = "@"
+  private static let unsubmittedChunkID = "unsubmitted"
 
   private func submitSingle(
     audioFiles: [URL],
@@ -348,6 +357,7 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
     }
     let requestIDs = parts.map { $0.components(separatedBy: Self.offsetSeparator)[0] }
     func partStatus(_ requestID: String) async throws -> BatchTranscriptionStatus {
+      if requestID == Self.unsubmittedChunkID { return .failed("分段未提交") }
       if let cached = CompletedPartCache.shared.status(for: requestID) { return cached }
       let status = try await singleStatus(for: BatchTranscriptionJob(id: requestID))
       switch status {
@@ -387,7 +397,8 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
         BatchTranscriptSegment(
           t0: $0.t0 + offset,
           t1: $0.t1 + offset,
-          speaker: "\(index + 1)#\($0.speaker)",
+          // 火山没给说话人的句子保持空,下游按「我/其他人」处理,不编出一个人。
+          speaker: $0.speaker.isEmpty ? "" : "\(index + 1)#\($0.speaker)",
           text: $0.text,
           source: $0.source,
           volumeDB: $0.volumeDB,

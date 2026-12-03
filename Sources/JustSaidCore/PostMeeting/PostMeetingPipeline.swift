@@ -124,7 +124,6 @@ public enum PostMeetingPipelineError: LocalizedError, Sendable {
   case batchFailed(String)
   case pollingTimedOut
   case minutesGenerationFailed(String)
-  case remoteCleanupFailed(String)
 
   public var errorDescription: String? {
     switch self {
@@ -138,8 +137,6 @@ public enum PostMeetingPipelineError: LocalizedError, Sendable {
       return "会后精转超过本地轮询期限"
     case .minutesGenerationFailed(let detail):
       return detail
-    case .remoteCleanupFailed(let detail):
-      return "云端临时录音删除失败：\(detail)"
     }
   }
 }
@@ -390,14 +387,11 @@ public struct PostMeetingPipeline: Sendable {
         report(.cleaningRemote)
         recordStage("cleaningRemote", context: context, paths: input.paths)
       }
+      // 清理结果不决定精转成败(owner 2026-12-03):没删掉的留在账本里「待清理」。
       let cleanup = await RemoteObjectCleanupService(storage: storage)
         .deleteWithSingleRetry(pendingRemoteObjects)
-      pendingRemoteObjects = cleanup.failures.map(\.0)
-      if !cleanup.failures.isEmpty {
-        throw PostMeetingPipelineError.remoteCleanupFailed(
-          cleanup.failures.map(\.1).joined(separator: "；")
-        )
-      }
+      recordRemoteCleanup(cleanup, of: pendingRemoteObjects, paths: input.paths, context: context)
+      pendingRemoteObjects = []
       let deletedCount = cleanup.deletedCount
       // D1:会后自动停在转写完成;纪要由用户点「生成纪要」触发 regenerateMinutes。
       // writeQuickDraft 已在开头落过速记占位(不花 LLM),此处不再 completePostMeetingArtifacts。
@@ -427,8 +421,9 @@ public struct PostMeetingPipeline: Sendable {
       Self.logger.error(
         "精转失败 meeting=\(context.meetingShortID, privacy: .public) logid=\(MeetingStore.logID(in: reason) ?? "无", privacy: .public) elapsed=\(context.elapsedLabel, privacy: .public) reason=\(reason, privacy: .private)"
       )
-      await RemoteObjectCleanupService(storage: storage)
-        .deleteBestEffort(pendingRemoteObjects)
+      recordRemoteDeletions(
+        await RemoteObjectCleanupService(storage: storage).deleteBestEffort(pendingRemoteObjects),
+        paths: input.paths)
       if (try? meetingStore.read(from: input.paths).finalized) != true {
         // failPostMeetingProcessing 会原子补「failed」阶段事件(含原因)。
         _ = try? meetingStore.failPostMeetingProcessing(
@@ -488,11 +483,17 @@ public struct PostMeetingPipeline: Sendable {
         context: context,
         recoveryCandidate: candidate
       )
+      let deletedCount = await deleteRecoveredRemoteAudio(
+        candidate: candidate,
+        language: input.batchLanguageDecision,
+        durations: audioTiming.durations,
+        context: context
+      )
       return try await completePostMeetingArtifacts(
         input: input,
         quickDraft: quickDraft,
         merged: merged,
-        deletedRemoteObjectCount: 0,
+        deletedRemoteObjectCount: deletedCount,
         recoveryCandidate: candidate
       )
     } catch let error as PostMeetingRecoveryError {
@@ -515,6 +516,155 @@ public struct PostMeetingPipeline: Sendable {
         // 原始恢复错误更能解释用户看到的失败；元数据写盘失败由既有失败路径兜底。
       }
       throw error
+    }
+  }
+
+  /// 续查成功、转写落盘后删这场会议还「待清理」的临时音频,只按账本、只删原存储。
+  /// 账本记的地址和当前存储在同一主机(同一账号,只换了桶或容器)时,用当前凭证对原地址发删除,
+  /// 结果以原地址的真实响应为准;主机不同就是别的账号,当前凭证够不着,不发请求,留「待清理」。
+  /// 只在成功后删:断网等失败时重试仍续查原任务,火山可能还没下载音频。清理结果不决定会议成败。
+  private func deleteRecoveredRemoteAudio(
+    candidate: PostMeetingRecoveryCandidate,
+    language: BatchLanguageDecision,
+    durations: [AudioSource: TimeInterval],
+    context: RunLogContext
+  ) async -> Int {
+    guard let storage, let metadata = try? meetingStore.read(from: candidate.paths) else {
+      return 0
+    }
+    guard let ledger = metadata.postMeetingRemoteObjects else {
+      return await deleteUnrecordedRemoteAudio(
+        meetingID: metadata.id,
+        candidate: candidate,
+        language: language,
+        durations: durations,
+        context: context
+      )
+    }
+    guard ledger.contains(where: { $0.state == .pending }) else { return 0 }
+    let (targets, unreachable) = RemoteObjectLedger.partition(ledger, storage: storage)
+    report(.cleaningRemote)
+    recordStage(
+      "cleaningRemote", context: context, paths: candidate.paths, recoveryCandidate: candidate)
+    let cleanup = await RemoteObjectCleanupService(storage: storage)
+      .deleteWithSingleRetry(targets)
+    recordRemoteCleanup(
+      cleanup, of: targets, unreachable: unreachable, paths: candidate.paths,
+      recoveryCandidate: candidate, context: context)
+    return cleanup.deletedCount
+  }
+
+  /// 升级前上传、没有账本的会议(owner 2026-12-03 定):按上传命名规则在当前存储上尽量删,会议照常完成;
+  /// 阶段史记「清理未确认」,删除数记 0,不算清理成功,界面不提示。`.others` 任务可能来自立体声合成
+  /// 或单路系统声,两个名字都删;日语、韩语会议再删 20 分钟分段,段数按本地录音时长算。
+  private func deleteUnrecordedRemoteAudio(
+    meetingID: UUID,
+    candidate: PostMeetingRecoveryCandidate,
+    language: BatchLanguageDecision,
+    durations: [AudioSource: TimeInterval],
+    context: RunLogContext
+  ) async -> Int {
+    guard let storage else { return 0 }
+    var files: [(file: String, duration: TimeInterval?)] = []
+    for source in AudioSource.allCases where candidate.jobs.contains(where: { $0.source == source }) {
+      switch source {
+      case .me:
+        files.append(("mic", durations[.me]))
+      case .others:
+        files.append(("stereo", durations.values.max()))
+        files.append(("system", durations[.others]))
+      }
+    }
+    var objects: [StoredObject] = []
+    do {
+      for (file, duration) in files {
+        let whole = RemoteAudioObjectNames.whole(meetingID: meetingID, file: file)
+        objects.append(try storage.storedObject(named: whole))
+        guard language == .autoLang, let duration, duration > 0 else { continue }
+        // 上传副本经过合成或转码,时长和原文件差几十毫秒,段数可能多一段;多删一个名字无害。
+        let sliceCount =
+          Int((duration / PostMeetingAudioSlicer.maximumSliceDuration).rounded(.up)) + 1
+        for number in 1...sliceCount {
+          objects.append(
+            try storage.storedObject(
+              named: RemoteAudioObjectNames.detectionSlice(of: whole, number: number)))
+        }
+      }
+    } catch {
+      Self.storageLogger.error(
+        "续查清理无法还原云端对象,跳过 meeting=\(context.meetingShortID, privacy: .public) error=\(error.localizedDescription, privacy: .private)"
+      )
+      return 0
+    }
+    report(.cleaningRemote)
+    recordStage(
+      "cleaningRemote", detail: "未确认:旧会议没有上传记录,按命名规则在当前存储上尝试删除",
+      context: context, paths: candidate.paths, recoveryCandidate: candidate)
+    let cleanup = await RemoteObjectCleanupService(storage: storage)
+      .deleteWithSingleRetry(objects)
+    Self.storageLogger.notice(
+      "旧会议续查清理(未确认) meeting=\(context.meetingShortID, privacy: .public) attempted=\(objects.count, privacy: .public) failed=\(cleanup.failures.count, privacy: .public)"
+    )
+    return 0
+  }
+
+  // MARK: - 云端临时音频账本
+
+  /// 上传前先记「待清理」:进程在上传途中死掉,账本里也有这个对象。存储算不出地址(测试桩)时
+  /// 跳过,上传成功后再记。
+  private func recordRemoteUploadPlan(objectName: String, paths: MeetingPaths) throws {
+    guard let storage, let planned = try? storage.storedObject(named: objectName) else { return }
+    try recordRemoteUpload(planned, paths: paths)
+  }
+
+  private func recordRemoteUpload(_ object: StoredObject, paths: MeetingPaths) throws {
+    guard let storage else { return }
+    _ = try meetingStore.recordPostMeetingRemoteUpload(
+      object, storageProviderID: storage.providerID, at: paths)
+  }
+
+  /// 删除成功的记「已删除」。写盘失败只记日志:账本多留一条「待清理」,下次清理在原存储上再删一遍,
+  /// 不存在的对象按已删除处理。
+  private func recordRemoteDeletions(_ deleted: [StoredObject], paths: MeetingPaths) {
+    guard !deleted.isEmpty else { return }
+    do {
+      _ = try meetingStore.recordPostMeetingRemoteCleanup(deleted: deleted, failed: [], at: paths)
+    } catch {
+      Self.storageLogger.error(
+        "云端清理结果写盘失败 error=\(error.localizedDescription, privacy: .private)")
+    }
+  }
+
+  private func recordRemoteCleanup(
+    _ cleanup: RemoteObjectCleanupResult,
+    of attempted: [StoredObject],
+    unreachable: [StoredObject] = [],
+    paths: MeetingPaths,
+    recoveryCandidate: PostMeetingRecoveryCandidate? = nil,
+    context: RunLogContext
+  ) {
+    let failedObjects = cleanup.failures.map(\.0)
+    let failed =
+      cleanup.failures.map {
+        ($0.0, RemoteObjectLedger.failure($0.1, deleting: $0.0, storage: storage))
+      }
+      + unreachable.map { ($0, PostMeetingRemoteObject.CleanupFailure.unreachableTarget) }
+    if !failed.isEmpty {
+      Self.storageLogger.error(
+        "云端临时音频没删完,留待清理 meeting=\(context.meetingShortID, privacy: .public) failed=\(cleanup.failures.count, privacy: .public) unreachable=\(unreachable.count, privacy: .public)"
+      )
+    }
+    do {
+      _ = try meetingStore.recordPostMeetingRemoteCleanup(
+        deleted: attempted.filter { !failedObjects.contains($0) },
+        failed: failed,
+        at: paths,
+        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+      )
+    } catch {
+      Self.storageLogger.error(
+        "云端清理结果写盘失败 meeting=\(context.meetingShortID, privacy: .public) error=\(error.localizedDescription, privacy: .private)"
+      )
     }
   }
 
@@ -1110,7 +1260,7 @@ public struct PostMeetingPipeline: Sendable {
       return [
         try await transcribe(
           fileURL: stereoURL,
-          objectName: "justsaid/\(meetingID.uuidString)/stereo.m4a",
+          objectName: RemoteAudioObjectNames.whole(meetingID: meetingID, file: "stereo"),
           source: .others,
           language: input.batchLanguageDecision,
           usageDuration: audioDurations.values.max(),
@@ -1224,10 +1374,10 @@ public struct PostMeetingPipeline: Sendable {
       try await withThrowingTaskGroup(of: TranscribedUpload.self) { group in
         for (source, fileURL) in channels {
           group.addTask {
-            let name = source == .me ? "mic.m4a" : "system.m4a"
             return try await transcribe(
               fileURL: fileURL,
-              objectName: "justsaid/\(meetingID.uuidString)/\(name)",
+              objectName: RemoteAudioObjectNames.whole(
+                meetingID: meetingID, file: source == .me ? "mic" : "system"),
               source: source,
               language: input.batchLanguageDecision,
               usageDuration: audioDurations[source],
@@ -1245,9 +1395,10 @@ public struct PostMeetingPipeline: Sendable {
       }
       return completed
     } catch {
-      for object in await tracker.snapshot() {
-        try? await storage.delete(object)
-      }
+      recordRemoteDeletions(
+        await RemoteObjectCleanupService(storage: storage).deleteBestEffort(
+          await tracker.snapshot()),
+        paths: input.paths)
       throw error
     }
   }
@@ -1310,6 +1461,7 @@ public struct PostMeetingPipeline: Sendable {
     do {
       report(.uploading)
       recordStage("uploading", context: context, paths: meetingPaths)
+      try recordRemoteUploadPlan(objectName: objectName, paths: meetingPaths)
       object = try await storage.upload(
         fileURL: uploadFileURL,
         objectName: objectName
@@ -1330,11 +1482,13 @@ public struct PostMeetingPipeline: Sendable {
     await tracker.insert(object)
     let detectionObjects: [(object: StoredObject, offset: TimeInterval)]
     do {
+      try recordRemoteUpload(object, paths: meetingPaths)
       detectionObjects =
         language == .autoLang
         ? try await uploadDetectionSlices(
           of: uploadFileURL,
           objectName: objectName,
+          meetingPaths: meetingPaths,
           tracker: tracker,
           context: context
         )
@@ -1343,8 +1497,10 @@ public struct PostMeetingPipeline: Sendable {
       if uploadFileURL != fileURL {
         try? FileManager.default.removeItem(at: uploadFileURL)
       }
-      try? await storage.delete(object)
-      await tracker.remove(object)
+      if (try? await storage.delete(object)) != nil {
+        await tracker.remove(object)
+        recordRemoteDeletions([object], paths: meetingPaths)
+      }
       throw error
     }
     if uploadFileURL != fileURL {
@@ -1442,6 +1598,7 @@ public struct PostMeetingPipeline: Sendable {
         do {
           try await storage.delete(stored)
           await tracker.remove(stored)
+          recordRemoteDeletions([stored], paths: meetingPaths)
         } catch {
           // The outer task-group cleanup retries every still-tracked object.
         }
@@ -1455,6 +1612,7 @@ public struct PostMeetingPipeline: Sendable {
   private func uploadDetectionSlices(
     of fileURL: URL,
     objectName: String,
+    meetingPaths: MeetingPaths,
     tracker: UploadedObjectTracker,
     context: RunLogContext
   ) async throws -> [(object: StoredObject, offset: TimeInterval)] {
@@ -1475,25 +1633,24 @@ public struct PostMeetingPipeline: Sendable {
         try? FileManager.default.removeItem(at: slice.url)
       }
     }
-    let baseName = (objectName as NSString).deletingPathExtension
     var uploaded: [(object: StoredObject, offset: TimeInterval)] = []
     do {
       for (index, slice) in slices.enumerated() {
-        let stored = try await storage.upload(
-          fileURL: slice.url,
-          objectName: "\(baseName)-lang-\(index + 1).m4a"
-        )
+        let sliceName = RemoteAudioObjectNames.detectionSlice(of: objectName, number: index + 1)
+        try recordRemoteUploadPlan(objectName: sliceName, paths: meetingPaths)
+        let stored = try await storage.upload(fileURL: slice.url, objectName: sliceName)
         await tracker.insert(stored)
         uploaded.append((stored, slice.offset))
+        try recordRemoteUpload(stored, paths: meetingPaths)
       }
     } catch {
       Self.storageLogger.error(
         "自动判语种分段上传失败,整场提交 meeting=\(context.meetingShortID, privacy: .public) uploaded=\(uploaded.count, privacy: .public)/\(slices.count, privacy: .public) error=\(error.localizedDescription, privacy: .private)"
       )
-      for item in uploaded {
-        try? await storage.delete(item.object)
-        await tracker.remove(item.object)
-      }
+      let deleted = await RemoteObjectCleanupService(storage: storage)
+        .deleteBestEffort(uploaded.map(\.object))
+      for object in deleted { await tracker.remove(object) }
+      recordRemoteDeletions(deleted, paths: meetingPaths)
       if error is CancellationError { throw error }
       return []
     }
@@ -1886,7 +2043,9 @@ public struct PostMeetingPipeline: Sendable {
     let deadline = Date().addingTimeInterval(
       max(1, configuration.maximumPollingDuration)
     )
-    for attempt in 0..<max(1, configuration.maximumPollAttempts) {
+    let attempts = max(1, configuration.maximumPollAttempts)
+    var consecutiveQueryFailures = 0
+    for attempt in 0..<attempts {
       guard Date() < deadline else {
         throw PostMeetingPipelineError.pollingTimedOut
       }
@@ -1896,7 +2055,21 @@ public struct PostMeetingPipeline: Sendable {
       let status: BatchTranscriptionStatus
       do {
         status = try await batchTranscriber.status(for: job)
+        consecutiveQueryFailures = 0
       } catch {
+        // 查询不计费。网络抖一下就隔一轮再查,不当场判失败:失败会删掉火山可能还没下载的音频。
+        // 日语、韩语会议一轮要查好几笔任务,抖动更容易碰上。
+        if consecutiveQueryFailures < Self.maximumConsecutiveTransientQueryFailures,
+          attempt + 1 < attempts,
+          Self.isTransientQueryFailure(error)
+        {
+          consecutiveQueryFailures += 1
+          Self.logger.notice(
+            "query 网络失败,下一轮再查 meeting=\(context.meetingShortID, privacy: .public) consecutive=\(consecutiveQueryFailures, privacy: .public) error=\(error.localizedDescription, privacy: .private)"
+          )
+          try await sleepUntilNextPoll(deadline: deadline, attempt: attempt)
+          continue
+        }
         context.failureCause.record(error, step: .transcription)
         throw error
       }
@@ -1949,6 +2122,27 @@ public struct PostMeetingPipeline: Sendable {
       }
     }
     throw PostMeetingPipelineError.pollingTimedOut
+  }
+
+  private static let maximumConsecutiveTransientQueryFailures = 2
+
+  /// 只认连不上、断线、超时这类传输错误和网关 5xx/429;鉴权、解析失败等照旧当场报错。
+  /// 主机名暂时解析不出来,Foundation 报 `.cannotFindHost`(-1003)或 `.dnsLookupFailed`(-1006),
+  /// 两个都算(#256 复核 2026-12-03)。
+  private static func isTransientQueryFailure(_ error: Error) -> Bool {
+    if let urlError = error as? URLError {
+      switch urlError.code {
+      case .timedOut, .networkConnectionLost, .notConnectedToInternet,
+        .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .secureConnectionFailed:
+        return true
+      default:
+        return false
+      }
+    }
+    if case HTTPTransportError.unsuccessfulStatus(let code, _) = error {
+      return code == 429 || (500..<600).contains(code)
+    }
+    return false
   }
 
   private func sleepUntilNextPoll(deadline: Date, attempt: Int) async throws {
@@ -2030,6 +2224,17 @@ private struct SpeakerChannel: Hashable {
 private struct AudioTiming: Sendable {
   let durations: [AudioSource: TimeInterval]
   let offsets: [AudioSource: TimeInterval]
+}
+
+/// 会后临时音频在对象存储里的名字。上传和续查清理共用,续查时凭会议 ID 还原出来删。
+private enum RemoteAudioObjectNames {
+  static func whole(meetingID: UUID, file: String) -> String {
+    "justsaid/\(meetingID.uuidString)/\(file).m4a"
+  }
+
+  static func detectionSlice(of wholeObjectName: String, number: Int) -> String {
+    "\((wholeObjectName as NSString).deletingPathExtension)-lang-\(number).m4a"
+  }
 }
 
 private actor UploadedObjectTracker {

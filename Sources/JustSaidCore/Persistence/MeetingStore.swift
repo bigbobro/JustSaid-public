@@ -239,6 +239,12 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
+  /// 精转已完成、云端临时录音还有「待清理」的会议(#257 第 4 条)。启动时与存储设置连通后
+  /// 由会后任务协调者逐场再删一次。
+  public func meetingsWithPendingRemoteAudioCleanup() -> [MeetingPaths] {
+    listMeetings().filter { $0.metadata.hasPendingRemoteAudioCleanup }.map(\.paths)
+  }
+
   /// 把「上次没正常结束」的会议改成 `interrupted`,并补一个尽力而为的 `endedAt`。
   ///
   /// `recording` / `processing` 都是**过程态**,只有本进程正在处理的那一场才可能是真的;
@@ -773,6 +779,58 @@ public final class MeetingStore: @unchecked Sendable {
       guard metadata.appendPostMeetingStage(stage, at: timestamp, detail: detail) else {
         return metadata
       }
+      try write(metadata, to: paths)
+      return metadata
+    }
+  }
+
+  /// 上传前记一笔「待清理」。同一存储上的同名对象(重新精转)重置为待清理,不重复记。
+  @discardableResult
+  public func recordPostMeetingRemoteUpload(
+    _ object: StoredObject,
+    storageProviderID: String,
+    at paths: MeetingPaths
+  ) throws -> MeetingMetadata {
+    try mutateMetadata(at: paths) {
+      var objects = $0.postMeetingRemoteObjects ?? []
+      objects.removeAll { $0.refers(to: object) }
+      objects.append(
+        PostMeetingRemoteObject(
+          storageProviderID: storageProviderID,
+          identifier: object.identifier,
+          objectURL: object.objectURL))
+      $0.postMeetingRemoteObjects = objects
+    }
+  }
+
+  /// 记一轮清理结果:原存储确认删掉的改「已删除」,没删掉的留「待清理」并记原因类别。
+  @discardableResult
+  public func recordPostMeetingRemoteCleanup(
+    deleted: [StoredObject],
+    failed: [(StoredObject, PostMeetingRemoteObject.CleanupFailure)],
+    at paths: MeetingPaths,
+    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+  ) throws -> MeetingMetadata {
+    try synchronized {
+      var metadata = try read(from: paths)
+      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      guard var objects = metadata.postMeetingRemoteObjects,
+        !deleted.isEmpty || !failed.isEmpty
+      else {
+        return metadata
+      }
+      for index in objects.indices {
+        if deleted.contains(where: objects[index].refers(to:)) {
+          objects[index].state = .deleted
+          objects[index].lastFailure = nil
+        } else if let failure = failed.first(where: { objects[index].refers(to: $0.0) }) {
+          objects[index].state = .pending
+          objects[index].lastFailure = failure.1
+        }
+      }
+      // 自动重试每次启动都会跑,删不到的原因没变时不重写 meeting.json。
+      guard objects != metadata.postMeetingRemoteObjects else { return metadata }
+      metadata.postMeetingRemoteObjects = objects
       try write(metadata, to: paths)
       return metadata
     }

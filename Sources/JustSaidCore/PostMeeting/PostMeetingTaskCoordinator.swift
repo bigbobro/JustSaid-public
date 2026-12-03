@@ -16,6 +16,15 @@ public enum PostMeetingOperationKind: String, Hashable, Sendable {
   case importRecording
 }
 
+/// 云端临时录音重试有没有开始。
+public enum RemoteAudioCleanupStart: Equatable, Sendable {
+  case started
+  /// 这场会议已有会后任务或重试在跑,这次不起。
+  case busy
+  /// 存储配置读不出来(没填全或密钥没了),删不了。
+  case storageUnavailable
+}
+
 /// 每场会议当前(或最近一次)会后任务的短状态快照。
 ///
 /// 刻意**不**存 `PostMeetingProgress` 本身:`.minutesWriting` 每帧都带全量纪要正文,
@@ -72,6 +81,7 @@ public enum PostMeetingTaskEvent: Sendable {
 @MainActor
 public final class PostMeetingTaskCoordinator {
   public typealias PipelineResolver = () throws -> PostMeetingPipeline
+  public typealias StorageResolver = () throws -> any StorageProvider
 
   /// 变更后通知。发布顺序:先改内部状态,再 send。
   public let changes = PassthroughSubject<PostMeetingTaskEvent, Never>()
@@ -80,6 +90,12 @@ public final class PostMeetingTaskCoordinator {
   private let pipelineResolver: PipelineResolver?
   private let minutesPipelineResolver: PipelineResolver?
   private let failureContextResolver: (() -> LLMFailureContext)?
+  /// 云端临时录音自动重试只要存储,不要求精转与纪要配置齐全。
+  private let remoteCleanupStorageResolver: StorageResolver?
+  private var storageVerifiedObservation: AnyCancellable?
+  /// 云端临时录音重试单独一个槽(评审 F3):删除可能卡在不响应的存储上几分钟,放进通用任务槽
+  /// 会把这场会议的生成纪要、转写编辑一起锁住。只和会重传同名对象的重新精转、续查互斥。
+  private var remoteCleanupTasks: [String: Task<Void, Never>] = [:]
 
   /// identity -> 运行中的任务句柄。移除只代表"不再是当前任务",不代表取消。
   private var tasks: [String: Task<Void, Never>] = [:]
@@ -106,12 +122,14 @@ public final class PostMeetingTaskCoordinator {
     pipelineResolver: PipelineResolver? = nil,
     minutesPipelineResolver: PipelineResolver? = nil,
     failureContextResolver: (() -> LLMFailureContext)? = nil,
+    remoteCleanupStorageResolver: StorageResolver? = nil,
     successNoticeDelay: PostMeetingNoticeDismissalScheduler.Delay? = nil
   ) {
     self.meetingStore = meetingStore
     self.pipelineResolver = pipelineResolver
     self.minutesPipelineResolver = minutesPipelineResolver
     self.failureContextResolver = failureContextResolver
+    self.remoteCleanupStorageResolver = remoteCleanupStorageResolver
     self.noticeDismissal = PostMeetingNoticeDismissalScheduler(delay: successNoticeDelay)
   }
 
@@ -344,7 +362,8 @@ public final class PostMeetingTaskCoordinator {
   @discardableResult
   public func startRetranscription(at paths: MeetingPaths) -> Bool {
     let identity = Self.identity(for: paths.directory)
-    guard tasks[identity] == nil, pipelineResolver != nil else { return false }
+    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil
+    else { return false }
     if let candidate = meetingStore.pendingPostMeetingRecoveries().first(where: {
       Self.identity(for: $0.paths.directory) == identity
     }) {
@@ -400,7 +419,8 @@ public final class PostMeetingTaskCoordinator {
   public func startRecovery(_ candidate: PostMeetingRecoveryCandidate) -> Bool {
     let paths = candidate.paths
     let identity = Self.identity(for: paths.directory)
-    guard tasks[identity] == nil, pipelineResolver != nil else { return false }
+    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil
+    else { return false }
     let store = meetingStore
     if let metadata = try? store.read(from: paths),
       metadata.hasNeverSubmittedPostMeetingJob
@@ -511,6 +531,51 @@ public final class PostMeetingTaskCoordinator {
     return true
   }
 
+  // MARK: - 云端临时录音自动重试(#257 第 4 条)
+
+  public var hasRemoteCleanupResolver: Bool { remoteCleanupStorageResolver != nil }
+
+  /// 这场会议的云端临时录音重试是否在跑。和 `isRunning` 分开:重试进行中生成纪要、转写编辑照常。
+  public func isCleaningRemoteAudio(directory: URL) -> Bool {
+    remoteCleanupTasks[Self.identity(for: directory)] != nil
+  }
+
+  /// 给一场已完成会议里「待清理」的云端临时录音再删一次。只发删除请求,不上传、不签名、
+  /// 不提交、不计费。不占通用任务槽,只和重新精转、续查互斥(双向):重转会重传同名对象。
+  /// 这场会议已有任何会后任务在跑时不起,下次触发再删。不建阶段快照,删完 `.artifactsChanged`
+  /// 让会议库重读账本。应用更新不等它:中途退出时账本不变,下次启动再删。
+  @discardableResult
+  public func startRemoteAudioCleanup(at paths: MeetingPaths) -> RemoteAudioCleanupStart {
+    let identity = Self.identity(for: paths.directory)
+    guard let resolver = remoteCleanupStorageResolver else { return .storageUnavailable }
+    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil else { return .busy }
+    guard let storage = try? resolver() else { return .storageUnavailable }
+    let cleanup = PendingRemoteAudioCleanup(storage: storage, meetingStore: meetingStore)
+    remoteCleanupTasks[identity] = Task { @MainActor in
+      _ = await cleanup.run(at: paths)
+      self.remoteCleanupTasks[identity] = nil
+      self.changes.send(.artifactsChanged(identity: identity))
+    }
+    changes.send(.stateChanged(identity: identity))
+    return .started
+  }
+
+  /// 所有还有「待清理」的已完成会议各删一次。App 启动时挂在续查入口旁边调用。
+  public func startPendingRemoteAudioCleanups() {
+    guard remoteCleanupStorageResolver != nil else { return }
+    for paths in meetingStore.meetingsWithPendingRemoteAudioCleanup() {
+      startRemoteAudioCleanup(at: paths)
+    }
+  }
+
+  /// 存储设置保存并连通后再删一次:换回原存储、更新密钥之后不用等下次启动。
+  public func retryPendingRemoteAudioCleanups<Signal: Publisher>(on signal: Signal)
+  where Signal.Output == Void, Signal.Failure == Never {
+    storageVerifiedObservation = signal.sink { [weak self] in
+      self?.startPendingRemoteAudioCleanups()
+    }
+  }
+
   // MARK: - 运行
 
   private func launch(
@@ -529,6 +594,10 @@ public final class PostMeetingTaskCoordinator {
       default: pipelineResolver
       }
     guard let resolver else { return false }
+    // 重新精转、续查会重传或依赖同名对象,不能和正在进行的删除交叉。
+    if kind == .fullPostMeeting || kind == .recovery, remoteCleanupTasks[identity] != nil {
+      return false
+    }
     guard let runID = beginRun(identity: identity, directory: directory, kind: kind) else {
       return false
     }

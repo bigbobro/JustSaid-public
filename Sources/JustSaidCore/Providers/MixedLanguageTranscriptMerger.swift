@@ -37,7 +37,10 @@ public enum MixedLanguageTranscriptMerger {
     let mapped = replacements.map { segment in
       let key = SpeakerKey(source: segment.source, speaker: segment.speaker)
       let speaker: String
-      if let matched = speakerMap[key] {
+      if segment.speaker.isEmpty {
+        // 火山没给说话人:保持空,下游按「我/其他人」处理。
+        speaker = ""
+      } else if let matched = speakerMap[key] {
         speaker = matched
       } else if let assigned = unmatched[key] {
         speaker = assigned
@@ -70,8 +73,13 @@ public enum MixedLanguageTranscriptMerger {
     var numbers: [SpeakerKey: String] = [:]
     return segments.map { segment in
       let key = SpeakerKey(source: segment.source, speaker: segment.speaker)
-      let speaker = numbers[key] ?? String(numbers.count + 1)
-      numbers[key] = speaker
+      let speaker: String
+      if segment.speaker.isEmpty {
+        speaker = ""
+      } else {
+        speaker = numbers[key] ?? String(numbers.count + 1)
+        numbers[key] = speaker
+      }
       return BatchTranscriptSegment(
         t0: segment.t0,
         t1: segment.t1,
@@ -124,9 +132,9 @@ public enum MixedLanguageTranscriptMerger {
     to primary: [BatchTranscriptSegment]
   ) -> [SpeakerKey: String] {
     var totals: [SpeakerKey: [String: TimeInterval]] = [:]
-    for segment in detected {
+    for segment in detected where !segment.speaker.isEmpty {
       let key = SpeakerKey(source: segment.source, speaker: segment.speaker)
-      for candidate in primary {
+      for candidate in primary where !candidate.speaker.isEmpty {
         let shared = overlap(segment, candidate)
         if shared > 0 {
           totals[key, default: [:]][candidate.speaker, default: 0] += shared

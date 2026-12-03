@@ -264,6 +264,10 @@ public struct AzureBlobStorageProvider: StorageProvider {
     try await transport.validatedDeletion(for: request)
   }
 
+  public func storedObject(named objectName: String) throws -> StoredObject {
+    StoredObject(identifier: objectName, objectURL: try makeObjectURL(objectName: objectName))
+  }
+
   private func makeObjectURL(objectName: String) throws -> URL {
     let containerURL = try validatedContainerURL()
     let name = objectName.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -842,6 +846,10 @@ public struct VolcengineTOSStorageProvider: StorageProvider {
     try await transport.validatedDeletion(for: request)
   }
 
+  public func storedObject(named objectName: String) throws -> StoredObject {
+    StoredObject(identifier: objectName, objectURL: try makeObjectURL(objectName: objectName))
+  }
+
   private func makeObjectURL(objectName: String) throws -> URL {
     let name = objectName.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     guard !name.isEmpty else {
@@ -1085,6 +1093,10 @@ public struct CloudflareR2StorageProvider: StorageProvider {
       at: now()
     )
     try await transport.validatedDeletion(for: request)
+  }
+
+  public func storedObject(named objectName: String) throws -> StoredObject {
+    StoredObject(identifier: objectName, objectURL: try makeObjectURL(objectName: objectName))
   }
 
   private func makeObjectURL(objectName: String) throws -> URL {

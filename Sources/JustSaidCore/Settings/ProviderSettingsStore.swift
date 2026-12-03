@@ -153,6 +153,9 @@ public final class ProviderSettingsStore: ObservableObject {
   private var reasoningFallbackGeneration = UUID()
   @Published public private(set) var storageHealthMessage: String?
   @Published public private(set) var storageHealthFailureMessage: String?
+  /// 存储设置保存后、或设置页手动「测试连接」时,连通检查通过就发一次。云端临时录音的
+  /// 自动重试挂在上面(#257 第 4 条)。启动探测不发:启动时的重试挂在续查入口旁边,不重复。
+  public let storageConnectionVerified = PassthroughSubject<Void, Never>()
   /// 新旧格式都无法解码时的可诊断错误;旧数据保留未动,不为 nil 时界面上必须能看到。
   @Published public private(set) var migrationFailureMessage: String?
 
@@ -1961,6 +1964,11 @@ public final class ProviderSettingsStore: ObservableObject {
   /// 启动、设置保存和“测试连接”共用同一条轻量 HEAD 探测。
   /// 自动探测在配置未填完整时保持安静；用户主动测试时则返回可读的缺项提示。
   public func refreshStorageHealth(showConfigurationErrors: Bool = false) async {
+    await refreshStorageHealth(
+      showConfigurationErrors: showConfigurationErrors, announcesSuccess: true)
+  }
+
+  private func refreshStorageHealth(showConfigurationErrors: Bool, announcesSuccess: Bool) async {
     storageHealthGeneration &+= 1
     let expectedGeneration = storageHealthGeneration
     let storageConfiguration = configuration.storage
@@ -2016,6 +2024,9 @@ public final class ProviderSettingsStore: ObservableObject {
       }
       storageHealthMessage = result.message
       storageHealthFailureMessage = nil
+      if announcesSuccess {
+        storageConnectionVerified.send()
+      }
     } catch is CancellationError {
       return
     } catch {
@@ -2038,7 +2049,7 @@ public final class ProviderSettingsStore: ObservableObject {
       try await Task.sleep(for: .seconds(seconds))
     }
   ) async {
-    await refreshStorageHealth()
+    await refreshStorageHealth(showConfigurationErrors: false, announcesSuccess: false)
     for delay in retryDelays {
       guard storageHealthFailureMessage != nil, !Task.isCancelled else { return }
       do {
@@ -2046,7 +2057,7 @@ public final class ProviderSettingsStore: ObservableObject {
       } catch {
         return
       }
-      await refreshStorageHealth()
+      await refreshStorageHealth(showConfigurationErrors: false, announcesSuccess: false)
     }
   }
 

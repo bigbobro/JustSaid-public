@@ -121,7 +121,8 @@ private enum MeetingLibraryDiskSnapshot {
           completedActionItems: record.metadata.completedActionItems ?? [],
           effectiveCompleteness: completeness,
           completenessAcks: completenessAcks,
-          shortCoveredSeconds: shortCoveredSeconds
+          shortCoveredSeconds: shortCoveredSeconds,
+          remoteAudioCleanupNotice: record.metadata.remoteAudioCleanupNotice
         )
       )
     }

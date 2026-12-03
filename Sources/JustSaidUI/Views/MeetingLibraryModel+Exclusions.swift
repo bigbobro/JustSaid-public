@@ -812,6 +812,18 @@ extension MeetingLibraryModel {
   func canRetryPostMeeting(for item: MeetingLibraryItem) -> Bool {
     item.canRetryPostMeeting && postMeetingTasks.hasPipelineResolver
       && !postMeetingTasks.isRunning(directory: item.paths.directory)
+      && !postMeetingTasks.isCleaningRemoteAudio(directory: item.paths.directory)
+  }
+
+  /// 会议页「现在重试」:再删一次这场会议没删掉的云端临时录音,只发删除请求。
+  func retryRemoteAudioCleanup(for item: MeetingLibraryItem) -> RemoteAudioCleanupStart {
+    postMeetingTasks.startRemoteAudioCleanup(at: item.paths)
+  }
+
+  func canRetryRemoteAudioCleanup(for item: MeetingLibraryItem) -> Bool {
+    postMeetingTasks.hasRemoteCleanupResolver
+      && !postMeetingTasks.isRunning(directory: item.paths.directory)
+      && !postMeetingTasks.isCleaningRemoteAudio(directory: item.paths.directory)
   }
 
   /// 全量重新精转。清诊断、重建输入、跑管线、终态写盘与成功广播全在协调者里,

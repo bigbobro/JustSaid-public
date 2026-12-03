@@ -109,6 +109,9 @@ extension MeetingLibraryView {
       if let advice = model.postMeetingFailureAdvice(for: item) {
         postMeetingFailureNotice(item, advice: advice)
       }
+      if let notice = item.remoteAudioCleanupNotice {
+        remoteAudioCleanupNotice(item, notice: notice)
+      }
       if !item.inMeetingFailures.isEmpty {
         inMeetingFailureNotice(item)
       }
@@ -400,6 +403,33 @@ extension MeetingLibraryView {
     .runtimeAccessibilityIdentifier("library.in-meeting-failures")
   }
 
+  /// 云端临时录音还没删掉(#257,2026-12-03):中性一行,删完自己消失。只写 App 内能做的事,
+  /// 按钮二选一:自动再试那种给「现在重试」,要改设置的两种给「去设置」。见设计系统 README「提示」。
+  func remoteAudioCleanupNotice(
+    _ item: MeetingLibraryItem, notice: RemoteAudioCleanupNotice
+  ) -> some View {
+    NoticeShell(level: .hint, systemImage: "icloud", text: notice.text) {
+      switch notice.action {
+      case .retryNow:
+        Button(notice.actionTitle) {
+          // 存储配置读不出来时删不了,带用户去设置,不空按(评审 F5)。
+          if model.retryRemoteAudioCleanup(for: item) == .storageUnavailable {
+            openStorageSettings?()
+          }
+        }
+          .buttonStyle(.v1Outline)
+          .disabled(!model.canRetryRemoteAudioCleanup(for: item))
+          .runtimeAccessibilityIdentifier("library.remote-cleanup.retry")
+      case .openSettings:
+        Button(notice.actionTitle) { openStorageSettings?() }
+          .buttonStyle(.v1Outline)
+          .disabled(openStorageSettings == nil)
+          .runtimeAccessibilityIdentifier("library.remote-cleanup.settings")
+      }
+    }
+    .runtimeAccessibilityIdentifier("library.remote-cleanup.\(notice.reason.probeKey)")
+  }
+
   /// 会后处理失败(B2,2026-10-08):一行写原因,描边「重新精转…」,安静「处理建议」展开
   /// 几步处理办法与原始失败文字(带 logid,可选中复制)。见设计系统 README「提示」。
   func postMeetingFailureNotice(
@@ -499,5 +529,28 @@ public struct MeetingProcessingInfoView: View {
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+extension RemoteAudioCleanupNotice.Reason {
+  /// 验证探针按原因区分三种说法。
+  fileprivate var probeKey: String {
+    switch self {
+    case .willRetry: return "will-retry"
+    case .credentials: return "credentials"
+    case .previousStorage: return "previous-storage"
+    }
+  }
+}
+
+private struct OpenStorageSettingsKey: EnvironmentKey {
+  static let defaultValue: (@MainActor @Sendable () -> Void)? = nil
+}
+
+extension EnvironmentValues {
+  /// 会议页「去设置」:打开「设置 › 模型与服务」,对象存储在那一页。主窗注入。
+  public var openStorageSettings: (@MainActor @Sendable () -> Void)? {
+    get { self[OpenStorageSettingsKey.self] }
+    set { self[OpenStorageSettingsKey.self] = newValue }
   }
 }

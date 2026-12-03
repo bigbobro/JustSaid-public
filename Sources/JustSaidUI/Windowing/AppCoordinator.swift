@@ -754,6 +754,8 @@ public final class AppCoordinator: ObservableObject {
     }
     meetingStore.reconcileInterruptedMeetings(excludingAnyOf: activeDirectories)
     startPostMeetingRecoveries(recoveries)
+    // 已完成会议里还「待清理」的云端临时录音再删一次:只删不传,不计费(#257 第 4 条)。
+    postMeetingTasks.startPendingRemoteAudioCleanups()
   }
 
   private func reconcileInterruptedMeetingsIfNeeded() {

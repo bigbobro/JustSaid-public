@@ -342,6 +342,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         appCoordinator.showRecoverySettings(request)
       }
     )
+    .environment(\.openStorageSettings) { appCoordinator.showSettings(section: .providers) }
     .background(
       WindowAccessor { window in
         // 会中呈现宿主在 AppCoordinator 上,登记窗口时一并更新前后台观察。

@@ -24,6 +24,7 @@ public struct MeetingLibraryView: View {
   @Environment(\.textScale) var textScale
   @Environment(\.minutesUsesChatGPTPlan) var minutesUsesChatGPTPlan
   @Environment(\.accessibilityReduceMotion) var reduceMotion
+  @Environment(\.openStorageSettings) var openStorageSettings
   @FocusState var focusedMeetingTitleID: String?
   @FocusState var isTranscriptSearchFocused: Bool
   @FocusState var isLibrarySearchFocused: Bool

@@ -389,10 +389,16 @@ public protocol StorageProvider: Sendable {
     expiresIn: TimeInterval
   ) async throws -> URL
   func delete(_ object: StoredObject) async throws
+  /// 按上传时用的对象名还原引用,不发请求。App 重启后续查只剩任务号,靠它删上传过的临时音频。
+  func storedObject(named objectName: String) throws -> StoredObject
 }
 
 extension StorageProvider {
   public func healthCheck() async throws -> StorageHealthCheckResult {
     throw StorageHealthCheckError.unsupported(providerID: providerID)
+  }
+
+  public func storedObject(named objectName: String) throws -> StoredObject {
+    throw StorageProviderError.invalidConfiguration("\(providerID) 不支持按对象名还原云端对象")
   }
 }
