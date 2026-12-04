@@ -37,7 +37,15 @@ extension MainWorkspaceView {
     appCoordinator.isChatExclusionOpen = openChatRange != nil
   }
 
+  /// 顶栏、菜单栏、App 菜单的「结束会议」:先弹结束选择,不立刻结束。录音照常进行。
+  /// 有未封口闲聊时封口的选择并在同一个框里(见 `applyWorkspaceSheets`)。
   func requestEndMeeting() {
+    guard recordingSession.phase == .recording else { return }
+    isChoosingEndMeeting = true
+  }
+
+  /// 会议提醒胶囊「结束记录」:直接结束,未封口闲聊先问一次封口。
+  func endMeetingClosingChatIfNeeded() {
     if openChatRange != nil {
       isConfirmingChatClose = true
     } else {

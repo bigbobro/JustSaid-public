@@ -61,8 +61,11 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   /// 「还有 N 条提示」展开了没有。刻意**不**在新提示进来时自动展开——
   /// 自动展开等于替用户决定他现在该被打断(设计系统「做成什么感觉」第 2 条)。
   @State var isShowingAllNotices = false
-  /// 散会兜底(契约硬要求):有未封口区间时,「结束会议」先弹明示选择。
+  /// 散会兜底(契约硬要求):有未封口区间时,胶囊「结束记录」先弹明示选择。
+  /// 顶栏与菜单的「结束会议」把这一问并进结束选择,不连着弹两个框。
   @State var isConfirmingChatClose = false
+  /// 结束选择(end-meeting-choice):「结束会议」先让人选结束、废弃并删除,还是继续录。
+  @State var isChoosingEndMeeting = false
 
   /// 麦克风暂停起点的呈现层记账(08-14 mic-only-pause):session 没有发布
   /// pausedAt,UI 在 isMicrophonePaused 上升沿自记、恢复/换场清零。
@@ -442,10 +445,11 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         recordingSession: recordingSession,
         summaryFeed: summaryFeed
       )
-      // 菜单栏「结束会议」与主窗按钮走同一确认流(08-14 捎带):
-      // 主窗在,就把自己的 requestEndMeeting(含闲聊未封口兜底)注册给菜单栏路径。
+      // 菜单栏、App 菜单的「结束会议」与顶栏按钮弹同一个结束选择;
+      // 胶囊「结束记录」走直接结束(含闲聊未封口兜底),不再叠一层选择。
       appCoordinator.registerRequestStartMeetingHandler { startMeeting() }
-      appCoordinator.registerRequestEndMeetingHandler { requestEndMeeting() }
+      appCoordinator.registerRequestEndMeetingChoiceHandler { requestEndMeeting() }
+      appCoordinator.registerRequestEndMeetingHandler { endMeetingClosingChatIfNeeded() }
       // 会议提醒胶囊「废弃」:弹与工具栏「废弃」同一个确认。
       appCoordinator.registerRequestDiscardMeetingHandler { isConfirmingDiscard = true }
       // 菜单栏「标记重点」(G9/F-C7)同模式:主窗在,就把右栏同一入口
@@ -482,9 +486,11 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       // 本地模型检查只由 App 启动那一次负责:这里再发一次会让整包 1.2 GB 被并发重算两遍。
     }
     .onDisappear {
-      // 主窗关闭后菜单栏「结束会议」「标记重点」退回 AppCoordinator 的
-      // 挂起/直收路径(有无未封口闲聊分流,见 installMenuBarIfNeeded)。
+      // 主窗关闭后:菜单栏与 App 菜单的「结束会议」挂起请求、重开主窗后补发结束选择;
+      // 胶囊「结束记录」退回直接结束路由(有无未封口闲聊分流,见 installEndMeetingRoute);
+      // 「标记重点」挂起补发。
       appCoordinator.registerRequestStartMeetingHandler(nil)
+      appCoordinator.registerRequestEndMeetingChoiceHandler(nil)
       appCoordinator.registerRequestEndMeetingHandler(nil)
       appCoordinator.registerRequestDiscardMeetingHandler(nil)
       appCoordinator.registerRequestMarkHandler(nil)

@@ -292,12 +292,15 @@ extension MainWorkspaceView {
       .buttonStyle(.v1Quiet)
       .help("废弃这场会议：停止录音，不做精转、不生成纪要，并删除本场录音与补充记录")
       .accessibilityLabel("废弃并结束当前会议")
+      .runtimeAccessibilityIdentifier("toolbar.discard-meeting")
 
       // 主按钮用 `color-primary`(README「按钮」：会中「结束会议」)，与会议库「开始记录」同款。
+      // 点了先弹结束选择(结束会议 / 废弃并删除 / 继续录),不立刻结束。
       Button("结束会议") {
         requestEndMeeting()
       }
       .buttonStyle(.v1Primary)
+      .runtimeAccessibilityIdentifier("toolbar.end-meeting")
 
     case .starting, .stopping:
       Button(recordingSession.phase == .starting ? "正在启动…" : "正在保存…") {}

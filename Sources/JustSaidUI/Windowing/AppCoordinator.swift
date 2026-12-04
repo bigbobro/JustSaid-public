@@ -128,12 +128,16 @@ public final class AppCoordinator: ObservableObject {
   private var menuBar: MenuBarController?
   private weak var recordingSession: RecordingSession?
   private weak var mainWindow: NSWindow?
-  /// 菜单栏「结束会议」路由到的确认流(08-14 捎带):主窗存活时由 MainWorkspaceView
-  /// 注册自己的 `requestEndMeeting`(含「闲聊未封口」兜底确认);nil = 主窗不在。
+  /// 会议提醒胶囊「结束记录」路由到的直接结束(08-14 捎带):主窗存活时由 MainWorkspaceView
+  /// 注册自己的 `endMeetingClosingChatIfNeeded`(含「闲聊未封口」兜底确认);nil = 主窗不在。
   /// 08-15 G9/F-C4 起,nil 分支先查未封口闲聊:有则唤起主窗挂起请求走既有确认流,
-  /// 没有才退回直接收尾。
+  /// 没有才退回直接收尾。2026-12-04 起菜单栏与 App 菜单的「结束会议」不再走这里,
+  /// 改走 `requestEndMeetingChoiceHandler`(结束时的选择),见 end-meeting-choice prd。
   public private(set) var requestStartMeetingHandler: (() -> Void)?
   public private(set) var requestEndMeetingHandler: (() -> Void)?
+  /// 菜单栏、App 菜单「结束会议」路由到的结束选择(「结束会议 / 废弃并删除 / 继续录」),
+  /// 与顶栏「结束会议」同一个对话框;主窗存活时由 MainWorkspaceView 注册,nil = 主窗不在。
+  public private(set) var requestEndMeetingChoiceHandler: (() -> Void)?
   /// 会议提醒胶囊「废弃」路由到的主窗废弃确认(「废弃这场会议？」);nil = 主窗不在。
   public private(set) var requestDiscardMeetingHandler: (() -> Void)?
   /// 菜单栏「标记重点」路由到的入口(08-15 G9/F-C7):与右栏补充记录区同一颗
@@ -146,7 +150,7 @@ public final class AppCoordinator: ObservableObject {
   /// 由 `flushPendingMenuRequests` 异步补发(必须异步一拍:注册发生在 onAppear 前段,
   /// 排除区间等状态在 onAppear 后段才装载,同拍直调会让「闲聊未封口」确认被跳过——
   /// 那正是 F-C4 要修的病,不能从后门再放回来)。
-  private var endMeetingFromMenus: (() -> Void)?
+  private var endMeetingDirectly: (() -> Void)?
   @Published public var isChatExclusionOpen = false
   private enum LibraryCommand: Equatable { case importRecording, rescan }
   private var pendingLibraryCommand: LibraryCommand?
@@ -155,6 +159,7 @@ public final class AppCoordinator: ObservableObject {
   public var hasPendingLibraryCommand: Bool { pendingLibraryCommand != nil }
   private var pendingStartMeetingRequest = false
   private var pendingEndMeetingRequest = false
+  private var pendingEndMeetingChoiceRequest = false
   private var pendingDiscardMeetingRequest = false
   private var pendingMarkRequest = false
   private var pendingToggleChatRequest = false
@@ -265,7 +270,8 @@ public final class AppCoordinator: ObservableObject {
       preferences: meetingDetectionPreferences,
       actions: .init(
         start: { [weak self] info in await self?.startRecordingFromPrompt(info) },
-        end: { [weak self] in self?.requestEndMeeting() },
+        // 胶囊已经给了「结束记录 / 继续记录 / 废弃」三个选择,不再叠一层结束选择。
+        end: { [weak self] in self?.requestEndMeetingFromPrompt() },
         discard: { [weak self] in self?.requestDiscardMeeting() }
       ),
       scopeFallbackDuration: scopeFallbackDuration
@@ -382,6 +388,12 @@ public final class AppCoordinator: ObservableObject {
     flushPendingMenuRequests()
   }
 
+  /// 主窗出现时注册结束选择,消失时注销(传 nil)。
+  public func registerRequestEndMeetingChoiceHandler(_ handler: (() -> Void)?) {
+    requestEndMeetingChoiceHandler = handler
+    flushPendingMenuRequests()
+  }
+
   /// 主窗出现时注册自己的废弃确认,消失时注销(传 nil)。
   public func registerRequestDiscardMeetingHandler(_ handler: (() -> Void)?) {
     requestDiscardMeetingHandler = handler
@@ -400,8 +412,22 @@ public final class AppCoordinator: ObservableObject {
     flushPendingMenuRequests()
   }
 
-  /// App 菜单与菜单栏共用原有结束确认与闲聊前置门。
-  public func requestEndMeeting() { endMeetingFromMenus?() }
+  /// App 菜单与菜单栏的「结束会议」:与顶栏按钮同一个结束选择,不直接结束。
+  /// 选择挂在主窗上,所以先把主窗带到面前;主窗关着就挂起,主窗出现注册后补发
+  /// (与胶囊「废弃」同一模式)。
+  public func requestEndMeeting() {
+    guard recordingSession?.phase == .recording else { return }
+    if let requestEndMeetingChoiceHandler {
+      activateMainWindow()
+      requestEndMeetingChoiceHandler()
+      return
+    }
+    pendingEndMeetingChoiceRequest = true
+    bringUpMainWindow()
+  }
+
+  /// 会议提醒胶囊的「结束记录」:直接结束(含闲聊未封口兜底),不弹结束选择。
+  func requestEndMeetingFromPrompt() { endMeetingDirectly?() }
 
   /// 会议提醒胶囊的「废弃」:唤起主窗弹既有的废弃确认,不在后台直接删。
   /// 删的是真录音、无法恢复,胶囊上「废弃」紧挨「结束记录」,误点必须还有一道确认。
@@ -535,6 +561,7 @@ public final class AppCoordinator: ObservableObject {
     }
     guard recordingSession?.phase == .recording else {
       pendingEndMeetingRequest = false
+      pendingEndMeetingChoiceRequest = false
       pendingDiscardMeetingRequest = false
       pendingMarkRequest = false
       pendingToggleChatRequest = false
@@ -543,6 +570,10 @@ public final class AppCoordinator: ObservableObject {
     if pendingEndMeetingRequest, let requestEndMeetingHandler {
       pendingEndMeetingRequest = false
       Task { @MainActor in requestEndMeetingHandler() }
+    }
+    if pendingEndMeetingChoiceRequest, let requestEndMeetingChoiceHandler {
+      pendingEndMeetingChoiceRequest = false
+      Task { @MainActor in requestEndMeetingChoiceHandler() }
     }
     if pendingDiscardMeetingRequest, let requestDiscardMeetingHandler {
       pendingDiscardMeetingRequest = false
@@ -812,14 +843,14 @@ public final class AppCoordinator: ObservableObject {
     }
   }
 
-  /// 「结束会议」的统一路由（菜单栏、提醒胶囊的「结束记录」都走它）：主窗注册了结束入口就用它
-  /// （含闲聊确认），否则按未封口闲聊挂起或直收。从 `installMenuBarIfNeeded` 拆出，
-  /// 让验证宿主不装菜单栏也能接上同一条路由；生产行为不变。
+  /// 直接结束的路由（2026-12-04 起只剩提醒胶囊的「结束记录」走它；菜单栏与 App 菜单改走
+  /// 结束选择，见 `requestEndMeeting`）：主窗注册了结束入口就用它（含闲聊确认），否则按未封口
+  /// 闲聊挂起或直收。从 `installMenuBarIfNeeded` 拆出，让验证宿主不装菜单栏也能接上同一条路由。
   func installEndMeetingRoute(recordingSession: RecordingSession, summaryFeed: LiveSummaryFeed) {
-    endMeetingFromMenus = { [weak self, weak recordingSession, weak summaryFeed] in
+    endMeetingDirectly = { [weak self, weak recordingSession, weak summaryFeed] in
       guard let recordingSession else { return }
-      // 与主窗「结束会议」按钮同一入口(08-14 捎带):未封口的闲聊会先弹
-      // 「封口并结束/撤销并结束/返回」确认。
+      // 主窗注册的直接结束入口(08-14 捎带):未封口的闲聊会先弹
+      // 「封口并结束/撤销并结束/返回」确认;不弹结束选择。
       if let requestEndMeeting = self?.requestEndMeetingHandler {
         // 先把主窗唤到前台:确认对话挂在主窗上,窗口最小化/被压在后面时
         // 对话弹在看不见的地方,菜单点击看起来毫无反应(与 onStartMeeting

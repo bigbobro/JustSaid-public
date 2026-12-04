@@ -18,7 +18,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "a0488adf4739e52212b57c0559514c84f4093607b57078d582fcbf2da9219699"
+      "sha256": "22a979f251b6d2b3c3ab4ef5c13cf57fe37b93df0ef559dfc9514356ee42c882"
     },
     {
       "path": "LICENSE",
@@ -890,19 +890,19 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MainWorkspaceView+Exclusions.swift",
-      "sha256": "0bf44989108601d9e12b8a6c5a6ce81399d086fa965365cdb412335dc933d02c"
+      "sha256": "923f81b58e95be4208227fba9fda84f6ec538fb883ef945bab1a6e480cf55fcf"
     },
     {
       "path": "Sources/JustSaidUI/Views/MainWorkspaceView+Sheets.swift",
-      "sha256": "730061e90d248d0fff9762bc92accd9aa6f3a5c57feb026ab88cd47a9990d8de"
+      "sha256": "0540eb8e2aedff8b18f8d2b08ca5670cce24895df1dcfd5d18e82133a971d4d4"
     },
     {
       "path": "Sources/JustSaidUI/Views/MainWorkspaceView+Toolbars.swift",
-      "sha256": "1b3ce02751b7b894bb9dbf1fe93a1ee8cf245dbd503478d4f218102832e4143d"
+      "sha256": "4f163b4bc1e11057a0af98beb587061c5f2d0c8b56308b29cb37a6401d414dcf"
     },
     {
       "path": "Sources/JustSaidUI/Views/MainWorkspaceView.swift",
-      "sha256": "5eb5d61bffabc747922330951df41952f48a34dd30d9e5f654a61444618c9a2a"
+      "sha256": "88fa67846fb69a5ef09c408d21e5462821d1a86218caa04da07eaa72b79e2cac"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingDocumentView.swift",
@@ -1170,7 +1170,7 @@
     },
     {
       "path": "Sources/JustSaidUI/Windowing/AppCoordinator.swift",
-      "sha256": "3b603c832c3ac226e782010e6be2eb314a2f46a13659a06885479196c3a87d89"
+      "sha256": "f8308a3aa242cc0517d2600c2110f1036668f9f26cdc7a807b746186da1ec12d"
     },
     {
       "path": "Sources/JustSaidUI/Windowing/AppUpdates.swift",
@@ -1230,7 +1230,7 @@
     },
     {
       "path": "docs/publication/CHANGELOG.public.md",
-      "sha256": "a0488adf4739e52212b57c0559514c84f4093607b57078d582fcbf2da9219699"
+      "sha256": "22a979f251b6d2b3c3ab4ef5c13cf57fe37b93df0ef559dfc9514356ee42c882"
     },
     {
       "path": "docs/publication/PUBLIC_SCOPE.md",
@@ -1324,6 +1324,6 @@
   },
   "policy_revision": "2026-09-04.2",
   "source_mode": "private_canonical",
-  "source_sha": "cacc7b4b218a487df6d343267c61857c51b32bc0",
+  "source_sha": "cd54e914a1f5c68c0666404303353a10e4e534f4",
   "source_status": "clean"
 }
