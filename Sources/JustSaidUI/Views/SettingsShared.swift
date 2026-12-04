@@ -194,6 +194,7 @@ struct SecretRow: View {
   let onSave: () throws -> Void
 
   var focusRequest: UUID? = nil
+  var identifierPrefix: String? = nil
   @FocusState private var isKeyFocused: Bool
   @State private var isEditing = false
   @State private var saveError: String?
@@ -216,6 +217,7 @@ struct SecretRow: View {
           .buttonStyle(.textAction)
           .font(.system(size: Tokens.FontSize.ui))
           .foregroundStyle(Tokens.Color.ink3)
+          .runtimeAccessibilityIdentifier(identifierPrefix.map { "\($0).change" } ?? "")
         }
       } else {
         HStack(spacing: Tokens.Spacing.xs) {
@@ -238,6 +240,7 @@ struct SecretRow: View {
           }
           .buttonStyle(.textAction)
           .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+          .runtimeAccessibilityIdentifier(identifierPrefix.map { "\($0).save" } ?? "")
           if isSaved && isEditing {
             Button("取消") {
               draft = ""

@@ -530,10 +530,19 @@ private struct LibraryMeetingRowButton: View {
           Label("三步都齐了", systemImage: "checkmark")
             .font(Tokens.V1.Text.strong.font)
             .foregroundStyle(Tokens.V1.Color.ok)
-          Text("精转、纪要、完备度都已完成。需要重跑时从下面进入。")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .fixedSize(horizontal: false, vertical: true)
+          Text(
+            model.isCleaningRemoteAudio(for: item)
+              ? "正在清理云端临时录音，完成前暂不能重新精转。"
+              : "精转、纪要、完备度都已完成。需要重跑时从下面进入。"
+          )
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
+          .runtimeAccessibilityIdentifier(
+            model.isCleaningRemoteAudio(for: item)
+              ? "library.row.status.cleaning-remote-audio"
+              : "library.row.status.all-done"
+          )
           Divider()
           outcomeAction("重新精转", key: "transcription")
         } else {
@@ -580,12 +589,20 @@ private struct LibraryMeetingRowButton: View {
       key == "transcription"
         ? !model.canRetryPostMeeting(for: item)
         : key == "minutes" ? !model.canGenerateMinutes(for: item) : false)
+    .help(
+      key == "transcription" && model.isCleaningRemoteAudio(for: item)
+        ? "正在清理云端临时录音，完成后即可重新精转"
+        : ""
+    )
     .runtimeAccessibilityIdentifier("library.row.status.\(key)")
   }
 
   private func statusExplanation(_ key: String) -> String {
     switch key {
     case "transcription":
+      if model.isCleaningRemoteAudio(for: item) {
+        return "正在清理云端临时录音，完成前暂不能重新精转。"
+      }
       return model.postMeetingFailureAdvice(for: item)?.message
         ?? "\(model.transcriptionStatusLabel(for: item))。重新精转将按全长计费，下一步会再次确认。"
     case "minutes":

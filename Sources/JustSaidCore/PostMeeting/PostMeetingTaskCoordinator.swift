@@ -25,6 +25,28 @@ public enum RemoteAudioCleanupStart: Equatable, Sendable {
   case storageUnavailable
 }
 
+/// 运行期过期检查是谁发起的(票 06)。
+public enum ExpiredRemoteAudioCheckTrigger: Int, Comparable, Sendable {
+  /// 某个会后任务(精转、重转、续查、生成纪要、清理)刚结束:跳过最近一个检查间隔内已经试过的会议,
+  /// 清理任务自己的结束不会因此再起同一场会议的清理。
+  case taskSettled
+  /// 低频周期检查(含睡眠唤醒后的补查):本次检查里每场有过期条目的会议各试一次。
+  case periodic
+
+  public static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+/// 一次运行期过期检查的结果(票 06),给日志与验证程序用,不含对象地址。
+public struct ExpiredRemoteAudioCheckReport: Sendable {
+  public let trigger: ExpiredRemoteAudioCheckTrigger
+  /// 当前存储配置能读出。读不出时不扫库、不起清理。
+  public let storageAvailable: Bool
+  /// 有「运行期可重试」过期条目的会议场数(节流与 busy 之前)。
+  public let candidates: Int
+  /// 这次真正起了清理的会议。
+  public let started: [MeetingPaths]
+}
+
 /// 每场会议当前(或最近一次)会后任务的短状态快照。
 ///
 /// 刻意**不**存 `PostMeetingProgress` 本身:`.minutesWriting` 每帧都带全量纪要正文,
@@ -92,6 +114,15 @@ public final class PostMeetingTaskCoordinator {
   private let failureContextResolver: (() -> LLMFailureContext)?
   /// 云端临时录音自动重试只要存储,不要求精转与纪要配置齐全。
   private let remoteCleanupStorageResolver: StorageResolver?
+  /// 保留期上界(票 06):签名地址有效期,与 App 管线配置同源。nil = 不按时间删。
+  private let remoteAudioSignedURLLifetime: TimeInterval?
+  /// 墙上时间(票 06):过期判断与运行期检查的节流都用它,验证程序注入可推进的时钟。
+  public let clock: @Sendable () -> Date
+  /// 每场会议最近一次发起云端清理的时间,运行期「任务结束」检查据此节流,失败不打转。
+  private var lastRemoteCleanupStart: [String: Date] = [:]
+  /// 任一会后任务或清理任务结束后回调一次(票 06)。只有 App 层的过期检查调度会设它;
+  /// 验证程序与其它构造点不设,行为不变。
+  public var taskSettledHandler: (@MainActor () -> Void)?
   private var storageVerifiedObservation: AnyCancellable?
   /// 云端临时录音重试单独一个槽(评审 F3):删除可能卡在不响应的存储上几分钟,放进通用任务槽
   /// 会把这场会议的生成纪要、转写编辑一起锁住。只和会重传同名对象的重新精转、续查互斥。
@@ -123,13 +154,18 @@ public final class PostMeetingTaskCoordinator {
     minutesPipelineResolver: PipelineResolver? = nil,
     failureContextResolver: (() -> LLMFailureContext)? = nil,
     remoteCleanupStorageResolver: StorageResolver? = nil,
-    successNoticeDelay: PostMeetingNoticeDismissalScheduler.Delay? = nil
+    remoteAudioSignedURLLifetime: TimeInterval? = PostMeetingPipelineConfiguration()
+      .signedURLLifetime,
+    successNoticeDelay: PostMeetingNoticeDismissalScheduler.Delay? = nil,
+    clock: @escaping @Sendable () -> Date = { Date() }
   ) {
+    self.clock = clock
     self.meetingStore = meetingStore
     self.pipelineResolver = pipelineResolver
     self.minutesPipelineResolver = minutesPipelineResolver
     self.failureContextResolver = failureContextResolver
     self.remoteCleanupStorageResolver = remoteCleanupStorageResolver
+    self.remoteAudioSignedURLLifetime = remoteAudioSignedURLLifetime
     self.noticeDismissal = PostMeetingNoticeDismissalScheduler(delay: successNoticeDelay)
   }
 
@@ -535,35 +571,114 @@ public final class PostMeetingTaskCoordinator {
 
   public var hasRemoteCleanupResolver: Bool { remoteCleanupStorageResolver != nil }
 
+  /// 当前对象存储配置与密钥是否可读出。会议页与设置页据此决定显示「现在重试」还是「去设置」。
+  public var isRemoteCleanupStorageAvailable: Bool {
+    guard let resolver = remoteCleanupStorageResolver else { return false }
+    return (try? resolver()) != nil
+  }
+
+  /// 是否有任一场会议正在清理云端临时录音。设置页「全部重试」据此切到「清理中…」。
+  public var isCleaningAnyRemoteAudio: Bool {
+    !remoteCleanupTasks.isEmpty
+  }
+
   /// 这场会议的云端临时录音重试是否在跑。和 `isRunning` 分开:重试进行中生成纪要、转写编辑照常。
   public func isCleaningRemoteAudio(directory: URL) -> Bool {
     remoteCleanupTasks[Self.identity(for: directory)] != nil
   }
 
-  /// 给一场已完成会议里「待清理」的云端临时录音再删一次。只发删除请求,不上传、不签名、
-  /// 不提交、不计费。不占通用任务槽,只和重新精转、续查互斥(双向):重转会重传同名对象。
-  /// 这场会议已有任何会后任务在跑时不起,下次触发再删。不建阶段快照,删完 `.artifactsChanged`
+  /// 给一场会议里「待清理」的云端临时录音再删一次:已完成或最终失败会议的待清理条目,加上任何状态下
+  /// 签名地址已失效的条目(票 06)。只发删除请求,不上传、不签名、不提交、不计费。不占通用任务槽,
+  /// 只和重新精转、续查互斥(双向):重转会重传同名对象。这场会议已有任何会后任务在跑时不起
+  /// (续查自己在开头删已过期条目),下次触发再删。不建阶段快照,删完 `.artifactsChanged`
   /// 让会议库重读账本。应用更新不等它:中途退出时账本不变,下次启动再删。
+  /// `scope: .expiredOnly`(票 06 运行期过期检查):只删签名已失效的条目,每个对象只试一次。
   @discardableResult
-  public func startRemoteAudioCleanup(at paths: MeetingPaths) -> RemoteAudioCleanupStart {
+  public func startRemoteAudioCleanup(
+    at paths: MeetingPaths,
+    scope: PendingRemoteAudioCleanup.Scope = .all
+  ) -> RemoteAudioCleanupStart {
     let identity = Self.identity(for: paths.directory)
     guard let resolver = remoteCleanupStorageResolver else { return .storageUnavailable }
     guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil else { return .busy }
     guard let storage = try? resolver() else { return .storageUnavailable }
-    let cleanup = PendingRemoteAudioCleanup(storage: storage, meetingStore: meetingStore)
+    let cleanup = PendingRemoteAudioCleanup(
+      storage: storage, meetingStore: meetingStore,
+      signedURLLifetime: remoteAudioSignedURLLifetime, scope: scope, now: clock)
+    lastRemoteCleanupStart[identity] = clock()
+    // 运行期过期检查(`.expiredOnly`)静默:开始时不发 `.stateChanged`(会议页不闪「清理中…」),
+    // 结束时只有账本真变了(删掉了或失败原因变了)才发 `.artifactsChanged`,避免会议库整表重载
+    // 打断用户正在做的转写多选与发言人改名(票 06 第二轮评审 F2)。
+    let silent = scope == .expiredOnly
+    let store = meetingStore
+    let ledgerBefore = silent ? (try? store.read(from: paths))?.postMeetingRemoteObjects : nil
     remoteCleanupTasks[identity] = Task { @MainActor in
       _ = await cleanup.run(at: paths)
       self.remoteCleanupTasks[identity] = nil
-      self.changes.send(.artifactsChanged(identity: identity))
+      let changed =
+        !silent || (try? store.read(from: paths))?.postMeetingRemoteObjects != ledgerBefore
+      if changed {
+        self.changes.send(.artifactsChanged(identity: identity))
+      } else {
+        // 静默清理期间界面若因别的原因重画过,会画出「正在清理…」并让「重新精转」不可用;
+        // 结束时补一次只重画、不整表重载的 `.stateChanged`,让它回到正确状态(终审评审 F1)。
+        self.changes.send(.stateChanged(identity: identity))
+      }
+      self.taskSettledHandler?()
     }
-    changes.send(.stateChanged(identity: identity))
+    if !silent {
+      changes.send(.stateChanged(identity: identity))
+    }
     return .started
   }
 
-  /// 所有还有「待清理」的已完成会议各删一次。App 启动时挂在续查入口旁边调用。
+  /// App 运行期间的过期检查(票 06):在后台扫一遍会议库,只挑至少有一条「运行期可重试」过期条目的会议
+  /// (`RemoteObjectLedger.runtimeRetryableEntries`:当前存储够得着、上次失败不是密钥或权限类),
+  /// 各起一次 `.expiredOnly` 清理(走同一个 busy 守卫与同地址闸门;会议有会后任务在跑时跳过,下次再查)。
+  /// 没有这样的条目时不发存储请求、不写账本、不发界面通知。`taskSettled` 触发时跳过
+  /// `minimumRetryInterval` 内已经发起过清理的会议,失败的不会被清理任务自己的结束连环再试;
+  /// 系统时间往回调(上次发起时间在「现在」之后)不算在节流窗口内。
+  @discardableResult
+  public func checkExpiredRemoteAudio(
+    trigger: ExpiredRemoteAudioCheckTrigger,
+    minimumRetryInterval: TimeInterval
+  ) async -> ExpiredRemoteAudioCheckReport {
+    guard let resolver = remoteCleanupStorageResolver,
+      let lifetime = remoteAudioSignedURLLifetime,
+      let storage = try? resolver()
+    else {
+      return ExpiredRemoteAudioCheckReport(
+        trigger: trigger, storageAvailable: false, candidates: 0, started: [])
+    }
+    let now = clock()
+    let store = meetingStore
+    // 读全部 meeting.json 放到后台,不卡主线程。
+    let candidates = await Task.detached(priority: .utility) {
+      store.meetingsWithExpiredRemoteAudio(
+        signedURLLifetime: lifetime, now: now, runtimeRetryableOn: storage)
+    }.value
+    var started: [MeetingPaths] = []
+    for paths in candidates {
+      let identity = Self.identity(for: paths.directory)
+      if trigger == .taskSettled, let last = lastRemoteCleanupStart[identity] {
+        let elapsed = now.timeIntervalSince(last)
+        if elapsed >= 0, elapsed < minimumRetryInterval { continue }
+      }
+      if startRemoteAudioCleanup(at: paths, scope: .expiredOnly) == .started {
+        started.append(paths)
+      }
+    }
+    return ExpiredRemoteAudioCheckReport(
+      trigger: trigger, storageAvailable: true, candidates: candidates.count, started: started)
+  }
+
+  /// 所有还有要删的「待清理」的会议各删一次(已完成、最终失败,或有签名已失效的条目)。
+  /// App 启动时挂在续查入口旁边调用,设置页「全部重试」与存储恢复可用时也调用。
   public func startPendingRemoteAudioCleanups() {
     guard remoteCleanupStorageResolver != nil else { return }
-    for paths in meetingStore.meetingsWithPendingRemoteAudioCleanup() {
+    for paths in meetingStore.meetingsWithPendingRemoteAudioCleanup(
+      signedURLLifetime: remoteAudioSignedURLLifetime, now: clock())
+    {
       startRemoteAudioCleanup(at: paths)
     }
   }
@@ -763,6 +878,7 @@ public final class PostMeetingTaskCoordinator {
       scheduleSuccessNoticeDismissal(identity: identity, runID: runID)
     }
     changes.send(.artifactsChanged(identity: identity))
+    taskSettledHandler?()
   }
 
   /// 抢占退出:快照**整条摘掉**,由调用方回落磁盘事实;不写盘、不发恢复广播,
@@ -783,6 +899,7 @@ public final class PostMeetingTaskCoordinator {
       runningDirectories.removeValue(forKey: identity)
     }
     changes.send(.artifactsChanged(identity: identity))
+    taskSettledHandler?()
   }
 
   /// 尚未起任务就失败(如清诊断写盘失败)时,直接发布终态快照。

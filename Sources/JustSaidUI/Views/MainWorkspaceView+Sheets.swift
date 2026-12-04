@@ -19,6 +19,7 @@ extension MainWorkspaceView {
         Button("废弃并删除", role: .destructive) {
           // 只废弃正在录的这一场;框留在已结束的会议上时点它什么都不做(与结束选择同一守卫)。
           guard recordingSession.phase == .recording else { return }
+          dismissMeetingConfirmations()
           discardMeeting()
         }
         Button("继续录", role: .cancel) {}
@@ -90,12 +91,14 @@ extension MainWorkspaceView {
       ) {
         Button("封口并结束会议") {
           guard recordingSession.phase == .recording else { return }
+          dismissMeetingConfirmations()
           closeChatExclusion()
           endMeeting()
         }
         .keyboardShortcut(.defaultAction)
         Button("撤销这段排除并结束", role: .destructive) {
           guard recordingSession.phase == .recording else { return }
+          dismissMeetingConfirmations()
           if let range = openChatRange {
             removeExclusion(id: range.id)
           }

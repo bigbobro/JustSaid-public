@@ -124,6 +124,8 @@ struct JustSaidApp: App {
       postMeetingPipelineResolver: postMeetingPipelineResolver,
       postMeetingTasks: postMeetingTasks
     )
+    // 运行期云端临时录音过期检查(票 06):计时器只在 App 入口带起,随 App 存活。
+    appCoordinator.startRemoteAudioExpiryChecks()
     _appCoordinator = StateObject(
       wrappedValue: appCoordinator
     )

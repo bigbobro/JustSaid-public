@@ -103,7 +103,11 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
     case .transcriptionRateLimited:
       return ["到火山引擎控制台看并发和调用频率的限制，稍后点「重新精转…」。"]
     case .transcriptionBusy:
-      return ["这是服务端繁忙，稍后点「重新精转…」即可。"]
+      return [
+        "精转服务当前繁忙（查询阶段会自动重试，持续繁忙才会中断）。",
+        "若任务已提交，稍后点「重新精转…」会先续查原任务（不重复计费）；续查仍持续繁忙时会自动停止续查，之后再点「重新精转…」会重新提交并按全长计费。",
+        "带上详情里的 logid 可以到火山引擎控制台提工单。",
+      ]
     case .transcriptionServiceError:
       return [
         "失败的任务火山已经计费，再点「重新精转…」会按全长再计一次。",

@@ -109,7 +109,9 @@ extension MeetingLibraryView {
       if let advice = model.postMeetingFailureAdvice(for: item) {
         postMeetingFailureNotice(item, advice: advice)
       }
-      if let notice = item.remoteAudioCleanupNotice {
+      if model.isCleaningRemoteAudio(for: item) {
+        remoteAudioCleanupInProgressNotice()
+      } else if let notice = item.remoteAudioCleanupNotice {
         remoteAudioCleanupNotice(item, notice: notice)
       }
       if !item.inMeetingFailures.isEmpty {
@@ -206,11 +208,19 @@ extension MeetingLibraryView {
   /// 它只属于首页与会议库那种「你还不在这一页」的入口。
   private func headerNextActions(_ item: MeetingLibraryItem) -> some View {
     let state = model.pipelineState(for: item)
+    let cleaningRemoteAudio = model.isCleaningRemoteAudio(for: item)
     return HStack(spacing: Tokens.V1.Space.xs) {
       Menu {
-        Button("\(state.transcriptionActionTitle)…（按全时长计费）") { model.pendingReprocess = item }
-          .disabled(!model.canRetryPostMeeting(for: item) || model.postMeetingStage(for: item).isRunning)
-          .runtimeAccessibilityIdentifier("library.reprocess-secondary")
+        Button(
+          cleaningRemoteAudio
+            ? "\(state.transcriptionActionTitle)（正在清理云端临时录音）"
+            : "\(state.transcriptionActionTitle)…（按全时长计费）"
+        ) { model.pendingReprocess = item }
+        .disabled(
+          !model.canRetryPostMeeting(for: item) || model.postMeetingStage(for: item).isRunning
+        )
+        .help(cleaningRemoteAudio ? "正在清理云端临时录音，完成后即可重新精转" : "")
+        .runtimeAccessibilityIdentifier("library.reprocess-secondary")
         Button("重新生成纪要…") { model.pendingMinutesGeneration = item }
           .disabled(!model.canGenerateMinutes(for: item) || model.minutesGenerationStage(for: item).isRunning)
         Divider()
@@ -267,6 +277,10 @@ extension MeetingLibraryView {
       Button(state.transcriptionActionTitle) { model.pendingReprocess = item }
         .buttonStyle(.v1Primary)
         .disabled(!model.canRetryPostMeeting(for: item))
+        .help(
+          model.isCleaningRemoteAudio(for: item)
+            ? "正在清理云端临时录音，完成后即可重新精转" : ""
+        )
         .runtimeAccessibilityIdentifier("library.reprocess-primary")
     case .generateMinutes:
       Button("生成纪要") { model.pendingMinutesGeneration = item }
@@ -403,31 +417,57 @@ extension MeetingLibraryView {
     .runtimeAccessibilityIdentifier("library.in-meeting-failures")
   }
 
-  /// 云端临时录音还没删掉(#257,2026-12-03):中性一行,删完自己消失。只写 App 内能做的事,
-  /// 按钮二选一:自动再试那种给「现在重试」,要改设置的两种给「去设置」。见设计系统 README「提示」。
+  /// 云端临时录音正在清理中（票 03 第 4 项）：明确说明「重新精转」为什么暂不可用。
+  func remoteAudioCleanupInProgressNotice() -> some View {
+    NoticeShell(
+      level: .hint,
+      systemImage: "icloud",
+      text: "正在清理云端临时录音，完成前暂不能重新精转。"
+    ) {
+      Button("清理中…") {}
+        .buttonStyle(.v1Outline)
+        .disabled(true)
+        .runtimeAccessibilityIdentifier("library.remote-cleanup.cleaning-status")
+    }
+    .runtimeAccessibilityIdentifier("library.remote-cleanup.cleaning")
+  }
+
+  /// 云端临时录音还没删掉(#257,2026-12-03;票 03 补齐可用性一致与「知道了」出口):
+  /// 中性一行,删完自己消失。先判当前存储是否可读再定按钮名与动作,不再用「现在重试」打开设置;
+  /// 右端附安静按钮「知道了」,点后持久化收起本场提示且保留账本。见设计系统 README「提示」。
   func remoteAudioCleanupNotice(
     _ item: MeetingLibraryItem, notice: RemoteAudioCleanupNotice
   ) -> some View {
-    NoticeShell(level: .hint, systemImage: "icloud", text: notice.text) {
-      switch notice.action {
+    let storageAvailable = model.isRemoteCleanupStorageAvailable
+    let action = notice.action(storageAvailable: storageAvailable)
+    let text = notice.text(storageAvailable: storageAvailable)
+    let actionTitle = notice.actionTitle(storageAvailable: storageAvailable)
+    let probeKey =
+      notice.reason == .willRetry && !storageAvailable
+      ? "storage-unavailable"
+      : notice.reason.probeKey
+    return NoticeShell(level: .hint, systemImage: "icloud", text: text) {
+      switch action {
       case .retryNow:
-        Button(notice.actionTitle) {
-          // 存储配置读不出来时删不了,带用户去设置,不空按(评审 F5)。
-          if model.retryRemoteAudioCleanup(for: item) == .storageUnavailable {
-            openStorageSettings?()
-          }
+        Button(actionTitle) {
+          _ = model.retryRemoteAudioCleanup(for: item)
         }
-          .buttonStyle(.v1Outline)
-          .disabled(!model.canRetryRemoteAudioCleanup(for: item))
-          .runtimeAccessibilityIdentifier("library.remote-cleanup.retry")
+        .buttonStyle(.v1Outline)
+        .disabled(!model.canRetryRemoteAudioCleanup(for: item))
+        .runtimeAccessibilityIdentifier("library.remote-cleanup.retry")
       case .openSettings:
-        Button(notice.actionTitle) { openStorageSettings?() }
+        Button(actionTitle) { openStorageSettings?() }
           .buttonStyle(.v1Outline)
           .disabled(openStorageSettings == nil)
           .runtimeAccessibilityIdentifier("library.remote-cleanup.settings")
       }
+      Button("知道了") {
+        model.dismissRemoteAudioCleanupNotice(for: item)
+      }
+      .buttonStyle(.v1Quiet)
+      .runtimeAccessibilityIdentifier("library.remote-cleanup.dismiss")
     }
-    .runtimeAccessibilityIdentifier("library.remote-cleanup.\(notice.reason.probeKey)")
+    .runtimeAccessibilityIdentifier("library.remote-cleanup.\(probeKey)")
   }
 
   /// 会后处理失败(B2,2026-10-08):一行写原因,描边「重新精转…」,安静「处理建议」展开

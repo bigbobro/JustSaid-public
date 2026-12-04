@@ -134,7 +134,7 @@ private final class MeetingStoreMetadataLockRegistry: @unchecked Sendable {
   private var locks: [String: NSRecursiveLock] = [:]
 
   func lock(for rootDirectory: URL) -> NSRecursiveLock {
-    let key = rootDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+    let key = rootDirectory.path
     registryLock.lock()
     defer { registryLock.unlock() }
     if let existing = locks[key] { return existing }
@@ -154,9 +154,36 @@ public final class MeetingStore: @unchecked Sendable {
     rootDirectory: URL = MeetingStore.defaultRootDirectory(),
     fileManager: FileManager = .default
   ) {
-    self.rootDirectory = rootDirectory
+    self.rootDirectory = Self.physicalDirectory(rootDirectory)
     self.fileManager = fileManager
-    self.metadataLock = MeetingStoreMetadataLockRegistry.shared.lock(for: rootDirectory)
+    self.metadataLock = MeetingStoreMetadataLockRegistry.shared.lock(for: self.rootDirectory)
+  }
+
+  /// 会议身份是目录路径的逐字写法(会议库行 id、会后任务协调者、聚焦都按它比较)。
+  /// `createMeeting` 与 `allocateMeetingDirectory` 由根目录拼出路径,`listMeetings` 用
+  /// `contentsOfDirectory` 列出的是解析软链接后的物理路径;根目录写法不同,同一场会议就有两个身份
+  /// (票 meeting-directory-identity/01)。
+  /// 取物理写法时对最深一段已存在的祖先取 `realpath(3)`,再接上还不存在的几段:`init` 里先解析一次,
+  /// 建会(`uniqueMeetingDirectory`,此时 `createDirectory` 已确保根目录存在)与列目录(`listMeetings`)
+  /// 前再解析一次,这样启动时软链接悬空(外接卷未挂载)、之后目标出现也能拿到物理写法。
+  /// 不用 `resolvingSymlinksInPath()`:它会去掉 `/private`,和列出的写法对不上;末端不存在时它整条都不解析。
+  static func physicalDirectory(_ url: URL) -> URL {
+    var existing = url.standardizedFileURL
+    var missing: [String] = []
+    while true {
+      if let resolved = realpath(existing.path, nil) {
+        defer { free(resolved) }
+        var result = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+        for component in missing.reversed() {
+          result.appendPathComponent(component, isDirectory: true)
+        }
+        return result
+      }
+      let parent = existing.deletingLastPathComponent()
+      guard parent.path != existing.path else { return url.standardizedFileURL }
+      missing.append(existing.lastPathComponent)
+      existing = parent
+    }
   }
 
   public static func defaultRootDirectory(
@@ -200,9 +227,10 @@ public final class MeetingStore: @unchecked Sendable {
   /// `meeting.json` 缺失或损坏的目录直接跳过——一场坏会议不该挡住整个列表;
   /// 目录名也不参与排序,因为同一天多场会议靠 `-2` 后缀区分,字典序会把 `-10` 排到 `-2` 前面。
   public func listMeetings() -> [MeetingRecord] {
+    let root = Self.physicalDirectory(rootDirectory)
     guard
       let entries = try? fileManager.contentsOfDirectory(
-        at: rootDirectory,
+        at: root,
         includingPropertiesForKeys: [.isDirectoryKey],
         options: [.skipsHiddenFiles]
       )
@@ -239,10 +267,55 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
-  /// 精转已完成、云端临时录音还有「待清理」的会议(#257 第 4 条)。启动时与存储设置连通后
-  /// 由会后任务协调者逐场再删一次。
-  public func meetingsWithPendingRemoteAudioCleanup() -> [MeetingPaths] {
-    listMeetings().filter { $0.metadata.hasPendingRemoteAudioCleanup }.map(\.paths)
+  /// 云端临时录音还有要删的「待清理」的会议(#257 第 4 条;票 06 扩到最终失败的会议与已过期条目)。
+  /// 启动时与存储设置连通后由会后任务协调者逐场再删一次。保留含已点「知道了」的会议，确保切回原存储
+  /// 仍能自动删。传入 `signedURLLifetime` 时,还挑出任何状态下签名地址已失效(`registeredAt` 已过期)
+  /// 的会议。
+  public func meetingsWithPendingRemoteAudioCleanup(
+    signedURLLifetime: TimeInterval? = nil,
+    now: Date = Date()
+  ) -> [MeetingPaths] {
+    listMeetings().filter { record in
+      record.metadata.hasPendingRemoteAudioCleanup
+        || signedURLLifetime.map {
+          !record.metadata.expiredRemoteAudioEntries(signedURLLifetime: $0, now: now).isEmpty
+        } == true
+    }.map(\.paths)
+  }
+
+  /// 至少有一条签名已失效的待清理条目的会议(票 06 运行期过期检查)。正在录音的会议不挑。
+  /// 传 `runtimeRetryableOn` 时只算运行期可重试的条目(当前存储够得着、上次失败不是密钥或权限类)。
+  /// 会读全部 `meeting.json`,调用方应放在后台执行。
+  public func meetingsWithExpiredRemoteAudio(
+    signedURLLifetime: TimeInterval,
+    now: Date,
+    runtimeRetryableOn storage: (any StorageProvider)? = nil
+  ) -> [MeetingPaths] {
+    listMeetings().filter { record in
+      guard record.metadata.status != .recording else { return false }
+      let expired = record.metadata.expiredRemoteAudioEntries(
+        signedURLLifetime: signedURLLifetime, now: now)
+      guard let storage else { return !expired.isEmpty }
+      return !RemoteObjectLedger.runtimeRetryableEntries(expired, storage: storage).isEmpty
+    }.map(\.paths)
+  }
+
+  /// 设置页待清理总览与切换存储前提醒的统计口径：已完成、账本仍有待清理、且未点「知道了」的会议。
+  public func pendingRemoteAudioCleanupSummary() -> PendingRemoteAudioCleanupSummary {
+    let notices = listMeetings().compactMap(\.metadata.remoteAudioCleanupNotice)
+    return PendingRemoteAudioCleanupSummary(notices: notices)
+  }
+
+  /// 会议页点「知道了」：持久化收起本场云端临时录音清理提示，不改动账本待清理记录。
+  @discardableResult
+  public func dismissRemoteAudioCleanupNotice(at paths: MeetingPaths) throws -> MeetingMetadata {
+    try synchronized {
+      var metadata = try read(from: paths)
+      guard metadata.remoteAudioCleanupNoticeDismissed != true else { return metadata }
+      metadata.remoteAudioCleanupNoticeDismissed = true
+      try write(metadata, to: paths)
+      return metadata
+    }
   }
 
   /// 把「上次没正常结束」的会议改成 `interrupted`,并补一个尽力而为的 `endedAt`。
@@ -683,6 +756,11 @@ public final class MeetingStore: @unchecked Sendable {
         throw MeetingStoreError.finalized
       }
       $0.clearPostMeetingDiagnostics()
+      let highestGeneration = max(
+        $0.postMeetingRunGeneration ?? 0,
+        ($0.postMeetingRemoteObjects ?? []).compactMap(\.runGeneration).max() ?? 0
+      )
+      $0.postMeetingRunGeneration = highestGeneration + 1
       $0.status = .processing
     }
   }
@@ -784,30 +862,103 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
-  /// 上传前记一笔「待清理」。同一存储上的同名对象(重新精转)重置为待清理,不重复记。
+  /// 上传前记一笔「待清理」。同一存储上的同名同址对象(重新精转)重置为待清理并更新代次与登记时间,
+  /// 不重复记;换桶或换账号时 `objectURL` 不同,分别记账。旧代次不得覆盖已有更高代次。
   @discardableResult
   public func recordPostMeetingRemoteUpload(
     _ object: StoredObject,
     storageProviderID: String,
+    runGeneration: Int? = nil,
+    registeredAt: Date = Date(),
     at paths: MeetingPaths
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
+      let resolvedGeneration = runGeneration ?? $0.postMeetingRunGeneration
       var objects = $0.postMeetingRemoteObjects ?? []
+      if let existing = objects.first(where: { $0.refers(to: object) }),
+        let existingGeneration = existing.runGeneration,
+        let incomingGeneration = resolvedGeneration,
+        incomingGeneration < existingGeneration
+      {
+        return
+      }
       objects.removeAll { $0.refers(to: object) }
       objects.append(
         PostMeetingRemoteObject(
           storageProviderID: storageProviderID,
           identifier: object.identifier,
-          objectURL: object.objectURL))
+          objectURL: object.objectURL,
+          runGeneration: resolvedGeneration,
+          registeredAt: Self.ledgerTimestamp(registeredAt)))
       $0.postMeetingRemoteObjects = objects
+      $0.remoteAudioCleanupNoticeDismissed = nil
     }
   }
 
-  /// 记一轮清理结果:原存储确认删掉的改「已删除」,没删掉的留「待清理」并记原因类别。
+  /// 签名完成后、提交之前再登记一次时间(票 06):火山拿到的签名地址都签在这次写入之前,
+  /// 保留期上界从这里算。只更新同址、同代次的待清理条目,时间只增不减。写盘失败由调用方按提交前失败处理。
+  @discardableResult
+  public func recordPostMeetingRemoteSigning(
+    _ objects: [StoredObject],
+    runGeneration: Int?,
+    signedAt: Date = Date(),
+    at paths: MeetingPaths
+  ) throws -> MeetingMetadata {
+    let stamp = Self.ledgerTimestamp(signedAt)
+    return try mutateMetadata(at: paths) {
+      guard var ledger = $0.postMeetingRemoteObjects else { return }
+      for index in ledger.indices {
+        let entry = ledger[index]
+        guard entry.state == .pending, entry.runGeneration == runGeneration,
+          objects.contains(where: { entry.refers(to: $0) })
+        else { continue }
+        ledger[index].registeredAt = max(entry.registeredAt ?? stamp, stamp)
+      }
+      $0.postMeetingRemoteObjects = ledger
+    }
+  }
+
+  /// `meeting.json` 的日期是 ISO8601 秒精度,写盘会截掉小数秒。登记时间向上取整到整秒,
+  /// 保证落盘值不早于真实时刻(否则过期判断可能早于签名地址失效最多 1 秒)。
+  static func ledgerTimestamp(_ date: Date) -> Date {
+    Date(timeIntervalSince1970: date.timeIntervalSince1970.rounded(.up))
+  }
+
+  /// 发删除请求前复核账本与续查快照:同址条目仍为待清理且代次未变(续查时任务号未被替换)才允许发删。
+  public func canDeleteRemoteObject(
+    _ target: PostMeetingRemoteCleanupTarget,
+    at paths: MeetingPaths,
+    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+  ) -> Bool {
+    (try? synchronized {
+      let metadata = try read(from: paths)
+      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      guard let objects = metadata.postMeetingRemoteObjects else { return false }
+      return objects.contains { target.matches($0) && $0.state == .pending }
+    }) ?? false
+  }
+
+  /// 升级前无账本旧会议按名删除前的复核:续查仍未被抢占且账本里没有同址新上传条目才允许发删。
+  public func canDeleteUnrecordedRemoteObject(
+    _ object: StoredObject,
+    at paths: MeetingPaths,
+    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+  ) -> Bool {
+    (try? synchronized {
+      let metadata = try read(from: paths)
+      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      guard let objects = metadata.postMeetingRemoteObjects else { return true }
+      return !objects.contains { $0.refers(to: object) }
+    }) ?? false
+  }
+
+  /// 记一轮清理结果并核对代次:只有账本里同址条目的 `runGeneration` 仍与发删时的代次一致才更新
+  /// (过期删除的目标还核对登记时间,票 06),
+  /// 防止上一轮延迟回执把新一轮同名覆盖的条目标成已删除或写入旧失败原因。
   @discardableResult
   public func recordPostMeetingRemoteCleanup(
-    deleted: [StoredObject],
-    failed: [(StoredObject, PostMeetingRemoteObject.CleanupFailure)],
+    deleted: [PostMeetingRemoteCleanupTarget],
+    failed: [(PostMeetingRemoteCleanupTarget, PostMeetingRemoteObject.CleanupFailure)],
     at paths: MeetingPaths,
     ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
   ) throws -> MeetingMetadata {
@@ -820,17 +971,26 @@ public final class MeetingStore: @unchecked Sendable {
         return metadata
       }
       for index in objects.indices {
-        if deleted.contains(where: objects[index].refers(to:)) {
+        let entry = objects[index]
+        if deleted.contains(where: { $0.matches(entry) }) {
           objects[index].state = .deleted
           objects[index].lastFailure = nil
-        } else if let failure = failed.first(where: { objects[index].refers(to: $0.0) }) {
+        } else if let failure = failed.first(where: { $0.0.matches(entry) }) {
           objects[index].state = .pending
           objects[index].lastFailure = failure.1
         }
       }
+      let clearedDismissal =
+        !objects.contains(where: { $0.state == .pending })
+        && metadata.remoteAudioCleanupNoticeDismissed != nil
       // 自动重试每次启动都会跑,删不到的原因没变时不重写 meeting.json。
-      guard objects != metadata.postMeetingRemoteObjects else { return metadata }
+      guard objects != metadata.postMeetingRemoteObjects || clearedDismissal else {
+        return metadata
+      }
       metadata.postMeetingRemoteObjects = objects
+      if clearedDismissal {
+        metadata.remoteAudioCleanupNoticeDismissed = nil
+      }
       try write(metadata, to: paths)
       return metadata
     }
@@ -1485,10 +1645,11 @@ public final class MeetingStore: @unchecked Sendable {
     dateFormatter.dateFormat = "yyyy-MM-dd"
 
     let baseName = "\(dateFormatter.string(from: date))-\(slug(from: title))"
-    var candidate = rootDirectory.appendingPathComponent(baseName, isDirectory: true)
+    let root = Self.physicalDirectory(rootDirectory)
+    var candidate = root.appendingPathComponent(baseName, isDirectory: true)
     var suffix = 2
     while fileManager.fileExists(atPath: candidate.path) {
-      candidate = rootDirectory.appendingPathComponent(
+      candidate = root.appendingPathComponent(
         "\(baseName)-\(suffix)",
         isDirectory: true
       )

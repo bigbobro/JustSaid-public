@@ -338,6 +338,7 @@ public struct PostMeetingPipeline: Sendable {
       throw PostMeetingPipelineError.transcriptionNotConfigured
     }
     var pendingRemoteObjects: [StoredObject] = []
+    var runGeneration: Int?
     let metadata = try meetingStore.read(from: input.paths)
     guard !metadata.finalized else {
       throw PostMeetingPipelineError.finalized
@@ -355,7 +356,8 @@ public struct PostMeetingPipeline: Sendable {
         input,
         meetingStore: meetingStore
       )
-      _ = try meetingStore.beginPostMeetingProcessing(at: input.paths)
+      runGeneration = try meetingStore.beginPostMeetingProcessing(at: input.paths)
+        .postMeetingRunGeneration
       recordStage("processingStarted", context: context, paths: input.paths)
 
       let audioTiming = await Self.audioTiming(for: input)
@@ -363,6 +365,7 @@ public struct PostMeetingPipeline: Sendable {
         input,
         meetingID: metadata.id,
         audioDurations: audioTiming.durations,
+        runGeneration: runGeneration,
         context: context
       )
       pendingRemoteObjects = uploads.flatMap { upload in
@@ -388,9 +391,13 @@ public struct PostMeetingPipeline: Sendable {
         recordStage("cleaningRemote", context: context, paths: input.paths)
       }
       // 清理结果不决定精转成败(owner 2026-12-03):没删掉的留在账本里「待清理」。
-      let cleanup = await RemoteObjectCleanupService(storage: storage)
-        .deleteWithSingleRetry(pendingRemoteObjects)
-      recordRemoteCleanup(cleanup, of: pendingRemoteObjects, paths: input.paths, context: context)
+      let cleanupTargets = pendingRemoteObjects.map {
+        PostMeetingRemoteCleanupTarget(object: $0, runGeneration: runGeneration)
+      }
+      let cleanup = await RemoteObjectCleanupService(
+        storage: storage, meetingStore: meetingStore, paths: input.paths
+      ).deleteWithSingleRetry(cleanupTargets)
+      recordRemoteCleanup(cleanup, paths: input.paths, context: context)
       pendingRemoteObjects = []
       let deletedCount = cleanup.deletedCount
       // D1:会后自动停在转写完成;纪要由用户点「生成纪要」触发 regenerateMinutes。
@@ -421,8 +428,13 @@ public struct PostMeetingPipeline: Sendable {
       Self.logger.error(
         "精转失败 meeting=\(context.meetingShortID, privacy: .public) logid=\(MeetingStore.logID(in: reason) ?? "无", privacy: .public) elapsed=\(context.elapsedLabel, privacy: .public) reason=\(reason, privacy: .private)"
       )
+      let catchTargets = pendingRemoteObjects.map {
+        PostMeetingRemoteCleanupTarget(object: $0, runGeneration: runGeneration)
+      }
       recordRemoteDeletions(
-        await RemoteObjectCleanupService(storage: storage).deleteBestEffort(pendingRemoteObjects),
+        await RemoteObjectCleanupService(
+          storage: storage, meetingStore: meetingStore, paths: input.paths
+        ).deleteBestEffort(catchTargets),
         paths: input.paths)
       if (try? meetingStore.read(from: input.paths).finalized) != true {
         // failPostMeetingProcessing 会原子补「failed」阶段事件(含原因)。
@@ -448,10 +460,21 @@ public struct PostMeetingPipeline: Sendable {
       meetingID: (try? meetingStore.read(from: candidate.paths).id) ?? UUID()
     )
     do {
-      _ = try meetingStore.beginPostMeetingRecovery(candidate)
+      let recoveredMetadata = try meetingStore.beginPostMeetingRecovery(candidate)
       Self.logger.notice(
         "跨重启续查开始 meeting=\(context.meetingShortID, privacy: .public) jobs=\(candidate.jobs.count, privacy: .public)"
       )
+      // 重转中途退出后重启续查:即使本轮查询仍断网,已确认被当前轮取代的旧代次对象仍可清理。
+      await cleanupSupersededRemoteAudio(
+        currentRunGeneration: recoveredMetadata.postMeetingRunGeneration,
+        paths: candidate.paths,
+        recoveryCandidate: candidate,
+        context: context
+      )
+      // 保留期上界(票 06):签名地址已失效的条目火山读不到,查询前先删。启动时续查会占住这场会议,
+      // 协调者的自动清理对它返回 busy,不在这里删,可续查的会议就永远到不了上界。
+      await cleanupExpiredRemoteAudio(
+        paths: candidate.paths, candidate: candidate, context: context)
       let input = try PostMeetingInput.rebuild(
         from: candidate.paths,
         meetingStore: meetingStore
@@ -483,7 +506,7 @@ public struct PostMeetingPipeline: Sendable {
         context: context,
         recoveryCandidate: candidate
       )
-      let deletedCount = await deleteRecoveredRemoteAudio(
+      let deletedCount = try await deleteRecoveredRemoteAudio(
         candidate: candidate,
         language: input.batchLanguageDecision,
         durations: audioTiming.durations,
@@ -522,14 +545,22 @@ public struct PostMeetingPipeline: Sendable {
   /// 续查成功、转写落盘后删这场会议还「待清理」的临时音频,只按账本、只删原存储。
   /// 账本记的地址和当前存储在同一主机(同一账号,只换了桶或容器)时,用当前凭证对原地址发删除,
   /// 结果以原地址的真实响应为准;主机不同就是别的账号,当前凭证够不着,不发请求,留「待清理」。
-  /// 只在成功后删:断网等失败时重试仍续查原任务,火山可能还没下载音频。清理结果不决定会议成败。
+  /// 此处处理成功落稿；终态失败在 `recoverTranscriptions` 里按账本删，查询中断不删、留给下次续查。
   private func deleteRecoveredRemoteAudio(
     candidate: PostMeetingRecoveryCandidate,
     language: BatchLanguageDecision,
     durations: [AudioSource: TimeInterval],
     context: RunLogContext
-  ) async -> Int {
-    guard let storage, let metadata = try? meetingStore.read(from: candidate.paths) else {
+  ) async throws -> Int {
+    let metadata: MeetingMetadata
+    do {
+      metadata = try meetingStore.requireCurrentPostMeetingRecovery(candidate)
+    } catch let error as PostMeetingRecoveryError {
+      throw error
+    } catch {
+      return 0
+    }
+    guard let storage else {
       return 0
     }
     guard let ledger = metadata.postMeetingRemoteObjects else {
@@ -541,17 +572,100 @@ public struct PostMeetingPipeline: Sendable {
         context: context
       )
     }
-    guard ledger.contains(where: { $0.state == .pending }) else { return 0 }
-    let (targets, unreachable) = RemoteObjectLedger.partition(ledger, storage: storage)
+    let entries = RemoteObjectLedger.completionEntries(
+      in: ledger, currentRunGeneration: metadata.postMeetingRunGeneration)
+    guard !entries.isEmpty else { return 0 }
     report(.cleaningRemote)
     recordStage(
       "cleaningRemote", context: context, paths: candidate.paths, recoveryCandidate: candidate)
-    let cleanup = await RemoteObjectCleanupService(storage: storage)
-      .deleteWithSingleRetry(targets)
+    return await deleteRecordedRemoteAudio(
+      entries, storage: storage, candidate: candidate, context: context)
+  }
+
+  private func deleteRecordedRemoteAudio(
+    _ ledger: [PostMeetingRemoteObject], storage: any StorageProvider,
+    candidate: PostMeetingRecoveryCandidate, context: RunLogContext
+  ) async -> Int {
+    let (targets, unreachable) = RemoteObjectLedger.partition(ledger, storage: storage)
+    let cleanup = await RemoteObjectCleanupService(
+      storage: storage,
+      meetingStore: meetingStore,
+      paths: candidate.paths,
+      expectedRecoveryJobs: candidate.jobs
+    ).deleteWithSingleRetry(targets)
     recordRemoteCleanup(
-      cleanup, of: targets, unreachable: unreachable, paths: candidate.paths,
+      cleanup, unreachable: unreachable, paths: candidate.paths,
       recoveryCandidate: candidate, context: context)
     return cleanup.deletedCount
+  }
+
+  /// 清理已确认被当前轮取代的旧代次对象(remote-audio-cleanup-timing 票 02):
+  /// 仅选带明确代次且严格早于 `currentRunGeneration` 的待清理条目(不碰升级前无代次旧记录与当前轮对象);
+  /// 静默执行,不发 `.cleaningRemote` 进度也不写阶段史(避免误改变未提交阶段判定或界面进度)。
+  private func cleanupSupersededRemoteAudio(
+    currentRunGeneration: Int?,
+    paths: MeetingPaths,
+    recoveryCandidate: PostMeetingRecoveryCandidate? = nil,
+    context: RunLogContext
+  ) async {
+    guard
+      let storage,
+      let currentRunGeneration,
+      let metadata = try? meetingStore.read(from: paths),
+      let ledger = metadata.postMeetingRemoteObjects
+    else {
+      return
+    }
+    let superseded = RemoteObjectLedger.supersededEntries(
+      in: ledger, currentRunGeneration: currentRunGeneration)
+    guard !superseded.isEmpty else { return }
+    let (targets, unreachable) = RemoteObjectLedger.partition(superseded, storage: storage)
+    let cleanup = await RemoteObjectCleanupService(
+      storage: storage,
+      meetingStore: meetingStore,
+      paths: paths,
+      expectedRecoveryJobs: recoveryCandidate?.jobs
+    ).deleteWithSingleRetry(targets)
+    recordRemoteCleanup(
+      cleanup,
+      unreachable: unreachable,
+      paths: paths,
+      recoveryCandidate: recoveryCandidate,
+      context: context
+    )
+  }
+
+  /// 删除签名地址已失效的待清理条目(票 06 保留期上界)。静默执行,不发 `.cleaningRemote` 进度、
+  /// 不写阶段史;目标带登记时间,发删前在同地址闸门内复核。删不到的写失败原因、留待清理。
+  private func cleanupExpiredRemoteAudio(
+    paths: MeetingPaths,
+    candidate: PostMeetingRecoveryCandidate,
+    context: RunLogContext
+  ) async {
+    guard
+      let storage,
+      let metadata = try? meetingStore.read(from: paths),
+      let ledger = metadata.postMeetingRemoteObjects
+    else {
+      return
+    }
+    let expired = RemoteObjectLedger.expiredEntries(
+      in: ledger, signedURLLifetime: configuration.signedURLLifetime, now: Date())
+    guard !expired.isEmpty else { return }
+    let (targets, unreachable) = RemoteObjectLedger.partition(
+      expired, storage: storage, requiringRegisteredAt: true)
+    let cleanup = await RemoteObjectCleanupService(
+      storage: storage,
+      meetingStore: meetingStore,
+      paths: paths,
+      expectedRecoveryJobs: candidate.jobs
+    ).deleteWithSingleRetry(targets)
+    Self.storageLogger.notice(
+      "续查前删除已过期云端临时音频 meeting=\(context.meetingShortID, privacy: .public) expired=\(expired.count, privacy: .public) deleted=\(cleanup.deletedCount, privacy: .public)"
+    )
+    recordRemoteCleanup(
+      cleanup, unreachable: unreachable, paths: paths, recoveryCandidate: candidate,
+      context: context)
   }
 
   /// 升级前上传、没有账本的会议(owner 2026-12-03 定):按上传命名规则在当前存储上尽量删,会议照常完成;
@@ -600,32 +714,55 @@ public struct PostMeetingPipeline: Sendable {
     recordStage(
       "cleaningRemote", detail: "未确认:旧会议没有上传记录,按命名规则在当前存储上尝试删除",
       context: context, paths: candidate.paths, recoveryCandidate: candidate)
-    let cleanup = await RemoteObjectCleanupService(storage: storage)
-      .deleteWithSingleRetry(objects)
+    let failedCount = await RemoteObjectCleanupService(
+      storage: storage,
+      meetingStore: meetingStore,
+      paths: candidate.paths,
+      expectedRecoveryJobs: candidate.jobs
+    ).deleteUnrecordedWithSingleRetry(objects)
     Self.storageLogger.notice(
-      "旧会议续查清理(未确认) meeting=\(context.meetingShortID, privacy: .public) attempted=\(objects.count, privacy: .public) failed=\(cleanup.failures.count, privacy: .public)"
+      "旧会议续查清理(未确认) meeting=\(context.meetingShortID, privacy: .public) attempted=\(objects.count, privacy: .public) failed=\(failedCount, privacy: .public)"
     )
     return 0
   }
 
   // MARK: - 云端临时音频账本
 
-  /// 上传前先记「待清理」:进程在上传途中死掉,账本里也有这个对象。存储算不出地址(测试桩)时
-  /// 跳过,上传成功后再记。
-  private func recordRemoteUploadPlan(objectName: String, paths: MeetingPaths) throws {
-    guard let storage, let planned = try? storage.storedObject(named: objectName) else { return }
-    try recordRemoteUpload(planned, paths: paths)
+  /// 上传前先记「待清理」并经同地址闸门串行执行上传,防止上一轮在途删除与新一轮同址上传并发。
+  private func uploadRemoteAudio(
+    fileURL: URL,
+    objectName: String,
+    runGeneration: Int?,
+    paths: MeetingPaths
+  ) async throws -> StoredObject {
+    guard let storage else {
+      throw PostMeetingPipelineError.transcriptionNotConfigured
+    }
+    if let planned = try? storage.storedObject(named: objectName) {
+      try recordRemoteUpload(planned, runGeneration: runGeneration, paths: paths)
+      return try await RemoteObjectAddressGate.shared.withLock(for: planned.objectURL) {
+        try await storage.upload(fileURL: fileURL, objectName: objectName)
+      }
+    }
+    return try await storage.upload(fileURL: fileURL, objectName: objectName)
   }
 
-  private func recordRemoteUpload(_ object: StoredObject, paths: MeetingPaths) throws {
+  private func recordRemoteUpload(
+    _ object: StoredObject,
+    runGeneration: Int?,
+    paths: MeetingPaths
+  ) throws {
     guard let storage else { return }
     _ = try meetingStore.recordPostMeetingRemoteUpload(
-      object, storageProviderID: storage.providerID, at: paths)
+      object, storageProviderID: storage.providerID, runGeneration: runGeneration, at: paths)
   }
 
   /// 删除成功的记「已删除」。写盘失败只记日志:账本多留一条「待清理」,下次清理在原存储上再删一遍,
   /// 不存在的对象按已删除处理。
-  private func recordRemoteDeletions(_ deleted: [StoredObject], paths: MeetingPaths) {
+  private func recordRemoteDeletions(
+    _ deleted: [PostMeetingRemoteCleanupTarget],
+    paths: MeetingPaths
+  ) {
     guard !deleted.isEmpty else { return }
     do {
       _ = try meetingStore.recordPostMeetingRemoteCleanup(deleted: deleted, failed: [], at: paths)
@@ -637,16 +774,14 @@ public struct PostMeetingPipeline: Sendable {
 
   private func recordRemoteCleanup(
     _ cleanup: RemoteObjectCleanupResult,
-    of attempted: [StoredObject],
-    unreachable: [StoredObject] = [],
+    unreachable: [PostMeetingRemoteCleanupTarget] = [],
     paths: MeetingPaths,
     recoveryCandidate: PostMeetingRecoveryCandidate? = nil,
     context: RunLogContext
   ) {
-    let failedObjects = cleanup.failures.map(\.0)
     let failed =
       cleanup.failures.map {
-        ($0.0, RemoteObjectLedger.failure($0.1, deleting: $0.0, storage: storage))
+        ($0.0, RemoteObjectLedger.failure($0.1, deleting: $0.0.object, storage: storage))
       }
       + unreachable.map { ($0, PostMeetingRemoteObject.CleanupFailure.unreachableTarget) }
     if !failed.isEmpty {
@@ -656,7 +791,7 @@ public struct PostMeetingPipeline: Sendable {
     }
     do {
       _ = try meetingStore.recordPostMeetingRemoteCleanup(
-        deleted: attempted.filter { !failedObjects.contains($0) },
+        deleted: cleanup.deleted,
         failed: failed,
         at: paths,
         ifCurrentRecoveryJobs: recoveryCandidate?.jobs
@@ -695,7 +830,7 @@ public struct PostMeetingPipeline: Sendable {
             guard case .batchFailed(let detail) = error else {
               throw error
             }
-            _ = try meetingStore.failPostMeetingRecoveryJob(
+            let metadata = try meetingStore.failPostMeetingRecoveryJob(
               source: recoveryJob.source,
               requestID: recoveryJob.requestID,
               detail: detail,
@@ -703,6 +838,16 @@ public struct PostMeetingPipeline: Sendable {
               at: candidate.paths,
               ifCurrentRecoveryJobs: candidate.jobs
             )
+            // 有一笔任务终态失败，整场不再自动续查（`hasTerminalFailureForCurrentPostMeetingJobs`），
+            // 另一声道的对象也没人再读，按账本一起删（不推定升级前缺少代次的旧记录已被取代）。
+            if let storage, let ledger = metadata.postMeetingRemoteObjects {
+              let entries = RemoteObjectLedger.terminalFailureEntries(
+                in: ledger, currentRunGeneration: metadata.postMeetingRunGeneration)
+              if !entries.isEmpty {
+                _ = await deleteRecordedRemoteAudio(
+                  entries, storage: storage, candidate: candidate, context: context)
+              }
+            }
             throw error
           }
         }
@@ -1200,6 +1345,7 @@ public struct PostMeetingPipeline: Sendable {
     _ input: PostMeetingInput,
     meetingID: UUID,
     audioDurations: [AudioSource: TimeInterval],
+    runGeneration: Int?,
     context: RunLogContext
   ) async throws -> [TranscribedUpload] {
     // 回声消除的参考和上传都用还原后的系统声；原文件不动。
@@ -1253,6 +1399,7 @@ public struct PostMeetingPipeline: Sendable {
           input: input,
           meetingID: meetingID,
           audioDurations: audioDurations,
+          runGeneration: runGeneration,
           context: context
         )
       }
@@ -1265,10 +1412,11 @@ public struct PostMeetingPipeline: Sendable {
           language: input.batchLanguageDecision,
           usageDuration: audioDurations.values.max(),
           meetingPaths: input.paths,
-          tracker: UploadedObjectTracker(),
+          tracker: UploadedObjectTracker(expectedUploadChannels: 1),
           compressBeforeUpload: false,
           enableChannelSplit: true,
           plannedRequestID: plannedRequestID,
+          runGeneration: runGeneration,
           context: context
         )
       ]
@@ -1281,6 +1429,7 @@ public struct PostMeetingPipeline: Sendable {
         input: input,
         meetingID: meetingID,
         audioDurations: audioDurations,
+        runGeneration: runGeneration,
         context: context
       )
     }
@@ -1292,6 +1441,7 @@ public struct PostMeetingPipeline: Sendable {
         input: input,
         meetingID: meetingID,
         audioDurations: audioDurations,
+        runGeneration: runGeneration,
         context: context
       )
     }
@@ -1305,6 +1455,7 @@ public struct PostMeetingPipeline: Sendable {
       input: input,
       meetingID: meetingID,
       audioDurations: audioDurations,
+      runGeneration: runGeneration,
       context: context
     )
   }
@@ -1365,10 +1516,11 @@ public struct PostMeetingPipeline: Sendable {
     input: PostMeetingInput,
     meetingID: UUID,
     audioDurations: [AudioSource: TimeInterval],
+    runGeneration: Int?,
     context: RunLogContext
   ) async throws -> [TranscribedUpload] {
     guard let storage else { throw PostMeetingPipelineError.transcriptionNotConfigured }
-    let tracker = UploadedObjectTracker()
+    let tracker = UploadedObjectTracker(expectedUploadChannels: channels.count)
     var completed: [TranscribedUpload] = []
     do {
       try await withThrowingTaskGroup(of: TranscribedUpload.self) { group in
@@ -1385,6 +1537,7 @@ public struct PostMeetingPipeline: Sendable {
               tracker: tracker,
               enableChannelSplit: false,
               plannedRequestID: nil,
+              runGeneration: runGeneration,
               context: context
             )
           }
@@ -1395,10 +1548,30 @@ public struct PostMeetingPipeline: Sendable {
       }
       return completed
     } catch {
+      // 已提交、未到终态的声道把对象留给续查。整场续查不可能完成时，留着的对象没人再读，一起删：
+      // 有声道已被火山判终态失败（整场不再自动续查）；或有声道的任务号已落盘却没提交成功（续查
+      // 要查一个火山从没收到的任务号，整场拿不齐结果）。读不到 meeting.json（会议目录被删）也按
+      // 不可续查处理，`try?` 得 nil 时删是有意的。
+      let allSubmitted = await tracker.allSubmitted
+      let resumable =
+        allSubmitted
+        && (try? meetingStore.read(from: input.paths))?.hasTerminalFailureForCurrentPostMeetingJobs
+          == false
+      let cleanupTargets = (await tracker.snapshot(includingRetained: !resumable)).map {
+        PostMeetingRemoteCleanupTarget(object: $0, runGeneration: runGeneration)
+      }
       recordRemoteDeletions(
-        await RemoteObjectCleanupService(storage: storage).deleteBestEffort(
-          await tracker.snapshot()),
+        await RemoteObjectCleanupService(
+          storage: storage, meetingStore: meetingStore, paths: input.paths
+        ).deleteBestEffort(cleanupTargets),
         paths: input.paths)
+      if await tracker.claimSupersededCleanup() {
+        await cleanupSupersededRemoteAudio(
+          currentRunGeneration: runGeneration,
+          paths: input.paths,
+          context: context
+        )
+      }
       throw error
     }
   }
@@ -1414,6 +1587,7 @@ public struct PostMeetingPipeline: Sendable {
     compressBeforeUpload: Bool = true,
     enableChannelSplit: Bool,
     plannedRequestID: String? = nil,
+    runGeneration: Int?,
     context: RunLogContext
   ) async throws -> TranscribedUpload {
     guard let storage, let batchTranscriber else {
@@ -1436,6 +1610,8 @@ public struct PostMeetingPipeline: Sendable {
         "request_id 预生成落盘 meeting=\(context.meetingShortID, privacy: .public) source=\(source == .me ? "mic" : "system", privacy: .public) request_id=\(requestID, privacy: .public)"
       )
     }
+    // 任务号已落盘:从这里起到 submit 返回之前退出,续查会查一个火山从没收到的任务号。
+    await tracker.expectSubmission()
     let uploadFileURL: URL
     if compressBeforeUpload {
       do {
@@ -1461,10 +1637,11 @@ public struct PostMeetingPipeline: Sendable {
     do {
       report(.uploading)
       recordStage("uploading", context: context, paths: meetingPaths)
-      try recordRemoteUploadPlan(objectName: objectName, paths: meetingPaths)
-      object = try await storage.upload(
+      object = try await uploadRemoteAudio(
         fileURL: uploadFileURL,
-        objectName: objectName
+        objectName: objectName,
+        runGeneration: runGeneration,
+        paths: meetingPaths
       )
       Self.storageLogger.notice(
         "upload 完成 key=\(objectName, privacy: .public) 耗时=\(String(format: "%.1fs", Date().timeIntervalSince(uploadStartedAt)), privacy: .public)"
@@ -1482,7 +1659,7 @@ public struct PostMeetingPipeline: Sendable {
     await tracker.insert(object)
     let detectionObjects: [(object: StoredObject, offset: TimeInterval)]
     do {
-      try recordRemoteUpload(object, paths: meetingPaths)
+      try recordRemoteUpload(object, runGeneration: runGeneration, paths: meetingPaths)
       detectionObjects =
         language == .autoLang
         ? try await uploadDetectionSlices(
@@ -1490,6 +1667,7 @@ public struct PostMeetingPipeline: Sendable {
           objectName: objectName,
           meetingPaths: meetingPaths,
           tracker: tracker,
+          runGeneration: runGeneration,
           context: context
         )
         : []
@@ -1497,15 +1675,22 @@ public struct PostMeetingPipeline: Sendable {
       if uploadFileURL != fileURL {
         try? FileManager.default.removeItem(at: uploadFileURL)
       }
-      if (try? await storage.delete(object)) != nil {
+      let deleted = await RemoteObjectCleanupService(
+        storage: storage, meetingStore: meetingStore, paths: meetingPaths
+      ).deleteBestEffort([
+        PostMeetingRemoteCleanupTarget(object: object, runGeneration: runGeneration)
+      ])
+      if !deleted.isEmpty {
         await tracker.remove(object)
-        recordRemoteDeletions([object], paths: meetingPaths)
+        recordRemoteDeletions(deleted, paths: meetingPaths)
       }
       throw error
     }
     if uploadFileURL != fileURL {
       try? FileManager.default.removeItem(at: uploadFileURL)
     }
+    await tracker.didFinishChannelUploads()
+    var awaitingTerminalStatus = false
     do {
       let readURL: URL
       var detectionChunks: [BatchDetectionChunk] = []
@@ -1529,6 +1714,13 @@ public struct PostMeetingPipeline: Sendable {
         context.failureCause.record(error, step: .storage)
         throw error
       }
+      // 签名后、提交前再登记一次时间(票 06):保留期上界从这里算,火山拿到的地址都签在它之前。
+      // 写盘失败就不提交,按提交前失败尽力删除本路对象。
+      _ = try meetingStore.recordPostMeetingRemoteSigning(
+        [object] + detectionObjects.map(\.object),
+        runGeneration: runGeneration,
+        at: meetingPaths
+      )
       let audioFormat =
         (try? meetingStore.read(from: meetingPaths).importedAudioFormat) ?? "m4a"
       report(.submitting)
@@ -1547,6 +1739,8 @@ public struct PostMeetingPipeline: Sendable {
         context.failureCause.record(error, step: .transcription)
         throw error
       }
+      awaitingTerminalStatus = true
+      await tracker.didSubmit()
       let submittedAt = Date()
       // 实际任务身份 + submittedAt + 「submitted」阶段事件一笔写入(R2)。
       _ = try meetingStore.recordPostMeetingSubmission(
@@ -1568,6 +1762,15 @@ public struct PostMeetingPipeline: Sendable {
           to: meetingPaths
         )
       }
+      // 本轮全部声道上传与复用登记完毕后,清理已确认不再复用的旧代次对象(不依赖本轮最终成败)。
+      // 被任务组取消的子任务不抢一次性令牌,留给外层未取消的 catch 兜底执行。
+      if !Task.isCancelled, await tracker.claimSupersededCleanup() {
+        await cleanupSupersededRemoteAudio(
+          currentRunGeneration: runGeneration,
+          paths: meetingPaths,
+          context: context
+        )
+      }
       do {
         let segments = try await poll(
           job,
@@ -1585,6 +1788,7 @@ public struct PostMeetingPipeline: Sendable {
         guard case .batchFailed(let detail) = error else {
           throw error
         }
+        awaitingTerminalStatus = false
         _ = try meetingStore.appendPostMeetingFailureAttempt(
           source: source,
           requestID: job.submissionRequestID,
@@ -1594,14 +1798,30 @@ public struct PostMeetingPipeline: Sendable {
         throw error
       }
     } catch {
-      for stored in [object] + detectionObjects.map(\.object) {
-        do {
-          try await storage.delete(stored)
-          await tracker.remove(stored)
-          recordRemoteDeletions([stored], paths: meetingPaths)
-        } catch {
-          // The outer task-group cleanup retries every still-tracked object.
+      if awaitingTerminalStatus {
+        // submit 已返回、查询没拿到终态：火山可能还要下载，对象和账本留给续查。
+        for stored in [object] + detectionObjects.map(\.object) {
+          await tracker.retain(stored)
         }
+        throw error
+      }
+      let targets = ([object] + detectionObjects.map(\.object)).map {
+        PostMeetingRemoteCleanupTarget(object: $0, runGeneration: runGeneration)
+      }
+      let deleted = await RemoteObjectCleanupService(
+        storage: storage, meetingStore: meetingStore, paths: meetingPaths
+      ).deleteBestEffort(targets)
+      for target in deleted {
+        await tracker.remove(target.object)
+      }
+      recordRemoteDeletions(deleted, paths: meetingPaths)
+      // 双单声道被任务组取消的兄弟子任务不得抢走一次性令牌,留给外层未取消的 transcribeChannels catch 执行。
+      if !Task.isCancelled, await tracker.claimSupersededCleanup() {
+        await cleanupSupersededRemoteAudio(
+          currentRunGeneration: runGeneration,
+          paths: meetingPaths,
+          context: context
+        )
       }
       throw error
     }
@@ -1614,6 +1834,7 @@ public struct PostMeetingPipeline: Sendable {
     objectName: String,
     meetingPaths: MeetingPaths,
     tracker: UploadedObjectTracker,
+    runGeneration: Int?,
     context: RunLogContext
   ) async throws -> [(object: StoredObject, offset: TimeInterval)] {
     guard let storage else { return [] }
@@ -1637,19 +1858,27 @@ public struct PostMeetingPipeline: Sendable {
     do {
       for (index, slice) in slices.enumerated() {
         let sliceName = RemoteAudioObjectNames.detectionSlice(of: objectName, number: index + 1)
-        try recordRemoteUploadPlan(objectName: sliceName, paths: meetingPaths)
-        let stored = try await storage.upload(fileURL: slice.url, objectName: sliceName)
+        let stored = try await uploadRemoteAudio(
+          fileURL: slice.url,
+          objectName: sliceName,
+          runGeneration: runGeneration,
+          paths: meetingPaths
+        )
         await tracker.insert(stored)
         uploaded.append((stored, slice.offset))
-        try recordRemoteUpload(stored, paths: meetingPaths)
+        try recordRemoteUpload(stored, runGeneration: runGeneration, paths: meetingPaths)
       }
     } catch {
       Self.storageLogger.error(
         "自动判语种分段上传失败,整场提交 meeting=\(context.meetingShortID, privacy: .public) uploaded=\(uploaded.count, privacy: .public)/\(slices.count, privacy: .public) error=\(error.localizedDescription, privacy: .private)"
       )
-      let deleted = await RemoteObjectCleanupService(storage: storage)
-        .deleteBestEffort(uploaded.map(\.object))
-      for object in deleted { await tracker.remove(object) }
+      let targets = uploaded.map {
+        PostMeetingRemoteCleanupTarget(object: $0.object, runGeneration: runGeneration)
+      }
+      let deleted = await RemoteObjectCleanupService(
+        storage: storage, meetingStore: meetingStore, paths: meetingPaths
+      ).deleteBestEffort(targets)
+      for target in deleted { await tracker.remove(target.object) }
       recordRemoteDeletions(deleted, paths: meetingPaths)
       if error is CancellationError { throw error }
       return []
@@ -2057,7 +2286,7 @@ public struct PostMeetingPipeline: Sendable {
         status = try await batchTranscriber.status(for: job)
         consecutiveQueryFailures = 0
       } catch {
-        // 查询不计费。网络抖一下就隔一轮再查,不当场判失败:失败会删掉火山可能还没下载的音频。
+        // 查询不计费。网络抖一下就隔一轮再查,避免短暂故障中断本轮精转。
         // 日语、韩语会议一轮要查好几笔任务,抖动更容易碰上。
         if consecutiveQueryFailures < Self.maximumConsecutiveTransientQueryFailures,
           attempt + 1 < attempts,
@@ -2071,6 +2300,12 @@ public struct PostMeetingPipeline: Sendable {
           continue
         }
         context.failureCause.record(error, step: .transcription)
+        if recoveryCandidate != nil,
+          consecutiveQueryFailures >= Self.maximumConsecutiveTransientQueryFailures,
+          Self.isBusyQueryFailure(error)
+        {
+          throw PostMeetingPipelineError.batchFailed(error.localizedDescription)
+        }
         throw error
       }
       if let recoveryCandidate {
@@ -2126,7 +2361,7 @@ public struct PostMeetingPipeline: Sendable {
 
   private static let maximumConsecutiveTransientQueryFailures = 2
 
-  /// 只认连不上、断线、超时这类传输错误和网关 5xx/429;鉴权、解析失败等照旧当场报错。
+  /// 只认连不上、断线、超时这类传输错误、HTTP 408/429/5xx 与火山 55000031(服务器繁忙);鉴权、解析失败等照旧当场报错。
   /// 主机名暂时解析不出来,Foundation 报 `.cannotFindHost`(-1003)或 `.dnsLookupFailed`(-1006),
   /// 两个都算(#256 复核 2026-12-03)。
   private static func isTransientQueryFailure(_ error: Error) -> Bool {
@@ -2140,7 +2375,14 @@ public struct PostMeetingPipeline: Sendable {
       }
     }
     if case HTTPTransportError.unsuccessfulStatus(let code, _) = error {
-      return code == 429 || (500..<600).contains(code)
+      return code == 408 || code == 429 || (500..<600).contains(code)
+    }
+    return isBusyQueryFailure(error)
+  }
+
+  private static func isBusyQueryFailure(_ error: Error) -> Bool {
+    if case VolcengineBatchTranscriptionError.serviceFailed(let code, _, _) = error {
+      return code == "55000031"
     }
     return false
   }
@@ -2239,6 +2481,15 @@ private enum RemoteAudioObjectNames {
 
 private actor UploadedObjectTracker {
   private var objects: [StoredObject] = []
+  /// 已提交、未到终态的声道留给续查的对象。
+  private var retained: [StoredObject] = []
+  /// 尚未完成全部上传的声道数:归零后才确认本轮实际复用的对象全集,避免双单声道一路先传完误删另一路。
+  private var remainingUploadChannels: Int
+  private var claimedSupersededCleanup = false
+
+  init(expectedUploadChannels: Int = 1) {
+    self.remainingUploadChannels = max(1, expectedUploadChannels)
+  }
 
   func insert(_ object: StoredObject) {
     objects.append(object)
@@ -2248,8 +2499,31 @@ private actor UploadedObjectTracker {
     objects.removeAll { $0 == object }
   }
 
-  func snapshot() -> [StoredObject] {
-    objects
+  func retain(_ object: StoredObject) {
+    if objects.contains(object), !retained.contains(object) { retained.append(object) }
+  }
+
+  func didFinishChannelUploads() {
+    remainingUploadChannels = max(0, remainingUploadChannels - 1)
+  }
+
+  func claimSupersededCleanup() -> Bool {
+    guard remainingUploadChannels == 0, !claimedSupersededCleanup else { return false }
+    claimedSupersededCleanup = true
+    return true
+  }
+
+  /// 任务号已落盘、submit 还没成功返回的声道数。
+  private var unsubmitted = 0
+
+  func expectSubmission() { unsubmitted += 1 }
+
+  func didSubmit() { unsubmitted -= 1 }
+
+  var allSubmitted: Bool { unsubmitted == 0 }
+
+  func snapshot(includingRetained: Bool = false) -> [StoredObject] {
+    includingRetained ? objects : objects.filter { !retained.contains($0) }
   }
 }
 

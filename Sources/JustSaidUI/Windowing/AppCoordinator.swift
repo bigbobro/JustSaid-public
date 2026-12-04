@@ -169,6 +169,10 @@ public final class AppCoordinator: ObservableObject {
   /// Orphaned process states are a launch-time repair. Re-running it on every ⌘L navigation
   /// can misclassify a historical meeting that this process is actively reprocessing.
   private var didReconcileInterruptedMeetings = false
+  /// 运行期云端临时录音过期检查(票 06),只由 `startRemoteAudioExpiryChecks` 创建一次。
+  private var remoteAudioExpirySchedule: RemoteAudioExpiryCheckSchedule?
+  private var remoteAudioExpiryTimer: Timer?
+  private var remoteAudioExpiryWakeObserver: NSObjectProtocol?
   private static let mainWindowIdentifier = NSUserInterfaceItemIdentifier(
     "JustSaid.MainWorkspace"
   )
@@ -766,6 +770,28 @@ public final class AppCoordinator: ObservableObject {
     }
   }
 
+  /// App 运行期间的云端临时录音过期检查(票 06):一个低频计时器(每 5 分钟看一次墙上时间,满 1 小时才真查)
+  /// 加系统唤醒通知(醒来立刻看一次),另由会后任务结束顺带触发。只在 App 入口调用一次;验证程序构造
+  /// `AppCoordinator` 不会带起计时器。
+  public func startRemoteAudioExpiryChecks(tickInterval: TimeInterval = 300) {
+    guard remoteAudioExpirySchedule == nil else { return }
+    let schedule = RemoteAudioExpiryCheckSchedule(tasks: postMeetingTasks)
+    schedule.attach()
+    remoteAudioExpirySchedule = schedule
+    let timer = Timer.scheduledTimer(withTimeInterval: tickInterval, repeats: true) {
+      _ in
+      MainActor.assumeIsolated { schedule.tick() }
+    }
+    // 到期判断按墙上时间,计时器早晚一分钟无妨;给系统合并唤醒的余地。
+    timer.tolerance = min(60, tickInterval / 5)
+    remoteAudioExpiryTimer = timer
+    remoteAudioExpiryWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+    ) { _ in
+      MainActor.assumeIsolated { schedule.tick() }
+    }
+  }
+
   /// 启动时先找出有 request_id 的精转任务，再修复真正的孤儿过程态；顺序不能反，
   /// 否则尚可续查的会议会先被误标 interrupted。
   public func reconcileInterruptedMeetings() {
@@ -785,7 +811,8 @@ public final class AppCoordinator: ObservableObject {
     }
     meetingStore.reconcileInterruptedMeetings(excludingAnyOf: activeDirectories)
     startPostMeetingRecoveries(recoveries)
-    // 已完成会议里还「待清理」的云端临时录音再删一次:只删不传,不计费(#257 第 4 条)。
+    // 已完成、最终失败会议里还「待清理」的云端临时录音,以及签名已失效的待清理录音再删一次:
+    // 只删不传,不计费(#257 第 4 条;票 06)。正在续查的会议这里返回 busy,由续查开头自己删已过期的。
     postMeetingTasks.startPendingRemoteAudioCleanups()
   }
 

@@ -103,6 +103,8 @@ public struct ProviderSettingsView: View {
   let meetingDetectionPreferences: MeetingDetectionPreferencesStore?
   let displayTimeZone: DisplayTimeZone?
   let appUpdates: AppUpdatesModel?
+  let meetingStore: MeetingStore?
+  let postMeetingTasks: PostMeetingTaskCoordinator?
   /// 录音中(开始中、记录中、结束中)本机模型不能下载或删除;工作台按录制会话传入。
   let isRecording: Bool
   let onDone: (() -> Void)?
@@ -140,6 +142,8 @@ public struct ProviderSettingsView: View {
     meetingDetectionPreferences: MeetingDetectionPreferencesStore? = nil,
     displayTimeZone: DisplayTimeZone? = nil,
     appUpdates: AppUpdatesModel? = nil,
+    meetingStore: MeetingStore? = nil,
+    postMeetingTasks: PostMeetingTaskCoordinator? = nil,
     initialSection: SettingsSection = .general,
     section: Binding<SettingsSection>? = nil,
     recoveryRequest: Binding<RecoverySettingsRequest?>? = nil,
@@ -156,6 +160,8 @@ public struct ProviderSettingsView: View {
     self.meetingDetectionPreferences = meetingDetectionPreferences
     self.displayTimeZone = displayTimeZone
     self.appUpdates = appUpdates
+    self.meetingStore = meetingStore
+    self.postMeetingTasks = postMeetingTasks
     self.registry = registry
     self.settingsStore = settingsStore
     self.modelAssetManager = modelAssetManager
@@ -265,7 +271,14 @@ public struct ProviderSettingsView: View {
           ChannelRoleCard(
             role: .batchASR, registry: registry, settingsStore: settingsStore,
             secretDigest: secretDigest
-          ) { StorageSettingsRow(settingsStore: settingsStore, secretDigest: secretDigest) }
+          ) {
+            StorageSettingsRow(
+              settingsStore: settingsStore,
+              secretDigest: secretDigest,
+              meetingStore: meetingStore,
+              postMeetingTasks: postMeetingTasks
+            )
+          }
           VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
             recoveryContextNotice(for: .minutes)
             ChannelRoleCard(

@@ -667,6 +667,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     if !isActive, postMeetingIssue != nil {
       if let directory = meetingPaths?.directory,
         postMeetingTasks.isRunning(directory: directory)
+          || postMeetingTasks.isCleaningRemoteAudio(directory: directory)
       {
         // 这场会已经有新任务在跑(例如用户刚在会议库点过「重新精转」):
         // 清掉诊断也不会有第二个任务起来,只会让用户剩下一个没有说明的界面。
@@ -1606,7 +1607,10 @@ public final class LiveSummaryFeed: SummaryFeed {
     // `postMeetingMicrophoneRequestID`/`postMeetingSystemRequestID`——那是跨重启续查
     // 那笔已付费云端任务的唯一身份,抹掉后 `pendingPostMeetingRecoveries()` 再也扫不出它。
     // 而这条路后面的启动本来就会被协调者拒(同一场会已有任务),写盘因此纯属破坏。
-    guard !postMeetingTasks.isRunning(directory: meetingPaths.directory) else {
+    guard
+      !postMeetingTasks.isRunning(directory: meetingPaths.directory),
+      !postMeetingTasks.isCleaningRemoteAudio(directory: meetingPaths.directory)
+    else {
       return
     }
     let identity = PostMeetingTaskCoordinator.identity(for: meetingPaths.directory)

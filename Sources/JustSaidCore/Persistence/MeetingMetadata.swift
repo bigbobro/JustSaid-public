@@ -191,19 +191,54 @@ public struct PostMeetingRemoteObject: Codable, Equatable, Hashable, Sendable {
   public let objectURL: URL
   public var state: CleanupState
   public var lastFailure: CleanupFailure?
+  /// 所属精转轮次(remote-audio-cleanup-timing 票 02):每轮 `beginPostMeetingProcessing` 递增;
+  /// nil 表示升级前写入的旧记录,不能推定已被后续重转取代。
+  public var runGeneration: Int?
+  /// 登记时间(remote-audio-cleanup-timing 票 06):上传登记时写入,签名完成后、提交之前再写一次,
+  /// 向上取整到整秒,只增不减。火山拿到的签名地址都签在它之前,所以过了
+  /// `registeredAt + signedURLLifetime` 火山必然读不到,可以不等任务终态直接删。
+  /// nil 表示升级前写入的旧记录,没有证据证明已过期,不按时间删。
+  public var registeredAt: Date?
+
+  private enum CodingKeys: String, CodingKey {
+    case storageProviderID, identifier, objectURL, state, lastFailure, runGeneration, registeredAt
+  }
+
+  /// 编码沿用合成实现(nil 不写键)。解码时 `registeredAt` 解析不了(非 ISO 字符串、空串、数字、布尔、对象)
+  /// 就当 nil、不按时间删(票 06 评审 F1):这个字段只服务清理,不能让整场会议读不出来、从会议库消失。
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    storageProviderID = try container.decode(String.self, forKey: .storageProviderID)
+    identifier = try container.decode(String.self, forKey: .identifier)
+    objectURL = try container.decode(URL.self, forKey: .objectURL)
+    state = try container.decode(CleanupState.self, forKey: .state)
+    lastFailure = try container.decodeIfPresent(CleanupFailure.self, forKey: .lastFailure)
+    runGeneration = try container.decodeIfPresent(Int.self, forKey: .runGeneration)
+    registeredAt = try? container.decodeIfPresent(Date.self, forKey: .registeredAt)
+  }
 
   public init(
     storageProviderID: String,
     identifier: String,
     objectURL: URL,
     state: CleanupState = .pending,
-    lastFailure: CleanupFailure? = nil
+    lastFailure: CleanupFailure? = nil,
+    runGeneration: Int? = nil,
+    registeredAt: Date? = nil
   ) {
     self.storageProviderID = storageProviderID
     self.identifier = identifier
     self.objectURL = objectURL
     self.state = state
     self.lastFailure = lastFailure
+    self.runGeneration = runGeneration
+    self.registeredAt = registeredAt
+  }
+
+  /// 签名地址已经失效:仍待清理、有登记时间且已过 `signedURLLifetime`。
+  public func isExpired(signedURLLifetime: TimeInterval, now: Date) -> Bool {
+    guard state == .pending, let registeredAt else { return false }
+    return now >= registeredAt.addingTimeInterval(signedURLLifetime)
   }
 
   public func refers(to object: StoredObject) -> Bool {
@@ -219,6 +254,34 @@ public struct PostMeetingRemoteObject: Codable, Equatable, Hashable, Sendable {
       return objectURL.host?.split(separator: ".").first.map(String.init) ?? ""
     }
     return path.split(separator: "/").first.map(String.init) ?? ""
+  }
+}
+
+/// 一次云端临时录音清理要核对的对象与所属轮次:发删除前与写回结果时都要比对账本里的 `runGeneration`,
+/// 防止上一轮的延迟删除或回执误伤新一轮向同地址重传的录音。
+public struct PostMeetingRemoteCleanupTarget: Equatable, Sendable {
+  public let object: StoredObject
+  public let runGeneration: Int?
+  /// 非 nil 时(票 06 过期删除),发删除前与写回结果时还要求账本条目的 `registeredAt` 与它相同:
+  /// 同一代次重新登记(签名)后,旧目标不得再删。nil = 不核对登记时间(其它清理路径)。
+  public let requiredRegisteredAt: Date?
+
+  public init(object: StoredObject, runGeneration: Int?, requiredRegisteredAt: Date? = nil) {
+    self.object = object
+    self.runGeneration = runGeneration
+    self.requiredRegisteredAt = requiredRegisteredAt
+  }
+
+  public init(entry: PostMeetingRemoteObject, requiringRegisteredAt: Bool = false) {
+    self.object = StoredObject(identifier: entry.identifier, objectURL: entry.objectURL)
+    self.runGeneration = entry.runGeneration
+    self.requiredRegisteredAt = requiringRegisteredAt ? entry.registeredAt : nil
+  }
+
+  /// 账本条目仍是发删时的那一条:同址、同代次,要求时登记时间也相同。
+  public func matches(_ entry: PostMeetingRemoteObject) -> Bool {
+    entry.refers(to: object) && entry.runGeneration == runGeneration
+      && (requiredRegisteredAt == nil || entry.registeredAt == requiredRegisteredAt)
   }
 }
 
@@ -509,6 +572,13 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   /// (删除成功或不存在)才改「已删除」;重新精转不清。清理只凭它:不靠本地录音时长,也不靠当前存储配置。
   /// nil = 旧档(升级前上传)或从没上传过。
   public var postMeetingRemoteObjects: [PostMeetingRemoteObject]?
+  /// 本场最近一次发起会后精转的代次(remote-audio-cleanup-timing 票 02),单调递增、重转不清。
+  /// nil = 升级前旧档或尚未发起带代次的精转。
+  public var postMeetingRunGeneration: Int?
+  /// 用户在会议页点过「知道了」，本场不再显示云端临时录音清理提示（2026-12-04 票 03）。
+  /// 账本 `postMeetingRemoteObjects` 里的待清理记录保留，以后切回原存储仍能自动删。
+  /// 旧档案缺字段解码为 nil；未点过保持 nil，不往旧 meeting.json 里写新键；旧版本 App 解码忽略未知键。
+  public var remoteAudioCleanupNoticeDismissed: Bool?
   public var speakerNames: [String: String]?
   /// 单段说话人更正(N2):键 = `TranscriptSpeakerNaming.overrideKey`(时间戳 + 行序),
   /// 值 = 这一段真正的说话人。全局改名覆盖不了「分错人」的段落,用户实测约 40% 的
@@ -585,6 +655,8 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     postMeetingFailureAttempts: [PostMeetingFailureAttempt]? = nil,
     postMeetingSubmittedAt: Date? = nil,
     postMeetingStageHistory: [PostMeetingStageEvent]? = nil,
+    postMeetingRunGeneration: Int? = nil,
+    remoteAudioCleanupNoticeDismissed: Bool? = nil,
     speakerNames: [String: String]? = nil,
     speakerOverrides: [String: String]? = nil,
     dismissedSpeakerSuggestions: [String]? = nil,
@@ -626,6 +698,8 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     self.postMeetingFailureAttempts = postMeetingFailureAttempts
     self.postMeetingSubmittedAt = postMeetingSubmittedAt
     self.postMeetingStageHistory = postMeetingStageHistory
+    self.postMeetingRunGeneration = postMeetingRunGeneration
+    self.remoteAudioCleanupNoticeDismissed = remoteAudioCleanupNoticeDismissed
     self.speakerNames = speakerNames
     self.speakerOverrides = speakerOverrides
     self.dismissedSpeakerSuggestions = dismissedSpeakerSuggestions
@@ -726,6 +800,14 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     return postMeetingRecoveryJobs.contains { failedJobs.contains($0) }
   }
 
+  /// 精转最终失败(票 06):会后处理失败,且 App 不会再自动续查——当前任务号已有供应商终态失败,
+  /// 或本轮根本没有落盘的任务号(提交前就失败,火山不可能在读本轮对象)。有任务号、没有终态失败的
+  /// 失败会议是「中断待续查」,不算(启动续查仍会去查它)。
+  public var hasFinalPostMeetingFailure: Bool {
+    status == .failed
+      && (postMeetingRecoveryJobs.isEmpty || hasTerminalFailureForCurrentPostMeetingJobs)
+  }
+
   /// 新一轮全量重跑的起点清理:任务身份、提交时刻与阶段史从零记。
   /// **不清 `postMeetingFailureAttempts`**(08-13 可观测单 R2):失败任务照样计费,
   /// attempts 是长期对账账本;重跑生成新 request_id 后旧 attempt 自然不再匹配当前 jobs,
@@ -741,6 +823,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     postMeetingStageHistory = nil
     // 全量重跑会后处理时一并清掉局部缺失提示;附加产物重试成功只清对应条目。
     partialArtifactFailures = nil
+    remoteAudioCleanupNoticeDismissed = nil
   }
 
   /// 精转成功收尾时的清理(08-13 可观测单 R2):只清失败横幅与局部缺失提示,

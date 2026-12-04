@@ -256,7 +256,8 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
   /// 不额外碰盘;`let`:重扫走整表 reload。
   let shortCoveredSeconds: Int?
   /// 精转已完成、云端临时录音还没删掉时会议页那一行(#257);nil = 没有要说的。
-  let remoteAudioCleanupNotice: RemoteAudioCleanupNotice?
+  /// var:点「知道了」后就地收起,不整表 reload(与 `dismissedSpeakerSuggestions` 同理)。
+  var remoteAudioCleanupNotice: RemoteAudioCleanupNotice?
 
   /// 失败当然能重跑;完成/中断的也能(升级重跑:换模型、换热词、提示词更新后翻新旧会议
   /// ——2026-07-30 实测需求)。录制中/精转中不行;已定稿不许自动改写(铁律)。

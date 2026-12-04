@@ -513,6 +513,17 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
       )
       VendorStateTracker.shared.forget(job.id)
       return .completed(segments)
+    case "55000031":
+      let message = headerValue("X-Api-Message", from: response)
+      let logID = headerValue("X-Tt-Logid", from: response)
+      Self.logger.error(
+        "query 服务繁忙 request_id=\(job.id, privacy: .public) code=\(statusCode, privacy: .public) logid=\(logID, privacy: .public) message=\(String(message.prefix(500)), privacy: .private)"
+      )
+      throw VolcengineBatchTranscriptionError.serviceFailed(
+        code: statusCode,
+        message: message,
+        logID: logID
+      )
     default:
       let detail = failureDetail(statusCode: statusCode, response: response)
       Self.logger.error(

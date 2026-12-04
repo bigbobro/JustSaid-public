@@ -820,6 +820,27 @@ extension MeetingLibraryModel {
     postMeetingTasks.startRemoteAudioCleanup(at: item.paths)
   }
 
+  var isRemoteCleanupStorageAvailable: Bool {
+    postMeetingTasks.isRemoteCleanupStorageAvailable
+  }
+
+  func isCleaningRemoteAudio(for item: MeetingLibraryItem) -> Bool {
+    postMeetingTasks.isCleaningRemoteAudio(directory: item.paths.directory)
+  }
+
+  /// 会议页点「知道了」:持久化收起本场清理提示,保留账本待清理记录。
+  func dismissRemoteAudioCleanupNotice(for item: MeetingLibraryItem) {
+    do {
+      _ = try meetingStore.dismissRemoteAudioCleanupNotice(at: item.paths)
+      if let index = meetings.firstIndex(where: { $0.id == item.id }) {
+        meetings[index].remoteAudioCleanupNotice = nil
+      }
+      objectWillChange.send()
+    } catch {
+      // 写盘失败时保留提示,避免界面假装已收起。
+    }
+  }
+
   func canRetryRemoteAudioCleanup(for item: MeetingLibraryItem) -> Bool {
     postMeetingTasks.hasRemoteCleanupResolver
       && !postMeetingTasks.isRunning(directory: item.paths.directory)

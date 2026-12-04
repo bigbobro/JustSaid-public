@@ -259,6 +259,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       meetingDetectionPreferences: appCoordinator.meetingDetectionPreferences,
       displayTimeZone: appCoordinator.displayTimeZone,
       appUpdates: appCoordinator.appUpdates,
+      meetingStore: appCoordinator.meetingStore,
+      postMeetingTasks: appCoordinator.postMeetingTasks,
       initialSection: appCoordinator.settingsSection,
       section: $appCoordinator.settingsSection,
       recoveryRequest: $appCoordinator.recoverySettingsRequest,
@@ -298,6 +300,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
             case .home:
               HomeView(
                 coordinator: appCoordinator, session: recordingSession,
+                dictionaryStore: dictionaryPane.store,
                 title: $meetingTitleDraft, client: $meetingClientDraft,
                 project: $meetingProjectDraft, language: languageSelection,
                 modelManager: modelAssetManager, preparationVisible: isPreparationVisible,
@@ -629,6 +632,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         recordingSession: recordingSession,
         postMeetingPipelineResolver: appCoordinator.postMeetingPipelineResolver,
         postMeetingTasks: appCoordinator.postMeetingTasks,
+        dictionaryStore: dictionaryPane.store,
         selectedMeetingID: $appCoordinator.librarySelectedMeetingID,
         selectedTab: $appCoordinator.librarySelectedTab,
         listScrollPosition: $appCoordinator.libraryListScrollPosition,

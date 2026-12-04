@@ -31,6 +31,7 @@ struct HomeView<Notices: View>: View {
 
   init(
     coordinator: AppCoordinator, session: RecordingSession,
+    dictionaryStore: DictionaryStore,
     title: Binding<String>, client: Binding<String>, project: Binding<String>,
     language: Binding<MeetingLanguage>,
     modelManager: LocalModelAssetManager, preparationVisible: Bool, capabilityID: String?,
@@ -60,6 +61,7 @@ struct HomeView<Notices: View>: View {
           meetingStore: coordinator.meetingStore, focus: nil, recordingSession: session,
           postMeetingPipelineResolver: coordinator.postMeetingPipelineResolver,
           postMeetingTasks: coordinator.postMeetingTasks,
+          dictionaryStore: dictionaryStore,
           initialMeetings: coordinator.libraryItemsCache)
         model.onSnapshotApplied = { [weak coordinator] items in
           coordinator?.libraryItemsCache = items
