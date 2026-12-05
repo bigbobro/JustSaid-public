@@ -129,24 +129,77 @@ public enum AppUpdateQuitOrigin {
 /// 更新器相关的提示与退出前的编辑收尾。
 @MainActor
 public enum AppUpdateInteraction {
-  /// 在 run loop 上(而不是主队列块里)运行模态提示:Sparkle 从主队列回调,若在其中
-  /// 嵌套 `runModal()`,提示打开期间主队列与 MainActor 任务会被饿住。
-  public static func runModalOffMainQueue(
-    _ makeAlert: @escaping @MainActor () -> NSAlert,
-    completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
-  ) {
-    RunLoop.main.perform(inModes: [.common]) {
-      MainActor.assumeIsolated {
-        let alert = makeAlert()
-        NSApp.activate()
-        completion(alert.runModal())
+  /// 在用户返回后展示已经发现的更新。取消任务会同时结束通知订阅。
+  @discardableResult
+  public static func whenActive(
+    notifications: NotificationCenter = .default,
+    _ present: @escaping @MainActor () -> Void
+  ) -> Task<Void, Never> {
+    Task { @MainActor in
+      if !NSApp.isActive {
+        for await _ in notifications.notifications(
+          named: NSApplication.didBecomeActiveNotification, object: NSApp)
+        {
+          break
+        }
       }
+      guard !Task.isCancelled else { return }
+      present()
     }
   }
 
-  /// 结束所有窗口里的编辑,让既有的回车/失焦提交先落盘。任何窗口拒绝结束编辑时返回 false。
+  /// 用户点了安装(或重试),Updater.app 发来的退出被忙碌保护拦下:属于用户自己的操作,强制到前台(owner 2026-12-05)。
+  public static func showInstallRejection(
+    message: String,
+    completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void = { _ in }
+  ) {
+    runModalOffMainQueue(
+      forceActivation: true,
+      {
+        let alert = NSAlert()
+        alert.messageText = "暂时不能安装更新"
+        alert.informativeText = message
+        alert.addButton(withTitle: "知道了")
+        return alert
+      }, completion: completion)
+  }
+
+  /// 在 run loop 上(而不是主队列块里)运行模态提示:Sparkle 从主队列回调,若在其中
+  /// 嵌套 `runModal()`,提示打开期间主队列与 MainActor 任务会被饿住。
+  /// `forceActivation`:用户自己的操作引出的提示(退出确认、安装被拒)立即强制激活并弹出;
+  /// 协作式 `activate()` 在 App 不在前台时会被 macOS 忽略(票 10 F2)。默认不激活,等 App 变活跃再弹。
+  public static func runModalOffMainQueue(
+    forceActivation: Bool = false,
+    notifications: NotificationCenter = .default,
+    _ makeAlert: @escaping @MainActor () -> NSAlert,
+    completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+  ) {
+    let alert = makeAlert()
+    let present = {
+      RunLoop.main.perform(inModes: [.common]) {
+        MainActor.assumeIsolated {
+          if forceActivation { NSApp.activate(ignoringOtherApps: true) }
+          completion(alert.runModal())
+        }
+      }
+    }
+    if forceActivation {
+      present()
+    } else {
+      whenActive(notifications: notifications, present)
+    }
+  }
+
+  /// 结束所有窗口里的编辑,让既有的回车/失焦提交在返回前跑完。任何窗口拒绝结束编辑时返回 false。
+  ///
+  /// SwiftUI 的 `@FocusState` 变化(失焦提交靠它)不在 `makeFirstResponder(nil)` 里同步送达,而是在之后
+  /// 显示周期的窗口布局里(CA 提交 → `NSDisplayCycleFlush` → `NSWindow.layoutIfNeeded` → 宿主视图更新)。
+  /// 调用方随后排的那一拍可能抢在显示周期前面,草稿就没提交(票 background-ui-checks/17)。
+  /// 这里就地布局一次,失焦提交同步跑完,不靠时序。
   public static func endEditing(in windows: [NSWindow]) -> Bool {
-    windows.allSatisfy { $0.makeFirstResponder(nil) }
+    let ended = windows.allSatisfy { $0.makeFirstResponder(nil) }
+    windows.forEach { $0.layoutIfNeeded() }
+    return ended
   }
 }
 

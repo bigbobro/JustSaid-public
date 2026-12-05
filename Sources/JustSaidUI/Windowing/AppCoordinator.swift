@@ -979,10 +979,12 @@ public final class JustSaidAppDelegate: NSObject, NSApplicationDelegate {
   }
 
   /// 更新器守卫先判:Sparkle 发起的退出由它拦下或放行(cancel / later);
-  /// 其余退出它一律给 terminateNow,再交给退出确认。
+  /// 其余退出它一律给 terminateNow,先结束编辑让输入框草稿按失焦契约提交,再交给退出确认。
+  /// 这里不因编辑器拒绝结束编辑而取消:普通退出原本就不看编辑状态,只补上草稿提交。
   public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     let updaterReply = Self.terminationGuard?() ?? .terminateNow
     guard updaterReply == .terminateNow else { return updaterReply }
+    _ = AppUpdateInteraction.endEditing(in: sender.windows)
     return Self.quitConfirmation?() ?? .terminateNow
   }
 }

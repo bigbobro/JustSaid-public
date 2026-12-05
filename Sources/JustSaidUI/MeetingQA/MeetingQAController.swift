@@ -46,11 +46,18 @@ final class MeetingQAController: ObservableObject {
   @Published var draft = ""
   /// ⌘J 每按一次加一,问答页据此把光标放进输入框。
   @Published private(set) var focusToken = 0
+  /// 这一问会不会带上历史纪要;决定预置问题里多不多「上次会留了哪些事没了结？」。
+  @Published private(set) var hasPastMinutes = false
+  /// 每一问取模型客户端的地方。验证程序换成离线桩,生产不改。
+  var makeClient: (ProviderSettingsStore) throws -> any LLMClient = {
+    try $0.makeLLMClient(for: .meetingQA)
+  }
 
   let meetingDirectory: URL?
   private var session = MeetingQASession()
   private var task: Task<Void, Never>?
-  private let store = MeetingStore()
+  /// 读写会议目录用的 store。验证程序指向临时会议库,生产不改。
+  var store = MeetingStore()
 
   init(meetingDirectory: URL?) {
     self.meetingDirectory = meetingDirectory
@@ -76,6 +83,12 @@ final class MeetingQAController: ObservableObject {
     let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !question.isEmpty, !isAnswering else { return }
     draft = ""
+    ask(question, snapshot: snapshot, settings: settings)
+  }
+
+  /// 直接发一问(预置问题走这里,不碰输入框里打了一半的字)。正在答时不送。
+  func ask(_ question: String, snapshot: MeetingQASnapshot, settings: ProviderSettingsStore) {
+    guard !question.isEmpty, !isAnswering else { return }
     let turn = MeetingQATurn(
       id: UUID(), question: question, askedAt: elapsed(snapshot), state: .answering(partial: ""))
     items.append(.turn(turn))
@@ -104,6 +117,17 @@ final class MeetingQAController: ObservableObject {
     }
   }
 
+  /// 重新判断有没有历史纪要可带,和组装材料用同一个判断。读盘放在后台。
+  func refreshPastMinutes(snapshot: MeetingQASnapshot) async {
+    let paths = (snapshot.meetingDirectory ?? meetingDirectory).map(MeetingPaths.init(directory:))
+    let store = store
+    let found = await Task.detached(priority: .utility) {
+      !MeetingQAContextBuilder.pastMeetings(meetingPaths: paths, store: store).isEmpty
+    }.value
+    guard !Task.isCancelled else { return }
+    hasPastMinutes = found
+  }
+
   func cancel() {
     task?.cancel()
     task = nil
@@ -118,7 +142,7 @@ final class MeetingQAController: ObservableObject {
     let client: any LLMClient
     do {
       // 每一问解析一次当时的选择,问到一半改设置不影响这一问。
-      client = try settings.makeLLMClient(for: .meetingQA)
+      client = try makeClient(settings)
     } catch {
       finish(
         turnID: turn.id, question: turn.question, error: error,

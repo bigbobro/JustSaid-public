@@ -150,7 +150,14 @@ struct MeetingQAPaneView: View {
 
   @FocusState private var inputFocused: Bool
 
-  private static let examples = ["刚才定了哪几件事？", "上次会上这件事怎么说的？"]
+  /// 预置问题,文字照 `docs/features/meeting-qa/prd.md` §4 逐字。点了直接发。
+  static let presets = ["刚才 5 分钟说了什么？", "到现在定了哪几件事？", "还有哪些事没定、有分歧？"]
+  /// 只在这一问会带上历史纪要时出现。
+  static let pastMeetingPreset = "上次会留了哪些事没了结？"
+
+  private var presets: [String] {
+    Self.presets + (controller.hasPastMinutes ? [Self.pastMeetingPreset] : [])
+  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -163,6 +170,16 @@ struct MeetingQAPaneView: View {
     }
     .onAppear { if controller.focusToken > 0 { inputFocused = true } }
     .onChange(of: controller.focusToken) { _, _ in inputFocused = true }
+    // 问答页出现、开始有转写、话题变多、每问一次时重新判断有没有历史纪要可带。
+    .task(id: pastMinutesRefreshKey) { await controller.refreshPastMinutes(snapshot: snapshot()) }
+  }
+
+  private var pastMinutesRefreshKey: [String] {
+    let current = snapshot()
+    return [
+      current.meetingDirectory?.path ?? "", String(current.segments.isEmpty),
+      String(current.topics.count), String(controller.items.count),
+    ]
   }
 
   private var emptyState: some View {
@@ -172,25 +189,6 @@ struct MeetingQAPaneView: View {
         .font(Tokens.V1.Text.body.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
         .fixedSize(horizontal: false, vertical: true)
-      HStack(spacing: Tokens.V1.Space.s2xs) {
-        ForEach(Self.examples, id: \.self) { example in
-          Button {
-            controller.draft = example
-            inputFocused = true
-          } label: {
-            Text(example)
-              .font(Tokens.V1.Text.micro.font)
-              .foregroundStyle(Tokens.V1.Color.ink2)
-              .lineLimit(1)
-              .padding(.horizontal, Tokens.V1.Space.xs)
-              .padding(.vertical, Tokens.V1.Space.s3xs)
-              .overlay(
-                Capsule().strokeBorder(
-                  Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth))
-          }
-          .buttonStyle(.plain)
-        }
-      }
     }
     .padding(.horizontal, Tokens.V1.Space.md)
     .padding(.vertical, Tokens.V1.Space.sm)
@@ -370,7 +368,43 @@ struct MeetingQAPaneView: View {
     return "\(parts.month ?? 0) 月 \(parts.day ?? 0) 日"
   }
 
+  /// 输入框上方的预置问题。胶囊不折行;一行放不下就由 ViewThatFits 退成竖排(同来源那一行)。
+  private var presetRow: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: Tokens.V1.Space.s2xs) { presetButtons }
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) { presetButtons }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  @ViewBuilder
+  private var presetButtons: some View {
+    ForEach(Array(presets.enumerated()), id: \.element) { index, preset in
+      Button {
+        controller.ask(preset, snapshot: snapshot(), settings: host.settings)
+      } label: {
+        MeetingQAPresetLabel(text: preset)
+      }
+      .buttonStyle(.plain)
+      // 和输入框回车同一条规则:一问答完才能接着问。
+      .disabled(controller.isAnswering)
+      .runtimeAccessibilityIdentifier("dashboard.meeting-qa.preset.\(index)")
+    }
+  }
+
   private var composer: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      presetRow
+      input
+    }
+    .padding(.horizontal, Tokens.V1.Space.md)
+    .padding(.vertical, Tokens.V1.Space.sm)
+    .overlay(alignment: .top) {
+      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+    }
+  }
+
+  private var input: some View {
     TextField(
       "问这场会，或同项目之前的会", text: $controller.draft,
       prompt: Text("问这场会，或同项目之前的会").foregroundColor(Tokens.V1.Color.ink3),
@@ -389,11 +423,27 @@ struct MeetingQAPaneView: View {
     .help(controller.isAnswering ? "这一问答完后才能接着问" : "回车提问")
     .accessibilityLabel("问这场会，或同项目之前的会")
     .runtimeAccessibilityIdentifier("dashboard.meeting-qa.input")
-    .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.vertical, Tokens.V1.Space.sm)
-    .overlay(alignment: .top) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-    }
+  }
+}
+
+/// 预置问题胶囊:描边、`type-micro`、不折行;正在回答时整颗按 `disabledOpacity` 置灰。
+private struct MeetingQAPresetLabel: View {
+  let text: String
+  @Environment(\.isEnabled) private var isEnabled
+
+  var body: some View {
+    Text(text)
+      .font(Tokens.V1.Text.micro.font)
+      .foregroundStyle(Tokens.V1.Color.ink2)
+      .lineLimit(1)
+      .padding(.horizontal, Tokens.V1.Space.xs)
+      .padding(.vertical, Tokens.V1.Space.s3xs)
+      .overlay(
+        Capsule().strokeBorder(
+          Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth))
+      .contentShape(Capsule())
+      .opacity(isEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
+      .accessibilityLabel(text)
   }
 }
 

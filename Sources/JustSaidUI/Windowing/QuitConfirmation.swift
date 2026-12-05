@@ -12,7 +12,8 @@ public struct QuitConfirmation: Equatable, Sendable {
   public let keepButton: String
 
   /// 正在开始或录制时按录音问;正在停止、「结束会议」收尾或补充记录还在写时按保存问;其余不问。
-  public static func needed(phase: RecordingSessionPhase, savingMeeting: Bool) -> QuitConfirmation? {
+  public static func needed(phase: RecordingSessionPhase, savingMeeting: Bool) -> QuitConfirmation?
+  {
     switch phase {
     case .starting, .recording:
       return QuitConfirmation(
@@ -55,7 +56,7 @@ public struct QuitConfirmation: Equatable, Sendable {
   func ask(
     reply: @escaping @MainActor (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
   ) -> NSApplication.TerminateReply {
-    AppUpdateInteraction.runModalOffMainQueue {
+    AppUpdateInteraction.runModalOffMainQueue(forceActivation: true) {
       makeAlert()
     } completion: { response in
       let quit = response == .alertSecondButtonReturn

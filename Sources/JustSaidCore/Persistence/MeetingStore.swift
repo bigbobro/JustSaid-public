@@ -300,9 +300,14 @@ public final class MeetingStore: @unchecked Sendable {
     }.map(\.paths)
   }
 
-  /// 设置页待清理总览与切换存储前提醒的统计口径：已完成、账本仍有待清理、且未点「知道了」的会议。
-  public func pendingRemoteAudioCleanupSummary() -> PendingRemoteAudioCleanupSummary {
-    let notices = listMeetings().compactMap(\.metadata.remoteAudioCleanupNotice)
+  /// 设置页待清理总览与切换存储前提醒的统计口径：每场按会议页同一条提示计数，包括最终失败和未完成但已有过期清理失败的会议。
+  public func pendingRemoteAudioCleanupSummary(
+    at now: Date = Date(),
+    signedURLLifetime: TimeInterval = PostMeetingPipelineConfiguration().signedURLLifetime
+  ) -> PendingRemoteAudioCleanupSummary {
+    let notices = listMeetings().compactMap {
+      $0.metadata.remoteAudioCleanupNotice(at: now, signedURLLifetime: signedURLLifetime)
+    }
     return PendingRemoteAudioCleanupSummary(notices: notices)
   }
 

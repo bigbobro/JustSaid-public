@@ -99,6 +99,15 @@ public enum MeetingQAContextBuilder {
     return (["【本场话题】会中总结整理的，只帮你定位；回答以转写原话为准"] + lines).joined(separator: "\n")
   }
 
+  /// 这一问会带上的往期会议。问答页据此决定显示不显示「上次会留了哪些事没了结？」,
+  /// 和 `build` 用同一个判断。会读盘,不要在主线程调用。
+  public static func pastMeetings(meetingPaths: MeetingPaths?, store: MeetingStore)
+    -> [MeetingQAPastMeeting]
+  {
+    guard let metadata = meetingPaths.flatMap({ try? store.read(from: $0) }) else { return [] }
+    return pastMeetings(for: metadata, store: store).0
+  }
+
   /// 同客户且同项目(两者都填了)、开始得比本场早的会议,按开始时间倒序取有纪要的 3 场。
   private static func pastMeetings(for metadata: MeetingMetadata, store: MeetingStore)
     -> ([MeetingQAPastMeeting], String)

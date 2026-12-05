@@ -20,6 +20,7 @@ public enum MeetingQAPrompt {
     - 本场前后说法不一致时，以后说的为准，并点明前面说过不同的。
     - 本场和历史纪要不一致时，以本场为准。
     - 报价、承诺、范围这类要用户拍板的事，只摆会上的事实，不替用户做决定。
+    - 问「刚才 5 分钟」这类时间范围时，按【现在的问题】里的提问时刻往前算，对照转写行开头的时间；会议还没开到那么久，就从开头算到现在。
     - 【之前的问答】只用来理解「那个」「它」这类指代，不是事实来源；事实每次都重新从转写和纪要里找。
     - 用中文，简短。一两句能说完就不分点；需要列举时用「- 」开头的短列表，不超过 5 条。不用标题，不加粗。
     - 最后单独一行写来源，格式：来源：[本场 12:30] [会议 M1] [通用知识]
@@ -29,10 +30,12 @@ public enum MeetingQAPrompt {
       - 没有任何依据（例如只回答了「会里没提到」）时写：来源：无
     """
 
+  /// `askedAt`:提问时的会议计时(秒),和问题气泡下的时刻同一个数。
   public static func user(
     context: MeetingQAContext,
     history: [MeetingQAExchange],
-    question: String
+    question: String,
+    askedAt: TimeInterval
   ) -> String {
     var sections: [String] = []
     if !context.pastMeetingsSection.isEmpty { sections.append(context.pastMeetingsSection) }
@@ -43,7 +46,8 @@ public enum MeetingQAPrompt {
       sections.append(
         (["【之前的问答】只用于理解指代，不是事实来源"] + turns).joined(separator: "\n"))
     }
-    sections.append("【现在的问题】\n\(question)")
+    sections.append(
+      "【现在的问题】会议进行到 \(MeetingQATimeLabel.format(askedAt)) 时提问\n\(question)")
     return sections.joined(separator: "\n\n")
   }
 }

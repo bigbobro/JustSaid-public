@@ -439,8 +439,15 @@ struct StorageSettingsCard: View {
   }
 
   private var hasUnsavedAzureContainerDraft: Bool {
-    normalizedOptional(azureContainerDraft)
+    normalizedAzureContainer(azureContainerDraft)
       != normalizedOptional(binding.azureContainerURL ?? "")
+  }
+
+  /// 容器地址保存前会去掉 SAS 查询串等（`ProviderSettingsStore.sanitizedAzureContainerURL`），
+  /// 草稿按同一规则比较；否则从来没有待清理时粘贴 SAS 地址也会被当成未保存，
+  /// 出「待清理录音已全部处理完」确认条并挡住密钥行（remote-audio-cleanup-timing 票 07）。
+  private func normalizedAzureContainer(_ draft: String) -> String? {
+    normalizedOptional(ProviderSettingsStore.sanitizedAzureContainerURL(draft))
   }
 
   private var hasUnsavedSecretScopeDraft: Bool {
@@ -458,7 +465,7 @@ struct StorageSettingsCard: View {
   private func hasUnsavedTargetDraft(comparedTo storage: StorageConfiguration) -> Bool {
     switch storage.selectedKind {
     case .azureBlob:
-      return normalizedOptional(azureContainerDraft)
+      return normalizedAzureContainer(azureContainerDraft)
         != normalizedOptional(storage.azureContainerURL ?? "")
     case .cloudflareR2:
       return normalizedOptional(r2AccountIDDraft)

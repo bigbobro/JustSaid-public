@@ -104,7 +104,7 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
         event: NSAppleEventManager.shared().currentAppleEvent, updaterAppURL: updaterAppURL)
     else { return .terminateNow }
     guard rejectIfBusy() == false else { return .terminateCancel }
-    // 先按原契约提交输入框草稿(回车/失焦),下一拍重读忙碌后再真正退出。
+    // 先按原契约提交输入框草稿(回车/失焦,结束编辑返回时已跑完),提交可能开始写盘,下一拍重读忙碌后再真正退出。
     guard AppUpdateInteraction.endEditing(in: NSApp.windows) else {
       logger.info("updater quit cancelled: an editor refused to end editing")
       return .terminateCancel
@@ -128,15 +128,7 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
     logger.info(
       "updater quit rejected: recording=\(busy.recording, privacy: .public) tasks=\(busy.postMeetingTasks, privacy: .public) models=\(busy.modelPreparation, privacy: .public) notes=\(busy.notesSaving, privacy: .public) finishing=\(busy.finishingMeeting, privacy: .public)"
     )
-    let message = busy.quitRejectedMessage
-    AppUpdateInteraction.runModalOffMainQueue {
-      let alert = NSAlert()
-      alert.messageText = "暂时不能安装更新"
-      alert.informativeText = message
-      alert.addButton(withTitle: "知道了")
-      return alert
-    } completion: { _ in
-    }
+    AppUpdateInteraction.showInstallRejection(message: busy.quitRejectedMessage)
     return true
   }
 

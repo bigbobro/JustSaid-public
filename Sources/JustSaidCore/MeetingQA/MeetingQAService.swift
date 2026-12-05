@@ -56,7 +56,8 @@ public enum MeetingQAService {
     let request = LLMRequest(
       systemPrompt: MeetingQAPrompt.system,
       userPrompt: MeetingQAPrompt.user(
-        context: context, history: input.history, question: input.question))
+        context: context, history: input.history, question: input.question,
+        askedAt: input.askedAt))
     let meetingHash =
       input.meetingPaths
       .flatMap { try? store.read(from: $0).id }

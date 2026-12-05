@@ -200,12 +200,27 @@ public final class ProviderSettingsStore: ObservableObject {
       logger.error("供应商配置新旧格式均解码失败,保留原始数据不落盘")
       return
     }
-    if let legacy = saved.legacyBindings {
+    // 票 09（owner 2026-12-05 定「要，启动时自动清洗」）：先按**盘上原值**清洗已保存的
+    // Azure 容器地址，只在结果与盘上不同时写回；两种配置格式都覆盖。
+    let sanitizedSaved = Self.sanitizingStoredAzureContainerURLs(in: saved)
+    if sanitizedSaved != saved {
+      // 与 `persist()` 同一口径：编码失败就不写盘。绝不能写成 `set(try? …)`,
+      // 那等于 `set(nil)`,会把整份配置键删掉，下次启动回到出厂默认。
+      if let data = try? JSONEncoder().encode(sanitizedSaved) {
+        defaults.set(data, forKey: defaultsKey)
+        // 只记事实，不记旧值，也不记被切掉的那一段。
+        logger.notice("已清洗旧配置里保存的 Azure 容器地址:去掉了查询串、片段或用户信息")
+      } else {
+        // 内存里仍用清洗后的值；写盘失败下次启动会再清洗一次。同样不记地址。
+        logger.error("旧配置里保存的 Azure 容器地址已清洗，但配置编码失败，本次未写盘")
+      }
+    }
+    if let legacy = sanitizedSaved.legacyBindings {
       // 旧格式:内存里迁移成渠道模型(稳定确定性 ID,重建不产生新身份);
       // 盘上旧数据保持原样,首次显式保存才写新格式与迁移后的 Keychain 引用。
       configuration = Self.migratingConfiguration(from: legacy, registry: registry)
     } else {
-      configuration = saved
+      configuration = sanitizedSaved
     }
   }
 
@@ -2162,6 +2177,40 @@ public final class ProviderSettingsStore: ObservableObject {
       .joined()
   }
 
+  /// 启动时清洗**盘上**已保存的 Azure 容器地址（票 09，owner 2026-12-05 定「要，启动时自动清洗」）。
+  ///
+  /// 只改 `azureContainerURL` 这一个字段，别的一律原样保留；值相等时返回的配置与传入的相等，
+  /// 调用方据此决定不写盘。两种配置格式都覆盖：当前格式改 `storage.azureContainerURL`，
+  /// 旧格式改 `legacyBindings[].azureContainerURL`（仍旧格式往返，不趁机升级成新格式）。
+  ///
+  /// 这条路径不经过 `update(_:)`，因此不会触发「有待清理录音时不让改存储目标」的拦截或确认条。
+  /// 清理账本判断「是不是同一个存储目标」只看账本条目的 `objectURL` 与当前存储算出的地址
+  /// （`RemoteObjectCleanupService.sameStorageHost`：scheme、host、port），这里改的是容器地址
+  /// 本身的写法（去掉查询串、片段和用户信息），主机与桶都不变，账本与清理范围因此不变。
+  static func sanitizingStoredAzureContainerURLs(
+    in configuration: ProviderConfiguration
+  ) -> ProviderConfiguration {
+    if configuration.legacyBindings != nil {
+      var bindings = configuration.bindings
+      var changed = false
+      for index in bindings.indices {
+        guard let raw = bindings[index].azureContainerURL else { continue }
+        let sanitized = sanitizedAzureContainerURL(raw)
+        guard sanitized != raw else { continue }
+        bindings[index].azureContainerURL = sanitized.isEmpty ? nil : sanitized
+        changed = true
+      }
+      guard changed else { return configuration }
+      return ProviderConfiguration(bindings: bindings)
+    }
+    var updated = configuration
+    guard let raw = updated.storage.azureContainerURL else { return configuration }
+    let sanitized = sanitizedAzureContainerURL(raw)
+    guard sanitized != raw else { return configuration }
+    updated.storage.azureContainerURL = sanitized.isEmpty ? nil : sanitized
+    return updated
+  }
+
   private func persist() {
     guard allowPersist else {
       logger.notice("供应商配置损坏且尚未显式保存:跳过写入,保留原始数据")
@@ -2186,23 +2235,124 @@ public final class ProviderSettingsStore: ObservableObject {
     }
   }
 
+  /// 保存 Azure 容器地址前的处理：去首尾空白、查询串（SAS 令牌）、片段和用户信息。
+  /// 设置页比较容器地址草稿与已保存值时用同一套规则，否则粘贴 SAS 地址后两者永远不等。
+  ///
+  /// 旧实现的保存值会留下凭证的几种情况（票 09，PR #288 评审在 main 上实测前两类）：
+  /// - (a) `?`/`#` 前紧跟空白、且那一段 `URLComponents` 解析不了时（评审实测
+  ///   `https://user:pw@<容器>.blob.core.windows.net ?sig=STUB`），旧实现切完就不再 trim，
+  ///   保存值留着 `用户:密码@` 和结尾空白，且不幂等；
+  /// - (b) 全角 `？`/`＃` 不是查询串/片段起点，后面的 SAS 串转义后进了配置；
+  /// - (c) 旧保存值的 authority 里还留着 `@`（用户信息）。这一类比票面初稿写的宽：不只是
+  ///   「`scheme://` 后紧跟空白再跟 `@`」，凡 `URLComponents` 解析不了、authority 里还带
+  ///   用户信息的地址都算（端口不是数字、主机里有空格、`[::1 ]` 等，见票 09 的样本）。
+  ///   这类地址 App 本来就拒用（Azure 容器地址必须 `https` + 主机），去掉凭证对用户无影响。
+  ///
+  /// **真正的不变量**：只有旧保存值里还留着标记、首尾空白、转义后的全角标记，或 authority
+  /// 里的 `@` 时才走修复路径，修复只去掉这些残留；旧保存值本身干净的输入，结果与旧实现逐字
+  /// 相同。修复路径幂等。票 09 的随机比对按这个口径分类（不是「三类之外一定不变」——
+  /// 第三类实际覆盖「解析不了 + authority 里还有 `@`」的一整类）。
+  public static func sanitizedAzureContainerURL(_ raw: String) -> String {
+    let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !value.isEmpty else { return value }
+    let legacy = legacySanitizedAzureContainerURL(value)
+    guard needsRepair(legacy) else { return legacy }
+    return repairedAzureContainerURL(value)
+  }
+
+  /// 改写前的旧实现。旧保存值本身干净（没有标记、首尾空白、全角残留、authority 里的 `@`）的
+  /// 输入，结果必须与它逐字相同，所以按原样保留。
+  private static func legacySanitizedAzureContainerURL(_ value: String) -> String {
+    var value = value
+    value = String(value.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0])
+    value = String(value.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0])
+    if let parsed = removingUserInfo(value) { return parsed }
+    return value
+  }
+
+  /// 旧结果里还有没有凭证或标记：有就说明落在票 09 的三类里，要走修复路径。
+  private static func needsRepair(_ value: String) -> Bool {
+    if value != value.trimmingCharacters(in: .whitespacesAndNewlines) { return true }
+    if value.unicodeScalars.contains(where: { isQueryOrFragmentMarker($0) }) { return true }
+    if value.contains("%EF%BC%9F") || value.contains("%EF%BC%83") { return true }
+    return hasUserInfo(value)
+  }
+
+  private static func isQueryOrFragmentMarker(_ scalar: Unicode.Scalar) -> Bool {
+    scalar == "?" || scalar == "#" || scalar == "\u{FF1F}" || scalar == "\u{FF03}"
+  }
+
+  /// authority（`scheme://` 或协议相对 `//` 之后、第一个 `/`/`?`/`#` 之前）里还有 `@`。
+  private static func hasUserInfo(_ value: String) -> Bool {
+    guard let range = authorityRange(of: value) else {
+      return URLComponents(string: value).map { $0.user != nil || $0.password != nil } ?? false
+    }
+    return value[range].contains("@")
+  }
+
+  private static func authorityRange(of value: String) -> Range<String.Index>? {
+    let start: String.Index
+    if let scheme = value.range(of: "://") {
+      start = scheme.upperBound
+    } else if value.hasPrefix("//") {
+      start = value.index(value.startIndex, offsetBy: 2)
+    } else {
+      return nil
+    }
+    let rest = value[start...]
+    let end = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? value.endIndex
+    return start..<end
+  }
+
+  /// 修复路径：切掉第一个查询串/片段标记（半角全角都算）后去空白，再去掉用户信息；
+  /// `URLComponents` 解析不出来时按文本去掉 authority 里最后一个 `@` 之前的内容。
+  /// 这一步本身幂等：结果里不再有标记、首尾空白和 `@`。
+  static func repairedAzureContainerURL(_ raw: String) -> String {
+    let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !value.isEmpty else { return value }
+    let head = cuttingAtFirstQueryOrFragmentMarker(value)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !head.isEmpty else { return head }
+    if let parsed = removingUserInfo(head) { return parsed }
+    return removingTextualUserInfo(head)
+  }
+
+  private static func cuttingAtFirstQueryOrFragmentMarker(_ value: String) -> String {
+    let scalars = value.unicodeScalars
+    guard let marker = scalars.firstIndex(where: { isQueryOrFragmentMarker($0) }) else {
+      return value
+    }
+    return String(scalars[scalars.startIndex..<marker])
+  }
+
+  private static func removingUserInfo(_ value: String) -> String? {
+    guard var components = URLComponents(string: value) else { return nil }
+    components.user = nil
+    components.password = nil
+    return components.string ?? value
+  }
+
+  /// `URLComponents` 解析不出来时，按文本去掉 authority 里 `用户:密码@`（取最后一个 `@`）。
+  /// 同时认 `scheme://` 与协议相对写法（`//user:pw@host/c`）。
+  private static func removingTextualUserInfo(_ value: String) -> String {
+    guard let range = authorityRange(of: value) else { return value }
+    let authority = value[range]
+    guard let at = authority.lastIndex(of: "@") else { return value }
+    let host = authority[authority.index(after: at)...]
+    return String(value[value.startIndex..<range.lowerBound]) + host
+      + String(value[range.upperBound...])
+  }
+
   private static func sanitizingAzureContainerURL(
     in binding: RoleProviderBinding
   ) -> RoleProviderBinding {
     guard
-      var value = binding.azureContainerURL?
-        .trimmingCharacters(in: .whitespacesAndNewlines),
-      !value.isEmpty
+      let raw = binding.azureContainerURL,
+      !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else {
       return binding
     }
-    value = String(value.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)[0])
-    value = String(value.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0])
-    if var components = URLComponents(string: value) {
-      components.user = nil
-      components.password = nil
-      value = components.string ?? value
-    }
+    let value = sanitizedAzureContainerURL(raw)
     var sanitized = binding
     sanitized.azureContainerURL = value
     return sanitized
