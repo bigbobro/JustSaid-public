@@ -24,6 +24,11 @@ struct CockpitRailControls: View {
     recordingSession.phase == .recording || recordingSession.phase == .stopping
   }
 
+  /// 录音中电脑睡眠、整场暂停着(醒来提问在不在场都算)。
+  private var isSleepPaused: Bool {
+    recordingSession.phase == .recording && recordingSession.sleepPause != nil
+  }
+
   var body: some View {
     if isSessionActive {
       VStack(spacing: Tokens.V1.Space.s2xs) {
@@ -40,14 +45,24 @@ struct CockpitRailControls: View {
 
   /// 录制红点 + 计时。基准仍是 `RecordingSession.startedAt`（meeting.json 的权威起点），
   /// 与旧顶栏计时器同源——菜单栏开录时界面自记的时刻会永远停在 00:00。
+  /// 读数取 `meetingElapsed(at:)`：扣掉睡眠暂停，暂停中停在暂停那一刻。
   @ViewBuilder
   private var recordingIndicator: some View {
     if isSessionActive, let startedAt = recordingSession.startedAt {
       Button(action: onReturnToMeeting) {
         TimelineView(.periodic(from: startedAt, by: 1)) { context in
           VStack(spacing: Tokens.V1.Space.s2xs) {
-            PulsingDot(color: Tokens.V1.Color.rec, size: Tokens.V1.Space.xs)
-            Text(ElapsedTime.shortLabel(context.date.timeIntervalSince(startedAt)))
+            if isSleepPaused {
+              // 电脑睡眠暂停(设计系统「电脑睡眠暂停」):红点换成琥珀色暂停字形,不呼吸。
+              Image(systemName: "pause.fill")
+                .font(.system(size: Tokens.V1.Space.xs, weight: .bold))
+                .foregroundStyle(Tokens.V1.Color.warn)
+                .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
+                .runtimeAccessibilityIdentifier("cockpit.rail.recording.sleep-paused")
+            } else {
+              PulsingDot(color: Tokens.V1.Color.rec, size: Tokens.V1.Space.xs)
+            }
+            Text(ElapsedTime.shortLabel(recordingSession.meetingElapsed(at: context.date)))
               .font(Tokens.V1.Text.micro.font.monospacedDigit())
               .foregroundStyle(Tokens.V1.Color.rec)
               .lineLimit(1)
@@ -60,8 +75,8 @@ struct CockpitRailControls: View {
         }
       }
       .buttonStyle(.plain)
-      .help("返回会议")
-      .accessibilityLabel("正在录制，返回会议")
+      .help(isSleepPaused ? "电脑睡眠，已暂停\n返回会议" : "返回会议")
+      .accessibilityLabel(isSleepPaused ? "电脑睡眠，已暂停，返回会议" : "正在录制，返回会议")
       .runtimeAccessibilityIdentifier("cockpit.rail.recording")
       .runtimeAccessibilityIdentifier("app.rail.recording")
     }

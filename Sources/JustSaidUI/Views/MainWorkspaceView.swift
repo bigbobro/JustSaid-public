@@ -383,8 +383,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     // 录音起点由 Core 发布，界面只跟随：这样无论从主窗还是菜单栏开录，
     // 笔记时间戳与「标记」窗口都对得上（实测 bug：菜单栏开录时全部落在 00:00）。
     .onChange(of: recordingSession.startedAt) { _, startedAt in
-      guard let startedAt else { return }
-      notesController.bindRecordingStart(startedAt)
+      guard startedAt != nil else { return }
+      bindNotesMeetingClock()
     }
     .onChange(of: recordingSession.liveSegments) { _, segments in
       // 总结 ingest 由应用级呈现宿主持有(主窗关闭时也不断),这里只做显示过滤与提示。
@@ -472,8 +472,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         ).segments
       // 菜单栏开录 + 主窗后开的情况下，onChange 早已错过；出现时补一次绑定，
       // 否则这一场的笔记又会没有落盘目标、时间戳又会归零。
-      if let startedAt = recordingSession.startedAt {
-        notesController.bindRecordingStart(startedAt)
+      if recordingSession.startedAt != nil {
+        bindNotesMeetingClock()
       }
       if let directory = recordingSession.currentMeetingDirectory {
         notesController.attachWriter(directory: directory)
@@ -574,12 +574,16 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
           transcriptPresentation: $transcriptPresentation,
           transcriptSegments: displaySegments,
           transcriptExcludedRanges: exclusionRanges,
+          transcriptSleepPauses: recordingSession.sleepPauses,
           onMarkChatFrom: canWriteExclusions ? { markChatExcluded(from: $0) } : nil,
           onRemoveExclusion: canWriteExclusions ? { removeExclusion(id: $0) } : nil,
           meetingQA: MeetingQAHost(
             settings: providerSettings,
             meetingDirectory: recordingSession.currentMeetingDirectory,
-            startedAt: recordingSession.startedAt,
+            meetingElapsed: { [weak session = recordingSession] in
+              guard let session, session.startedAt != nil else { return nil }
+              return session.meetingElapsed(at: Date())
+            },
             onOpenMeeting: { appCoordinator.openLibrary(focus: $0) })
         )
       }
@@ -734,15 +738,30 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       preparationSessionActive = false
       let client = meetingClientDraft
       let project = meetingProjectDraft
+      // 录音中电脑睡眠、整场暂停着:先按「结束记录」收掉暂停的那一场(结束在睡前、会后处理照常),
+      // 再开新的一场。未封口的闲聊按结束选择的默认动作封口,不另弹框。
+      let endsSleepPausedMeeting =
+        recordingSession.phase == .recording && recordingSession.sleepPause != nil
       let canStart =
         recordingSession.phase == .idle || recordingSession.phase == .completed
-        || recordingSession.phase == .failed
+        || recordingSession.phase == .failed || endsSleepPausedMeeting
       // Pro 模式:开会不等、不检查,按开关与 Pro 模型的本机快照定一次(菜单栏与 ⌘R 也走这里)。
       let livePro = modelAssetManager.liveProPlan(
         proModeEnabled: providerSettings.liveProModeEnabled,
         liveProviderID: providers.first(where: { $0.role == .liveTranscriber })?.providerID
           ?? LocalModelKnownIDs.qwenProvider)
       Task {
+        // 结束暂停那场到新会议进 starting 之间,进行中的通话不闪开始提醒。
+        let detection = endsSleepPausedMeeting ? appCoordinator.meetingDetection : nil
+        detection?.beginStartingElsewhere()
+        defer { detection?.endStartingElsewhere() }
+        if endsSleepPausedMeeting {
+          dismissMeetingConfirmations()
+          if openChatRange != nil { closeChatExclusion() }
+          appCoordinator.beginFinishingMeeting()
+          await finishMeeting(sleepEndOrigin: .newMeeting, opensLibrary: false)
+          appCoordinator.endFinishingMeeting()
+        }
         await recordingSession.start(
           title: title, language: language, providers: providers, livePro: livePro)
         guard recordingSession.phase == .recording else { return }
@@ -779,6 +798,14 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   }
 
   /// 所有溯源入口写入同一个具有独立身份的定位命令。
+  /// 补充记录与「标记」的时刻按会议时钟记(扣掉睡眠暂停),起点由 Core 发布。
+  private func bindNotesMeetingClock() {
+    let session = recordingSession
+    notesController.bindMeetingClock { [weak session] date in
+      session?.meetingElapsed(at: date) ?? 0
+    }
+  }
+
   private func showTranscript(at elapsed: TimeInterval) {
     transcriptPresentation.show(at: elapsed)
   }
@@ -826,22 +853,31 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   }
 
   func endMeeting() {
+    let sleepEndOrigin = appCoordinator.takeSleepEndOrigin()
+    // 同步计数:醒来提问据此判断封口确认框是不是因为结束才收起的。
     appCoordinator.beginFinishingMeeting()
     Task {
       defer { appCoordinator.endFinishingMeeting() }
-      await recordingSession.stop()
-      let completedDirectory = recordingSession.currentMeetingDirectory
-      summaryFeed.ingest(recordingSession.liveSegments)
-      let canRunPostMeeting = recordingSession.phase == .completed
-      summaryFeed.stop(runPostMeeting: false)
-      guard canRunPostMeeting else {
-        summaryFeed.discardPostMeetingProcessing(for: completedDirectory)
-        return
-      }
-      await notesController.flushPendingWrites()
-      summaryFeed.startPostMeetingProcessing(for: completedDirectory)
-      appCoordinator.openLibrary(focus: completedDirectory)
+      await finishMeeting(sleepEndOrigin: sleepEndOrigin, opensLibrary: true)
     }
+  }
+
+  /// 结束这一场:停录 → 补充记录落盘 → 启动会后处理。`opensLibrary` 为 false 时不跳会议库
+  /// (电脑睡眠暂停中开新会议:先这样收掉暂停的那一场,再开新的)。
+  /// 调用方负责 `beginFinishingMeeting` / `endFinishingMeeting` 成对计数。
+  func finishMeeting(sleepEndOrigin: SleepPauseEndOrigin, opensLibrary: Bool) async {
+    await recordingSession.stop(sleepEndOrigin: sleepEndOrigin)
+    let completedDirectory = recordingSession.currentMeetingDirectory
+    summaryFeed.ingest(recordingSession.liveSegments)
+    let canRunPostMeeting = recordingSession.phase == .completed
+    summaryFeed.stop(runPostMeeting: false)
+    guard canRunPostMeeting else {
+      summaryFeed.discardPostMeetingProcessing(for: completedDirectory)
+      return
+    }
+    await notesController.flushPendingWrites()
+    summaryFeed.startPostMeetingProcessing(for: completedDirectory)
+    if opensLibrary { appCoordinator.openLibrary(focus: completedDirectory) }
   }
 }
 

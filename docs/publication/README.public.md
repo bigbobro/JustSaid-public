@@ -77,7 +77,7 @@ shasum -a 256 JustSaid-*.dmg
 
 **用 ChatGPT 订阅：** 在「模型与服务」点「新建渠道」，供应商选「ChatGPT 计划用量」，创建后点「Continue with ChatGPT」在浏览器里登录，再为各个角色选模型。总结和纪要计入你的 ChatGPT 计划用量；会后精转仍用上面单独配置的识别服务。
 
-豆包录音文件识别与 Cloudflare R2 的申请步骤随包附在 DMG 根目录的 `docs/` 文件夹里。密钥只保存在这台 Mac 的钥匙串里；建议给凭证只授予本应用需要的最小权限。
+豆包录音文件识别与 Cloudflare R2 的申请步骤随包附在 DMG 根目录的 `docs/` 文件夹里，App 设置页「会后精转」里的「怎么申请」也能打开。密钥只保存在这台 Mac 的钥匙串里；建议给凭证只授予本应用需要的最小权限。
 
 ## 数据在哪里处理
 
@@ -133,7 +133,7 @@ swift build --build-system native --product JustSaid
 <details>
 <summary>依赖与本仓库的范围</summary>
 
-依赖固定版本的 sherpa-onnx、Sparkle、WebRTC Audio Processing 与 transcribe.cpp。SwiftPM 会从独立的 `deps-webrtc-apm-2.1` Release 下载约 1.25 MB 的 arm64 静态 XCFramework，以及从 `deps-transcribe-cpp-0.4.0` Release 下载 transcribe.cpp 0.4.0（含 ggml，MIT）编成的 arm64 动态 XCFramework，同样校验锁定的 SHA-256；下载 App 时仍选 App 版本的 DMG。
+依赖固定版本的 sherpa-onnx、Sparkle、WebRTC Audio Processing 与 transcribe.cpp。SwiftPM 会从独立的 `deps-webrtc-apm-2.1` Release 下载约 1.25 MB 的 arm64 静态 XCFramework，以及从 `deps-transcribe-cpp-0.4.0-js1` Release 下载 transcribe.cpp 0.4.0（含 ggml，MIT，打了一个 ggml-metal 本地补丁）编成的 arm64 动态 XCFramework，同样校验锁定的 SHA-256；下载 App 时仍选 App 版本的 DMG。
 
 这里是作者从开发仓库中选定并导出的产品源码：应用本体与它的两个库。功能验证夹具、内部研发记录和真实会议材料不在其中。每次导出都会生成 `PUBLIC_EXPORT_MANIFEST.json`，记录对应的源码提交与文件清单；导出边界见 `docs/publication/PUBLIC_SCOPE.md`。请不要向本仓库提交录音、凭证、签名材料或任何会议数据。
 

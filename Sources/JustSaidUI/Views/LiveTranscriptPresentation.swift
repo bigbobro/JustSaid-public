@@ -125,6 +125,7 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
   @Binding var presentation: LiveTranscriptPresentationState
   var transcriptSegments: [TranscriptSegment]
   var transcriptExcludedRanges: [ExcludedRange]
+  var transcriptSleepPauses: [SleepPause]
   var onMarkChatFrom: ((TimeInterval) -> Void)?
   var onRemoveExclusion: ((UUID) -> Void)?
   let organizerHeader: Header
@@ -135,6 +136,7 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
     presentation: Binding<LiveTranscriptPresentationState>,
     transcriptSegments: [TranscriptSegment],
     transcriptExcludedRanges: [ExcludedRange] = [],
+    transcriptSleepPauses: [SleepPause] = [],
     onMarkChatFrom: ((TimeInterval) -> Void)? = nil,
     onRemoveExclusion: ((UUID) -> Void)? = nil,
     @ViewBuilder organizerHeader: () -> Header,
@@ -144,6 +146,7 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
     _presentation = presentation
     self.transcriptSegments = transcriptSegments
     self.transcriptExcludedRanges = transcriptExcludedRanges
+    self.transcriptSleepPauses = transcriptSleepPauses
     self.onMarkChatFrom = onMarkChatFrom
     self.onRemoveExclusion = onRemoveExclusion
     self.organizerHeader = organizerHeader()
@@ -199,6 +202,7 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
     TranscriptPaneView(
       segments: transcriptSegments, presentation: $presentation,
       excludedRanges: transcriptExcludedRanges,
+      sleepPauses: transcriptSleepPauses,
       onMarkChatFrom: onMarkChatFrom, onRemoveExclusion: onRemoveExclusion
     )
   }

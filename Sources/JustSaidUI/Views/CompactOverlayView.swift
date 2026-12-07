@@ -90,7 +90,7 @@ public struct CompactOverlayView: View {
           TimelineView(.animation(minimumInterval: 1, paused: !isActive)) { context in
             Text(
               ElapsedTime.shortLabel(
-                model.startedAt.map { context.date.timeIntervalSince($0) } ?? 0))
+                model.startedAt.map { _ in model.meetingClock(context.date) } ?? 0))
           }
         } else {
           Text("覆盖至 \(model.coveredUntilLabel)")

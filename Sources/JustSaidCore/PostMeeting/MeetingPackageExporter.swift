@@ -30,6 +30,7 @@ public struct MeetingPackageExporter {
     title: String,
     startedAt: Date,
     endedAt: Date? = nil,
+    sleepPauses: [SleepPause] = [],
     participants: [String] = [],
     transcriptionStatus: String? = nil,
     paths: MeetingPaths,
@@ -97,6 +98,7 @@ public struct MeetingPackageExporter {
         title: title,
         startedAt: startedAt,
         endedAt: endedAt,
+        sleepPauses: sleepPauses,
         participants: participants,
         transcriptionStatus: transcriptionStatus,
         shortCoveredSeconds: CompletenessReport.load(from: paths)?.shortCoveredSeconds,
@@ -255,10 +257,12 @@ public enum OnePagerMarkdownRenderer {
   /// `shortCoveredSeconds`:completeness 报告已判有效母带覆盖短欠时的实际覆盖秒数
   /// (判定见 `CompletenessReport.shortCoveredSeconds`,与会议库时长标签同源)。非 nil 时
   /// 文件头改报**实际录到的时长**并标「录到」——忘了关停的一场会不能按会话跨度报时长(#50)。
+  /// `sleepPauses`:meeting.json 的睡眠暂停;「时长」报录音时长(扣掉暂停),与母带同轴。
   public static func render(
     title: String,
     startedAt: Date,
     endedAt: Date? = nil,
+    sleepPauses: [SleepPause] = [],
     participants: [String] = [],
     transcriptionStatus: String? = nil,
     shortCoveredSeconds: Int? = nil,
@@ -275,7 +279,9 @@ public enum OnePagerMarkdownRenderer {
       if let shortCoveredSeconds {
         header.append("录到 \(durationLabel(TimeInterval(shortCoveredSeconds)))")
       } else {
-        header.append("时长 \(durationLabel(endedAt.timeIntervalSince(startedAt)))")
+        let recorded = SleepPause.meetingElapsed(
+          at: endedAt, startedAt: startedAt, pauses: sleepPauses)
+        header.append("时长 \(durationLabel(recorded))")
       }
     } else {
       header.append("时长未知")

@@ -210,7 +210,7 @@ struct CompletenessDetailCard: View {
     guard let endedAt = item.endedAt, endedAt > item.startedAt else {
       return "\(otherName) 轨录到 \(otherSeconds)s"
     }
-    let recordingDuration = Int(endedAt.timeIntervalSince(item.startedAt).rounded())
+    let recordingDuration = Int(item.recordedDuration(until: endedAt).rounded())
     var line = "\(otherName) 轨录到 \(otherSeconds)s，本次录音共 \(recordingDuration)s"
     // 60 与 lateThreshold 同源:另一轨自身不短欠时,才给出定性判断。
     if Double(recordingDuration - otherSeconds) <= CompletenessScanner.lateThreshold {
@@ -429,13 +429,14 @@ struct TranscriptTabNamingBadge: View {
   }
 }
 
-/// "部分录音"徽章(08-05 事故):单路采集失败但整场仍完成的会议,在状态徽章旁
-/// 亮出可辨识标识;悬停给出逐路缺失起点(mm:ss)。老 failed 会议不挂它。
+/// 部分录音徽章(08-05 事故;2026-12-07 改字):单路缺失或没恢复的中断,胶囊上写清
+/// 哪一路缺、缺多久(`CaptureGapSummary.label`);悬停给出逐条明细(mm:ss)。老 failed 会议不挂它。
 struct PartialCaptureBadge: View {
+  let label: String
   let summary: String
 
   var body: some View {
-    StatusCapsuleBadge(label: "部分录音", color: Tokens.Color.warn)
+    StatusCapsuleBadge(label: label, color: Tokens.Color.warn)
       .help(summary)
       .runtimeAccessibilityIdentifier("library.partial-capture")
   }

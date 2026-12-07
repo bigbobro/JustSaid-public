@@ -61,12 +61,18 @@ public struct LiveNoticeInputs: Equatable, Sendable {
   public var isMicrophonePaused: Bool
   public var exclusionError: String?
   public var partialCaptureNotice: String?
+  /// 本场会后处理这一轮还挂着:进行中、完成后进度条收起前(约 5 秒)、失败到失败提示消失为止。
+  /// 取未去重的 `summaryFeed.postMeetingStage != .none`——本场详情已有进度卡时
+  /// `postMeetingStage` 会被置成 `.none` 去重,那不算会后处理结束。
+  public var hasPostMeetingProcess: Bool
   public var postMeetingStage: PostMeetingStage
   public var hasLanguageMismatch: Bool
   public var isShowingLowRecognition: Bool
   public var systemScopeNotice: SystemAudioScopeNotice?
   /// Pro 模式那一句(PR-10):开录时模型需要修复,或会中改用标准识别。同一场最多一句。
   public var liveEngineNotice: LiveEngineNotice?
+  /// 醒来提问在场时是暂停那一刻(录音中电脑睡眠,`AppCoordinator.sleepWakePrompt`),否则 nil。
+  public var sleepPausedAt: Date?
 
   public init(
     isRecording: Bool = false,
@@ -79,11 +85,13 @@ public struct LiveNoticeInputs: Equatable, Sendable {
     isMicrophonePaused: Bool = false,
     exclusionError: String? = nil,
     partialCaptureNotice: String? = nil,
+    hasPostMeetingProcess: Bool = false,
     postMeetingStage: PostMeetingStage = .none,
     hasLanguageMismatch: Bool = false,
     isShowingLowRecognition: Bool = false,
     systemScopeNotice: SystemAudioScopeNotice? = nil,
-    liveEngineNotice: LiveEngineNotice? = nil
+    liveEngineNotice: LiveEngineNotice? = nil,
+    sleepPausedAt: Date? = nil
   ) {
     self.isRecording = isRecording
     self.isFailed = isFailed
@@ -95,11 +103,13 @@ public struct LiveNoticeInputs: Equatable, Sendable {
     self.isMicrophonePaused = isMicrophonePaused
     self.exclusionError = exclusionError
     self.partialCaptureNotice = partialCaptureNotice
+    self.hasPostMeetingProcess = hasPostMeetingProcess
     self.postMeetingStage = postMeetingStage
     self.hasLanguageMismatch = hasLanguageMismatch
     self.isShowingLowRecognition = isShowingLowRecognition
     self.systemScopeNotice = systemScopeNotice
     self.liveEngineNotice = liveEngineNotice
+    self.sleepPausedAt = sleepPausedAt
   }
 }
 
@@ -110,7 +120,7 @@ public enum LiveNoticeRegistry {
     "chat-open", "microphone-paused", "exclusion-error", "partial-capture",
     "post-meeting", "language-mismatch", "low-recognition",
     "system-scope-fallback", "system-scope-silent", "system-scope-failed",
-    "pro-standard-needs-repair", "pro-fell-back",
+    "pro-standard-needs-repair", "pro-fell-back", "sleep-paused",
   ]
 
   /// 当前成立的提示,已按「打断 → 警示 → 信息 → 中性」排好序。
@@ -118,6 +128,12 @@ public enum LiveNoticeRegistry {
   /// 每一条后面注明它搬自哪里。**改这里之前先回去看原处**——条件是逐字搬的。
   public static func notices(for inputs: LiveNoticeInputs) -> [LiveNotice] {
     var result: [LiveNotice] = []
+
+    // 醒来提问(设计系统「电脑睡眠暂停」):和会议提醒胶囊同时出现、同时收起。永不折叠,
+    // 排在所有警示最前——这场会此刻唯一要你处理的事。
+    if inputs.sleepPausedAt != nil {
+      result.append(.init(id: "sleep-paused", level: .warn, isPinned: true, rank: -1))
+    }
 
     // recordingFailureBanner 的 if 支(Banners.swift:182)。
     if inputs.isFailed, inputs.hasIssue {
@@ -149,8 +165,11 @@ public enum LiveNoticeRegistry {
     if inputs.exclusionError != nil {
       result.append(.init(id: "exclusion-error", level: .warn, rank: 3))
     }
-    // partialCaptureNotice(同上 57):phase 为 completed/stopping 且单路缺失。
-    if inputs.isAfterMeeting, inputs.partialCaptureNotice != nil {
+    // partialCaptureNotice(同上 57):phase 为 completed/stopping 且单路缺失或采集中断。
+    // 跟会后处理一起收(owner 2026-12-07):会后进度条收起时一起消失,失败时留到失败提示消失。
+    // 只看 phase 时散会后 phase 停在 completed,要到下一场开录才清,首页、会议库顶上一直挂着。
+    // 那场会在会议库行与会议页头部的「部分录音」标记不受影响。
+    if inputs.isAfterMeeting, inputs.partialCaptureNotice != nil, inputs.hasPostMeetingProcess {
       result.append(.init(id: "partial-capture", level: .warn, rank: 5))
     }
     // PostMeetingStatusBanner(同上 81):同一道 phase 门;`.none` 时整条结构不存在。

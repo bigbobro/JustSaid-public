@@ -116,6 +116,7 @@ extension MeetingLibraryView {
                   },
             excludedRanges: selected.excludedRanges,
             excludedSpeakers: selected.excludedSpeakers,
+            sleepPauses: selected.sleepPauses,
                   onExcludeLine: { line in
                     guard isCurrentContext() else { return }
                     model.excludeTranscriptLine(line, of: selected)

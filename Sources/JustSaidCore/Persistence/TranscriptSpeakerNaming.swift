@@ -26,6 +26,9 @@ public struct TranscriptSpeechLine: Equatable, Sendable {
 public enum TranscriptDisplayRow: Equatable, Sendable {
   case speech(TranscriptSpeechLine)
   case plain(String)
+  /// 睡眠暂停的接缝分隔行。只由呈现层按 `sleepPauses` 插入(`SleepPause.insertingSeams`),
+  /// 不来自 `transcript.md`,没有行序。
+  case sleepPauseSeam(String)
 }
 
 /// 说话人命名的**纯呈现层**改写(F2 + N2)。
@@ -134,7 +137,7 @@ public enum TranscriptSpeakerNaming {
       rows(in: transcript, names: names, overrides: overrides)
       .map { row in
         switch row {
-        case .plain(let line):
+        case .plain(let line), .sleepPauseSeam(let line):
           return line
         case .speech(let line):
           return "[\(line.timestamp)] \(line.speaker)：\(line.text)"

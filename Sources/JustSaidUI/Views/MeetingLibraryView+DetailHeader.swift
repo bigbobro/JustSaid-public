@@ -60,7 +60,9 @@ extension MeetingLibraryView {
         Text(item.compactDurationLabel)
         Text("·")
         Text(item.isImportedRecording ? "导入录音" : "本机录制")
-        if item.hasPartialCapture { PartialCaptureBadge(summary: item.partialCaptureSummary) }
+        if let label = item.partialCaptureLabel {
+          PartialCaptureBadge(label: label, summary: item.partialCaptureSummary)
+        }
         Divider().frame(height: Tokens.V1.Text.meta.size)
         let directory = todoPage?.tagDirectory ?? model.tagDirectory
         EditableTagChip(
@@ -114,7 +116,7 @@ extension MeetingLibraryView {
       } else if let notice = item.remoteAudioCleanupNotice {
         remoteAudioCleanupNotice(item, notice: notice)
       }
-      if !item.inMeetingFailures.isEmpty {
+      if !item.inMeetingFailures.isEmpty || !item.captureGapSummary.recovered.isEmpty {
         inMeetingFailureNotice(item)
       }
       if let titleError = model.titleError {
@@ -400,10 +402,12 @@ extension MeetingLibraryView {
 
   /// 会中出过的问题(2026-10-08):会中提示散会就没了,这里留一行中性提示,
   /// 右端就是「导出本场诊断包」。见设计系统 README「提示」。
+  /// 中断后已恢复的采集中断(2026-12-07)也记在这一行,不再挂警示色的部分录音标记。
   func inMeetingFailureNotice(_ item: MeetingLibraryItem) -> some View {
-    let parts = item.inMeetingFailures.map { record in
-      "\(record.title) ×\(record.count)" + (record.causeText.map { "（\($0)）" } ?? "")
-    }
+    let parts =
+      item.inMeetingFailures.map { record in
+        "\(record.title) ×\(record.count)" + (record.causeText.map { "（\($0)）" } ?? "")
+      } + item.captureGapSummary.recoveredNotes
     return NoticeShell(
       level: .hint, systemImage: "clock.arrow.circlepath",
       text: "会中出过问题：" + parts.joined(separator: "；")

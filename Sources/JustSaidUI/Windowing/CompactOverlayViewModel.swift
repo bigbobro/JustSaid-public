@@ -15,6 +15,8 @@ public final class CompactOverlayViewModel: ObservableObject {
   @Published var lines: [SummaryNowLine] = []
   @Published var topicTitle: String?
   @Published var startedAt: Date?
+  /// 会议时刻(`RecordingSession.meetingElapsed(at:)`,扣掉睡眠暂停);计时读它,不拿墙钟减 `startedAt`。
+  var meetingClock: (Date) -> TimeInterval = { _ in 0 }
   @Published var coveredUntilLabel = "--:--"
   /// 麦克风暂停态(08-14 mic-only-pause):由应用级呈现控制器从
   /// `RecordingSession.isMicrophonePaused` 同步,暂停小条的显隐收在视图内部。

@@ -402,7 +402,7 @@ public struct CaptureLegFailure: Codable, Equatable, Sendable {
   /// "哪路自何时起缺失"的一句话;起点未知时如实说明,不编造时刻。
   public var missingDescription: String {
     if let timecode = firstFailureTimecode {
-      return "\(legDisplayName)自 \(timecode) 起缺失"
+      return "\(legDisplayName)从会议进行到 \(timecode) 起缺失"
     }
     return "\(legDisplayName)在本场部分缺失(起点未能确定)"
   }
@@ -459,7 +459,7 @@ public struct CaptureInterruption: Codable, Equatable, Sendable {
         ) ?? "未知时刻"
       return "\(legDisplayName)约在 \(start)–\(end) 中断，随后已恢复"
     }
-    return "\(legDisplayName)自 \(start) 起中断，停止前未观测到恢复"
+    return "\(legDisplayName)在会议进行到 \(start) 时中断，停止前未观测到恢复"
   }
 }
 
@@ -491,6 +491,50 @@ public struct MicrophonePauseInterval: Codable, Equatable, Identifiable, Sendabl
     self.id = id
     self.start = start
     self.end = end
+  }
+}
+
+/// 录音中电脑睡眠造成的整场暂停(`docs/features/sleep-pause/prd.md`「数据」)。
+/// `meetingTime` 是暂停发生时的会议时间轴秒数(= 母带位置,暂停段不进母带);
+/// `sleptAt`/`resumedAt` 是墙钟。缺 `resumedAt`:录制中 = 正在暂停;已结束 = 在暂停中结束
+/// (`endedAt == sleptAt`)。落盘只归 `RecordingSession`,界面只读。
+public struct SleepPause: Codable, Equatable, Identifiable, Sendable {
+  public let id: UUID
+  public let meetingTime: TimeInterval
+  public let sleptAt: Date
+  public var resumedAt: Date?
+
+  public init(
+    id: UUID = UUID(),
+    meetingTime: TimeInterval,
+    sleptAt: Date,
+    resumedAt: Date? = nil
+  ) {
+    self.id = id
+    self.meetingTime = meetingTime
+    self.sleptAt = sleptAt
+    self.resumedAt = resumedAt
+  }
+
+  /// 「会议进行到」的秒数:墙钟经过时间减去落在 `startedAt...date` 里的全部暂停。
+  /// 未闭合的暂停算到 `date` 为止,所以暂停中这个数停在暂停那一刻。
+  public static func meetingElapsed(
+    at date: Date, startedAt: Date, pauses: [SleepPause]
+  ) -> TimeInterval {
+    let wall = date.timeIntervalSince(startedAt)
+    return max(0, wall - pausedDuration(from: startedAt, to: date, pauses: pauses))
+  }
+
+  /// 落在 `start...end` 里的暂停秒数;未闭合的暂停算到 `end` 为止。没有暂停时是 0,
+  /// 调用方「墙钟差减去它」与改前的墙钟差逐位相同。
+  public static func pausedDuration(
+    from start: Date, to end: Date, pauses: [SleepPause]
+  ) -> TimeInterval {
+    pauses.reduce(0.0) { total, pause in
+      let pauseStart = max(pause.sleptAt, start)
+      let pauseEnd = min(pause.resumedAt ?? end, end)
+      return total + max(0, pauseEnd.timeIntervalSince(pauseStart))
+    }
   }
 }
 
@@ -601,6 +645,8 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   public var batchLanguageDecision: BatchLanguageDecision?
   /// 麦克风单路暂停区间；nil = 旧会议或本场从未暂停。
   public var microphonePauseIntervals: [MicrophonePauseInterval]?
+  /// 录音中电脑睡眠的整场暂停；nil = 旧会议或本场没有睡眠暂停。旧版本解码忽略这个键。
+  public var sleepPauses: [SleepPause]?
   public var captureLossStats: MeetingCaptureLossStats?
   public var liveEchoCancellation: LiveEchoCancellationStatistics?
   /// 单路采集失败清单(部分完成语义)。旧档案缺字段解码为 nil = 无路级失败。
@@ -666,6 +712,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     excludedSpeakers: [String]? = nil,
     batchLanguageDecision: BatchLanguageDecision? = nil,
     microphonePauseIntervals: [MicrophonePauseInterval]? = nil,
+    sleepPauses: [SleepPause]? = nil,
     captureLossStats: MeetingCaptureLossStats? = nil,
     captureLegFailures: [CaptureLegFailure]? = nil,
     inMeetingFailures: [InMeetingFailureRecord]? = nil,
@@ -709,6 +756,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     self.excludedSpeakers = excludedSpeakers
     self.batchLanguageDecision = batchLanguageDecision
     self.microphonePauseIntervals = microphonePauseIntervals
+    self.sleepPauses = sleepPauses
     self.captureLossStats = captureLossStats
     self.captureLegFailures = captureLegFailures
     self.inMeetingFailures = inMeetingFailures
@@ -722,6 +770,12 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     self.project = project
     self.completedActionItems = completedActionItems
     self.liveTranscriber = liveTranscriber
+  }
+
+  /// 录音时长:`endedAt - startedAt - 全部睡眠暂停`,与母带、转写、计费同轴。未结束为 nil。
+  public var recordedDuration: TimeInterval? {
+    guard let endedAt else { return nil }
+    return SleepPause.meetingElapsed(at: endedAt, startedAt: startedAt, pauses: sleepPauses ?? [])
   }
 
   /// 「处理信息」里「会中速记」一行:只读本场记录,不用当前设置补;nil 时界面写「暂无用量记录」。

@@ -181,9 +181,8 @@ extension MainWorkspaceView {
           .foregroundStyle(Tokens.Color.cue)
         TimelineView(.periodic(from: recordingSession.startedAt ?? .now, by: 1)) { context in
           Text(
-            ElapsedTime.shortLabel(
-              context.date.timeIntervalSince(recordingSession.startedAt ?? context.date)
-            )
+            // 会议时刻(扣掉睡眠暂停,暂停中停在暂停那一刻),与母带、转写同轴。
+            ElapsedTime.shortLabel(recordingSession.meetingElapsed(at: context.date))
           )
           .font(.system(size: Tokens.FontSize.uiEmphasis, weight: .bold, design: .monospaced))
         }

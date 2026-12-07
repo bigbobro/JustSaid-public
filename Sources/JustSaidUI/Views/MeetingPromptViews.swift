@@ -178,6 +178,71 @@ struct MeetingPromptCapsule: View {
   }
 }
 
+/// 醒来提问（设计系统「电脑睡眠暂停」）：录音中电脑睡眠，醒来后仍在暂停。
+/// 和会议提醒胶囊同一块深色胶囊；月亮占 App 图标的位置，后面没有 App 名。
+/// 主按钮是「结束记录」（Shaobo 2026-12-07 定）。10:42 是暂停那一刻的钟点，按显示时区。
+struct SleepPausePromptCapsule: View {
+  let prompt: SleepWakePrompt
+  var onEnd: () -> Void = {}
+  var onContinue: () -> Void = {}
+  var showsShadow = true
+
+  @ViewBuilder
+  var body: some View {
+    if showsShadow {
+      capsule
+        .tokenShadow(Tokens.V1.Shadow.floatNear)
+        .tokenShadow(Tokens.V1.Shadow.floatFar)
+    } else {
+      capsule
+    }
+  }
+
+  static func text(sleptAt: Date) -> String {
+    "电脑睡眠，录音已在 \(ChineseDateText.time(sleptAt)) 暂停"
+  }
+
+  private var capsule: some View {
+    let text = Self.text(sleptAt: prompt.sleptAt)
+    return HStack(spacing: Tokens.V1.Space.sm) {
+      Image(systemName: "moon.fill")
+        .font(.system(size: Tokens.V1.Text.micro.size, weight: .semibold))
+        .foregroundStyle(Tokens.V1.Color.handleAccent)
+        .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
+        .accessibilityHidden(true)
+      Text(text)
+        .font(Tokens.V1.Text.body.font)
+        .foregroundStyle(Tokens.V1.Color.handleInk)
+        .lineLimit(1)
+        .fixedSize()
+        .accessibilityLabel(text)
+        .runtimeAccessibilityIdentifier("meeting-prompt.sleep.label")
+      Rectangle()
+        .fill(Tokens.V1.Color.handleRule2)
+        .frame(width: Tokens.V1.Size.controlRuleWidth, height: Tokens.V1.Space.md)
+        .accessibilityHidden(true)
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        Button("结束记录", action: onEnd)
+          .buttonStyle(PromptCapsuleButtonStyle(role: .main))
+          .runtimeAccessibilityIdentifier("meeting-prompt.sleep.end")
+        Button("继续记录", action: onContinue)
+          .buttonStyle(PromptCapsuleButtonStyle(role: .quiet))
+          .runtimeAccessibilityIdentifier("meeting-prompt.sleep.continue")
+      }
+    }
+    .padding(.leading, Tokens.V1.Space.sm)
+    .padding(.trailing, Tokens.V1.Space.s2xs)
+    .frame(height: MeetingPresenceMetrics.strongPillHeight)
+    .background(Tokens.V1.Color.handle, in: Capsule())
+    .overlay {
+      Capsule().strokeBorder(
+        Tokens.V1.Color.handleRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+    }
+    .fixedSize()
+    .runtimeAccessibilityIdentifier("meeting-prompt.capsule")
+  }
+}
+
 /// 深色胶囊里的按钮：主按钮是亮青实底深字，安静按钮只有浅字，悬停时铺一层细白。文字不换行。
 private struct PromptCapsuleButtonStyle: ButtonStyle {
   enum Role { case main, quiet }
@@ -224,7 +289,14 @@ struct MeetingPromptPanelRoot: View {
 
   var body: some View {
     ZStack {
-      if let prompt = model.prompt {
+      if let sleepPrompt = model.sleepPrompt {
+        SleepPausePromptCapsule(
+          prompt: sleepPrompt, onEnd: model.onSleepEnd, onContinue: model.onSleepContinue
+        )
+        .padding(.horizontal, MeetingPresenceMetrics.strongShadowSide)
+        .padding(.top, MeetingPresenceMetrics.strongShadowTop)
+        .padding(.bottom, MeetingPresenceMetrics.strongShadowBottom)
+      } else if let prompt = model.prompt {
         MeetingPromptCapsule(
           prompt: prompt, icon: model.icon, canExclude: model.canExclude,
           onStart: model.onStart, onIgnore: model.onIgnore, onNever: model.onNever,
@@ -243,6 +315,8 @@ struct MeetingPromptPanelRoot: View {
 @MainActor
 final class MeetingPromptViewModel: ObservableObject {
   @Published var prompt: MeetingPrompt?
+  /// 醒来提问。非 nil 时胶囊只画它（排在最前）。
+  @Published var sleepPrompt: SleepWakePrompt?
   @Published var icon: NSImage?
   @Published var canExclude = true
   var onStart: () -> Void = {}
@@ -253,6 +327,8 @@ final class MeetingPromptViewModel: ObservableObject {
   var onDiscard: () -> Void = {}
   var onScopeSwitch: () -> Void = {}
   var onScopeDismiss: () -> Void = {}
+  var onSleepEnd: () -> Void = {}
+  var onSleepContinue: () -> Void = {}
 }
 
 extension MeetingPrompt {

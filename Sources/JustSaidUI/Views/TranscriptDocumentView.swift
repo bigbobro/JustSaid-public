@@ -19,6 +19,8 @@ public struct TranscriptDocumentView: View {
   let onRequestNewName: (TranscriptSpeechLine) -> Void
   var excludedRanges: [ExcludedRange] = []
   var excludedSpeakers: [String] = []
+  /// 本场睡眠暂停;闭合的那几条在接缝处画一条分隔行(只在呈现层,`transcript.md` 不动)。
+  var sleepPauses: [SleepPause] = []
   var onExcludeLine: ((TranscriptSpeechLine) -> Void)? = nil
   var onRemoveExclusion: ((UUID) -> Void)? = nil
   var onSetSpeakerExcluded: ((String, Bool) -> Void)? = nil
@@ -49,6 +51,7 @@ public struct TranscriptDocumentView: View {
     onRequestNewName: @escaping (TranscriptSpeechLine) -> Void,
     excludedRanges: [ExcludedRange] = [],
     excludedSpeakers: [String] = [],
+    sleepPauses: [SleepPause] = [],
     onExcludeLine: ((TranscriptSpeechLine) -> Void)? = nil,
     onRemoveExclusion: ((UUID) -> Void)? = nil,
     onSetSpeakerExcluded: ((String, Bool) -> Void)? = nil,
@@ -76,6 +79,7 @@ public struct TranscriptDocumentView: View {
     self.onRequestNewName = onRequestNewName
     self.excludedRanges = excludedRanges
     self.excludedSpeakers = excludedSpeakers
+    self.sleepPauses = sleepPauses
     self.onExcludeLine = onExcludeLine
     self.onRemoveExclusion = onRemoveExclusion
     self.onSetSpeakerExcluded = onSetSpeakerExcluded
@@ -93,7 +97,10 @@ public struct TranscriptDocumentView: View {
   }
 
   public var body: some View {
-    let visibleRows = Self.filtering(rows, to: speakerFilters, matching: searchQuery)
+    // 分隔行在筛选之前插入:筛选或搜索时只留发言行,分隔行和 plain 行一样隐藏。
+    let visibleRows = Self.filtering(
+      SleepPause.insertingSeams(into: rows, pauses: sleepPauses),
+      to: speakerFilters, matching: searchQuery)
     let selectedIndexes = selectedLineIndexes
     ZStack(alignment: .bottom) {
       if visibleRows.isEmpty, !normalizedSearchQuery.isEmpty {

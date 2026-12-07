@@ -258,6 +258,8 @@ public struct MeetingDiagnosticsPackageExporter: @unchecked Sendable {
     let stages: [StageProjection]
     let capture: CaptureProjection?
     let captureLegFailures: [CaptureFailureProjection]
+    /// 看门狗确认过的采集中断(2026-12-07):只有哪一路、会内秒数、是否恢复和闭合原因码。
+    let captureInterruptions: [CaptureInterruptionProjection]
     let partialArtifacts: [PartialArtifactProjection]
     /// 会中出过的问题:只有类别、闭合原因码、次数和首末时间,本身就不含正文。
     let inMeetingFailures: [InMeetingFailureRecord]
@@ -329,6 +331,14 @@ public struct MeetingDiagnosticsPackageExporter: @unchecked Sendable {
     let category: String
   }
 
+  private struct CaptureInterruptionProjection: Codable {
+    let leg: String
+    let lastGoodSeconds: Double
+    /// nil = 停止前未观测到恢复。
+    let recoveredSeconds: Double?
+    let reason: String
+  }
+
   private struct PartialArtifactProjection: Codable {
     let artifact: String
     let failedAt: Date
@@ -359,7 +369,8 @@ public struct MeetingDiagnosticsPackageExporter: @unchecked Sendable {
     paths: MeetingPaths,
     meetingHash: String
   ) -> MeetingSummary {
-    let duration = metadata.endedAt.map { max(0, Int($0.timeIntervalSince(metadata.startedAt))) }
+    // 录音时长(扣掉睡眠暂停),与母带、会议库同轴。
+    let duration = metadata.recordedDuration.map { max(0, Int($0)) }
     return MeetingSummary(
       schemaVersion: 1,
       meetingHash: meetingHash,
@@ -446,6 +457,15 @@ public struct MeetingDiagnosticsPackageExporter: @unchecked Sendable {
           leg: $0.leg.rawValue,
           firstFailureSeconds: $0.firstFailureSecondsIntoMeeting,
           category: category(from: $0.message)
+        )
+      },
+      captureInterruptions: (metadata.captureInterruptions ?? []).map {
+        CaptureInterruptionProjection(
+          leg: $0.leg.rawValue,
+          lastGoodSeconds: $0.lastGoodSecondsIntoMeeting,
+          recoveredSeconds: $0.recoveredSecondsIntoMeeting,
+          // meeting.json 可被改写:原因只认闭合取值,其余记 other。
+          reason: $0.reason == CaptureInterruption.rebuildExhaustedReason ? $0.reason : "other"
         )
       },
       partialArtifacts: (metadata.partialArtifactFailures ?? []).map {

@@ -42,6 +42,13 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     )?
   /// 既有 writer 钉住的输入格式;rebuild 后新格式与它不一致按格式漂移失败封闭。
   private var writerInputFormat: AVAudioFormat?
+  /// 本场会议时间轴(epoch 与睡眠暂停的关门/开门)。start 建、stop 清;IO 回调与 rebuild 共用同一个。
+  private let timelineLock = NSLock()
+  private var timelineStorage: CaptureTimelineGate?
+  private var timeline: CaptureTimelineGate? {
+    get { timelineLock.withLock { timelineStorage } }
+    set { timelineLock.withLock { timelineStorage = newValue } }
+  }
 
   public init() {
     callbackQueue.setSpecific(key: callbackQueueKey, value: ())
@@ -94,10 +101,12 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
         sampleRate: plan.format.sampleRate
       )
       self.processingQueue = processingQueue
+      let timeline = CaptureTimelineGate(epochHostTime: sessionEpochHostTime)
+      self.timeline = timeline
 
       try activateCoreAudioPipeline(
         plan: plan,
-        sessionEpochHostTime: sessionEpochHostTime,
+        timeline: timeline,
         writer: writer,
         processingQueue: processingQueue,
         bufferHandler: bufferHandler
@@ -114,6 +123,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
       stopStatsLogging()
       cleanUpCoreAudio()
       try? await tearDownWriter(finishing: false)
+      timeline = nil
       throw error
     }
   }
@@ -130,7 +140,8 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
       let writer,
       let processingQueue,
       let configuration = startConfiguration,
-      let writerInputFormat
+      let writerInputFormat,
+      let timeline
     else {
       throw AudioCaptureError.audioWriteFailed("系统音频采集未在运行，无法重建")
     }
@@ -157,7 +168,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
       }
       try activateCoreAudioPipeline(
         plan: plan,
-        sessionEpochHostTime: configuration.sessionEpochHostTime,
+        timeline: timeline,
         writer: writer,
         processingQueue: processingQueue,
         bufferHandler: configuration.bufferHandler
@@ -167,6 +178,32 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
       throw error
     }
     logger.notice("系统音频采集管线已重建（tap/聚合设备/IO 回调）")
+  }
+
+  public func closeForSleep(atHostTime hostTime: UInt64) {
+    timeline?.close(fromHostTime: hostTime)
+  }
+
+  /// 收采集源、保留 writer:停 IO、拆 tap/聚合设备/监听(与 `rebuild()` 的拆一半相同),再排空处理队列,
+  /// 让已接收的样本写进母带。writer、processingQueue、lossStats、`startConfiguration` 不动,
+  /// 「继续」由会话调 `rebuild()` 起新的采集源,结束由 `stop()` 收尾 writer。
+  public func suspendForSleep() async throws {
+    guard isRunning, let processingQueue else {
+      throw AudioCaptureError.audioWriteFailed("系统音频采集未在运行，无法暂停")
+    }
+    if aggregateDeviceID != kAudioObjectUnknown, let deviceIOProcID {
+      let status = AudioDeviceStop(aggregateDeviceID, deviceIOProcID)
+      if status != noErr {
+        logger.warning("睡眠暂停时停止系统音频设备失败：\(status, privacy: .public)")
+      }
+    }
+    cleanUpCoreAudio()
+    processingQueue.drainAcceptedForRouteChange()
+    logger.notice("系统音频因电脑睡眠暂停：采集源已拆，母带写入器保留")
+  }
+
+  public func reopenAfterSleep(sessionEpochHostTime: UInt64, fromHostTime: UInt64) {
+    timeline?.reopen(epochHostTime: sessionEpochHostTime, fromHostTime: fromHostTime)
   }
 
   /// 带着新的 pid 集合重建（按 App 录制中扩集、回退全局用）。只在重建成功后才保留新集合，
@@ -297,7 +334,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
   /// lossStats 由调用方持有,这里只接线,不重置任何统计。
   private func activateCoreAudioPipeline(
     plan: CoreAudioPipelinePlan,
-    sessionEpochHostTime: UInt64,
+    timeline: CaptureTimelineGate,
     writer: IncrementalM4AWriter,
     processingQueue: BoundedCaptureProcessingQueue,
     bufferHandler: AudioPCMBufferHandler?
@@ -328,7 +365,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     let callback: AudioDeviceIOBlock = {
       [
         failureBox, logger, lossStatsBox, inputState, layoutMismatchLog, handoff, rateMonitor,
-        rateCorrectionFailureLog
+        rateCorrectionFailureLog, timeline
       ]
       _, inputData, inputTime, _, _ in
       guard !inputState.isRetired else { return }
@@ -341,12 +378,12 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
         return
       }
 
+      // 睡眠暂停关门之后、开门之前的样本不进母带,也不计入任何统计。
+      guard let captureTime = timeline.captureTime(hostTime: inputTime.pointee.mHostTime) else {
+        return
+      }
       let source = UnsafeMutableAudioBufferListPointer(
         UnsafeMutablePointer(mutating: inputData)
-      )
-      let captureTime = AudioCaptureClock.secondsSinceEpoch(
-        hostTime: inputTime.pointee.mHostTime,
-        epochHostTime: sessionEpochHostTime
       )
       // No Core Audio property query or channel-only fallback in the callback.
       // Admission and PCM copying consume this activation's monitored layout.
@@ -503,6 +540,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     isRunning = false
     startConfiguration = nil
     writerInputFormat = nil
+    timeline = nil
     let statsDescription = captureLossStats.logDescription
     logger.info(
       "系统音频采集统计（结束）：\(statsDescription, privacy: .public)"

@@ -109,6 +109,8 @@ private struct RenderedSpeechRange: Sendable {
 private struct BuiltTranscriptDocument: Sendable {
   let string: String
   let speechRanges: [RenderedSpeechRange]
+  /// 睡眠暂停接缝分隔行的正文 range(不含换行)。
+  var seamRanges: [NSRange] = []
 }
 
 private enum TranscriptDocumentBuildResult: Sendable {
@@ -613,6 +615,7 @@ private enum TranscriptDocumentBuilder {
     var output = ""
     var utf16Length = 0
     var speechRanges: [RenderedSpeechRange] = []
+    var seamRanges: [NSRange] = []
 
     // AppKit's character ranges are UTF-16 based. Track that offset explicitly while building a
     // Swift String so this detached phase stays Foundation-value-only and does not repeatedly walk
@@ -631,6 +634,10 @@ private enum TranscriptDocumentBuilder {
       switch row {
       case .plain(let text):
         _ = append(text)
+        _ = append("\n")
+      case .sleepPauseSeam(let text):
+        let start = append(text)
+        seamRanges.append(NSRange(location: start, length: text.utf16.count))
         _ = append("\n")
       case .speech(let line):
         let paragraphStart = utf16Length
@@ -673,7 +680,8 @@ private enum TranscriptDocumentBuilder {
     return .completed(
       BuiltTranscriptDocument(
         string: output,
-        speechRanges: speechRanges
+        speechRanges: speechRanges,
+        seamRanges: seamRanges
       )
     )
   }
@@ -701,6 +709,9 @@ private final class InteractiveTranscriptTextView: NSTextView {
     selectedLineIndexes: []
   )
   private var speechRanges: [RenderedSpeechRange] = []
+  /// 睡眠暂停接缝分隔行;两侧细线在 `draw` 里按可见的那几条画。
+  private var seamRanges: [NSRange] = []
+  private var visibleSeamRects: [NSRect] = []
   private var speechRangeByLineIndex: [Int: RenderedSpeechRange] = [:]
   /// Rendering attributes are installed only for the current viewport. Keeping this set lets us
   /// invalidate just the ranges that changed as the user scrolls or toggles exclusion state.
@@ -833,6 +844,7 @@ private final class InteractiveTranscriptTextView: NSTextView {
     )
     documentSnapshot = snapshot
     speechRanges = document.speechRanges
+    seamRanges = document.seamRanges
     speechRangeByLineIndex = Dictionary(
       uniqueKeysWithValues: document.speechRanges.map { ($0.line.index, $0) }
     )
@@ -865,6 +877,22 @@ private final class InteractiveTranscriptTextView: NSTextView {
         .paragraphStyle: bodyStyle,
       ]
     )
+    // 接缝分隔行:居中一行 `type-meta` `color-ink-3`,两侧细线在 draw 里画
+    // (与会中问答「新问题」分隔线同一写法,设计系统「电脑睡眠暂停」)。
+    let seamStyle = NSMutableParagraphStyle()
+    seamStyle.alignment = .center
+    // 上一条发言段后已有 `space-sm`,这里只补下方同样的 `space-sm`,上下对称。
+    seamStyle.paragraphSpacing = Tokens.V1.Space.sm
+    for range in document.seamRanges {
+      attributedString.addAttributes(
+        [
+          .font: NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size),
+          .foregroundColor: NSColor(Tokens.V1.Color.ink3),
+          .paragraphStyle: seamStyle,
+        ],
+        range: NSRange(location: range.location, length: range.length + 1)
+      )
+    }
     return attributedString
   }
 
@@ -1339,6 +1367,25 @@ private final class InteractiveTranscriptTextView: NSTextView {
     }
 
     super.draw(dirtyRect)
+    // 接缝分隔行两侧的细线:`color-rule`、`control-rule-width`,与文字隔 `space-xs`。
+    NSColor(Tokens.V1.Color.rule).setFill()
+    let padding = transcriptTextContainer.lineFragmentPadding
+    let lineMinX = textContainerOrigin.x + padding
+    let lineMaxX = bounds.width - textContainerOrigin.x - padding
+    for rect in visibleSeamRects {
+      let y = rect.midY.rounded(.down)
+      let height = Tokens.V1.Size.controlRuleWidth
+      if rect.minX - Tokens.V1.Space.xs > lineMinX {
+        NSRect(x: lineMinX, y: y, width: rect.minX - Tokens.V1.Space.xs - lineMinX, height: height)
+          .fill()
+      }
+      if lineMaxX > rect.maxX + Tokens.V1.Space.xs {
+        NSRect(
+          x: rect.maxX + Tokens.V1.Space.xs, y: y,
+          width: lineMaxX - rect.maxX - Tokens.V1.Space.xs, height: height
+        ).fill()
+      }
+    }
     for decoration in decorations {
       let range = decoration.rendered
       if snapshot.highlightedSpeaker == range.line.speaker {
@@ -1631,6 +1678,15 @@ private final class InteractiveTranscriptTextView: NSTextView {
       )
     }
     updateExcludedForeground(for: visibleRanges)
+    // 只量可见发言段附近的分隔行:远处的 range 去 ensureLayout 会把长转写整段排版一遍。
+    let nearbyStart = (visibleRanges.first?.paragraphRange.location ?? 0) - 256
+    let nearbyEnd = visibleRanges.last.map { NSMaxRange($0.paragraphRange) + 256 } ?? Int.max
+    visibleSeamRects = seamRanges.compactMap { range in
+      guard range.location >= nearbyStart, range.location <= nearbyEnd,
+        let rect = localRect(for: range), rect.intersects(visibleRect)
+      else { return nil }
+      return rect
+    }
     refreshAccessibilityChrome()
     reportViewportAnchor()
     window?.invalidateCursorRects(for: self)
@@ -1732,6 +1788,9 @@ private final class InteractiveTranscriptTextView: NSTextView {
     markerViews.removeAll(keepingCapacity: true)
     guard !speechRanges.isEmpty else { return }
     addMarker("transcript.document.chrome.timestamp")
+    for _ in seamRanges {
+      addMarker("transcript.document.sleep-seam")
+    }
     if speechRanges.contains(where: { isExcluded($0, snapshot: styleSnapshot) }) {
       addMarker("transcript.document.excluded")
     }

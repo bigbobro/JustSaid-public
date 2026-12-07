@@ -22,6 +22,8 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
   /// 抽屉正文数据与交互全部透传给 `TranscriptPaneView`,本视图不复制一份呈现逻辑。
   var transcriptSegments: [TranscriptSegment] = []
   var transcriptExcludedRanges: [ExcludedRange] = []
+  /// 本场睡眠暂停;闭合的那几条在实时转写的接缝处画分隔行。
+  var transcriptSleepPauses: [SleepPause] = []
   var onMarkChatFrom: ((TimeInterval) -> Void)? = nil
   var onRemoveExclusion: ((UUID) -> Void)? = nil
   /// 会中问答(10-09 实验性):nil 或开关关着时右栏与原来一样。
@@ -33,6 +35,7 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
       presentation: $transcriptPresentation,
       transcriptSegments: transcriptSegments,
       transcriptExcludedRanges: transcriptExcludedRanges,
+      transcriptSleepPauses: transcriptSleepPauses,
       onMarkChatFrom: onMarkChatFrom,
       onRemoveExclusion: onRemoveExclusion,
       organizerHeader: { SummaryDegradedBanner(status: feed.engineStatus, onRetry: feed.retry) },

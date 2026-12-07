@@ -48,6 +48,10 @@ public final class MeetingPresenceController: ObservableObject {
   /// 会议提醒胶囊（叠加层，不参与 `surface` 三选一）。
   let promptPanel = MeetingPromptPanelController()
   private var promptCancellable: AnyCancellable?
+  private var sleepPromptCancellable: AnyCancellable?
+  /// 会议检测给的提醒与醒来提问各存一份,胶囊上同一时刻只显示一种,醒来提问排在最前。
+  private var detectionPrompt: MeetingPrompt?
+  private var sleepWakePrompt: SleepWakePrompt?
   private(set) weak var recordingSession: RecordingSession?
   private weak var mainWindow: NSWindow?
   private let sound: NameAlertSoundPlaying
@@ -100,14 +104,40 @@ public final class MeetingPresenceController: ObservableObject {
     promptCancellable = nil
     promptPanel.bindActions(controller)
     guard let controller else {
-      promptPanel.apply(prompt: nil, belowStrongAlert: false)
+      detectionPrompt = nil
+      applyPrompt()
       return
     }
     promptCancellable = controller.$prompt
       .sink { [weak self] prompt in
         guard let self else { return }
-        self.promptPanel.apply(prompt: prompt, belowStrongAlert: self.surface == .strongAlert)
+        self.detectionPrompt = prompt
+        self.applyPrompt()
       }
+  }
+
+  /// 接入醒来提问(录音中电脑睡眠):内容由协调者给,两颗按钮回到协调者。
+  /// 与会议检测开关无关:检测提醒关着时它也出现。
+  func bindSleepWakePrompt(
+    _ prompts: AnyPublisher<SleepWakePrompt?, Never>,
+    onEnd: @escaping () -> Void,
+    onContinue: @escaping () -> Void
+  ) {
+    promptPanel.model.onSleepEnd = onEnd
+    promptPanel.model.onSleepContinue = onContinue
+    sleepPromptCancellable = prompts
+      .removeDuplicates()
+      .sink { [weak self] prompt in
+        guard let self else { return }
+        self.sleepWakePrompt = prompt
+        self.applyPrompt()
+      }
+  }
+
+  private func applyPrompt() {
+    promptPanel.apply(
+      prompt: detectionPrompt, sleepPrompt: sleepWakePrompt,
+      belowStrongAlert: surface == .strongAlert)
   }
 
   isolated deinit {
@@ -122,6 +152,7 @@ public final class MeetingPresenceController: ObservableObject {
     sound.stop()
     panels.apply(surface: .none, isPending: false, isRecording: false)
     promptCancellable = nil
+    sleepPromptCancellable = nil
     promptPanel.invalidate()
   }
 
@@ -212,6 +243,9 @@ public final class MeetingPresenceController: ObservableObject {
     }
     overlayModel.update(from: summaryFeed.now)
     overlayModel.isMicrophonePaused = recordingSession.isMicrophonePaused
+    overlayModel.meetingClock = { [weak recordingSession] date in
+      recordingSession?.meetingElapsed(at: date) ?? 0
+    }
     recordingSession.$startedAt
       .removeDuplicates()
       .sink { [weak self] in self?.overlayModel.startedAt = $0 }

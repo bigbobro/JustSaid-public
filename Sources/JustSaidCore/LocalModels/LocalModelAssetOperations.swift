@@ -464,11 +464,13 @@ enum LocalModelFileIO {
     let handle = try FileHandle(forReadingFrom: url)
     defer { try? handle.close() }
     var hasher = SHA256()
-    while true {
+    // 每块在自动释放池里读完就释放；不加池时 1 MiB 的块会攒到整个任务结束，峰值等于全部模型字节。
+    while try autoreleasepool(invoking: {
       let chunk = try handle.read(upToCount: LocalModelAssetOperations.hashChunkSize)
-      guard let chunk, !chunk.isEmpty else { break }
+      guard let chunk, !chunk.isEmpty else { return false }
       hasher.update(data: chunk)
-    }
+      return true
+    }) {}
     let digest = hasher.finalize()
     return digest.map { String(format: "%02x", $0) }.joined()
   }

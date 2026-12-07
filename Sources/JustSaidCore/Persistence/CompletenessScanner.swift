@@ -166,7 +166,8 @@ public struct CompletenessScanner: Sendable {
 
     var recordingDuration: TimeInterval?
     if let endedAt = metadata.endedAt, endedAt > metadata.startedAt {
-      recordingDuration = endedAt.timeIntervalSince(metadata.startedAt)
+      // 录音时长扣掉睡眠暂停:母带不含暂停段,拿墙钟跨度比会把暂停误判成覆盖短欠。
+      recordingDuration = metadata.recordedDuration
     } else {
       blocking.append("meeting.json 起止时间不可用,本次录音时长对比未执行")
     }

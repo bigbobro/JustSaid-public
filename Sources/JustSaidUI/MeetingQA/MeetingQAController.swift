@@ -35,7 +35,8 @@ struct MeetingQASnapshot {
   let segments: [TranscriptSegment]
   let topics: [SummaryTopic]
   let meetingDirectory: URL?
-  let startedAt: Date?
+  /// 取材料那一刻的会议时刻(`RecordingSession.meetingElapsed`,扣掉睡眠暂停);nil = 不在会中。
+  let meetingElapsed: TimeInterval?
 }
 
 /// 一场会一个控制器(会中问答,10-09 实验性)。由 `MeetingQAControllerRegistry` 按会议目录持有,
@@ -202,7 +203,7 @@ final class MeetingQAController: ObservableObject {
   }
 
   private func elapsed(_ snapshot: MeetingQASnapshot) -> TimeInterval {
-    snapshot.startedAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+    snapshot.meetingElapsed.map { max(0, $0) } ?? 0
   }
 }
 

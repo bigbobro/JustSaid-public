@@ -338,8 +338,13 @@ public final class MeetingStore: @unchecked Sendable {
   }
 
   /// 启动时可能同时续查多场精转；这些目录仍有真实任务在跑，不能被孤儿修复误标 interrupted。
+  /// 录制中电脑睡着后断电、崩溃或强退,meeting.json 里留着未闭合的睡眠暂停:结束时间取睡前那一刻
+  /// (`sleptAt`),不取录音文件的最后修改时间,并记一条 `recording.sleepEnd`(origin=launchRepair)。
   @discardableResult
-  public func reconcileInterruptedMeetings(excludingAnyOf activeDirectories: Set<URL>) -> Int {
+  public func reconcileInterruptedMeetings(
+    excludingAnyOf activeDirectories: Set<URL>,
+    diagnosticLedger: DiagnosticEventLedger = .shared
+  ) -> Int {
     let active = Set(activeDirectories.map(\.standardizedFileURL))
     var repaired = 0
     for record in listMeetings() {
@@ -347,12 +352,25 @@ public final class MeetingStore: @unchecked Sendable {
         continue
       }
       guard !active.contains(record.paths.directory.standardizedFileURL) else { continue }
-      let fallbackEnd = lastWriteDate(in: record.paths)
+      let openSleepPause = record.metadata.sleepPauses?.last(where: { $0.resumedAt == nil })
+      let fallbackEnd = openSleepPause?.sleptAt ?? lastWriteDate(in: record.paths)
       _ = try? mutateMetadata(at: record.paths) {
         $0.status = .interrupted
         if $0.endedAt == nil {
           $0.endedAt = fallbackEnd
         }
+      }
+      if openSleepPause != nil {
+        diagnosticLedger.append(
+          event: "recording.sleepEnd",
+          source: "MeetingStore",
+          fields: DiagnosticEventFields(
+            family: "audio", operation: "sleepEnd", purpose: "recording",
+            origin: "launchRepair",
+            meetingHash: MeetingDiagnosticsPackageExporter.meetingHash(for: record.metadata.id),
+            outcome: "ended"
+          )
+        )
       }
       repaired += 1
     }
@@ -647,6 +665,17 @@ public final class MeetingStore: @unchecked Sendable {
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
       $0.microphonePauseIntervals = intervals.isEmpty ? nil : intervals
+    }
+  }
+
+  /// 录制中整表刷新睡眠暂停记录；空数组恢复为旧档兼容的 nil。
+  @discardableResult
+  public func recordSleepPauses(
+    _ pauses: [SleepPause],
+    at paths: MeetingPaths
+  ) throws -> MeetingMetadata {
+    try mutateMetadata(at: paths) {
+      $0.sleepPauses = pauses.isEmpty ? nil : pauses
     }
   }
 

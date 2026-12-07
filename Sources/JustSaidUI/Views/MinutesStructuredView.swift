@@ -5,6 +5,8 @@ import SwiftUI
 struct MinutesStructuredView: View {
   let document: MeetingMinutesDocument
   let titleMarkdownLine: String?
+  /// 标题与第一节之间由 App 写的引言行(睡眠暂停的注意行等),原样画在标题下面。
+  let preambleMarkdownLines: [String]
   let chapterMarkdown: String
   let onJumpToTranscript: ((TimeInterval) -> Void)?
 
@@ -21,6 +23,7 @@ struct MinutesStructuredView: View {
     }
     self.document = document
     self.titleMarkdownLine = Self.titleMarkdownLine(in: minutesMarkdown)
+    self.preambleMarkdownLines = Self.preambleMarkdownLines(in: minutesMarkdown)
     self.chapterMarkdown = chapterMarkdown
     self.onJumpToTranscript = onJumpToTranscript
   }
@@ -33,6 +36,9 @@ struct MinutesStructuredView: View {
             line: titleMarkdownLine,
             fontSize: textScale.size(Tokens.FontSize.body)
           )
+        }
+        ForEach(Array(preambleMarkdownLines.enumerated()), id: \.offset) { _, line in
+          MarkdownLineView(line: line, fontSize: textScale.size(Tokens.FontSize.body))
         }
 
         MinutesSectionView(section: .coreConclusions) {
@@ -161,6 +167,17 @@ struct MinutesStructuredView: View {
       }
   }
 
+  /// 标题之后、第一个二级标题之前的引言行(`> ` 开头)。
+  private static func preambleMarkdownLines(in markdown: String) -> [String] {
+    var lines: [String] = []
+    for rawLine in markdown.split(separator: "\n", omittingEmptySubsequences: false) {
+      let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+      if line.hasPrefix("## ") { break }
+      if line.hasPrefix("> ") { lines.append(line) }
+    }
+    return lines
+  }
+
   private static let sectionHeadings = MinutesSection.allCases.map(\.rawValue)
 
   /// 存量会议可能同时留着旧 `minutes-full.md` 与较新的 sidecar；不同版绝不能混着画。
@@ -216,7 +233,10 @@ struct MinutesStructuredView: View {
       }
       guard !line.isEmpty else { continue }
       guard let currentSection else {
-        if seenHeadings.last == "章节视图" || (seenHeadings.isEmpty && line.hasPrefix("# ")) {
+        // 第一节之前只认标题行与 App 写的引言行(睡眠暂停的注意行)。
+        if seenHeadings.last == "章节视图"
+          || (seenHeadings.isEmpty && (line.hasPrefix("# ") || line.hasPrefix("> ")))
+        {
           continue
         }
         return nil

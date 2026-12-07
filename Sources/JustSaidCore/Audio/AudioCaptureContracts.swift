@@ -46,6 +46,49 @@ public enum AudioCaptureClock {
   }
 }
 
+/// 一路采集的会议时间轴换算:样本的 host time → 会议秒数,外加睡眠暂停的关门与接缝。
+///
+/// 平时就是 `hostTime - epoch`。睡眠暂停(`docs/features/sleep-pause/prd.md`)时先关门:
+/// host time 不早于关门时刻的样本一律不收;继续时换成新 epoch 并只收开门之后的样本,
+/// 新样本的会议秒数与关门那一刻首尾相接,暂停段既不进母带也不补静音。
+/// 新 epoch 由会话在两路采集源都重新起来之后一次定下:起采集源要时间(麦克风最多到启动上限),
+/// 先定 epoch 会把这段耗时写成接缝处的静音。两路共用同一组数值,所以两路仍然同轴。
+/// Safety invariant: 三个可变字段只在 `lock` 内读写(lock-protected)。
+@_spi(Verification) public final class CaptureTimelineGate: @unchecked Sendable {
+  private let lock = NSLock()
+  private var epochHostTime: UInt64
+  private var closedFromHostTime: UInt64?
+  private var openFromHostTime: UInt64?
+
+  public init(epochHostTime: UInt64) {
+    self.epochHostTime = epochHostTime
+  }
+
+  /// nil = 这个样本落在关门之后或开门之前,不收。
+  public func captureTime(hostTime: UInt64) -> TimeInterval? {
+    lock.withLock {
+      if let closedFromHostTime, hostTime >= closedFromHostTime { return nil }
+      if let openFromHostTime, hostTime < openFromHostTime { return nil }
+      return AudioCaptureClock.secondsSinceEpoch(hostTime: hostTime, epochHostTime: epochHostTime)
+    }
+  }
+
+  /// 重复关门保留最早的那一刻(醒来没答又睡,沿用同一个暂停点)。
+  public func close(fromHostTime hostTime: UInt64) {
+    lock.withLock {
+      closedFromHostTime = closedFromHostTime.map { min($0, hostTime) } ?? hostTime
+    }
+  }
+
+  public func reopen(epochHostTime: UInt64, fromHostTime hostTime: UInt64) {
+    lock.withLock {
+      self.epochHostTime = epochHostTime
+      openFromHostTime = hostTime
+      closedFromHostTime = nil
+    }
+  }
+}
+
 public struct CaptureLossStats: Codable, Equatable, Sendable {
   public var capturedFrames: UInt64
   public var writtenFrames: UInt64
@@ -326,7 +369,31 @@ public typealias AudioPCMBufferHandler =
     TimeInterval
   ) -> Void
 
-public protocol SystemAudioCapturing: AnyObject, Sendable {
+/// 睡眠暂停三步(`docs/features/sleep-pause/prd.md`),两路采集共用。「继续」不另设原语:
+/// 采集源用既有 `rebuild` 重新起(麦克风重走路由决策),`reopenAfterSleep` 定新 epoch 开门。
+/// 不支持的实现走默认:关门、开门无操作,收采集源抛错。
+public protocol CaptureSleepSuspending: AnyObject, Sendable {
+  /// 关门:会话在主线程同步调用,不做 I/O。host time 不早于 `hostTime` 的样本从此不收。
+  func closeForSleep(atHostTime hostTime: UInt64)
+  /// 收采集源、保留 writer:拆掉采集源(系统声:tap/聚合设备/IO 回调;麦克风:VPIO 或
+  /// AVCaptureSession),排空处理队列把已接收的样本写进母带。writer、处理队列、统计、
+  /// 麦克风暂停门都不动;结束用 `stop()` 收尾 writer。
+  func suspendForSleep() async throws
+  /// 开门:新 epoch 生效,只收 host time 不早于 `fromHostTime` 的样本(见 `CaptureTimelineGate`)。
+  func reopenAfterSleep(sessionEpochHostTime: UInt64, fromHostTime: UInt64)
+}
+
+extension CaptureSleepSuspending {
+  public func closeForSleep(atHostTime hostTime: UInt64) {}
+
+  public func suspendForSleep() async throws {
+    throw AudioCaptureError.audioWriteFailed("该采集实现不支持睡眠暂停")
+  }
+
+  public func reopenAfterSleep(sessionEpochHostTime: UInt64, fromHostTime: UInt64) {}
+}
+
+public protocol SystemAudioCapturing: CaptureSleepSuspending {
   var captureLossStats: CaptureLossStats { get }
   /// 本场首次采集失败的错误与发生时刻;无失败为 nil。
   /// stop 收尾用它换算「缺失从会议第几秒开始」,写进部分完成语义。
@@ -504,7 +571,7 @@ public enum MicrophoneInputStatus: Equatable, Sendable {
   }
 }
 
-public protocol MicrophoneAudioCapturing: AnyObject, Sendable {
+public protocol MicrophoneAudioCapturing: CaptureSleepSuspending {
   var runtimeRecoverySnapshot: MicrophoneRuntimeRecoverySnapshot? { get }
   var captureLossStats: CaptureLossStats { get }
   /// 当前采集路径描述：`VPIO` / `AVCaptureSession`；未启动时为 nil。
@@ -628,6 +695,7 @@ extension SystemAudioCapturing {
   public func rebuild(processIDs: [pid_t]?) async throws {
     throw AudioCaptureError.audioWriteFailed("该系统音频采集实现不支持在线重建")
   }
+
 }
 
 extension MicrophoneAudioCapturing {
@@ -693,6 +761,7 @@ extension MicrophoneAudioCapturing {
   public func rebuild() async throws {
     _ = try await rebuild(target: AudioInputDeviceMonitor.automaticTarget())
   }
+
 }
 
 public enum RecordingSettingsDestination: Equatable, Sendable {

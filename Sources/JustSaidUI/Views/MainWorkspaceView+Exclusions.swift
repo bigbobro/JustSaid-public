@@ -11,10 +11,10 @@ extension MainWorkspaceView {
     recordingSession.currentMeetingDirectory.map { MeetingPaths(directory: $0) }
   }
 
-  /// 当前会议时刻(会议时间轴秒)。以 `RecordingSession.startedAt` 为权威起点,
-  /// 与转写 `[HH:MM:SS]` 同轴;计时器同一基准。
+  /// 当前会议时刻(会议时间轴秒)。以 `RecordingSession.startedAt` 为权威起点、扣掉睡眠暂停,
+  /// 与母带、转写 `[HH:MM:SS]` 同轴;计时器同一基准。
   private func meetingElapsed() -> TimeInterval? {
-    recordingSession.startedAt.map { Date().timeIntervalSince($0) }
+    recordingSession.startedAt.map { _ in recordingSession.meetingElapsed(at: Date()) }
   }
 
   /// 「闲聊中」= 当前会议存在任何 end==nil 的区间(不限 origin)。

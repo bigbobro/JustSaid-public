@@ -121,6 +121,14 @@ public struct MeetingArtifacts: Sendable {
     )
   }
 
+  /// 这场会议有没有精转稿,与 `read(from:).transcript != nil` 同一判据,只读 transcript.md。
+  public static func hasTranscript(
+    at paths: MeetingPaths,
+    fileManager: FileManager = .default
+  ) -> Bool {
+    nonEmptyContents(of: paths.transcript, fileManager: fileManager) != nil
+  }
+
   private static func nonEmptyContents(
     of url: URL,
     fileManager: FileManager

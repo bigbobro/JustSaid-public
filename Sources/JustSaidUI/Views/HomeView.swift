@@ -287,7 +287,7 @@ struct HomeView<Notices: View>: View {
             optionIdentifier: { "home.language.\($0.rawValue)" }
           )
           .fixedSize()
-          .disabled(session.phase.isBusy)
+          .disabled(isStartBlocked)
           .runtimeAccessibilityIdentifier("home.language")
         }
         .runtimeAccessibilityIdentifier("home.language-row")
@@ -369,7 +369,7 @@ struct HomeView<Notices: View>: View {
       }
       .buttonStyle(V1ButtonStyle.v1Entry)
       .help("开始记录  ⌘R")
-      .disabled(session.phase.isBusy)
+      .disabled(isStartBlocked)
       .runtimeAccessibilityIdentifier("home.start-recording")
     }
   }
@@ -522,7 +522,7 @@ struct HomeView<Notices: View>: View {
     .frame(height: Tokens.V1.Size.homeField)
     .background(fieldFill, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
     .overlay(fieldStroke)
-    .disabled(session.phase.isBusy)
+    .disabled(isStartBlocked)
   }
 
   private func tagField(
@@ -536,7 +536,7 @@ struct HomeView<Notices: View>: View {
       onSelect($0)
       tagDirectory.remember(client: client, project: project)
     }
-    .disabled(session.phase.isBusy)
+    .disabled(isStartBlocked)
   }
 
   /// 整个框都是热区(控制轨麦克风格的教训:只有图标能点,高亮区点了没反应)。
@@ -638,7 +638,13 @@ struct HomeView<Notices: View>: View {
   /// 入口卡画「正在录的这一场」的条件。只认 `.recording`,不认 `.stopping`:结束或废弃的
   /// 收尾阶段这一场已经在退场,卡上接着画它就是那「一瞬间」的残影(owner 2026-09-21)。
   private var isRecording: Bool {
-    arrivedDuringMeeting && session.phase == .recording && !discarding
+    arrivedDuringMeeting && session.phase == .recording && !discarding && session.sleepPause == nil
+  }
+
+  /// 开会表单与「开始记录」何时不可用:录制链路忙时。录音中电脑睡眠、整场暂停着时照常可用,
+  /// 点了先结束暂停的那一场再开新的(设计系统「电脑睡眠暂停」)。
+  private var isStartBlocked: Bool {
+    session.phase.isBusy && !(session.phase == .recording && session.sleepPause != nil)
   }
 
   /// 录制中左卡的头:和闲时同一个骨架。徽章里是一颗会呼吸的录制点(闲时是摄像机);

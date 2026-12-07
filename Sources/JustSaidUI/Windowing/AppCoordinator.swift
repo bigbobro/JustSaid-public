@@ -126,7 +126,8 @@ public final class AppCoordinator: ObservableObject {
   }
 
   private var menuBar: MenuBarController?
-  private weak var recordingSession: RecordingSession?
+  /// 跨文件扩展(`AppCoordinator+SleepPause`)也要读,所以不是 private。
+  weak var recordingSession: RecordingSession?
   private weak var mainWindow: NSWindow?
   /// 会议提醒胶囊「结束记录」路由到的直接结束(08-14 捎带):主窗存活时由 MainWorkspaceView
   /// 注册自己的 `endMeetingClosingChatIfNeeded`(含「闲聊未封口」兜底确认);nil = 主窗不在。
@@ -150,7 +151,7 @@ public final class AppCoordinator: ObservableObject {
   /// 由 `flushPendingMenuRequests` 异步补发(必须异步一拍:注册发生在 onAppear 前段,
   /// 排除区间等状态在 onAppear 后段才装载,同拍直调会让「闲聊未封口」确认被跳过——
   /// 那正是 F-C4 要修的病,不能从后门再放回来)。
-  private var endMeetingDirectly: (() -> Void)?
+  var endMeetingDirectly: (() -> Void)?
   @Published public var isChatExclusionOpen = false
   private enum LibraryCommand: Equatable { case importRecording, rescan }
   private var pendingLibraryCommand: LibraryCommand?
@@ -173,6 +174,18 @@ public final class AppCoordinator: ObservableObject {
   private var remoteAudioExpirySchedule: RemoteAudioExpiryCheckSchedule?
   private var remoteAudioExpiryTimer: Timer?
   private var remoteAudioExpiryWakeObserver: NSObjectProtocol?
+  /// 醒来提问(录音中电脑睡眠,`docs/features/sleep-pause/prd.md`「醒来」):醒来且仍在暂停时非 nil,
+  /// 会议提醒胶囊与主窗提示条都读它,选完一起收起。见 `AppCoordinator+SleepPause`。
+  @Published public internal(set) var sleepWakePrompt: SleepWakePrompt?
+  /// 收到「即将睡眠」到「已唤醒」之间为真:继续被睡眠打断时,醒来再问,不在睡着时问。
+  var isSystemAsleep = false
+  /// 本次睡眠的唤醒已处理过(两路唤醒通知谁先到用谁,`system.wake` 只记一次)。
+  var hasHandledWakeSinceSleep = false
+  /// 醒来提问「继续记录」发起、还没返回的继续次数。
+  var promptResumesInFlight = 0
+  /// 下一次结束写进 `recording.sleepEnd` 的来源;胶囊或提示条「结束记录」置成 `.prompt`,结束时取走。
+  var pendingSleepEndOrigin: SleepPauseEndOrigin?
+  var sleepPauseObservation: AnyCancellable?
   private static let mainWindowIdentifier = NSUserInterfaceItemIdentifier(
     "JustSaid.MainWorkspace"
   )
@@ -250,6 +263,11 @@ public final class AppCoordinator: ObservableObject {
     )
     presence.observe(mainWindow: mainWindow)
     presence.bindMeetingDetection(meetingDetection)
+    presence.bindSleepWakePrompt(
+      $sleepWakePrompt.eraseToAnyPublisher(),
+      onEnd: { [weak self] in self?.endSleepPausedMeetingFromPrompt() },
+      onContinue: { [weak self] in self?.resumeSleepPausedMeetingFromPrompt() }
+    )
     meetingPresence = presence
   }
 
@@ -376,7 +394,9 @@ public final class AppCoordinator: ObservableObject {
 
   /// 主窗与菜单栏都登记同一录制会话；切到会议库时据此跳过仍在写入的当前目录。
   public func registerRecordingSession(_ recordingSession: RecordingSession) {
+    let changed = self.recordingSession !== recordingSession
     self.recordingSession = recordingSession
+    if changed || sleepPauseObservation == nil { observeSleepPause(of: recordingSession) }
   }
 
   /// 主窗出现时注册唯一的「开始会议」入口,消失时注销(传 nil)。
@@ -896,9 +916,10 @@ public final class AppCoordinator: ObservableObject {
         return
       }
       self?.beginFinishingMeeting()
+      let sleepEndOrigin = self?.takeSleepEndOrigin() ?? .endChoice
       Task { @MainActor in
         defer { self?.endFinishingMeeting() }
-        await recordingSession.stop()
+        await recordingSession.stop(sleepEndOrigin: sleepEndOrigin)
         summaryFeed?.ingest(recordingSession.liveSegments)
         let directory = recordingSession.currentMeetingDirectory
         summaryFeed?.stop(runPostMeeting: false)

@@ -216,19 +216,23 @@ public struct CheckLedgerContext: Sendable {
   public let startedAt: Date
   public let endedAt: Date?
   public let language: MeetingLanguage
+  /// meeting.json 的睡眠暂停;时长列按录音时长(扣掉暂停)算。
+  public let sleepPauses: [SleepPause]
 
   public init(
     directoryName: String,
     title: String,
     startedAt: Date,
     endedAt: Date?,
-    language: MeetingLanguage
+    language: MeetingLanguage,
+    sleepPauses: [SleepPause] = []
   ) {
     self.directoryName = directoryName
     self.title = title
     self.startedAt = startedAt
     self.endedAt = endedAt
     self.language = language
+    self.sleepPauses = sleepPauses
   }
 }
 
@@ -254,7 +258,9 @@ public enum CheckLedgerRow {
     let date = formatter.string(from: context.startedAt)
     let duration: String = {
       guard let endedAt = context.endedAt, endedAt > context.startedAt else { return "" }
-      let minutes = Int((endedAt.timeIntervalSince(context.startedAt) / 60).rounded())
+      let duration = SleepPause.meetingElapsed(
+        at: endedAt, startedAt: context.startedAt, pauses: context.sleepPauses)
+      let minutes = Int((duration / 60).rounded())
       return "\(minutes)min"
     }()
     // 台账口径:语言以耳朵为准——auto 留空让用户填,不 machine 猜。

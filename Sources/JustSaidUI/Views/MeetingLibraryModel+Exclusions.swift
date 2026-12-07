@@ -479,6 +479,7 @@ extension MeetingLibraryModel {
             title: item.title,
             startedAt: item.startedAt,
             endedAt: item.endedAt,
+            sleepPauses: item.sleepPauses,
             participants: displaySpeakers(for: item),
             shortCoveredSeconds: item.shortCoveredSeconds,
             document: $0
@@ -645,7 +646,8 @@ extension MeetingLibraryModel {
         startedAt: item.startedAt,
         endedAt: item.endedAt,
         // 台账口径:语言以耳朵为准;auto 在台账行留空由用户填,不 machine 猜。
-        language: item.language
+        language: item.language,
+        sleepPauses: item.sleepPauses
       ),
       save: { record in
         do {

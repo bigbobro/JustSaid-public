@@ -25,11 +25,20 @@ public struct MicrophonePauseBanner: View {
   /// meeting.json 的 microphonePauseIntervals(采集层落盘),这里只用于
   /// 显示已暂停时长与超时轻提醒。
   public let pausedAt: Date?
+  /// 两个墙钟时刻之间落在睡眠暂停里的秒数(`RecordingSession.sleepPausedDuration`)。
+  /// 已暂停时长 = 墙钟差减去它,与会议时间轴同轴;整场睡眠暂停中计时停住。
+  public let sleepPausedDuration: (Date, Date) -> TimeInterval
   public let onResume: () -> Void
 
-  public init(isPaused: Bool, pausedAt: Date?, onResume: @escaping () -> Void) {
+  public init(
+    isPaused: Bool,
+    pausedAt: Date?,
+    sleepPausedDuration: @escaping (Date, Date) -> TimeInterval = { _, _ in 0 },
+    onResume: @escaping () -> Void
+  ) {
     self.isPaused = isPaused
     self.pausedAt = pausedAt
+    self.sleepPausedDuration = sleepPausedDuration
     self.onResume = onResume
   }
 
@@ -43,7 +52,9 @@ public struct MicrophonePauseBanner: View {
         // 计时与「别忘了恢复」原来挤在正文后面读不断句(2026-09-20 截图装置看出来的),
         // 挪到动作这一侧,与按钮同列。
         TimelineView(.periodic(from: pausedAt ?? .now, by: 1)) { context in
-          let elapsed = context.date.timeIntervalSince(pausedAt ?? context.date)
+          let start = pausedAt ?? context.date
+          let elapsed =
+            context.date.timeIntervalSince(start) - sleepPausedDuration(start, context.date)
           HStack(spacing: Tokens.V1.Space.xs) {
             if elapsed >= Self.reminderThreshold {
               // 超时轻提醒:只把语气升一档,防「忘了恢复丢半场发言」。

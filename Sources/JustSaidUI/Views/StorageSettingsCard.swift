@@ -704,6 +704,13 @@ struct StorageSettingsRow: View {
           }
         }
         .frame(width: Tokens.V1.Size.settingsModelField)
+        // 只有 R2 有随包教程；选别的存储时不出这个按钮。
+        if binding.selectedStorageProviderKind == .cloudflareR2 {
+          Button("怎么申请") { BundledTutorial.cloudflareR2.open() }
+            .buttonStyle(.v1Outline)
+            .help("打开 Cloudflare R2 的申请教程")
+            .runtimeAccessibilityIdentifier("settings.tutorial.r2")
+        }
       }
       .runtimeAccessibilityIdentifier("settings.storage.provider")
       SettingsFormRow("连接配置", labelDetail: summary) {

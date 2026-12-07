@@ -66,6 +66,8 @@ public final class Qwen3ASRTranscriberEngine: TranscriberEngine,
 
   private let modelDirectory: URL
   private let vadModelURL: URL
+  /// onnxruntime 会话配置文件(关线程池自旋);nil 或不可用时 provider 用 `"cpu"`。
+  private let onnxRuntimeSessionConfig: URL?
   private let observationBox = Qwen3ASRObservationBox()
   /// 本场当前语种。每个 decode stream 新建时读一次,会中切换从下一段起生效。
   private let languageBox = Qwen3ASRLanguageBox()
@@ -148,13 +150,16 @@ public final class Qwen3ASRTranscriberEngine: TranscriberEngine,
   }
 
   /// `pro` 非 nil 时本场走 Pro(GPU 主 + 0.6B 热备,1.7B 开录时在后台加载);nil 时与原来完全相同。
+  /// `onnxRuntimeSessionConfig` 默认取 App bundle 里的配置文件,没有 bundle 时为 nil(provider `"cpu"`)。
   public init(
     modelDirectory: URL = Qwen3ASRTranscriberEngine.defaultModelDirectory(),
     vadModelURL: URL = Qwen3ASRTranscriberEngine.defaultVADModelURL(),
-    pro: ProRecognizerConfiguration? = nil
+    pro: ProRecognizerConfiguration? = nil,
+    onnxRuntimeSessionConfig: URL? = OnnxRuntimeSessionConfig.bundledFileURL
   ) {
     self.modelDirectory = modelDirectory
     self.vadModelURL = vadModelURL
+    self.onnxRuntimeSessionConfig = onnxRuntimeSessionConfig
     self.pro = pro
     let events = AsyncStream.makeStream(
       of: LiveEngineEvent.self,
@@ -171,6 +176,8 @@ public final class Qwen3ASRTranscriberEngine: TranscriberEngine,
         let modelFiles = try Qwen3ASRModelFiles(directory: modelDirectory)
         return Qwen3ASRRecognizer(
           modelFiles: modelFiles,
+          provider: OnnxRuntimeSessionConfig.provider(
+            configFile: onnxRuntimeSessionConfig, engine: "Qwen3-ASR"),
           languageBox: languageBox,
           observationBox: observationBox
         )
@@ -178,7 +185,11 @@ public final class Qwen3ASRTranscriberEngine: TranscriberEngine,
       // Pro 开:0.6B 照常同步装好(缺文件报错同标准识别),作热备,开录头几秒由它出字;
       // 1.7B 在下面放进后台加载,装好后接手。
       let hotSpare: any ProHotSpareDecoding =
-        try pro.hotSpareOverride ?? Qwen3ASRHotSpare(modelDirectory: modelDirectory)
+        try pro.hotSpareOverride
+        ?? Qwen3ASRHotSpare(
+          modelDirectory: modelDirectory,
+          provider: OnnxRuntimeSessionConfig.provider(
+            configFile: onnxRuntimeSessionConfig, engine: "Qwen3-ASR"))
       let composite = makeProRecognizer(pro, hotSpare: hotSpare)
       proComposite.withLock { $0 = composite }
       return composite
@@ -324,6 +335,7 @@ public struct Qwen3ASRSegmentDecoder: Sendable {
     languageBox.language = language
     recognizer = Qwen3ASRRecognizer(
       modelFiles: try Qwen3ASRModelFiles(directory: modelDirectory),
+      provider: "cpu",
       languageBox: languageBox,
       observationBox: Qwen3ASRObservationBox()
     )
@@ -341,9 +353,10 @@ struct Qwen3ASRHotSpare: ProHotSpareDecoding {
   private let recognizer: Qwen3ASRRecognizer
 
   /// 同步加载 0.6B;缺文件抛 `TranscriberEngineError.missingLocalModel`,逐项列出。
-  init(modelDirectory: URL) throws {
+  init(modelDirectory: URL, provider: String) throws {
     recognizer = Qwen3ASRRecognizer(
       modelFiles: try Qwen3ASRModelFiles(directory: modelDirectory),
+      provider: provider,
       languageBox: Qwen3ASRLanguageBox(),
       observationBox: Qwen3ASRObservationBox()
     )
@@ -361,8 +374,10 @@ private actor Qwen3ASRRecognizer: OfflineSpeechRecognizer {
   private let languageBox: Qwen3ASRLanguageBox
   private let observationBox: Qwen3ASRObservationBox
 
+  /// `provider` 由 `OnnxRuntimeSessionConfig.provider` 给出(`"cpu"` 或 `"cpu:<可读配置文件>"`)。
   init(
     modelFiles: Qwen3ASRModelFiles,
+    provider: String,
     languageBox: Qwen3ASRLanguageBox,
     observationBox: Qwen3ASRObservationBox
   ) {
@@ -384,7 +399,7 @@ private actor Qwen3ASRRecognizer: OfflineSpeechRecognizer {
     let model = sherpaOnnxOfflineModelConfig(
       tokens: "",
       numThreads: 2,
-      provider: "cpu",
+      provider: provider,
       debug: 0,
       qwen3Asr: qwen3ASR
     )

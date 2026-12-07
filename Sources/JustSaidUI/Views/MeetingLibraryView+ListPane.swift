@@ -364,11 +364,12 @@ private struct LibraryMeetingRowButton: View {
             .foregroundStyle(Tokens.V1.Color.ink)
             .lineLimit(1)
           // 时长已移到独立列;这里只留真正的例外标记,没有例外时整行只有一行会名。
-          if item.isImportedRecording || item.hasPartialCapture {
+          let partialCaptureLabel = item.partialCaptureLabel
+          if item.isImportedRecording || partialCaptureLabel != nil {
             HStack(spacing: Tokens.V1.Space.xs) {
               if item.isImportedRecording { Text("导入录音") }
-              if item.hasPartialCapture {
-                Text("部分录音")
+              if let partialCaptureLabel {
+                Text(partialCaptureLabel)
                   .foregroundStyle(Tokens.V1.Color.warn)
                   .runtimeAccessibilityIdentifier("library.row.partial-capture")
               }

@@ -232,7 +232,7 @@ public struct ChannelRoleCard<Extra: View>: View {
   /// 渠道行。下拉只列**声明支持该角色**的渠道——能力不兼容的选项不该出现在界面上。
   /// 两个 LLM 角色在同一行右边带「测试连接」(08-13 D3:纪要角色此前是遗漏不是设计——
   /// ConnectionProbe 的 30 秒外层硬超时本来就为纪要角色的 600s 超时准备)。
-  /// ASR 角色维持无按钮:无安全轻量探针的 adapter 不显示测试入口。
+  /// ASR 角色不显示「测试连接」:无安全轻量探针的 adapter 不给测试入口;选豆包时只多一个「怎么申请」。
   @ViewBuilder
   private var channelRow: some View {
     SettingsFormRow(role == .liveTranscriber ? "转写引擎" : "渠道", isFirst: true) {
@@ -271,6 +271,14 @@ public struct ChannelRoleCard<Extra: View>: View {
         if connectionState.isRunning {
           BreathingDots()
         }
+      }
+
+      // 选的是豆包（火山引擎）时给一个申请教程入口，打开随包的本地 HTML。
+      if isVolcengineASR {
+        Button("怎么申请") { BundledTutorial.doubaoASR.open() }
+          .buttonStyle(.v1Outline)
+          .help("打开豆包录音文件识别的申请教程")
+          .runtimeAccessibilityIdentifier("settings.tutorial.doubao")
       }
     }
   }

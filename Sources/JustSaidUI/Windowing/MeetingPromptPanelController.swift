@@ -13,7 +13,11 @@ final class MeetingPromptPanelController {
   static let stackGap = Tokens.V1.Space.sm
 
   let model = MeetingPromptViewModel()
+  /// 会议检测给的提醒。醒来提问在场时它被压住,不显示。
   private(set) var prompt: MeetingPrompt?
+  /// 醒来提问(录音中电脑睡眠)。同一时刻只显示一种,它排在最前。
+  private(set) var sleepPrompt: SleepWakePrompt?
+  private var isShowingAny: Bool { prompt != nil || sleepPrompt != nil }
   private(set) var isStackedBelowStrongAlert = false
   private var iconCache: [String: NSImage] = [:]
   private(set) lazy var panel: NSPanel = makePanel()
@@ -25,7 +29,7 @@ final class MeetingPromptPanelController {
     screenObserver = NotificationCenter.default
       .publisher(for: NSApplication.didChangeScreenParametersNotification)
       .sink { [weak self] _ in
-        guard let self, self.prompt != nil else { return }
+        guard let self, self.isShowingAny else { return }
         self.layout()
       }
   }
@@ -58,36 +62,41 @@ final class MeetingPromptPanelController {
     model.onScopeDismiss = { [weak controller] in controller?.dismissScopeNotice() }
   }
 
-  func apply(prompt: MeetingPrompt?, belowStrongAlert: Bool) {
+  func apply(prompt: MeetingPrompt?, sleepPrompt: SleepWakePrompt? = nil, belowStrongAlert: Bool) {
     self.prompt = prompt
+    self.sleepPrompt = sleepPrompt
     isStackedBelowStrongAlert = belowStrongAlert
-    guard let prompt else {
-      model.prompt = nil
+    model.sleepPrompt = sleepPrompt
+    model.prompt = sleepPrompt == nil ? prompt : nil
+    if let prompt, sleepPrompt == nil {
+      model.canExclude = MeetingDetectionController.canExclude(prompt.info.app)
+      model.icon = icon(for: prompt.info.app)
+    }
+    guard isShowingAny else {
       if isLoaded { panel.orderOut(nil) }
       return
     }
-    model.prompt = prompt
-    model.canExclude = MeetingDetectionController.canExclude(prompt.info.app)
-    model.icon = icon(for: prompt.info.app)
     layout()
     panel.orderFrontRegardless()
     // SwiftUI 宿主视图在本轮之后才按新内容定尺寸；下一拍再按实际大小排一次。
     DispatchQueue.main.async { [weak self] in
-      guard let self, self.prompt != nil else { return }
+      guard let self, self.isShowingAny else { return }
       self.layout()
     }
   }
 
   /// 点名强提醒出现或消失时重排位置。
   func restack(belowStrongAlert: Bool) {
-    guard prompt != nil, isStackedBelowStrongAlert != belowStrongAlert else { return }
+    guard isShowingAny, isStackedBelowStrongAlert != belowStrongAlert else { return }
     isStackedBelowStrongAlert = belowStrongAlert
     layout()
   }
 
   func invalidate() {
     prompt = nil
+    sleepPrompt = nil
     model.prompt = nil
+    model.sleepPrompt = nil
     if isLoaded { panel.orderOut(nil) }
   }
 

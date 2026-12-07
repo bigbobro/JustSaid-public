@@ -206,6 +206,8 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
   let captureLegFailures: [CaptureLegFailure]
   /// 看门狗重建额度耗尽后确认过的中断；恢复后仍保留历史。旧档案 = 空数组。
   let captureInterruptions: [CaptureInterruption]
+  /// 录音中电脑睡眠的整场暂停(meeting.json `sleepPauses`)。旧档案 = 空数组。
+  let sleepPauses: [SleepPause]
   /// 附加产物局部失败清单(英文纪要等)。旧档案无此字段 = 空数组。
   /// 整场 status 仍是 completed;只在纪要页提示,不惊动会议库列表与状态徽章。
   let partialArtifactFailures: [PartialArtifactFailure]
@@ -280,7 +282,7 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
     guard let endedAt, endedAt > startedAt else {
       return status == .recording ? "进行中" : "时长未知"
     }
-    let label = ElapsedTime.shortLabel(endedAt.timeIntervalSince(startedAt))
+    let label = ElapsedTime.shortLabel(recordedDuration(until: endedAt))
     // 被打断的会议,结束时间是按录音最后写入时间推的,标出来别让人当成准确时长。
     return status == .interrupted ? "约 \(label)" : label
   }
@@ -307,7 +309,13 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
     if let shortCoveredSeconds {
       return ElapsedTime.minutesLabel(TimeInterval(shortCoveredSeconds))
     }
-    return ElapsedTime.minutesLabel(endedAt.timeIntervalSince(startedAt))
+    return ElapsedTime.minutesLabel(recordedDuration(until: endedAt))
+  }
+
+  /// 录音时长:`endedAt - startedAt - 全部睡眠暂停`,与母带、转写、会议包同轴
+  /// (同 `MeetingMetadata.recordedDuration`)。没有暂停时就是墙钟跨度。
+  func recordedDuration(until endedAt: Date) -> TimeInterval {
+    SleepPause.meetingElapsed(at: endedAt, startedAt: startedAt, pauses: sleepPauses)
   }
 
   var languageLabel: String {
@@ -318,11 +326,20 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
     }
   }
 
-  /// 部分录音:整场 completed 但有单路失败或曾耗尽重建额度。老 failed 会议
-  /// 没有这些字段,不会误挂这个标识；已恢复的中断仍保留历史提示。
-  var hasPartialCapture: Bool {
-    !captureLegFailures.isEmpty || !captureInterruptions.isEmpty
+  /// 采集缺口归总(2026-12-07,`docs/features/partial-capture-label/`):散会位置取录音时长
+  /// (扣掉睡眠暂停),与 Core `MeetingMetadata.captureGapSummary` 同口径。
+  var captureGapSummary: CaptureGapSummary {
+    CaptureGapSummary(
+      captureLegFailures: captureLegFailures,
+      captureInterruptions: captureInterruptions,
+      meetingDurationSeconds: endedAt.map(recordedDuration(until:))
+    )
   }
+
+  /// 部分录音标记的短标签,如「麦克风缺 1 小时 40 分」。只算单路失败与停止前没恢复的中断;
+  /// 中断后已恢复的不挂标记,改在会议页「会中出过问题」那行记一笔。老 failed 会议
+  /// 没有这些字段,不会误挂。nil = 不挂标记。
+  var partialCaptureLabel: String? { captureGapSummary.label }
 
   /// 部分录音标识的悬停详情:永久缺失与已恢复区间使用各自准确话术。
   var partialCaptureSummary: String {

@@ -6,6 +6,8 @@ public struct TranscriptPaneView: View {
   private let segments: [TranscriptSegment]
   @Binding var presentation: LiveTranscriptPresentationState
   private let excludedRanges: [ExcludedRange]
+  /// 本场睡眠暂停;闭合的那几条在接缝处画一条分隔行(只在界面里,实时转写文件不动)。
+  private let sleepPauses: [SleepPause]
   private let onMarkChatFrom: ((TimeInterval) -> Void)?
   private let onRemoveExclusion: ((UUID) -> Void)?
 
@@ -18,12 +20,14 @@ public struct TranscriptPaneView: View {
     segments: [TranscriptSegment],
     presentation: Binding<LiveTranscriptPresentationState>,
     excludedRanges: [ExcludedRange] = [],
+    sleepPauses: [SleepPause] = [],
     onMarkChatFrom: ((TimeInterval) -> Void)? = nil,
     onRemoveExclusion: ((UUID) -> Void)? = nil
   ) {
     self.segments = segments
     _presentation = presentation
     self.excludedRanges = excludedRanges
+    self.sleepPauses = sleepPauses
     self.onMarkChatFrom = onMarkChatFrom
     self.onRemoveExclusion = onRemoveExclusion
   }
@@ -40,6 +44,37 @@ public struct TranscriptPaneView: View {
       Row(id: $0.element.0, index: $0.offset, segment: $0.element.1)
     }
   }
+
+  private enum SeamItem {
+    case row(Int)
+    case seam(String)
+  }
+
+  /// 接缝分隔行挂在哪一行之前(键为行序);接缝之后还没有转写的放在 `trailing`。
+  private var seamPlacement: (before: [Int: [String]], trailing: [String]) {
+    let items = SleepPause.insertingSeams(
+      into: segments.indices.map(SeamItem.row), pauses: sleepPauses,
+      time: { item in
+        guard case .row(let index) = item else { return nil }
+        return segments[index].t0
+      },
+      seam: { $0.seamText.map(SeamItem.seam) })
+    var before: [Int: [String]] = [:]
+    var pending: [String] = []
+    for item in items {
+      switch item {
+      case .seam(let text):
+        pending.append(text)
+      case .row(let index):
+        if !pending.isEmpty {
+          before[index] = pending
+          pending = []
+        }
+      }
+    }
+    return (before, pending)
+  }
+
   private var firstVisibleRow: LiveTranscriptRowID? {
     rowIDs.first { visibleRows.contains($0) }
   }
@@ -70,20 +105,29 @@ public struct TranscriptPaneView: View {
               .foregroundStyle(Tokens.Color.ink3)
               .runtimeAccessibilityIdentifier("transcript.live.empty")
           } else {
+            let seams = seamPlacement
             ForEach(rows) { row in
-              TranscriptRow(
-                segment: row.segment,
-                fontSize: textScale.size(Tokens.FontSize.bodyMinimum),
-                isHighlighted: presentation.highlightedRow == row.id,
-                excludedRangeID: ExclusionUI.coveringRange(at: row.segment.t0, in: excludedRanges)?
-                  .id,
-                onMarkChatFrom: onMarkChatFrom,
-                onRemoveExclusion: onRemoveExclusion
-              )
-              .id(row.id)
-              .background {
-                Color.clear.runtimeAccessibilityIdentifier("transcript.live.row.\(row.index)")
+              VStack(alignment: .leading, spacing: Tokens.Spacing.sm) {
+                ForEach(Array((seams.before[row.index] ?? []).enumerated()), id: \.offset) {
+                  SleepPauseSeamDivider(text: $0.element)
+                }
+                TranscriptRow(
+                  segment: row.segment,
+                  fontSize: textScale.size(Tokens.FontSize.bodyMinimum),
+                  isHighlighted: presentation.highlightedRow == row.id,
+                  excludedRangeID: ExclusionUI.coveringRange(
+                    at: row.segment.t0, in: excludedRanges)?.id,
+                  onMarkChatFrom: onMarkChatFrom,
+                  onRemoveExclusion: onRemoveExclusion
+                )
+                .background {
+                  Color.clear.runtimeAccessibilityIdentifier("transcript.live.row.\(row.index)")
+                }
               }
+              .id(row.id)
+            }
+            ForEach(Array(seams.trailing.enumerated()), id: \.offset) {
+              SleepPauseSeamDivider(text: $0.element)
             }
           }
         }
@@ -251,6 +295,25 @@ private struct TranscriptRow: View {
         onMarkChatFrom(segment.t0)
       }
     }
+  }
+}
+
+/// 睡眠暂停的接缝分隔行:居中一行 `type-meta` `color-ink-3`,两侧 `color-rule` 细线
+/// (与会中问答「新问题」分隔线同一写法,设计系统「电脑睡眠暂停」)。
+struct SleepPauseSeamDivider: View {
+  let text: String
+
+  var body: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      Text(text)
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+        .fixedSize()
+      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+    }
+    .accessibilityElement(children: .combine)
+    .runtimeAccessibilityIdentifier("transcript.live.sleep-seam")
   }
 }
 

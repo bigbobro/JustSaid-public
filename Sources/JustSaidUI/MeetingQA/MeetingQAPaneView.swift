@@ -11,7 +11,8 @@ enum MeetingQASidebarTab: String {
 struct MeetingQAHost {
   let settings: ProviderSettingsStore
   let meetingDirectory: URL?
-  let startedAt: Date?
+  /// 此刻的会议时刻(扣掉睡眠暂停);nil = 不在会中。提问时现取。
+  let meetingElapsed: () -> TimeInterval?
   let onOpenMeeting: (URL) -> Void
 }
 
@@ -87,7 +88,7 @@ struct MeetingQASidebar<Records: View>: View {
     return {
       MeetingQASnapshot(
         segments: segments, topics: topics, meetingDirectory: host.meetingDirectory,
-        startedAt: host.startedAt)
+        meetingElapsed: host.meetingElapsed())
     }
   }
 

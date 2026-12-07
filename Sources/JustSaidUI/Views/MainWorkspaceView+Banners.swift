@@ -21,22 +21,18 @@ extension MainWorkspaceView {
       hasIssue: recordingSession.issue != nil,
       microphoneRouteNotice: recordingSession.microphoneInputStatus.notice,
       hasLegHealthNotice: recordingSession.startedAt != nil
-        && CaptureLeg.allCases.contains { leg in
-          guard let health = recordingSession.legHealth[leg],
-            let startedAt = recordingSession.startedAt
-          else { return false }
-          return RecordingSession.makeLegHealthNotice(
-            leg: leg, health: health, startedAt: startedAt) != nil
-        },
+        && CaptureLeg.allCases.contains { recordingSession.legHealthNotice(for: $0) != nil },
       openChatRangeStart: openChatRange?.start,
       isMicrophonePaused: recordingSession.isMicrophonePaused,
       exclusionError: exclusionError,
       partialCaptureNotice: recordingSession.partialCaptureNotice,
+      hasPostMeetingProcess: summaryFeed.postMeetingStage != .none,
       postMeetingStage: isShowingPostMeetingDetail ? .none : summaryFeed.postMeetingStage,
       hasLanguageMismatch: languageMismatch != nil,
       isShowingLowRecognition: isShowingLowRecognition,
       systemScopeNotice: recordingSession.systemAudioScopeNotice,
-      liveEngineNotice: recordingSession.liveEngineNotice
+      liveEngineNotice: recordingSession.liveEngineNotice,
+      sleepPausedAt: appCoordinator.sleepWakePrompt?.sleptAt
     )
   }
 
@@ -110,6 +106,13 @@ extension MainWorkspaceView {
   @ViewBuilder
   private func noticeBody(_ id: String) -> some View {
     switch id {
+    case "sleep-paused":
+      if let prompt = appCoordinator.sleepWakePrompt {
+        SleepPauseBanner(
+          sleptAt: prompt.sleptAt,
+          onEnd: { appCoordinator.endSleepPausedMeetingFromPrompt() },
+          onContinue: { appCoordinator.resumeSleepPausedMeetingFromPrompt() })
+      }
     case "microphone-route":
       MicrophoneInputRouteBanner(status: recordingSession.microphoneInputStatus)
     case "leg-health":
@@ -123,7 +126,8 @@ extension MainWorkspaceView {
       // 闲聊=照录但不进纪要,两者定位不同。两条都永不折叠。
       MicrophonePauseBanner(
         isPaused: recordingSession.isMicrophonePaused,
-        pausedAt: microphonePausedAt
+        pausedAt: microphonePausedAt,
+        sleepPausedDuration: recordingSession.sleepPausedDuration(from:to:)
       ) {
         recordingSession.resumeMicrophone()
       }
@@ -196,6 +200,7 @@ extension MainWorkspaceView {
   /// 而 `.recording` 必然触发 `summaryFeed.start()` → 把横幅打回 `.none`。
   /// 单路失败的「部分完成」横幅(08-05 事故):非模态、不打断,如实说明哪路自何时
   /// 起缺失、保住了什么;会后进度行照常显示在下方——纪要仍会基于可用一路生成。
+  /// 显隐由 `LiveNoticeRegistry` 判定:跟会后处理一起收(2026-12-07)。
   ///
   /// 2026-09-20 从 `postMeetingBanner` 里拆出来:仲裁按条给,两条都在场时如果共用
   /// 同一个 body,同一块会被画两遍。
@@ -251,17 +256,9 @@ extension MainWorkspaceView {
   /// 横幅随之消失。
   @ViewBuilder
   private var legHealthBanner: some View {
-    if recordingSession.phase == .recording,
-      let startedAt = recordingSession.startedAt
-    {
-      let notices = CaptureLeg.allCases.compactMap { leg -> String? in
-        guard let health = recordingSession.legHealth[leg] else { return nil }
-        return RecordingSession.makeLegHealthNotice(
-          leg: leg,
-          health: health,
-          startedAt: startedAt
-        )
-      }
+    if recordingSession.phase == .recording, recordingSession.startedAt != nil {
+      // 时间码按会议时刻(扣掉睡眠暂停),与母带、转写同轴。
+      let notices = CaptureLeg.allCases.compactMap { recordingSession.legHealthNotice(for: $0) }
       if !notices.isEmpty {
         VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
           ForEach(notices, id: \.self) { notice in
@@ -363,5 +360,37 @@ public struct MicrophoneInputRouteBanner: View {
       DegradedBanner(text: notice)
         .runtimeAccessibilityIdentifier("microphone.input.notice")
     }
+  }
+}
+
+/// 醒来提问的主窗提示条(设计系统「电脑睡眠暂停」):警示级,描边「结束记录」、安静「继续记录」,
+/// 两颗按钮与会议提醒胶囊上的同名按钮做同一件事。10:42 是暂停那一刻的钟点,按显示时区。
+public struct SleepPauseBanner: View {
+  let sleptAt: Date
+  let onEnd: () -> Void
+  let onContinue: () -> Void
+
+  public init(sleptAt: Date, onEnd: @escaping () -> Void, onContinue: @escaping () -> Void) {
+    self.sleptAt = sleptAt
+    self.onEnd = onEnd
+    self.onContinue = onContinue
+  }
+
+  static func text(sleptAt: Date) -> String {
+    "电脑睡眠，录音已在 \(ChineseDateText.time(sleptAt)) 暂停。会开完了就结束记录。"
+  }
+
+  public var body: some View {
+    NoticeShell(level: .warn, systemImage: "moon.fill", text: Self.text(sleptAt: sleptAt)) {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        Button("结束记录", action: onEnd)
+          .buttonStyle(.v1Outline)
+          .runtimeAccessibilityIdentifier("cockpit.sleep-paused.end")
+        Button("继续记录", action: onContinue)
+          .buttonStyle(.v1Quiet)
+          .runtimeAccessibilityIdentifier("cockpit.sleep-paused.continue")
+      }
+    }
+    .runtimeAccessibilityIdentifier("cockpit.sleep-paused")
   }
 }

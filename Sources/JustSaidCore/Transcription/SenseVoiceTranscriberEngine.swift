@@ -27,6 +27,8 @@ public final class SenseVoiceTranscriberEngine: TranscriberEngine,
 
   private let modelDirectory: URL
   private let vadModelURL: URL
+  /// onnxruntime 会话配置文件(关线程池自旋);nil 或不可用时 provider 用 `"cpu"`。
+  private let onnxRuntimeSessionConfig: URL?
   private let runtime = LocalOfflineTranscriptionRuntime(
     engineDisplayName: "SenseVoice",
     loggerCategory: "SenseVoiceTranscriber"
@@ -52,10 +54,12 @@ public final class SenseVoiceTranscriberEngine: TranscriberEngine,
 
   public init(
     modelDirectory: URL = SenseVoiceTranscriberEngine.defaultModelDirectory(),
-    vadModelURL: URL = SenseVoiceTranscriberEngine.defaultVADModelURL()
+    vadModelURL: URL = SenseVoiceTranscriberEngine.defaultVADModelURL(),
+    onnxRuntimeSessionConfig: URL? = OnnxRuntimeSessionConfig.bundledFileURL
   ) {
     self.modelDirectory = modelDirectory
     self.vadModelURL = vadModelURL
+    self.onnxRuntimeSessionConfig = onnxRuntimeSessionConfig
   }
 
   /// sherpa-onnx 只认裸语言码:`auto/zh/en/ja/ko/yue`,空串等价 `auto`
@@ -80,7 +84,9 @@ public final class SenseVoiceTranscriberEngine: TranscriberEngine,
       let modelFiles = try SenseVoiceModelFiles(directory: modelDirectory)
       let recognizer = SenseVoiceRecognizer(
         modelFiles: modelFiles,
-        languageToken: Self.languageToken(for: language)
+        languageToken: Self.languageToken(for: language),
+        provider: OnnxRuntimeSessionConfig.provider(
+          configFile: onnxRuntimeSessionConfig, engine: "SenseVoice")
       )
       storeConfiguredLanguageToken(recognizer.configuredLanguageToken)
       // notice 级才落盘可取证:会中出错语种时,散会后要能证明识别器收到的是哪个 token。
@@ -159,7 +165,8 @@ private actor SenseVoiceRecognizer: OfflineSpeechRecognizer {
   /// `languageToken` 故意不给默认值:漏传就编译不过。
   /// (08-10 缺陷形态就是 wrapper 的 `language: String = ""` 默认值把漏传变成静默的
   /// `lang_auto`。)
-  init(modelFiles: SenseVoiceModelFiles, languageToken: String) {
+  /// `provider` 由 `OnnxRuntimeSessionConfig.provider` 给出(`"cpu"` 或 `"cpu:<可读配置文件>"`)。
+  init(modelFiles: SenseVoiceModelFiles, languageToken: String, provider: String) {
     let senseVoice = sherpaOnnxOfflineSenseVoiceModelConfig(
       model: modelFiles.model.path,
       language: languageToken,
@@ -171,7 +178,7 @@ private actor SenseVoiceRecognizer: OfflineSpeechRecognizer {
     let model = sherpaOnnxOfflineModelConfig(
       tokens: modelFiles.tokens.path,
       numThreads: 6,
-      provider: "cpu",
+      provider: provider,
       debug: 0,
       senseVoice: senseVoice
     )

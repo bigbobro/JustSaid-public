@@ -45,7 +45,9 @@ final class NotesController: ObservableObject {
     (@MainActor @Sendable (UUID, TimeInterval, TimeInterval) async throws -> String)?
 
   private var writer: NotesWriter?
-  private var recordingStartedAt: Date?
+  /// 会议时钟:墙钟时刻 → 会议时刻(`RecordingSession.meetingElapsed(at:)`,扣掉睡眠暂停)。
+  /// nil = 还没绑定录音,时刻记 0。
+  private var meetingClock: ((Date) -> TimeInterval)?
   private var markTokens: [UUID: NotesMarkToken] = [:]
   private var meetingGeneration: UInt64 = 0
   private var pendingWorkCounts: [UInt64: Int] = [:]
@@ -54,8 +56,8 @@ final class NotesController: ObservableObject {
   /// 与 `pendingWorkCounts` 同步增减,切换会议代次或关闭主窗都不会漏计仍在写的旧任务。
   private(set) static var pendingWriteTotal = 0
 
-  func bindRecordingStart(_ date: Date) {
-    recordingStartedAt = date
+  func bindMeetingClock(_ clock: @escaping (Date) -> TimeInterval) {
+    meetingClock = clock
   }
 
   /// 会议目录变化时（开始新录音 / 结束）重新指向对应的 notes.md，并清空上一场会议的列表。
@@ -77,10 +79,10 @@ final class NotesController: ObservableObject {
   }
 
   func currentElapsed(now: Date = Date()) -> TimeInterval {
-    guard let recordingStartedAt else {
+    guard let meetingClock else {
       return 0
     }
-    return max(0, now.timeIntervalSince(recordingStartedAt))
+    return max(0, meetingClock(now))
   }
 
   @discardableResult

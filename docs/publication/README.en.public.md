@@ -79,7 +79,7 @@ No cloud accounts or keys are bundled. Live transcription runs on local models a
 
 **Using your ChatGPT subscription:** in 模型与服务, click 新建渠道 (New Channel), choose ChatGPT 计划用量 (ChatGPT plan usage) as the provider, then click Continue with ChatGPT to sign in in your browser and pick a model for each role. Summaries and minutes count against your ChatGPT plan; post-meeting transcription still uses the recognition service above.
 
-Step-by-step guides (in Chinese) for Doubao recording-file recognition and Cloudflare R2 ship in the `docs/` folder at the root of the DMG. Keys are stored only in your Mac's keychain; give each credential the minimum permissions the app needs.
+Step-by-step guides (in Chinese) for Doubao recording-file recognition and Cloudflare R2 ship in the `docs/` folder at the root of the DMG; the 「怎么申请」 (How to apply) buttons under 「会后精转」 (post-meeting transcription) in the app's settings open them too. Keys are stored only in your Mac's keychain; give each credential the minimum permissions the app needs.
 
 ## Where your data goes
 
@@ -136,7 +136,7 @@ This produces an unpackaged executable; the DMG on Releases is the packaged, sig
 <details>
 <summary>Dependencies and repository scope</summary>
 
-Pinned versions of sherpa-onnx, Sparkle, WebRTC Audio Processing and transcribe.cpp. SwiftPM downloads a roughly 1.25 MB arm64 static XCFramework from the separate `deps-webrtc-apm-2.1` Release, and an arm64 dynamic XCFramework built from transcribe.cpp 0.4.0 (with ggml, MIT) from the separate `deps-transcribe-cpp-0.4.0` Release, and checks each pinned SHA-256; to install the app, still download the app's DMG.
+Pinned versions of sherpa-onnx, Sparkle, WebRTC Audio Processing and transcribe.cpp. SwiftPM downloads a roughly 1.25 MB arm64 static XCFramework from the separate `deps-webrtc-apm-2.1` Release, and an arm64 dynamic XCFramework built from transcribe.cpp 0.4.0 (with ggml, MIT, plus one local ggml-metal patch) from the separate `deps-transcribe-cpp-0.4.0-js1` Release, and checks each pinned SHA-256; to install the app, still download the app's DMG.
 
 This repository holds product source selected and exported from the development repository: the app and its two libraries. Verification fixtures, internal research notes and real meeting material are not included. Every export writes `PUBLIC_EXPORT_MANIFEST.json`, recording the source commit and file list; the export boundary is described in `docs/publication/PUBLIC_SCOPE.md`. Please don't submit recordings, credentials, signing material or any meeting data to this repository.
 

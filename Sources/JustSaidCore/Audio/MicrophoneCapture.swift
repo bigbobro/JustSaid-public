@@ -772,7 +772,8 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
     let startGeneration: UInt64
     let output: ObjectIdentifier?
     let processor: AVCaptureMicrophoneSampleProcessor
-    let epoch: UInt64
+    /// 本场会议时间轴(epoch 与睡眠暂停的关门/开门),跨重建与睡眠暂停沿用同一个。
+    let timeline: CaptureTimelineGate
     var confirmed: Bool
   }
 
@@ -791,6 +792,9 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
   private var latestRuntimeRecovery: MicrophoneRuntimeRecoveryRequest?
   private var runtimeRecoveryProgress:
     (request: MicrophoneRuntimeRecoveryRequest, frames: UInt64, at: Date)?
+  // Belongs to startGenerationLock. One per meeting: fresh start creates it, every
+  // admission (start, rebuild, sleep resume) reuses it, stop clears it.
+  private var timeline: CaptureTimelineGate?
 
   // Accessed only on captureQueue.
   private var session: AVCaptureSession?
@@ -1039,7 +1043,27 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
     let recoveryRequest = startGenerationLock.withLock { latestRuntimeRecovery }
     // A failed attempt cannot leave an earlier completion eligible to acknowledge it.
     startGenerationLock.withLock { runtimeRecoveryProgress = nil }
-    // 拆当前路径:VPIO 引擎与 AVCaptureSession 均可能在场,全部拆净,不碰 processor。
+    tearDownRouteKeepingProcessorOnCaptureQueue(processor)
+
+    let binding = try startPreferredRouteOnCaptureQueue(
+      target: target, expectedGeneration: expectedGeneration,
+      outputURL: configuration.outputURL,
+      sessionEpochHostTime: epochHostTime,
+      bufferHandler: configuration.bufferHandler,
+      reusingProcessor: processor
+    )
+    confirmRuntimeRecoveryRebuild(recoveryRequest, generation: sessionObservationGeneration)
+    logger.notice(
+      "麦克风采集管线已重建（路径：\(self.activeRoute?.rawValue ?? "unknown", privacy: .public)）"
+    )
+    return binding
+  }
+
+  /// 拆当前路径:VPIO 引擎与 AVCaptureSession 均可能在场,全部拆净,不碰 processor。
+  /// rebuild 与睡眠暂停共用。
+  private func tearDownRouteKeepingProcessorOnCaptureQueue(
+    _ processor: AVCaptureMicrophoneSampleProcessor
+  ) {
     retireInputAdmission()
     // Accepted old-route buffers must see the old publication. Do this before
     // teardown clears it or the replacement route starts confirmed callbacks.
@@ -1057,19 +1081,36 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
     session = nil
     audioOutput = nil
     publishRoute(nil)
+  }
 
-    let binding = try startPreferredRouteOnCaptureQueue(
-      target: target, expectedGeneration: expectedGeneration,
-      outputURL: configuration.outputURL,
-      sessionEpochHostTime: epochHostTime,
-      bufferHandler: configuration.bufferHandler,
-      reusingProcessor: processor
-    )
-    confirmRuntimeRecoveryRebuild(recoveryRequest, generation: sessionObservationGeneration)
-    logger.notice(
-      "麦克风采集管线已重建（路径：\(self.activeRoute?.rawValue ?? "unknown", privacy: .public)）"
-    )
-    return binding
+  public func closeForSleep(atHostTime hostTime: UInt64) {
+    startGenerationLock.withLock { timeline }?.close(fromHostTime: hostTime)
+  }
+
+  /// 收采集源、保留 writer:拆掉当前路径(与 rebuild 的拆一半相同),排空已接收的样本写进母带。
+  /// processor(writer/降混/统计)、暂停门、`sessionEpochHostTime`、`startConfiguration` 都不动,
+  /// 「继续」由会话调 `rebuild(target:)` 重走路由决策,结束由 `stop()` 收尾 processor。
+  public func suspendForSleep() async throws {
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      captureQueue.async { [self] in
+        guard
+          startConfiguration != nil, sessionEpochHostTime != nil,
+          let processor = sampleProcessor
+        else {
+          continuation.resume(
+            throwing: AudioCaptureError.microphoneUnavailable("麦克风采集未在运行，无法暂停"))
+          return
+        }
+        tearDownRouteKeepingProcessorOnCaptureQueue(processor)
+        logger.notice("麦克风因电脑睡眠暂停：采集源已拆，母带写入器保留")
+        continuation.resume()
+      }
+    }
+  }
+
+  public func reopenAfterSleep(sessionEpochHostTime: UInt64, fromHostTime: UInt64) {
+    startGenerationLock.withLock { timeline }?.reopen(
+      epochHostTime: sessionEpochHostTime, fromHostTime: fromHostTime)
   }
 
   public func captureOutput(
@@ -1089,10 +1130,11 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
       guard presentationTime.isValid, presentationSeconds.isFinite, presentationSeconds >= 0 else {
         throw IncrementalM4AWriterError.invalidState("AVCaptureSession 样本缺少有效 host-time 时间戳")
       }
-      let captureTime = AudioCaptureClock.secondsSinceEpoch(
-        hostTime: AVAudioTime.hostTime(forSeconds: presentationSeconds),
-        epochHostTime: admission.epoch
-      )
+      // 睡眠暂停关门之后、开门之前的样本直接不收。
+      guard
+        let captureTime = admission.timeline.captureTime(
+          hostTime: AVAudioTime.hostTime(forSeconds: presentationSeconds))
+      else { return }
       let owned = try AVCaptureMicrophoneSampleProcessor.makePCMBuffer(from: sampleBuffer)
       verificationBeforeAdmission?(.avCaptureSession)
       try admit(owned, at: captureTime, admission: admission)
@@ -1108,10 +1150,10 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
         guard time.isHostTimeValid else {
           throw IncrementalM4AWriterError.invalidState("VPIO tap 缺少有效 hostTime")
         }
+        guard let captureTime = admission.timeline.captureTime(hostTime: time.hostTime) else {
+          return
+        }
         let owned = try AVCaptureMicrophoneSampleProcessor.copyPCMBuffer(buffer)
-        let captureTime = AudioCaptureClock.secondsSinceEpoch(
-          hostTime: time.hostTime, epochHostTime: admission.epoch
-        )
         verificationBeforeAdmission?(.vpio)
         try admit(owned, at: captureTime, admission: admission)
       } catch { recordCallbackFailure(error, admission: admission) }
@@ -1156,9 +1198,11 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
     try startGenerationLock.withLock {
       guard startGeneration == expectedGeneration else { throw CancellationError() }
       inputAttemptGeneration &+= 1
+      let timeline = self.timeline ?? CaptureTimelineGate(epochHostTime: epoch)
+      self.timeline = timeline
       let admission = InputAdmission(
         generation: inputAttemptGeneration, startGeneration: expectedGeneration,
-        output: output.map(ObjectIdentifier.init), processor: processor, epoch: epoch,
+        output: output.map(ObjectIdentifier.init), processor: processor, timeline: timeline,
         confirmed: false
       )
       inputAdmission = admission
@@ -1205,6 +1249,7 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
     startGenerationLock.withLock {
       latestRuntimeRecovery = nil
       runtimeRecoveryProgress = nil
+      timeline = CaptureTimelineGate(epochHostTime: sessionEpochHostTime)
     }
     lossStatsBox.reset()
     pauseGate.reset()
@@ -1771,6 +1816,7 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
     startGenerationLock.withLock {
       latestRuntimeRecovery = nil
       runtimeRecoveryProgress = nil
+      timeline = nil
     }
     isRunning = false
     stopStatsLogging()

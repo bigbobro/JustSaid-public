@@ -950,9 +950,9 @@ of the date such litigation is filed.
 
 --------------------------------------------------------------------------------
 
-transcribe.cpp 0.4.0 / JustSaidTranscribe (Pro mode GPU transcription)
+transcribe.cpp 0.4.0 / JustSaidTranscribe 0.4.0-js1 (Pro mode GPU transcription)
 https://github.com/handy-computer/transcribe.cpp/tree/f1dcd15858c4bbba87ca97862b4e448b2cf15b8f
-https://github.com/bigbobro/JustSaid-public/releases/tag/deps-transcribe-cpp-0.4.0
+https://github.com/bigbobro/JustSaid-public/releases/tag/deps-transcribe-cpp-0.4.0-js1
 
 JustSaidTranscribe.framework is embedded in JustSaid.app (re-signed). It is
 transcribe.cpp v0.4.0 built from the commit above as one dynamic framework that
@@ -962,6 +962,13 @@ patches), the tinyBLAS (llamafile sgemm) CPU kernels inside ggml, the YaRN
 RoPE scaling snippet inside ggml, miniz 3.1.1 and code translated from Silero
 VAD; all are MIT-licensed. The following license texts are reproduced from the
 transcribe.cpp source tree at that commit.
+
+Local modification: JustSaid applies its own patch to the vendored ggml before
+building (ggml/src/ggml-metal/ggml-metal-device.m: the Metal residency-set
+keep-alive thread sleeps while idle instead of waking every 5 ms). The patch
+files are kept in the JustSaid repository under Scripts/transcribe-cpp/patches/
+and are listed with their SHA-256 in BuildProvenance.json inside the release
+asset (package 0.4.0-js1). The modified code remains under the MIT license.
 
 ========================================================================
 LICENSE (transcribe.cpp)

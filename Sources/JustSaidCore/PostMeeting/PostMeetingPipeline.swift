@@ -316,7 +316,8 @@ public struct PostMeetingPipeline: Sendable {
       title: metadata.title,
       topics: input.summaryTopics,
       transcript: input.liveTranscript,
-      captureLegFailures: metadata.captureLegFailures ?? []
+      captureGapDescriptions: metadata.captureGapSummary.missingDescriptions,
+      sleepPauses: metadata.sleepPauses
     )
     do {
       try meetingStore.commitQuickDraftIfAbsent(
@@ -904,7 +905,8 @@ public struct PostMeetingPipeline: Sendable {
         document: document,
         topics: input.summaryTopics,
         exclusionPolicy: ExclusionPolicy(metadata: currentMetadata),
-        outputLanguage: .chinese
+        outputLanguage: .chinese,
+        sleepPauses: currentMetadata.sleepPauses
       )
       let structuredSidecar = try StructuredArtifactCodec.encode(document)
       wroteMinutesFull = try meetingStore.commitFormalMinutes(
@@ -1929,7 +1931,8 @@ public struct PostMeetingPipeline: Sendable {
       document: document,
       topics: topics,
       exclusionPolicy: ExclusionPolicy(metadata: currentMetadata),
-      outputLanguage: .chinese
+      outputLanguage: .chinese,
+      sleepPauses: currentMetadata.sleepPauses
     )
     let structuredSidecar = try StructuredArtifactCodec.encode(document)
     try meetingStore.finalizeStreamingChineseMinutes(
@@ -2023,9 +2026,12 @@ public struct PostMeetingPipeline: Sendable {
       speakerNames: speakerNames,
       dismissed: metadata.dismissedSpeakerSuggestions ?? []
     )
+    // 睡眠暂停的接缝只插在带给模型的这一份里,模型不会把睡前睡后的话接成一句、一个话题;
+    // 认名与收割仍读不带接缝的 `modelTranscript`。
     let request = Self.minutesRequest(
       outputLanguage: outputLanguage,
-      transcript: modelTranscript,
+      transcript: SleepPause.insertingModelSeams(
+        into: modelTranscript, pauses: metadata.sleepPauses),
       notes: notes,
       frozenActionItems: frozenActionItems,
       dictionaryEntries: entries,
@@ -2611,7 +2617,8 @@ extension PostMeetingPipeline {
     title: String,
     topics: [SummaryTopic],
     transcript: [TranscriptSegment],
-    captureLegFailures: [CaptureLegFailure] = []
+    captureGapDescriptions: [String] = [],
+    sleepPauses: [SleepPause]? = nil
   ) -> String {
     var lines = [
       "# \(TextAssetSanitizer.sanitize(title)) · 会议纪要",
@@ -2619,10 +2626,13 @@ extension PostMeetingPipeline {
       "> **速记版·权威转写完成后可生成正式纪要**",
       "> 此版本仅由本地会中总结与速记拼装；待权威转写就绪后再生成正式纪要。",
     ]
-    // 部分完成的会议(单路采集失败)在头部引言块如实标注缺失:哪一路、从第几分几秒起。
-    for failure in captureLegFailures {
-      lines.append("> 注意：\(failure.missingDescription)，该路缺失时段不在录音与纪要中。")
+    // 有部分录音标记的会议在头部引言块如实标注缺失:单路缺失写哪一路、从第几分几秒起;
+    // 停止前没恢复的中断写哪一路、何时中断(2026-12-07)。已恢复的中断不写。
+    for description in captureGapDescriptions {
+      lines.append("> 注意：\(description)，该路缺失时段不在录音与纪要中。")
     }
+    // 继续记录过的睡眠暂停各写一行(App 确定性写入);在暂停中结束的那段不写。
+    lines.append(contentsOf: SleepPause.resumed(sleepPauses).compactMap(\.minutesNoticeLine))
     lines.append(contentsOf: [
       "",
       "## 当前话题摘要",
@@ -3508,7 +3518,8 @@ extension PostMeetingPipeline {
     document: MeetingMinutesDocument,
     topics: [SummaryTopic],
     exclusionPolicy: ExclusionPolicy,
-    outputLanguage: MeetingLanguage
+    outputLanguage: MeetingLanguage,
+    sleepPauses: [SleepPause]? = nil
   ) -> String {
     let titleSuffix: String
     let coreHeading: String
@@ -3563,9 +3574,14 @@ extension PostMeetingPipeline {
     var lines = [
       "# \(TextAssetSanitizer.sanitize(title)) · \(titleSuffix)",
       "",
-      "## \(coreHeading)",
-      "",
     ]
+    // 继续记录过的睡眠暂停在开头各写一行注意(App 确定性写入,不靠模型)。
+    // 定稿文字只有中文,英文纪要不加。
+    if outputLanguage == .chinese {
+      let notices = SleepPause.resumed(sleepPauses).compactMap(\.minutesNoticeLine)
+      if !notices.isEmpty { lines += notices + [""] }
+    }
+    lines += ["## \(coreHeading)", ""]
     let conclusions = document.coreConclusions.prefix(3).map(\.content.text)
     lines.append(contentsOf: bulletLines(Array(conclusions), emptyText: emptyBullet))
     lines += ["", "## \(discussionHeading)", ""]

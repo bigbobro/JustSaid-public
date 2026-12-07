@@ -49,7 +49,7 @@ public enum MeetingQAContextBuilder {
       .filter { $0.isFinal && !exclusion.isExcluded(time: $0.t0) }
       .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
       .sorted { $0.t0 < $1.t0 }
-    let transcript = transcriptSection(lines)
+    let transcript = transcriptSection(lines, sleepPauses: metadata?.sleepPauses)
     let past = metadata.map { pastMeetings(for: $0, store: store) } ?? ([], "")
     return MeetingQAContext(
       transcriptSection: transcript.text,
@@ -61,7 +61,9 @@ public enum MeetingQAContextBuilder {
     )
   }
 
-  private static func transcriptSection(_ segments: [TranscriptSegment])
+  private static func transcriptSection(
+    _ segments: [TranscriptSegment], sleepPauses: [SleepPause]? = nil
+  )
     -> (text: String, range: ClosedRange<TimeInterval>?, truncated: Bool)
   {
     guard !segments.isEmpty else {
@@ -85,7 +87,15 @@ public enum MeetingQAContextBuilder {
     if truncated {
       header += "；会议较长，\(MeetingQATimeLabel.format(first.t0)) 之前的部分没有带上"
     }
-    let text = ([header] + kept.map(\.1)).joined(separator: "\n")
+    // 继续记录过的睡眠暂停在接缝处插一行,模型不会把睡前睡后的话接成一句;
+    // 截掉的开头之前的接缝不带。
+    let body = SleepPause.insertingSeams(
+      into: kept.map { (Optional($0.0.t0), $0.1) },
+      pauses: SleepPause.resumed(sleepPauses).filter { !truncated || $0.meetingTime > first.t0 },
+      time: { $0.0 },
+      seam: { pause in pause.modelSeamLine.map { (nil, $0) } }
+    ).map(\.1)
+    let text = ([header] + body).joined(separator: "\n")
     return (text, first.t0...max(first.t0, last.t1), truncated)
   }
 

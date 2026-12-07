@@ -79,6 +79,12 @@ public final class MeetingDetectionController: ObservableObject {
   private var scopeFallbackTimer: Task<Void, Never>?
   /// 点了「开始记录」到 `actions.start` 返回之间为真：这段时间开始提醒保持隐藏。
   private var isStartingFromPrompt = false
+  /// 这一场是在电脑睡眠暂停中结束的（会议结束在睡前那一刻）。这时仍在通话的 App 照常出开始提醒，
+  /// 不按「记录结束时仍在通话、这次不再提醒」处理（Shaobo 2026-12-07）：那通电话不在这场会里。
+  private var endedWhileSleepPaused = false
+  /// 别处正在「先结束暂停那场、再开新的一场」(首页开始记录):这段空隙开始提醒保持隐藏,
+  /// 不然旧会议一结束、新会议还没进 starting,进行中的通话会闪出一下开始提醒。
+  private var startsElsewhere = 0
 
   public init(
     monitor: MicrophoneUsageMonitor,
@@ -105,6 +111,14 @@ public final class MeetingDetectionController: ObservableObject {
     recordingSession.$phase
       .removeDuplicates()
       .sink { [weak self] in self?.phaseChanged($0) }
+      .store(in: &cancellables)
+    // 暂停中结束时 `stop()` 先清暂停态、后置终态相位:清暂停时相位还是 stopping。
+    recordingSession.$sleepPause
+      .removeDuplicates()
+      .sink { [weak self] pause in
+        guard let self, pause == nil, self.phase == .stopping else { return }
+        self.endedWhileSleepPaused = true
+      }
       .store(in: &cancellables)
     recordingSession.$systemAudioScopeNotice
       .removeDuplicates()
@@ -185,6 +199,7 @@ public final class MeetingDetectionController: ObservableObject {
     phase = newPhase
     switch newPhase {
     case .recording:
+      endedWhileSleepPaused = false
       if !monitorKnowsRecording {
         monitorKnowsRecording = true
         monitor.recordingDidStart(tracking: recordingSession?.sourceApp?.app.key)
@@ -195,7 +210,8 @@ public final class MeetingDetectionController: ObservableObject {
         // 记录结束时仍在通话的 App，这一次通话不再弹开始提醒。
         let tracked = monitor.trackedAppKey
         monitor.recordingDidStop()
-        if let tracked { monitor.ignore(appKey: tracked) }
+        if let tracked, !endedWhileSleepPaused { monitor.ignore(appKey: tracked) }
+        endedWhileSleepPaused = false
         stopInfo = nil
       }
     case .starting, .stopping:
@@ -222,12 +238,23 @@ public final class MeetingDetectionController: ObservableObject {
       case nil: return nil
       }
     case .idle, .completed, .failed:
-      guard !isStartingFromPrompt else { return nil }
+      guard !isStartingFromPrompt, startsElsewhere == 0 else { return nil }
       return monitor.promptCandidates.first { !excludedKeys.contains($0.app.key) }
         .map(MeetingPrompt.start)
     case .starting, .stopping:
       return nil
     }
+  }
+
+  /// 首页「开始记录」在电脑睡眠暂停中先结束暂停那场再开新的:开始前后各调一次,成对使用。
+  public func beginStartingElsewhere() {
+    startsElsewhere += 1
+    refresh()
+  }
+
+  public func endStartingElsewhere() {
+    startsElsewhere = max(0, startsElsewhere - 1)
+    refresh()
   }
 
   // MARK: - 提醒上的动作

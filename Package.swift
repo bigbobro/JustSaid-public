@@ -36,12 +36,12 @@ let package = Package(
         "https://github.com/bigbobro/JustSaid-public/releases/download/deps-webrtc-apm-2.1/JustSaidWebRTCApm-2.1-macos-arm64.xcframework.zip",
       checksum: "1b6ba79507ab17caa9bf6ad607286a32bbad667124570c12fed692f4959be9f1"
     ),
-    // transcribe.cpp 0.4.0 动态 framework(Pro 模式),由 Scripts/build-transcribe-cpp.sh 构建。
+    // transcribe.cpp 0.4.0 + 本地补丁(js1)动态 framework(Pro 模式),由 Scripts/build-transcribe-cpp.sh 构建。
     .binaryTarget(
       name: "JustSaidTranscribe",
       url:
-        "https://github.com/bigbobro/JustSaid-public/releases/download/deps-transcribe-cpp-0.4.0/JustSaidTranscribe-0.4.0-macos-arm64.xcframework.zip",
-      checksum: "a700aaa8bff1d577a143b1dc154762f0bf3dbb03448ca8e0f21c658a2edf99dc"
+        "https://github.com/bigbobro/JustSaid-public/releases/download/deps-transcribe-cpp-0.4.0-js1/JustSaidTranscribe-0.4.0-js1-macos-arm64.xcframework.zip",
+      checksum: "630998cc2105902d34539084c22a427125e70e8f62fa47433cc67ae7e50a3a19"
     ),
     .target(
       name: "JustSaidCore",

@@ -81,6 +81,14 @@ extension MainWorkspaceView {
       .onChange(of: recordingSession.phase) { _, phase in
         if phase != .recording { dismissMeetingConfirmations() }
       }
+      // 醒来提问点「结束记录」遇到未封口闲聊先问封口;这个框没结束会议就收起(「返回继续录」),
+      // 会议仍在暂停,醒来提问回到胶囊和提示条。
+      .onChange(of: isConfirmingChatClose) { _, isConfirming in
+        guard !isConfirming, recordingSession.phase == .recording,
+          recordingSession.sleepPause != nil
+        else { return }
+        appCoordinator.restoreSleepWakePromptIfStillPaused()
+      }
       // 散会兜底(PRD 硬要求):开区间忘封口 = start 之后整场不进纪要。
       // 「封口并结束」是默认动作;「撤销」留给误触开关的情况。
       // 2026-12-04 起只有会议提醒胶囊的「结束记录」走到这里;顶栏与菜单的「结束会议」用上面的结束选择。

@@ -146,6 +146,7 @@ struct JustSaidApp: App {
     )
     appCoordinator.appUpdates = appUpdater?.model
     QuitConfirmation.install(recordingSession: recordingSession, appCoordinator: appCoordinator)
+    SystemPowerHook.install(appCoordinator: appCoordinator, recordingSession: recordingSession)
   }
 
   var body: some Scene {

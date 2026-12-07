@@ -23,3 +23,6 @@ docs/archive/trellis-tasks/10-15-local-asr-tiering/research/tools/stage-a/probe.
 docs/archive/trellis-tasks/10-15-local-asr-tiering/research/tools/stage-a/gpu-adapter.patch whitespace=-blank-at-eol
 # Stage-A as-built patches copied verbatim into run summaries (PR #209).
 docs/archive/trellis-tasks/10-15-local-asr-tiering/research/runs/*/as-run/*.patch whitespace=-blank-at-eol
+
+# Blank context markers in the transcribe.cpp local patches applied by Scripts/build-transcribe-cpp.sh.
+Scripts/transcribe-cpp/patches/*.patch whitespace=-blank-at-eol

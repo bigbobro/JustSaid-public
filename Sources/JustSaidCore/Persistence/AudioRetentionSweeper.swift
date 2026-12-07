@@ -63,34 +63,39 @@ public struct AudioRetentionSweeper {
     var result = AudioRetentionSweepResult()
 
     for record in store.listMeetings() {
-      let meetingDay = calendar.startOfDay(for: record.metadata.startedAt)
-      guard let expiry = calendar.date(byAdding: .day, value: dayCount, to: meetingDay),
-        expiry < today
-      else {
-        result.skippedMeetings.append("\(record.paths.directory.lastPathComponent):未超期")
-        continue
-      }
+      // 每场一个池:循环跑在一个 GCD work item 里,不包池的话 Foundation 临时对象要等整轮扫完才释放
+      // (票 long-meeting-perf/05:99 场超期会议攒到 1.2 GB 峰值)。
+      try autoreleasepool {
+        let meetingDay = calendar.startOfDay(for: record.metadata.startedAt)
+        guard let expiry = calendar.date(byAdding: .day, value: dayCount, to: meetingDay),
+          expiry < today
+        else {
+          result.skippedMeetings.append("\(record.paths.directory.lastPathComponent):未超期")
+          return
+        }
 
-      let artifacts = MeetingArtifacts.read(from: record.paths, fileManager: fileManager)
-      guard artifacts.transcript != nil else {
-        result.skippedMeetings.append("\(record.paths.directory.lastPathComponent):未精转豁免")
-        continue
-      }
+        // 只需要「有没有精转稿」:只读 transcript.md,判据与 `MeetingArtifacts.read(...).transcript != nil`
+        // 是同一个函数。不读整份产物(会中总结历史的 sidecar 解码加正则清洗,每场约 0.15 s CPU)。
+        guard MeetingArtifacts.hasTranscript(at: record.paths, fileManager: fileManager) else {
+          result.skippedMeetings.append("\(record.paths.directory.lastPathComponent):未精转豁免")
+          return
+        }
 
-      let audioFiles =
-        try topLevelM4AFiles(in: record.paths.directory)
-        + echoReductionAudioFiles(in: record)
-      for file in audioFiles {
-        try fileManager.removeItem(at: file)
-        let relativePath = String(file.path.dropFirst(record.paths.directory.path.count + 1))
-        let line = "\(record.paths.directory.lastPathComponent)/\(relativePath)"
-        result.deletedFiles.append(line)
-        try appendLog(
-          to: diagnosticsRoot,
-          now: now,
-          line:
-            "\(isoFormatter.string(from: now)) policy=\(policy.rawValue) deleted \(line)"
-        )
+        let audioFiles =
+          try topLevelM4AFiles(in: record.paths.directory)
+          + echoReductionAudioFiles(in: record)
+        for file in audioFiles {
+          try fileManager.removeItem(at: file)
+          let relativePath = String(file.path.dropFirst(record.paths.directory.path.count + 1))
+          let line = "\(record.paths.directory.lastPathComponent)/\(relativePath)"
+          result.deletedFiles.append(line)
+          try appendLog(
+            to: diagnosticsRoot,
+            now: now,
+            line:
+              "\(isoFormatter.string(from: now)) policy=\(policy.rawValue) deleted \(line)"
+          )
+        }
       }
     }
     DiagnosticLogRetention.prune(
