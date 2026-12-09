@@ -62,6 +62,46 @@ final class SendablePCMBuffer: @unchecked Sendable {
 
     value = copy
   }
+
+  /// 同样是私有拷贝，只把声明的采样率换成实测送帧速率(样本字节不变)，供系统声速率校正用
+  /// (`SystemAudioRateCorrector`)。放在这里而不是返回裸 buffer:拷贝过程中源和目标的指针一起传给
+  /// memcpy,Swift 6 的区域分析会把拷贝并进源 buffer 的区域，裸 buffer 就不能 `sending` 给转换器。
+  init(relabeling buffer: AVAudioPCMBuffer, sampleRate: Double) throws {
+    var description = buffer.format.streamDescription.pointee
+    description.mSampleRate = sampleRate
+    let format: AVAudioFormat? =
+      if let layout = buffer.format.channelLayout {
+        AVAudioFormat(streamDescription: &description, channelLayout: layout)
+      } else {
+        AVAudioFormat(streamDescription: &description)
+      }
+    guard
+      let format,
+      let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength)
+    else {
+      throw SystemAudioRateCorrectionError.relabelFailed("无法分配缓冲区")
+    }
+    copy.frameLength = buffer.frameLength
+    let source = UnsafeMutableAudioBufferListPointer(
+      UnsafeMutablePointer(mutating: buffer.audioBufferList))
+    let destination = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+    guard source.count == destination.count else {
+      throw SystemAudioRateCorrectionError.relabelFailed("缓冲区数量不一致")
+    }
+    for index in 0..<source.count {
+      let byteCount = Int(source[index].mDataByteSize)
+      guard
+        byteCount <= Int(destination[index].mDataByteSize),
+        let from = source[index].mData,
+        let to = destination[index].mData
+      else {
+        throw SystemAudioRateCorrectionError.relabelFailed("缓冲区大小不一致")
+      }
+      memcpy(to, from, byteCount)
+      destination[index].mDataByteSize = UInt32(byteCount)
+    }
+    value = copy
+  }
 }
 
 final class PCMBufferConverter: @unchecked Sendable {

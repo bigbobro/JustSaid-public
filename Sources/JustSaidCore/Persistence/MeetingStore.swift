@@ -58,9 +58,6 @@ public struct MeetingPaths: Sendable {
   public var liveTranscript: URL { directory.appendingPathComponent("transcript-live.jsonl") }
   public var transcript: URL { directory.appendingPathComponent("transcript.md") }
   public var completeness: URL { directory.appendingPathComponent("completeness.json") }
-  /// 完整性缺口人工放行 sidecar(08-21 ack 单):scan 每次原子重写 completeness.json,
-  /// 放行状态必须独立存活;缺失 = 无放行。见 `CompletenessAckStore`。
-  public var completenessAck: URL { directory.appendingPathComponent("completeness-ack.json") }
   public var notes: URL { directory.appendingPathComponent("notes.md") }
   public var summaryHistory: URL {
     directory.appendingPathComponent("summary-history", isDirectory: true)
@@ -338,8 +335,9 @@ public final class MeetingStore: @unchecked Sendable {
   }
 
   /// 启动时可能同时续查多场精转；这些目录仍有真实任务在跑，不能被孤儿修复误标 interrupted。
-  /// 录制中电脑睡着后断电、崩溃或强退,meeting.json 里留着未闭合的睡眠暂停:结束时间取睡前那一刻
-  /// (`sleptAt`),不取录音文件的最后修改时间,并记一条 `recording.sleepEnd`(origin=launchRepair)。
+  /// 录制中电脑睡着后断电、崩溃或强退,meeting.json 里留着未闭合的整场暂停:结束时间取暂停那一刻
+  /// (`sleptAt`),不取录音文件的最后修改时间,并记一条 `recording.sleepEnd`(合盖)或
+  /// `recording.manualPauseEnd`(主动),origin=launchRepair。
   @discardableResult
   public func reconcileInterruptedMeetings(
     excludingAnyOf activeDirectories: Set<URL>,
@@ -360,12 +358,13 @@ public final class MeetingStore: @unchecked Sendable {
           $0.endedAt = fallbackEnd
         }
       }
-      if openSleepPause != nil {
+      if let openSleepPause {
+        let operation = openSleepPause.cause == .manual ? "manualPauseEnd" : "sleepEnd"
         diagnosticLedger.append(
-          event: "recording.sleepEnd",
+          event: "recording.\(operation)",
           source: "MeetingStore",
           fields: DiagnosticEventFields(
-            family: "audio", operation: "sleepEnd", purpose: "recording",
+            family: "audio", operation: operation, purpose: "recording",
             origin: "launchRepair",
             meetingHash: MeetingDiagnosticsPackageExporter.meetingHash(for: record.metadata.id),
             outcome: "ended"
@@ -867,12 +866,126 @@ public final class MeetingStore: @unchecked Sendable {
         $0.postMeetingSystemRequestID = requestID
       }
       $0.postMeetingSubmittedAt = submittedAt
+      Self.removePendingSubmission(for: source, in: &$0)
       $0.appendPostMeetingStage(
         "submitted",
         at: submittedAt,
         detail: "request_id 后 8 位:\(String(requestID.suffix(8)))"
       )
     }
+  }
+
+  /// 票 27:提交请求发出**之前**一笔写入任务身份、「未确认提交」记录与 `submitting` 阶段。
+  /// 写不进去就不提交(调用方按提交前失败处理)。此后进程死掉、超时或断线,启动时都按原 ID 去查。
+  @discardableResult
+  public func recordPostMeetingSubmissionAttempt(
+    _ attempt: PostMeetingPendingSubmission,
+    at paths: MeetingPaths
+  ) throws -> MeetingMetadata {
+    try mutateMetadata(at: paths) {
+      guard !$0.finalized else {
+        throw MeetingStoreError.finalized
+      }
+      switch attempt.source {
+      case .me:
+        $0.postMeetingMicrophoneRequestID = attempt.requestID
+      case .others:
+        $0.postMeetingSystemRequestID = attempt.requestID
+      }
+      Self.removePendingSubmission(for: attempt.source, in: &$0)
+      $0.postMeetingPendingSubmissions = ($0.postMeetingPendingSubmissions ?? []) + [attempt]
+      $0.appendPostMeetingStage("submitting", at: attempt.sentAt)
+    }
+  }
+
+  /// 火山明确拒绝了这笔提交(或确认没受理、本轮不再重交):删掉「未确认提交」记录。
+  @discardableResult
+  public func clearPostMeetingSubmissionAttempt(
+    source: AudioSource,
+    detail: String,
+    at paths: MeetingPaths
+  ) throws -> MeetingMetadata {
+    try mutateMetadata(at: paths) {
+      Self.removePendingSubmission(for: source, in: &$0)
+      $0.appendPostMeetingStage("submitRejected", detail: detail)
+    }
+  }
+
+  /// 提交结果不明,本轮暂时查不清(查询失败):记一条阶段,「未确认提交」记录原样留着。
+  @discardableResult
+  public func recordPostMeetingSubmissionUnresolved(
+    detail: String,
+    at paths: MeetingPaths,
+    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+  ) throws -> MeetingMetadata {
+    try synchronized {
+      var metadata = try read(from: paths)
+      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      guard metadata.appendPostMeetingStage("submitUncertain", detail: detail) else {
+        return metadata
+      }
+      try write(metadata, to: paths)
+      return metadata
+    }
+  }
+
+  /// 启动恢复按原 ID 查到了任务(票 27):每个来源换成确认后的任务身份(日语会议没交上的分段写成
+  /// 占位)、删「未确认提交」记录、补提交时刻,和「submitConfirmed」阶段一笔写入。
+  /// 仍要求续查快照没被取代(用户没在这期间手动重转)。
+  @discardableResult
+  public func confirmPostMeetingSubmissions(
+    _ confirmed: [(source: AudioSource, requestID: String, sentAt: Date)],
+    at paths: MeetingPaths,
+    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]
+  ) throws -> MeetingMetadata {
+    try mutateMetadata(at: paths) {
+      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      for item in confirmed {
+        switch item.source {
+        case .me:
+          $0.postMeetingMicrophoneRequestID = item.requestID
+        case .others:
+          $0.postMeetingSystemRequestID = item.requestID
+        }
+        Self.removePendingSubmission(for: item.source, in: &$0)
+        $0.postMeetingSubmittedAt = $0.postMeetingSubmittedAt ?? item.sentAt
+        $0.appendPostMeetingStage(
+          "submitConfirmed",
+          detail: "request_id 后 8 位:\(String(item.requestID.suffix(8)))")
+      }
+    }
+  }
+
+  /// 精转用量按 request_id 只记一次(票 27):提交结果不明后又确认受理、或重交撞上 45000001 再查到
+  /// 原任务时,不给同一个任务记第二笔。`passes` 是这个任务计费的音频遍数(日语会议 2)。
+  @discardableResult
+  public func appendBatchUsageIfAbsent(
+    _ usage: CloudUsageRecord,
+    passes: Int,
+    to paths: MeetingPaths
+  ) throws -> MeetingMetadata {
+    try mutateMetadata(at: paths) {
+      if let requestID = usage.requestID,
+        $0.cloudUsage.contains(where: { $0.role == .batchASR && $0.requestID == requestID })
+      {
+        return
+      }
+      for _ in 0..<max(1, passes) {
+        var record = CloudUsageRecord(
+          role: usage.role, provider: usage.provider, model: usage.model,
+          audioDurationSeconds: usage.audioDurationSeconds)
+        record.requestID = usage.requestID
+        $0.cloudUsage.append(record)
+      }
+    }
+  }
+
+  private static func removePendingSubmission(
+    for source: AudioSource, in metadata: inout MeetingMetadata
+  ) {
+    guard var pending = metadata.postMeetingPendingSubmissions else { return }
+    pending.removeAll { $0.source == source }
+    metadata.postMeetingPendingSubmissions = pending.isEmpty ? nil : pending
   }
 
   /// 追加一条精转阶段事件(08-13 可观测单 R2)。相邻同名去重且**去重时不写盘**——
@@ -909,21 +1022,25 @@ public final class MeetingStore: @unchecked Sendable {
     try mutateMetadata(at: paths) {
       let resolvedGeneration = runGeneration ?? $0.postMeetingRunGeneration
       var objects = $0.postMeetingRemoteObjects ?? []
-      if let existing = objects.first(where: { $0.refers(to: object) }),
+      let existing = objects.first(where: { $0.refers(to: object) })
+      if let existing,
         let existingGeneration = existing.runGeneration,
         let incomingGeneration = resolvedGeneration,
         incomingGeneration < existingGeneration
       {
         return
       }
+      let registered = PostMeetingRemoteObject(
+        storageProviderID: storageProviderID,
+        identifier: object.identifier,
+        objectURL: object.objectURL,
+        runGeneration: resolvedGeneration,
+        registeredAt: Self.ledgerTimestamp(registeredAt))
+      if let existing {
+        RemoteObjectLedger.checkReplacement(of: existing, with: registered)
+      }
       objects.removeAll { $0.refers(to: object) }
-      objects.append(
-        PostMeetingRemoteObject(
-          storageProviderID: storageProviderID,
-          identifier: object.identifier,
-          objectURL: object.objectURL,
-          runGeneration: resolvedGeneration,
-          registeredAt: Self.ledgerTimestamp(registeredAt)))
+      objects.append(registered)
       $0.postMeetingRemoteObjects = objects
       $0.remoteAudioCleanupNoticeDismissed = nil
     }
@@ -947,6 +1064,7 @@ public final class MeetingStore: @unchecked Sendable {
           objects.contains(where: { entry.refers(to: $0) })
         else { continue }
         ledger[index].registeredAt = max(entry.registeredAt ?? stamp, stamp)
+        RemoteObjectLedger.checkReplacement(of: entry, with: ledger[index])
       }
       $0.postMeetingRemoteObjects = ledger
     }
@@ -989,6 +1107,8 @@ public final class MeetingStore: @unchecked Sendable {
   /// 记一轮清理结果并核对代次:只有账本里同址条目的 `runGeneration` 仍与发删时的代次一致才更新
   /// (过期删除的目标还核对登记时间,票 06),
   /// 防止上一轮延迟回执把新一轮同名覆盖的条目标成已删除或写入旧失败原因。
+  /// 失败回执只写到仍待清理的条目上(可靠性票 26):双声道续查两路各删同一批对象时,一路删成并记已删除后,
+  /// 另一路整批写回的旧失败不得把它改回待清理。只有确认删除成功(含 404)才记已删除,同代次之后的失败已无意义。
   @discardableResult
   public func recordPostMeetingRemoteCleanup(
     deleted: [PostMeetingRemoteCleanupTarget],
@@ -1009,10 +1129,13 @@ public final class MeetingStore: @unchecked Sendable {
         if deleted.contains(where: { $0.matches(entry) }) {
           objects[index].state = .deleted
           objects[index].lastFailure = nil
-        } else if let failure = failed.first(where: { $0.0.matches(entry) }) {
+        } else if entry.state == .pending,
+          let failure = failed.first(where: { $0.0.matches(entry) })
+        {
           objects[index].state = .pending
           objects[index].lastFailure = failure.1
         }
+        RemoteObjectLedger.checkReplacement(of: entry, with: objects[index])
       }
       let clearedDismissal =
         !objects.contains(where: { $0.state == .pending })

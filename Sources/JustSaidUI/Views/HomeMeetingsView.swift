@@ -17,7 +17,7 @@ struct HomeMeetingsView: View {
   /// 2026-09-20 owner:两页原来都显示全部会议,底部那句「在会议库里看全部 N 场」
   /// 因此是假的——点进去看到的是同一批,只是多了筛选与分组。首页截断到最近若干场,
   /// 那句话才成立,两页的职责也才分得开。
-  static let recentLimit = 8
+  nonisolated static let recentLimit = 8
 
   private var matching: [MeetingLibraryItem] {
     let hits = Set(model.librarySearchResults.map(\.meetingID))
@@ -54,9 +54,12 @@ struct HomeMeetingsView: View {
             HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
               Text(candidate.title)
               if candidate != .all {
-                Text("\(meetings.filter { candidate.matches(model.pipelineState(for: $0)) }.count)")
+                let count = meetings.filter { candidate.matches(model.pipelineState(for: $0)) }.count
+                Text("\(count)")
                   .font(Tokens.V1.Text.meta.font)
                   .foregroundStyle(Tokens.V1.Color.ink3)
+                  // 数字进标识:后台检查读不到文字,靠它核对页签计数。
+                  .runtimeAccessibilityIdentifier("home.filter.\(candidate.rawValue).count-\(count)")
               }
             }
             .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
@@ -69,6 +72,7 @@ struct HomeMeetingsView: View {
           }
           .buttonStyle(.v1Quiet)
           .accessibilityAddTraits(selected ? .isSelected : [])
+          .runtimeAccessibilityIdentifier("home.filter.\(candidate.rawValue)")
         }
         }
         Spacer(minLength: 0)
@@ -242,18 +246,19 @@ struct HomeMeetingsView: View {
         .foregroundStyle(Tokens.V1.Color.ink3).lineLimit(1)
         .frame(width: Tokens.V1.Size.homeColTime, alignment: .trailing)
       // 与会议库共用同一枚结论胶囊,同一件事不再两个页面两套判定。
-      MeetingOutcomePill(
-        MeetingOutcomePill.outcome(
-          for: state, acknowledgedCompleteness: item.effectiveCompleteness?.verdict == .acknowledged)
-      )
+      MeetingOutcomePill(MeetingOutcomePill.outcome(for: state))
       .frame(width: Tokens.V1.Size.homeColState, alignment: .leading)
       Group {
-        if state.nextAction != .none || state.hasFormalMinutes || state.completeness == .red
+        if state.nextAction != .none || state.hasFormalMinutes
           || state.transcription == .inProgress || state.minutes == .inProgress
         {
           Button(nextTitle(state)) { next(item, state: state) }
             .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
             .disabled(!nextEnabled(item, state: state))
+            // 按钮名和可用态进标识:后台检查读不到文字,靠它核对缺口没有把真实下一步盖掉
+            // (PR #381 评审:把「去确认」加回首页时没有检查变红)。
+            .runtimeAccessibilityIdentifier(
+              "home.meeting.\(item.id).next.\(nextTitle(state)).\(nextEnabled(item, state: state) ? "on" : "off")")
         } else {
           Color.clear
         }
@@ -285,7 +290,7 @@ struct HomeMeetingsView: View {
   }
 
   private func nextEnabled(_ item: MeetingLibraryItem, state: MeetingPipelineState) -> Bool {
-    if state.completeness == .red || state.hasFormalMinutes || state.nextAction == .none {
+    if state.hasFormalMinutes || state.nextAction == .none {
       return true
     }
     return state.nextAction == .retryTranscription
@@ -294,7 +299,6 @@ struct HomeMeetingsView: View {
 
   private func nextTitle(_ state: MeetingPipelineState) -> String {
     if state.transcription == .inProgress || state.minutes == .inProgress { return "查看进度" }
-    if state.completeness == .red { return "去确认" }
     // 点进去是这场会的详情,里面不止纪要:一页纸、纪要、完整转写、会中记录都在。
     // 所以叫「查看详情」,不叫「查看纪要」。下面 .none 那支走的是同一个 open(item),
     // 原来叫「查看会议」,同一个动作不留两个名字。
@@ -302,14 +306,13 @@ struct HomeMeetingsView: View {
     switch state.nextAction {
     case .retryTranscription: return state.transcriptionActionTitle
     case .generateMinutes, .regenerateMinutes: return "生成纪要"
-    case .confirmCompleteness: return "去确认"
     case .none: return "查看详情"
     }
   }
 
   private func next(_ item: MeetingLibraryItem, state: MeetingPipelineState) {
     HangSentinel.shared.note("home:next:\(state.nextAction.rawValue)")
-    if state.completeness == .red || state.hasFormalMinutes || state.nextAction == .none {
+    if state.hasFormalMinutes || state.nextAction == .none {
       open(item)
     } else if state.nextAction == .retryTranscription {
       model.pendingReprocess = item
@@ -335,7 +338,8 @@ struct HomeMeetingsView: View {
 }
 
 enum HomeMeetingFilter: String, CaseIterable {
-  case all, transcription, minutes, confirmation
+  // 「完备度缺」(票 04 第一轮改名「有缺口」)2026-12-09 去掉:缺口不露在外层(capture-source-exit 票 04 第二轮)。
+  case all, transcription, minutes
   var title: String {
     switch self {
     case .all: return "近 \(HomeMeetingsView.recentLimit) 场"
@@ -344,7 +348,6 @@ enum HomeMeetingFilter: String, CaseIterable {
     // 所以叫「精转未完成」,而不是会议库那档只管失败的「精转失败」。
     case .transcription: return "精转未完成"
     case .minutes: return "待纪要"
-    case .confirmation: return "完备度缺"
     }
   }
   func matches(_ state: MeetingPipelineState) -> Bool {
@@ -352,7 +355,6 @@ enum HomeMeetingFilter: String, CaseIterable {
     case .all: return true
     case .transcription: return state.transcription == .notStarted || state.transcription == .failed
     case .minutes: return LibraryQueueFilter.awaitingMinutes.matches(state)
-    case .confirmation: return state.completeness == .red
     }
   }
 }

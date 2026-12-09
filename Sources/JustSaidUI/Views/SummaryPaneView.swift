@@ -17,6 +17,8 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
   /// 默认 true = 既有调用点(验证夹具)行为不变。
   /// 08-19:空态不再自带「开始记录」按钮——驾驶舱唯一入口在顶栏。
   var isSessionLive = true
+  /// 整场暂停中(主动或合盖,manual-pause 票 06):空态不写「正在听…」、不画扫光,也不换成「未在录制」。
+  var isPaused = false
   /// 由工作台独家持有；正文、轨道、标题共用同一呈现意图。
   @Binding var transcriptPresentation: LiveTranscriptPresentationState
   /// 抽屉正文数据与交互全部透传给 `TranscriptPaneView`,本视图不复制一份呈现逻辑。
@@ -97,7 +99,7 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
   private var organizer: some View {
     VStack(spacing: 0) {
       if feed.topics.isEmpty {
-        EmptySummaryState(isSessionLive: isSessionLive)
+        EmptySummaryState(isSessionLive: isSessionLive, isPaused: isPaused)
       } else {
         HistoryPaneView(
           topics: feed.topics,
@@ -182,6 +184,8 @@ struct SummaryDegradedBanner: View {
 /// 现在驾驶舱内「开始记录」只在顶栏 `primaryActionButton` 一处,空态只留文案。
 private struct EmptySummaryState: View {
   var isSessionLive = true
+  /// 整场暂停中什么都不写:「正在听…」不成立,「未在录制」也不对(提示条已写「录音已暂停」)。
+  var isPaused = false
   /// 空态文案跟随会议内容缩放(2026-08-20 修):整理区这几行原先写死 12.5,
   /// 而舞台/替你记/补充记录的同类空态都走 `textScale.size` ——同一次 A+ 下去
   /// 别处变大、只有整理区不动,用户实测发现的正是这处不一致。
@@ -190,7 +194,9 @@ private struct EmptySummaryState: View {
   var body: some View {
     VStack(spacing: Tokens.Spacing.sm) {
       Spacer()
-      if isSessionLive {
+      if isPaused {
+        EmptyView()
+      } else if isSessionLive {
         Text("正在听…有内容后会出现第一个话题")
           .font(.system(size: textScale.size(Tokens.FontSize.body)))
           .foregroundStyle(Tokens.Color.ink3)

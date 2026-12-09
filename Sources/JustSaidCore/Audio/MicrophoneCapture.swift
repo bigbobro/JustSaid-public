@@ -1102,6 +1102,8 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
           return
         }
         tearDownRouteKeepingProcessorOnCaptureQueue(processor)
+        // 暂停中没有样本,60 秒统计日志只会多出无意义的行;继续时 rebuild 起采集源会重开它。
+        stopStatsLogging()
         logger.notice("麦克风因电脑睡眠暂停：采集源已拆，母带写入器保留")
         continuation.resume()
       }

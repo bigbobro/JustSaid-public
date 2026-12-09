@@ -54,6 +54,9 @@ public struct CloudUsageRecord: Codable, Equatable, Identifiable, Sendable {
   /// 计费来源(10-01):nil = 按量 API(既有档案语义);`chatgptPlan` = ChatGPT 计划用量。
   /// 计划用量的 token 不换算成金额或剩余额度。可选键,旧版本忽略。
   public let billingSource: String?
+  /// 精转用量对应的火山 request_id(票 27;组合身份原样记)。nil = 旧档或不是精转。
+  /// 提交结果不明后又确认受理时据此去重,不给同一个任务记两笔;事后对账也靠它。可选键,旧版本忽略。
+  public var requestID: String?
 
   public init(
     id: UUID = UUID(),
@@ -285,6 +288,27 @@ public struct PostMeetingRemoteCleanupTarget: Equatable, Sendable {
   }
 }
 
+/// 一笔已经发出、还没确认火山受没受理的精转提交(票 27)。提交请求发出**之前**写入,
+/// 拿到受理响应(或事后查到任务)才删;进程死在提交中、提交超时或断线时留在盘上。
+/// 有它的会议启动时先按原 request_id 查,不直接判「从未提交」整场重跑。
+/// 旧版本 App 解码忽略这个键(见 `postMeetingPendingSubmissions`)。
+public struct PostMeetingPendingSubmission: Codable, Equatable, Sendable {
+  public let source: AudioSource
+  /// 提交用的任务身份;日语、韩语会议是第一笔提交前就落盘的整串组合身份。
+  public let requestID: String
+  /// 提交请求发出的墙上时间。宽限从这里算:火山侧时间在电脑睡眠时照样走。
+  public let sentAt: Date
+  /// 提交时用的模型(火山资源 ID)。用户之后切了模型,仍按它去查原任务。
+  public let model: String
+
+  public init(source: AudioSource, requestID: String, sentAt: Date, model: String) {
+    self.source = source
+    self.requestID = requestID
+    self.sentAt = sentAt
+    self.model = model
+  }
+}
+
 /// 已提交精转任务的稳定身份。F 单后的正常形态只有一条 system job（单文件立体声）；
 /// 历史双单声道兜底会同时留下 microphone/system 两条。恢复逻辑只消费这份统一投影，
 /// 不假设一场会议固定有几单。
@@ -358,21 +382,9 @@ public struct CaptureLegFailure: Codable, Equatable, Sendable {
     self.message = message
   }
 
-  /// 缺失一路的用户话术;横幅、会议库与速记纪要共用同一套词,不各说各话。
-  public var legDisplayName: String {
-    switch leg {
-    case .microphone: return "你的麦克风声音"
-    case .systemAudio: return "系统播放声音"
-    }
-  }
-
-  /// 保住的那一路的用户话术("已保住什么"是文案红线的一半)。
-  public var preservedLegDescription: String {
-    switch leg {
-    case .microphone: return "系统播放声音的完整录音"
-    case .systemAudio: return "你的麦克风完整录音"
-    }
-  }
+  /// 缺失一路的用户话术;黄条、会议库与速记纪要共用同一套词,不各说各话
+  /// (capture-source-exit 已批文字稿:路名统一「麦克风」「系统声音」)。
+  public var legDisplayName: String { CaptureGapSummary.shortLegName(leg) }
 
   /// 缺失起点的 mm:ss(超一小时为 h:mm:ss);无法确定起点时为 nil。
   public var firstFailureTimecode: String? {
@@ -399,12 +411,13 @@ public struct CaptureLegFailure: Codable, Equatable, Sendable {
     return String(format: "%02d:%02d", minutes, remainder)
   }
 
-  /// "哪路自何时起缺失"的一句话;起点未知时如实说明,不编造时刻。
+  /// "哪路自何时起没录到"的一句话(已批 L2,与没恢复的中断同一句);起点未知时不编造时刻,
+  /// 只说有一段没录到(第二轮批)。
   public var missingDescription: String {
     if let timecode = firstFailureTimecode {
-      return "\(legDisplayName)从会议进行到 \(timecode) 起缺失"
+      return "\(legDisplayName)从会议进行到 \(timecode) 起没录到"
     }
-    return "\(legDisplayName)在本场部分缺失(起点未能确定)"
+    return "\(legDisplayName)有一段没录到"
   }
 }
 
@@ -419,6 +432,9 @@ public struct CaptureInterruption: Codable, Equatable, Sendable {
   public let lastGoodSecondsIntoMeeting: Double
   /// 重新观察到合格帧的会议内秒数；nil = 停止前未观测到恢复。
   public var recoveredSecondsIntoMeeting: Double?
+  /// The source stopped outputting while capture was interrupted. Bounds the missing interval.
+  public var sourceIdleAtSeconds: Double?
+  var isOpen: Bool { recoveredSecondsIntoMeeting == nil && sourceIdleAtSeconds == nil }
   /// 使用稳定字符串而非封闭枚举，后续新增原因不会让旧版本整份解码失败。
   public let reason: String
 
@@ -434,12 +450,7 @@ public struct CaptureInterruption: Codable, Equatable, Sendable {
     self.reason = reason
   }
 
-  public var legDisplayName: String {
-    switch leg {
-    case .microphone: return "你的麦克风声音"
-    case .systemAudio: return "系统播放声音"
-    }
-  }
+  public var legDisplayName: String { CaptureGapSummary.shortLegName(leg) }
 
   public var lastGoodTimecode: String? {
     CaptureLegFailure.timecode(secondsIntoMeeting: lastGoodSecondsIntoMeeting)
@@ -449,17 +460,18 @@ public struct CaptureInterruption: Codable, Equatable, Sendable {
     CaptureLegFailure.timecode(secondsIntoMeeting: recoveredSecondsIntoMeeting)
   }
 
-  /// 会议库悬停与收尾提示共用同一句，不把已恢复的缺口说成永久丢失。
+  /// 会议库悬停与速记纪要共用同一句(已批 L2),不把已恢复的缺口说成永久丢失。
   public var displayDescription: String {
-    let start = lastGoodTimecode ?? "未知时刻"
     if let recoveredSecondsIntoMeeting {
+      let start = lastGoodTimecode ?? "未知时刻"
       let end =
         CaptureLegFailure.timecode(
           secondsIntoMeeting: max(lastGoodSecondsIntoMeeting, recoveredSecondsIntoMeeting)
         ) ?? "未知时刻"
-      return "\(legDisplayName)约在 \(start)–\(end) 中断，随后已恢复"
+      return "\(legDisplayName)在会议进行到 \(start)–\(end) 时断过，已恢复"
     }
-    return "\(legDisplayName)在会议进行到 \(start) 时中断，停止前未观测到恢复"
+    guard let start = lastGoodTimecode else { return "\(legDisplayName)有一段没录到" }
+    return "\(legDisplayName)从会议进行到 \(start) 起没录到"
   }
 }
 
@@ -494,26 +506,63 @@ public struct MicrophonePauseInterval: Codable, Equatable, Identifiable, Sendabl
   }
 }
 
-/// 录音中电脑睡眠造成的整场暂停(`docs/features/sleep-pause/prd.md`「数据」)。
+/// 录音中的整场暂停:电脑睡眠(合盖)或用户主动暂停(`docs/features/sleep-pause/prd.md`「数据」、
+/// `docs/features/manual-pause/prd.md`「一个暂停，两种原因」)。
 /// `meetingTime` 是暂停发生时的会议时间轴秒数(= 母带位置,暂停段不进母带);
-/// `sleptAt`/`resumedAt` 是墙钟。缺 `resumedAt`:录制中 = 正在暂停;已结束 = 在暂停中结束
-/// (`endedAt == sleptAt`)。落盘只归 `RecordingSession`,界面只读。
+/// `sleptAt`/`resumedAt` 是墙钟(主动暂停的 `sleptAt` 就是暂停那一刻,键名沿用)。缺 `resumedAt`:
+/// 录制中 = 正在暂停;已结束 = 在暂停中结束(`endedAt == sleptAt`)。落盘只归 `RecordingSession`,界面只读。
 public struct SleepPause: Codable, Equatable, Identifiable, Sendable {
+  /// 暂停原因。meeting.json 只给主动暂停写 `"cause": "manual"`;缺省 = 合盖,
+  /// 合盖暂停的记录与旧档字节不变。仍用 `sleepPauses` 这个键:合盖暂停合入以后的旧版本
+  /// 读到主动暂停时照样把它从时长、会中时刻里扣掉。
+  public enum Cause: String, Sendable {
+    case sleep
+    case manual
+  }
+
   public let id: UUID
   public let meetingTime: TimeInterval
   public let sleptAt: Date
   public var resumedAt: Date?
+  public let cause: Cause
 
   public init(
     id: UUID = UUID(),
     meetingTime: TimeInterval,
     sleptAt: Date,
-    resumedAt: Date? = nil
+    resumedAt: Date? = nil,
+    cause: Cause = .sleep
   ) {
     self.id = id
     self.meetingTime = meetingTime
     self.sleptAt = sleptAt
     self.resumedAt = resumedAt
+    self.cause = cause
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, meetingTime, sleptAt, resumedAt, cause
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    id = try container.decode(UUID.self, forKey: .id)
+    meetingTime = try container.decode(TimeInterval.self, forKey: .meetingTime)
+    sleptAt = try container.decode(Date.self, forKey: .sleptAt)
+    resumedAt = try container.decodeIfPresent(Date.self, forKey: .resumedAt)
+    // 认不出的原因按合盖读:多写一行注意行,不让整份 meeting.json 解码失败。
+    cause =
+      try container.decodeIfPresent(String.self, forKey: .cause).flatMap(Cause.init(rawValue:))
+      ?? .sleep
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(id, forKey: .id)
+    try container.encode(meetingTime, forKey: .meetingTime)
+    try container.encode(sleptAt, forKey: .sleptAt)
+    try container.encodeIfPresent(resumedAt, forKey: .resumedAt)
+    if cause != .sleep { try container.encode(cause.rawValue, forKey: .cause) }
   }
 
   /// 「会议进行到」的秒数:墙钟经过时间减去落在 `startedAt...date` 里的全部暂停。
@@ -619,6 +668,10 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   /// 本场最近一次发起会后精转的代次(remote-audio-cleanup-timing 票 02),单调递增、重转不清。
   /// nil = 升级前旧档或尚未发起带代次的精转。
   public var postMeetingRunGeneration: Int?
+  /// 已发出、还没确认受理的精转提交(票 27)。nil = 没有(旧档、从没提交或都已确认)。
+  /// 旧版本 App 读到时忽略这个键:同一场会议的阶段史末尾是 `submitting`、没有 submittedAt,
+  /// 旧版本照它自己的规则判「从未提交」整场重跑(多花一笔,和改动前一样),不会崩、不丢会议。
+  public var postMeetingPendingSubmissions: [PostMeetingPendingSubmission]? = nil
   /// 用户在会议页点过「知道了」，本场不再显示云端临时录音清理提示（2026-12-04 票 03）。
   /// 账本 `postMeetingRemoteObjects` 里的待清理记录保留，以后切回原存储仍能自动删。
   /// 旧档案缺字段解码为 nil；未点过保持 nil，不往旧 meeting.json 里写新键；旧版本 App 解码忽略未知键。
@@ -827,6 +880,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   ///   任务确实在火山侧存在过,误判成未提交会自动重新 submit——重复计费。
   public var hasNeverSubmittedPostMeetingJob: Bool {
     guard
+      !hasUncertainPostMeetingSubmission,
       postMeetingSubmittedAt == nil,
       let history = postMeetingStageHistory
     else {
@@ -835,12 +889,27 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     let preSubmitStages: Set<String> = [
       "processingStarted", "systemAudioRestoration", "composing", "micEchoCancellation",
       "uploading", "submitting",
+      // 票 27:提交结果不明(记录还在时先被 `hasUncertainPostMeetingSubmission` 拦下)、火山明确拒绝。
+      "submitUncertain", "submitRejected",
       // 1.2.1 遗留:不再写入,只为旧档判定保留。
       "echoReductionInputComposed", "echoReductionFallback",
     ]
     return history.map(\.stage)
       .filter { $0 != "failed" }
       .allSatisfy { preSubmitStages.contains($0) }
+  }
+
+  /// 当前任务里还有已发出、没确认受理的提交(票 27)。启动恢复先按原 request_id 查,
+  /// 查到才续查,宽限后连续查无此任务才整场重跑(沿用原 request_id)。
+  public var uncertainPostMeetingSubmissions: [PostMeetingPendingSubmission] {
+    let jobs = Set(postMeetingRecoveryJobs)
+    return (postMeetingPendingSubmissions ?? []).filter {
+      jobs.contains(PostMeetingRecoveryJob(source: $0.source, requestID: $0.requestID))
+    }
+  }
+
+  public var hasUncertainPostMeetingSubmission: Bool {
+    !uncertainPostMeetingSubmissions.isEmpty
   }
 
   /// 当前 request_id 已经拿到供应商终态失败；下次启动不能再把它当 pending 自动续查，
@@ -875,6 +944,8 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     postMeetingSystemRequestID = nil
     postMeetingSubmittedAt = nil
     postMeetingStageHistory = nil
+    // 票 27:调用方只在确认没受理(或本就没有未确认提交)时才清;重跑会在提交前重新写。
+    postMeetingPendingSubmissions = nil
     // 全量重跑会后处理时一并清掉局部缺失提示;附加产物重试成功只清对应条目。
     partialArtifactFailures = nil
     remoteAudioCleanupNoticeDismissed = nil

@@ -29,6 +29,9 @@ public enum TranscriptDisplayRow: Equatable, Sendable {
   /// 睡眠暂停的接缝分隔行。只由呈现层按 `sleepPauses` 插入(`SleepPause.insertingSeams`),
   /// 不来自 `transcript.md`,没有行序。
   case sleepPauseSeam(String)
+  /// 录音或转写缺口发生处的分隔行(capture-source-exit 票 04 第二轮):和暂停接缝同一种样子、
+  /// 同一套插入机制,只由呈现层按 `TranscriptGapNote` 插入,不来自 `transcript.md`,没有行序。
+  case captureGapSeam(String)
 }
 
 /// 说话人命名的**纯呈现层**改写(F2 + N2)。
@@ -137,7 +140,7 @@ public enum TranscriptSpeakerNaming {
       rows(in: transcript, names: names, overrides: overrides)
       .map { row in
         switch row {
-        case .plain(let line), .sleepPauseSeam(let line):
+        case .plain(let line), .sleepPauseSeam(let line), .captureGapSeam(let line):
           return line
         case .speech(let line):
           return "[\(line.timestamp)] \(line.speaker)：\(line.text)"

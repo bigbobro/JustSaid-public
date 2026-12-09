@@ -275,8 +275,7 @@ extension MeetingLibraryView {
         openMeetingPage(item)
         focusedMeetingTitleID = item.id
       },
-      onExport: { chooseExportDestination(for: item) },
-      onCompleteness: { openMeetingPage(item) }
+      onExport: { chooseExportDestination(for: item) }
     )
   }
 
@@ -311,7 +310,6 @@ private struct LibraryMeetingRowButton: View {
   let onOpen: () -> Void
   let onRename: () -> Void
   let onExport: () -> Void
-  let onCompleteness: () -> Void
   @State private var isHovering = false
   @State private var activeStatus: String?
   @State private var statusHover: String?
@@ -364,15 +362,10 @@ private struct LibraryMeetingRowButton: View {
             .foregroundStyle(Tokens.V1.Color.ink)
             .lineLimit(1)
           // 时长已移到独立列;这里只留真正的例外标记,没有例外时整行只有一行会名。
-          let partialCaptureLabel = item.partialCaptureLabel
-          if item.isImportedRecording || partialCaptureLabel != nil {
+          // 部分录音标签 2026-12-09 去掉(capture-source-exit 票 04 第二轮):缺口不露在外层。
+          if item.isImportedRecording {
             HStack(spacing: Tokens.V1.Space.xs) {
-              if item.isImportedRecording { Text("导入录音") }
-              if let partialCaptureLabel {
-                Text(partialCaptureLabel)
-                  .foregroundStyle(Tokens.V1.Color.warn)
-                  .runtimeAccessibilityIdentifier("library.row.partial-capture")
-              }
+              Text("导入录音")
             }
             .font(Tokens.V1.Text.meta.font)
             .lineLimit(1)
@@ -501,13 +494,12 @@ private struct LibraryMeetingRowButton: View {
 
   private var outcomePill: some View {
     let state = model.pipelineState(for: item)
-    let acknowledged = item.effectiveCompleteness?.verdict == .acknowledged
     return Button {
       HangSentinel.shared.note("library:outcome")
       activeStatus = activeStatus == nil ? "outcome" : nil
     } label: {
       MeetingOutcomePill(
-        MeetingOutcomePill.outcome(for: state, acknowledgedCompleteness: acknowledged))
+        MeetingOutcomePill.outcome(for: state))
     }
     .buttonStyle(.plain)
     .runtimeAccessibilityIdentifier("library.row.outcome")
@@ -523,18 +515,17 @@ private struct LibraryMeetingRowButton: View {
       let steps: [(String, String, StatusGlyph.State)] = [
         ("精转", "transcription", glyph(model.transcriptionProgress(for: item))),
         ("纪要", "minutes", glyph(model.minutesProgress(for: item))),
-        ("完备度", "completeness", completenessGlyph),
       ]
-      let pending = steps.filter { $0.2 != .done && $0.2 != .confirmed }
+      let pending = steps.filter { $0.2 != .done }
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
         if pending.isEmpty {
-          Label("三步都齐了", systemImage: "checkmark")
+          Label("已完成", systemImage: "checkmark")
             .font(Tokens.V1.Text.strong.font)
             .foregroundStyle(Tokens.V1.Color.ok)
           Text(
             model.isCleaningRemoteAudio(for: item)
               ? "正在清理云端临时录音，完成前暂不能重新精转。"
-              : "精转、纪要、完备度都已完成。需要重跑时从下面进入。"
+              : "精转和纪要都已完成。需要重跑时从下面进入。"
           )
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
@@ -548,7 +539,7 @@ private struct LibraryMeetingRowButton: View {
           outcomeAction("重新精转", key: "transcription")
         } else {
           // 做完的步骤压成一行,不占篇幅
-          ForEach(steps.filter { $0.2 == .done || $0.2 == .confirmed }, id: \.1) { step in
+          ForEach(steps.filter { $0.2 == .done }, id: \.1) { step in
             Label("\(step.0)：\(stateLabel(step.2))", systemImage: "checkmark")
               .font(Tokens.V1.Text.meta.font)
               .foregroundStyle(Tokens.V1.Color.ink3)
@@ -562,7 +553,7 @@ private struct LibraryMeetingRowButton: View {
                 .fixedSize(horizontal: false, vertical: true)
               outcomeAction(
                 step.1 == "transcription" ? model.pipelineState(for: item).transcriptionActionTitle
-                  : step.1 == "minutes" ? "生成纪要" : "去确认",
+                  : "生成纪要",
                 key: step.1)
             }
           }
@@ -578,10 +569,10 @@ private struct LibraryMeetingRowButton: View {
     Button(title) {
       activeStatus = nil
       model.select(item.id)
-      if key == "transcription" { model.pendingReprocess = item } else if key == "minutes" {
-        model.pendingMinutesGeneration = item
+      if key == "transcription" {
+        model.pendingReprocess = item
       } else {
-        onCompleteness()
+        model.pendingMinutesGeneration = item
       }
     }
     .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
@@ -589,7 +580,7 @@ private struct LibraryMeetingRowButton: View {
     .disabled(
       key == "transcription"
         ? !model.canRetryPostMeeting(for: item)
-        : key == "minutes" ? !model.canGenerateMinutes(for: item) : false)
+        : !model.canGenerateMinutes(for: item))
     .help(
       key == "transcription" && model.isCleaningRemoteAudio(for: item)
         ? "正在清理云端临时录音，完成后即可重新精转"
@@ -606,13 +597,9 @@ private struct LibraryMeetingRowButton: View {
       }
       return model.postMeetingFailureAdvice(for: item)?.message
         ?? "\(model.transcriptionStatusLabel(for: item))。重新精转将按全长计费，下一步会再次确认。"
-    case "minutes":
+    default:
       return item.hasFormalMinutes ? "已有纪要，可重新生成；下一步选择语言与计费份数。"
         : "这场会还没有纪要。需要先完成精转，再选择语言与计费份数。"
-    default:
-      return item.effectiveCompleteness?.verdict == .red
-        ? "录音、转写或纪要存在缺口，请进入会议页查看并逐项确认。"
-        : "进入会议页查看完备度依据与已有确认。"
     }
   }
 
@@ -621,7 +608,6 @@ private struct LibraryMeetingRowButton: View {
     case .done: return "完成"
     case .running: return "处理中"
     case .attention: return "待处理"
-    case .confirmed: return "已确认"
     case .none: return "未做"
     }
   }
@@ -635,14 +621,6 @@ private struct LibraryMeetingRowButton: View {
     }
   }
 
-  private var completenessGlyph: StatusGlyph.State {
-    switch item.effectiveCompleteness?.verdict {
-    case .green: return .done
-    case .acknowledged: return .confirmed
-    case .red: return .attention
-    case .undetermined, nil: return .none
-    }
-  }
 }
 
 /// 按天分组的一段:一天加这天的会。

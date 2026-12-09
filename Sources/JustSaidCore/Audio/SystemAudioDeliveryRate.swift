@@ -134,56 +134,16 @@ final class SystemAudioRateCorrector: @unchecked Sendable {
     _ buffer: AVAudioPCMBuffer,
     deliveredSampleRate: Double
   ) throws -> AVAudioPCMBuffer {
-    let relabeled = try Self.relabel(buffer, sampleRate: deliveredSampleRate)
+    let relabeled = try SendablePCMBuffer(relabeling: buffer, sampleRate: deliveredSampleRate)
     let converter = converter ?? PCMBufferConverter(outputFormat: outputFormat)
     self.converter = converter
-    return try converter.convert(relabeled)
+    return try converter.convert(relabeled.value)
   }
 
   /// Forget converter history once blocks stop needing correction, so a later
   /// correction does not replay stale samples across the gap.
   func reset() {
     converter = nil
-  }
-
-  private static func relabel(
-    _ buffer: AVAudioPCMBuffer,
-    sampleRate: Double
-  ) throws -> AVAudioPCMBuffer {
-    var description = buffer.format.streamDescription.pointee
-    description.mSampleRate = sampleRate
-    let format: AVAudioFormat? =
-      if let layout = buffer.format.channelLayout {
-        AVAudioFormat(streamDescription: &description, channelLayout: layout)
-      } else {
-        AVAudioFormat(streamDescription: &description)
-      }
-    guard
-      let format,
-      let copy = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: buffer.frameLength)
-    else {
-      throw SystemAudioRateCorrectionError.relabelFailed("无法分配缓冲区")
-    }
-    copy.frameLength = buffer.frameLength
-    let source = UnsafeMutableAudioBufferListPointer(
-      UnsafeMutablePointer(mutating: buffer.audioBufferList))
-    let destination = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-    guard source.count == destination.count else {
-      throw SystemAudioRateCorrectionError.relabelFailed("缓冲区数量不一致")
-    }
-    for index in 0..<source.count {
-      let byteCount = Int(source[index].mDataByteSize)
-      guard
-        byteCount <= Int(destination[index].mDataByteSize),
-        let from = source[index].mData,
-        let to = destination[index].mData
-      else {
-        throw SystemAudioRateCorrectionError.relabelFailed("缓冲区大小不一致")
-      }
-      memcpy(to, from, byteCount)
-      destination[index].mDataByteSize = UInt32(byteCount)
-    }
-    return copy
   }
 }
 

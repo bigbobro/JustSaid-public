@@ -5,6 +5,8 @@ import SwiftUI
 /// 2026-09-20 owner:会议库原来是精转、纪要、完备度三列对勾,要人三列扫过去自己心算
 /// 「都齐了吗」,而且完备度的两种勾(自动判齐 vs 手工确认过)只差一个圈,读不出来。
 /// 三列是过程,结论只有一个,所以收敛成这一枚胶囊;细节留给悬停与点开的浮层。
+/// 2026-12-09 起(capture-source-exit 票 04)录音缺口不再进结论:缺口只是历史状态,不用谁去处理,
+/// 由会名旁的标签说明;这枚胶囊只说精转和纪要。
 public struct MeetingOutcomePill: View {
   public enum Outcome {
     case processing(String)
@@ -53,20 +55,14 @@ public struct MeetingOutcomePill: View {
     self.outcome = outcome
   }
 
-  /// 从流水线状态与完备度判定推出结论。顺序即优先级:
-  /// 处理中 > 要你处理 > 已完成 / 已确认 > 还差哪一步。
-  public static func outcome(
-    for state: MeetingPipelineState, acknowledgedCompleteness: Bool
-  ) -> Outcome {
+  /// 从精转与纪要的状态推出结论。顺序即优先级:处理中 > 要你处理 > 已完成 > 还差哪一步。
+  /// 录音缺口不参与(票 04,见类型注释)。
+  public static func outcome(for state: MeetingPipelineState) -> Outcome {
     if state.transcription == .inProgress { return .processing("正在精转") }
     if state.minutes == .inProgress { return .processing("正在生成纪要") }
-    if state.completeness == .red { return .attention("要确认") }
     if state.transcription == .failed { return .attention("精转失败") }
     if state.minutes == .failed { return .attention("纪要失败") }
-    if state.hasFormalMinutes {
-      // 自动判齐与「你当初确认过」是两件事,用文字说清楚,不靠一个圈。
-      return .done(acknowledgedCompleteness ? "已确认" : "已完成")
-    }
+    if state.hasFormalMinutes { return .done("已完成") }
     return .pending(state.transcription == .completed ? "待纪要" : "待精转")
   }
 

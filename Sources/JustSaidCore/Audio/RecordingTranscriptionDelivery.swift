@@ -25,3 +25,21 @@ final class RecordingTranscriptionDelivery: Sendable {
     counts.withLock { $0[source] ?? Counts() }
   }
 }
+
+/// 两路采集回调送音频去的那个会中速记引擎。暂停中引擎被释放、继续时换成新建的那一个
+/// (`docs/features/manual-pause/prd.md`「暂停时的资源占用」),回调本身不换:
+/// 采集源起的时候就把回调交出去了,重新起采集源也沿用同一个回调。
+/// 空着(引擎已释放或重新加载失败)时送来的音频记成没被速记接收。
+final class LiveTranscriberSlot: Sendable {
+  private let engine: Mutex<(any TranscriberEngine)?>
+
+  init(_ engine: any TranscriberEngine) {
+    self.engine = Mutex(engine)
+  }
+
+  var current: (any TranscriberEngine)? { engine.withLock { $0 } }
+
+  func replace(with next: (any TranscriberEngine)?) {
+    engine.withLock { $0 = next }
+  }
+}

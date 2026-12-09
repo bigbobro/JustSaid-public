@@ -106,7 +106,7 @@ private struct TitleEditingBoundary: NSViewRepresentable {
       }
     }
 
-    deinit {
+    isolated deinit {
       if let monitor { NSEvent.removeMonitor(monitor) }
     }
   }

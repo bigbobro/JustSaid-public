@@ -1,5 +1,6 @@
 import Foundation
 import Security
+import Synchronization
 
 public protocol ProviderSecretStore: Sendable {
   func save(_ secret: String, account: String) throws
@@ -39,22 +40,21 @@ public enum KeychainError: LocalizedError {
 /// 旧的多条目格式仍会被读取(向后兼容),读到后自动并入合并条目。
 /// 进程内缓存:成功值与读取错误分开保存；失败阻断普通读取，主动保存才重试。
 /// 目的是消除"一轮下来被问好几次"的体验(每次 SecItemCopyMatching 都可能触发授权框)。
-/// Safety invariant: registryLock 保护 service 注册表；每个 service 的 lock 保护
+/// Safety invariant: services 由 Mutex 保护(service 注册表)；每个 service 的 lock 保护
 /// cached 与整个读取/合并/写入。注册表锁不跨 Keychain IO，私有读写 helper 由调用方持锁。
 private final class KeychainServiceState: @unchecked Sendable {
-  private static let registryLock = NSLock()
-  private static var services: [String: KeychainServiceState] = [:]
+  private static let services = Mutex<[String: KeychainServiceState]>([:])
 
   let lock = NSLock()
   var cached: Result<[String: String], KeychainError>?
 
   static func shared(for service: String) -> KeychainServiceState {
-    registryLock.lock()
-    defer { registryLock.unlock() }
-    if let state = services[service] { return state }
-    let state = KeychainServiceState()
-    services[service] = state
-    return state
+    services.withLock { services in
+      if let state = services[service] { return state }
+      let state = KeychainServiceState()
+      services[service] = state
+      return state
+    }
   }
 }
 

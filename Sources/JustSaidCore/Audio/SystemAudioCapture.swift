@@ -18,6 +18,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     category: "SystemAudioCapture"
   )
   private let failureBox = CaptureFailureBox()
+  private let inputFailureBox = CaptureFailureBox()
   private let lossStatsBox = CaptureLossStatsBox()
   /// Activation ownership and all listener/cache mutation stay on callbackQueue.
   private var inputState: SystemAudioCaptureInputState?
@@ -72,7 +73,18 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
   }
 
   public var firstCaptureFailure: (error: any Error, at: Date)? {
-    failureBox.firstFailure
+    let input = inputFailureBox.pendingFailure
+    guard let writer = failureBox.firstFailure else { return input }
+    if let input, input.at < writer.at { return input }
+    return writer
+  }
+
+  public var pendingInputFailureAt: Date? {
+    inputFailureBox.pendingFailure?.at
+  }
+
+  public func acknowledgeInputFailure(at observedAt: Date) {
+    inputFailureBox.clearPendingFailure(at: observedAt)
   }
 
   public func start(
@@ -85,6 +97,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
       return
     }
     failureBox.reset()
+    inputFailureBox.reset()
     lossStatsBox.reset()
 
     do {
@@ -199,15 +212,19 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     }
     cleanUpCoreAudio()
     processingQueue.drainAcceptedForRouteChange()
+    // 暂停中没有样本,60 秒统计日志只会多出无意义的行;开门时重开。
+    stopStatsLogging()
     logger.notice("系统音频因电脑睡眠暂停：采集源已拆，母带写入器保留")
   }
 
   public func reopenAfterSleep(sessionEpochHostTime: UInt64, fromHostTime: UInt64) {
     timeline?.reopen(epochHostTime: sessionEpochHostTime, fromHostTime: fromHostTime)
+    if isRunning { startStatsLogging() }
   }
 
   /// 带着新的 pid 集合重建（按 App 录制中扩集、回退全局用）。只在重建成功后才保留新集合，
-  /// 按进程重建失败则回滚（之后健康看门狗的重建仍用旧集合，不会被一个坏集合反复卡住）；全局重建失败不回滚。
+  /// 按进程重建失败则回滚（`rebuild()` 仍用旧集合，不会被一个坏集合反复卡住；按 App 录制时会话层重建前
+  /// 会重新读家族，见 `RecordingSession.rebuildSystemAudioLeg`）；全局重建失败不回滚。
   /// 与 `rebuild()` 同一个互斥约束：由会话层保证同一时刻只有一个物理重建。
   public func rebuild(processIDs: [pid_t]?) async throws {
     guard isRunning, let configuration = startConfiguration else {
@@ -229,7 +246,8 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
   }
 
   /// pid 转进程对象。已经退出的进程（枚举到建 tap 之间消失，或老集合里的旧 pid）跳过，
-  /// 只有一个都翻译不出来才抛错，由会话层回退全局。
+  /// 只有一个都翻译不出来才抛错。抛错就是这次重建失败，这里不回退：按 App 录制时会话层在重建前
+  /// 先重新读家族，家族为空才改录全局（`RecordingSession.rebuildSystemAudioLeg`、范围采样）。
   private static func resolveProcessObjects(
     _ processIDs: [pid_t], logger: Logger
   ) throws -> [AudioObjectID] {
@@ -364,13 +382,13 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     let layoutMismatchLog = OnceFlag()
     let callback: AudioDeviceIOBlock = {
       [
-        failureBox, logger, lossStatsBox, inputState, layoutMismatchLog, handoff, rateMonitor,
+        failureBox, inputFailureBox, logger, lossStatsBox, inputState, layoutMismatchLog, handoff, rateMonitor,
         rateCorrectionFailureLog, timeline
       ]
       _, inputData, inputTime, _, _ in
       guard !inputState.isRetired else { return }
       guard inputTime.pointee.mFlags.contains(.hostTimeValid) else {
-        if failureBox.record(
+        if inputFailureBox.record(
           IncrementalM4AWriterError.invalidState("系统音频样本缺少 hostTime")
         ) {
           logger.error("系统音频样本缺少 hostTime")
@@ -494,7 +512,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
         // A format notification may have retired admission during IO setup.
         // Do not report a known-invalid activation as successfully started.
         guard !inputState.isRetired else {
-          throw failureBox.firstFailure?.error ?? IncrementalM4AWriterError.inputFormatMismatch
+          throw inputFailureBox.pendingFailure?.error ?? IncrementalM4AWriterError.inputFormatMismatch
         }
       }
     } catch {
@@ -536,6 +554,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     if let writeError = failureBox.take() {
       firstError = firstError ?? writeError
     }
+    firstError = firstError ?? inputFailureBox.pendingFailure?.error
 
     isRunning = false
     startConfiguration = nil
@@ -791,7 +810,7 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     state: SystemAudioCaptureInputState
   ) {
     guard state.isRetired else { return }
-    if failureBox.record(error) {
+    if inputFailureBox.record(error) {
       logger.error("系统音频格式或监听失效，旧计划已停用：\(error.localizedDescription, privacy: .public)")
     }
   }

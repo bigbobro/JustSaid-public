@@ -98,7 +98,7 @@ public struct LiveTranscriptPresentationState: Equatable {
 }
 
 /// partial 的文字增长不改变身份；同一路同一秒的碰撞按原有顺序区分。
-public struct LiveTranscriptRowID: Hashable {
+public struct LiveTranscriptRowID: Hashable, Sendable {
   public let source: AudioSource
   public let t0: TimeInterval
   public let occurrence: Int

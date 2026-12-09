@@ -444,13 +444,15 @@ public final class PostMeetingTaskCoordinator {
   /// 启动续查。`beginPostMeetingRecovery` 的抢占语义留在这里:
   /// 用户已手动发起新精转时静默退出,不覆盖也不把新任务标失败。
   ///
-  /// D3(08-13 可观测单):「已开始处理但从未提交成功」的早期窗口死亡不再困死——
-  /// `hasNeverSubmittedPostMeetingJob`(判据见 `MeetingMetadata`)命中的候选改走全量
-  /// 重跑(重新上传+提交)。**不复用旧 request_id,重新生成并覆盖落盘**:submit 成功到
-  /// submittedAt 写盘之间存在毫秒级窗口,无法排除「其实已提交」;火山对已消费
-  /// request_id 的复用行为无实测(契约文档未覆盖),保守起见不臆测。未提交的任务
-  /// 火山侧从未计费(下载完成进队列才计费),全量重跑不产生重复账单。
-  /// 其余候选(旧档、或阶段史含供应商侧阶段)一律当作已提交,只许 query。
+  /// 三类候选,按先后判:
+  /// - **提交结果不明**(票 27,`hasUncertainPostMeetingSubmission`):提交请求发出前落了「未确认提交」
+  ///   记录,之后进程死掉、超时或断线,没拿到受理响应。2026-12-08 真实云端实验:客户端中途放弃的
+  ///   提交照样建成任务、跑完、计费;复用已受理的 request_id 再交回 45000001,原任务不受影响。
+  ///   所以先按原 request_id 查(`PostMeetingPipeline.resolveUncertainSubmission`):查到就续查;
+  ///   宽限后连续查无此任务才整场重跑,且沿用原 request_id。
+  /// - **从未提交**(D3,`hasNeverSubmittedPostMeetingJob`):合成或上传窗口里死掉,火山从没收到过
+  ///   请求,走全量重跑(重新上传+提交,新 request_id)。
+  /// - 其余候选(旧档、或阶段史含供应商侧阶段)一律当作已提交,只许 query。
   @discardableResult
   public func startRecovery(_ candidate: PostMeetingRecoveryCandidate) -> Bool {
     let paths = candidate.paths
@@ -458,9 +460,9 @@ public final class PostMeetingTaskCoordinator {
     guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil
     else { return false }
     let store = meetingStore
-    if let metadata = try? store.read(from: paths),
-      metadata.hasNeverSubmittedPostMeetingJob
-    {
+    let metadata = try? store.read(from: paths)
+    let uncertain = metadata?.hasUncertainPostMeetingSubmission == true
+    if !uncertain, metadata?.hasNeverSubmittedPostMeetingJob == true {
       return startFullRerun(at: paths, identity: identity)
     }
     do {
@@ -493,7 +495,9 @@ public final class PostMeetingTaskCoordinator {
         }
       },
       body: { pipeline in
-        try await pipeline.resume(candidate).notice
+        uncertain
+          ? try await pipeline.resolveUncertainSubmission(candidate).notice
+          : try await pipeline.resume(candidate).notice
       }
     )
   }

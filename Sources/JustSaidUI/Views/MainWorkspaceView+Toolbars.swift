@@ -14,6 +14,7 @@ extension MainWorkspaceView {
   ///
   /// 计时仍随红点在轨上,所以这里的会名不带计时器。
   /// 闲聊 ⌥⌘X / 暂停 ⌥⌘P 的全局热键不受位置变动影响。
+  /// 2026-12-08 方案 C:「暂停麦克风」回到轨上麦克风格菜单,这里换成暂停整场的「暂停」。
   ///
   /// 2026-11-11 设计走查:这条栏原来 42 高、按钮是旧 `toolbarPill` 家族,其余各页都是
   /// `WorkspaceTopBar` 的 52 高与 V1 按钮,⌘L 在会中与会议库之间切换时底线跳 10 点、
@@ -25,7 +26,7 @@ extension MainWorkspaceView {
       Spacer(minLength: Tokens.V1.Space.sm)
 
       chatToolbarButton
-      microphonePauseToolbarButton
+      recordingPauseToolbarButton
       languageControl
       ContentScaleControl(selection: textScaleSelection)
       primaryActionButton
@@ -106,7 +107,10 @@ extension MainWorkspaceView {
         Label(openChatRange != nil ? "结束闲聊" : "闲聊", systemImage: "bubble.left.and.exclamationmark.bubble.right")
       }
       .buttonStyle(openChatRange != nil ? V1ButtonStyle.v1Outline : V1ButtonStyle.v1Quiet)
-      .disabled(recordingSession.startedAt == nil || recordingSession.phase != .recording)
+      // 整场暂停中不可点:开着的闲聊继续开着,继续后提示条仍是「闲聊中」。
+      .disabled(
+        recordingSession.startedAt == nil || recordingSession.phase != .recording
+          || recordingSession.sleepPause != nil)
       .help(
         openChatRange != nil
           ? "结束闲聊：从这里起的内容重新进纪要"
@@ -117,31 +121,23 @@ extension MainWorkspaceView {
     }
   }
 
-  /// 暂停麦克风。同上,从轨上搬来,判定与文案不变;⌥⌘P 的 owner 仍在菜单命令。
+  /// 暂停整场(2026-12-08 方案 C,设计系统「主动暂停」):顶栏只放作用于整场的动作,整屏只有这一个「暂停」。
+  /// 「暂停麦克风」挪进轨上麦克风格的菜单第一行;⌥⌘P 的 owner 仍在菜单命令。
+  /// 暂停中(两种原因)读描边「继续记录」:合盖暂停醒来没答时点它等于暂停提问上的「继续记录」。
+  /// 收尾、起采集的那一下不可点、文字不变。
   @ViewBuilder
-  private var microphonePauseToolbarButton: some View {
+  private var recordingPauseToolbarButton: some View {
     if isCockpitSessionActive {
+      let isPaused = recordingSession.phase == .recording && recordingSession.sleepPause != nil
       Button {
-        if recordingSession.isMicrophonePaused {
-          recordingSession.resumeMicrophone()
-        } else {
-          recordingSession.pauseMicrophone()
-        }
+        appCoordinator.toggleRecordingPause(origin: .toolbar)
       } label: {
-        Label(
-          recordingSession.isMicrophonePaused ? "恢复麦克风" : "暂停麦克风",
-          systemImage: "mic.slash.fill")
+        Label(isPaused ? "继续记录" : "暂停", systemImage: isPaused ? "play.fill" : "pause.fill")
       }
-      .buttonStyle(
-        recordingSession.isMicrophonePaused ? V1ButtonStyle.v1Outline : V1ButtonStyle.v1Quiet)
-      .disabled(recordingSession.phase != .recording)
-      .help(
-        recordingSession.isMicrophonePaused
-          ? "恢复麦克风：本侧重新开始收音"
-          : "暂停麦克风：本侧不再收音（对方/系统声仍在录），再按一次恢复"
-      )
-      .accessibilityLabel(recordingSession.isMicrophonePaused ? "恢复麦克风" : "暂停麦克风")
-      .runtimeAccessibilityIdentifier("toolbar.mic-pause")
+      .buttonStyle(isPaused ? V1ButtonStyle.v1Outline : V1ButtonStyle.v1Quiet)
+      .disabled(
+        recordingSession.phase != .recording || appCoordinator.isRecordingPauseTransitioning)
+      .runtimeAccessibilityIdentifier("toolbar.recording-pause")
     }
   }
 
@@ -166,12 +162,23 @@ extension MainWorkspaceView {
 
   /// cue 橙录制胶囊:会名 · 计时 · 返回驾驶舱合一,点击回舱、不断录。
   /// 规格走 `.toolbarPillRecording`(cue 描边/文字/扫光),色值不自创。
+  /// 整场暂停中(录音相位内 `sleepPause != nil`):红点换琥珀暂停字形、不扫光、悬停只写「返回会中」。
   private var libraryRecordingCapsule: some View {
-    Button {
+    let isPaused = recordingSession.phase == .recording && recordingSession.sleepPause != nil
+    return Button {
       appCoordinator.showCockpit()
     } label: {
       HStack(spacing: Tokens.Spacing.xsm) {
-        PulsingDot(color: Tokens.Color.rec, size: 7)
+        if isPaused {
+          Image(systemName: "pause.fill")
+            .font(.system(size: 7, weight: .bold))
+            .foregroundStyle(Tokens.V1.Color.warn)
+            .frame(width: 7, height: 7)
+            .runtimeAccessibilityIdentifier("library.toolbar.recording-capsule.paused")
+        } else {
+          PulsingDot(color: Tokens.Color.rec, size: 7)
+            .runtimeAccessibilityIdentifier("library.toolbar.recording-capsule.dot")
+        }
         Text(recordingSession.currentTitle ?? meetingTitle)
           .font(.system(size: Tokens.FontSize.uiEmphasis, weight: .semibold))
           .lineLimit(1)
@@ -192,9 +199,9 @@ extension MainWorkspaceView {
         KeycapView(label: "⌘L")
       }
     }
-    .buttonStyle(.toolbarPillRecording)
-    .help("返回会中，录制仍在进行")
-    .accessibilityLabel("返回会中，录制仍在进行")
+    .buttonStyle(isPaused ? .toolbarPillRecordingPaused : .toolbarPillRecording)
+    .help(isPaused ? "返回会中" : "返回会中，录制仍在进行")
+    .accessibilityLabel(isPaused ? "返回会中" : "返回会中，录制仍在进行")
     .runtimeAccessibilityIdentifier("library.toolbar.recording-capsule")
   }
 

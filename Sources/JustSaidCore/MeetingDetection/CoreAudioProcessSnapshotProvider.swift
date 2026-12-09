@@ -18,9 +18,9 @@ public struct CoreAudioProcessSnapshotProvider: AudioProcessSnapshotProvider {
     var samples: [AudioProcessSample] = []
     for object in Self.processObjects() {
       let input: UInt32 = Self.read(object, kAudioProcessPropertyIsRunningInput) ?? 0
-      let output: UInt32 = Self.read(object, kAudioProcessPropertyIsRunningOutput) ?? 0
+      let output: UInt32? = Self.read(object, kAudioProcessPropertyIsRunningOutput)
       // 空闲对象占大多数（本机 36 个里通常只有 0 到 3 个在跑）：检测用的快照不读身份。
-      guard includeIdle || input != 0 || output != 0 else { continue }
+      guard includeIdle || input != 0 || output.map({ $0 != 0 }) == true else { continue }
       guard let pid: pid_t = Self.read(object, kAudioProcessPropertyPID), pid > 0 else {
         continue
       }
@@ -31,7 +31,7 @@ public struct CoreAudioProcessSnapshotProvider: AudioProcessSnapshotProvider {
           bundleID: Self.readBundleID(object) ?? "",
           processName: SystemProcessInfo.name(of: pid) ?? "",
           isRunningInput: input != 0,
-          isRunningOutput: output != 0
+          isRunningOutput: output.map { $0 != 0 }
         ))
     }
     return samples

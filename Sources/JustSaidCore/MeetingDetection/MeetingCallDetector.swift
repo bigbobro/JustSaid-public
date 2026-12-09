@@ -44,6 +44,9 @@ public struct MeetingCallDetector {
   private var isRecording = false
   /// 正在记录时被跟踪的 App（结束提醒只发给它）。
   public private(set) var trackedAppKey: String?
+  /// 正在记录的这一场整场暂停着：这时进入通话的 App 不认领成被跟踪的 App（面对面开的会休息时，
+  /// 别的 App 的新通话是另一场会，manual-pause prd「暂停中遇到别的事」）。
+  public var isRecordingPaused = false
 
   public init(resolver: MeetingAppIdentityResolver, thresholds: Thresholds = .init()) {
     self.resolver = resolver
@@ -56,6 +59,13 @@ public struct MeetingCallDetector {
   public var promptCandidates: [MeetingCallInfo] {
     guard !isRecording else { return [] }
     return inCallInfos(includeIgnored: false)
+  }
+
+  /// 正在记录、整场主动暂停中可以弹「开始记录」提醒的通话:被跟踪的那个 App 除外(休息时那通会可能
+  /// 还挂着,它就是正在暂停的这一场)。不在记录时为空,用 `promptCandidates`。
+  public var pausedPromptCandidates: [MeetingCallInfo] {
+    guard isRecording else { return [] }
+    return inCallInfos(includeIgnored: false).filter { $0.app.key != trackedAppKey }
   }
 
   private func inCallInfos(includeIgnored: Bool) -> [MeetingCallInfo] {
@@ -83,6 +93,7 @@ public struct MeetingCallDetector {
     let adopted =
       inCallInfos(includeIgnored: false).first ?? inCallInfos(includeIgnored: true).first
     isRecording = true
+    isRecordingPaused = false
     trackedAppKey = tracking ?? adopted?.app.key
   }
 
@@ -94,6 +105,7 @@ public struct MeetingCallDetector {
 
   public mutating func recordingDidStop() {
     isRecording = false
+    isRecordingPaused = false
     trackedAppKey = nil
   }
 
@@ -194,7 +206,9 @@ public struct MeetingCallDetector {
       if now.timeIntervalSince(since) >= thresholds.startHold {
         family.phase = .inCall(startedAt: since, stoppedSince: nil)
         events.append(.callStarted(MeetingCallInfo(app: family.identity, startedAt: since)))
-        if isRecording && trackedAppKey == nil { trackedAppKey = family.identity.key }
+        if isRecording && !isRecordingPaused && trackedAppKey == nil {
+          trackedAppKey = family.identity.key
+        }
       }
     case .inCall(let startedAt, let stoppedSince):
       if input || output {

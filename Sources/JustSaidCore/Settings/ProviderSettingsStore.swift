@@ -23,7 +23,7 @@ public enum ProviderRuntimeConfigurationError: LocalizedError, Sendable {
   case unsupportedRole
   case missingBaseURL(ProviderRole)
   case invalidBaseURL(ProviderRole)
-  case insecureBaseURL(ProviderRole)
+  case insecureBaseURL(ProviderRole, providerID: String = "custom-openai-compatible")
   case missingModel(ProviderRole)
   case missingSecret(ProviderRole, ProviderSecretSlot, key: String)
   case missingField(String)
@@ -44,8 +44,8 @@ public enum ProviderRuntimeConfigurationError: LocalizedError, Sendable {
       return "\(role.displayName)尚未填写 Base URL"
     case .invalidBaseURL(let role):
       return "\(role.displayName)的 Base URL 无效"
-    case .insecureBaseURL(let role):
-      return "\(role.displayName)的 Base URL 必须使用 HTTPS"
+    case .insecureBaseURL(_, let providerID):
+      return LLMEndpointPolicy(providerID: providerID).rejectionMessage
     case .missingModel(let role):
       return "\(role.displayName)尚未填写模型名称"
     case .missingSecret(let role, _, let key):
@@ -80,7 +80,7 @@ public enum ProviderChannelError: LocalizedError, Sendable {
   /// 渠道上下文探针(连接测试/模型拉取)的前置缺失;渠道可能尚未被任何角色引用,
   /// 不能借用角色语义的错误。
   case missingChannelBaseURL(channelName: String)
-  case insecureChannelBaseURL(channelName: String)
+  case insecureChannelBaseURL(channelName: String, providerID: String = "custom-openai-compatible")
   case missingChannelModel(channelName: String)
   case missingChannelSecret(channelName: String, slot: ProviderSecretSlot)
   /// ChatGPT 认证所有者尚未确认本地授权已清除,不能移除管理入口。
@@ -113,8 +113,8 @@ public enum ProviderChannelError: LocalizedError, Sendable {
       return "渠道「\(channelName)」仍被\(roleNames)使用,请先重新分配这些角色"
     case .missingChannelBaseURL(let channelName):
       return "渠道「\(channelName)」尚未填写 Base URL"
-    case .insecureChannelBaseURL(let channelName):
-      return "渠道「\(channelName)」的 Base URL 必须使用 HTTPS"
+    case .insecureChannelBaseURL(_, let providerID):
+      return LLMEndpointPolicy(providerID: providerID).rejectionMessage
     case .missingChannelModel(let channelName):
       return "渠道「\(channelName)」尚未选择用于测试的模型"
     case .missingChannelSecret(let channelName, let slot):
@@ -158,6 +158,9 @@ public final class ProviderSettingsStore: ObservableObject {
   public let storageConnectionVerified = PassthroughSubject<Void, Never>()
   /// 新旧格式都无法解码时的可诊断错误;旧数据保留未动,不为 nil 时界面上必须能看到。
   @Published public private(set) var migrationFailureMessage: String?
+  /// 每存一次密钥加一。界面要知道「Key 换过了」时看它,不用每次渲染去读钥匙串
+  /// (钥匙串读取在主线程上,更新后首次启动、授权框没点之前会卡住;PR #338 增量评审)。
+  @Published public private(set) var secretRevision = 0
 
   public let registry: ProviderRegistry
   /// ChatGPT 计划用量账户的所有者(App 注入;未注入时 ChatGPT 渠道一律按未登录处理)。
@@ -695,6 +698,9 @@ public final class ProviderSettingsStore: ObservableObject {
     updatedSelection.thinkingEnabled = binding.thinkingEnabled
     updatedSelection.reasoningEffort = binding.reasoningEffort
     updatedSelection.asrResourceID = binding.asrResourceID
+    // 切换火山模型版本时,存下的模型名跟着换(读路径 `bindings` 本来就按版本给)。
+    updatedSelection.model = ProviderConfiguration.batchModelName(
+      for: updatedSelection, providerID: binding.providerID)
     updatedSelection.automaticLanguageRouting = binding.automaticLanguageRouting
     upsert(updatedSelection)
   }
@@ -1118,6 +1124,7 @@ public final class ProviderSettingsStore: ObservableObject {
     case .legacy(let account):
       try secretStore.save(value, account: account)
     }
+    secretRevision += 1
     if binding.role == .batchASR {
       scheduleStorageHealthCheck()
     }
@@ -1184,6 +1191,7 @@ public final class ProviderSettingsStore: ObservableObject {
     allowPersist = true
     let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
     try secretStore.save(value, account: Self.secretAccount(slot: slot, for: channel))
+    secretRevision += 1
   }
 
   /// 「这把 key 存了吗」:任一候选账户(渠道账户 → 迁移来源旧账户 → 坐标派生旧账户)命中即算。
@@ -1244,8 +1252,9 @@ public final class ProviderSettingsStore: ObservableObject {
     guard let baseURL = URL(string: baseURLText) else {
       throw ProviderChannelError.invalidBaseURL(baseURLText)
     }
-    guard baseURL.scheme?.lowercased() == "https" else {
-      throw ProviderChannelError.insecureChannelBaseURL(channelName: name)
+    guard LLMEndpointPolicy(providerID: channel.providerID).allows(baseURL) else {
+      throw ProviderChannelError.insecureChannelBaseURL(
+        channelName: name, providerID: channel.providerID)
     }
     let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedModel.isEmpty else {
@@ -1589,8 +1598,8 @@ public final class ProviderSettingsStore: ObservableObject {
     guard let baseURL = URL(string: baseURLText) else {
       throw ProviderRuntimeConfigurationError.invalidBaseURL(role)
     }
-    guard baseURL.scheme?.lowercased() == "https" else {
-      throw ProviderRuntimeConfigurationError.insecureBaseURL(role)
+    guard LLMEndpointPolicy(providerID: channel.providerID).allows(baseURL) else {
+      throw ProviderRuntimeConfigurationError.insecureBaseURL(role, providerID: channel.providerID)
     }
     let model = selection.model.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !model.isEmpty else {
@@ -1755,6 +1764,23 @@ public final class ProviderSettingsStore: ObservableObject {
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     dictionaryStore: DictionaryStore = DictionaryStore()
   ) throws -> any BatchTranscriptionProvider {
+    try makeVolcengineBatchTranscriptionProvider(
+      transport: transport, dictionaryStore: dictionaryStore)
+  }
+
+  /// 会后精转角色的「测试连接」(2026-12-08):与正式精转同一渠道、资源与鉴权解析,
+  /// 只发一次查询(`VolcengineBatchTranscriptionProvider.verifyCredentials`),不建任务、不计费。
+  /// 走 `healthCheckTransport`,与对象存储自检同一注入口。配置不全时抛配置错误。
+  public func testBatchASRConnection() async throws {
+    try await makeVolcengineBatchTranscriptionProvider(
+      transport: healthCheckTransport, dictionaryStore: DictionaryStore()
+    ).verifyCredentials()
+  }
+
+  private func makeVolcengineBatchTranscriptionProvider(
+    transport: any HTTPTransport,
+    dictionaryStore: DictionaryStore
+  ) throws -> VolcengineBatchTranscriptionProvider {
     let (channel, selection) = try resolveChannel(for: .batchASR)
     guard channel.providerID == "volcengine-doubao-asr" else {
       throw ProviderRuntimeConfigurationError.unsupportedBatchProvider(

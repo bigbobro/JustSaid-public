@@ -85,6 +85,7 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case missingKey, missingModel, configuration, authentication, permission, quota, concurrency,
       rateLimit
     case unsupported, unavailable, offline, connection, unknown, history
+    case insecureEndpoint, httpsRequired
     /// ChatGPT 计划用量(10-01):额度用尽;需要重新登录或开启计划用量授权。
     case chatGPTUsageLimit, chatGPTSignIn
     /// 纪要重试耗尽(10-06):有一跳长时间运行后被截断/超时/断开;其余传输类中断。
@@ -115,7 +116,7 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .chatGPTSignIn: return .signInChatGPT
     case .missingKey: return .editKey
     case .missingModel: return .editModel
-    case .configuration: return .editConfiguration
+    case .configuration, .insecureEndpoint, .httpsRequired: return .editConfiguration
     // 推理档位在这一路的设置里;有角色时导航到该路(不是渠道编辑器)。
     case .reasoningTooLong, .outputTooLong: return .editModel
     case .unsupported where context.role != nil, .contentRefused where context.role != nil:
@@ -132,6 +133,8 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .missingKey: return "这个渠道还没有保存 API 密钥"
     case .missingModel: return "这次操作尚未选择模型，请填写或选择模型"
     case .configuration: return "渠道或模型配置不完整，请检查本次使用的配置"
+    case .insecureEndpoint: return LLMEndpointPolicy.openAICompatible.rejectionMessage
+    case .httpsRequired: return LLMEndpointPolicy.httpsOnly.rejectionMessage
     case .authentication: return "渠道未通过身份验证，请到渠道后台检查密钥有效性"
     case .permission: return "渠道拒绝了这次请求，请检查使用权限"
     case .quota: return "渠道可用额度不足，请检查余额或额度设置"
@@ -156,6 +159,7 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .missingKey: return "填写密钥"
     case .missingModel: return "选择模型"
     case .configuration: return "检查配置"
+    case .insecureEndpoint, .httpsRequired: return "修改渠道地址"
     case .authentication: return "检查密钥有效性"
     case .permission: return "检查渠道权限"
     case .quota: return "检查额度"
@@ -206,6 +210,8 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
       return ["拒答随内容与模型而定，原样重试通常仍会被拒。", "可在这一路换一个模型或渠道后重试。"]
     case .outputTooLong:
       return ["在这一路的设置里把推理档位调低一档，再重试。", "思考内容也计入输出上限，长会议在高推理档位下更容易触发。"]
+    case .insecureEndpoint, .httpsRequired:
+      return ["在渠道设置中修改地址并保存，再重试。"]
     case .missingKey, .missingModel, .configuration:
       if context.providerID == ChatGPTPlanContract.providerID {
         return [
@@ -290,12 +296,14 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
       switch configuration {
       case .missingSecret: cause = .missingKey
       case .missingModel: cause = .missingModel
+      case .insecureBaseURL(_, let providerID): cause = endpointCause(providerID: providerID)
       default: cause = .configuration
       }
     } else if let configuration = error as? ProviderChannelError {
       switch configuration {
       case .missingChannelSecret: cause = .missingKey
       case .missingChannelModel: cause = .missingModel
+      case .insecureChannelBaseURL(_, let providerID): cause = endpointCause(providerID: providerID)
       default: cause = .configuration
       }
     } else if let unavailable = error as? ChatGPTPlanUnavailable {
@@ -372,7 +380,8 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
       }
     } else if let client = error as? LLMClientError {
       switch client {
-      case .invalidEndpoint, .insecureEndpoint: cause = .configuration
+      case .invalidEndpoint: cause = .configuration
+      case .insecureEndpoint: cause = endpointCause(providerID: context.providerID)
       // 流内错误只认闭合的类型短码(Anthropic 的 error.type,等同开流前的 529/500/429);
       // 其余供应商放进来的自由文本不解析。
       case .streamFailed("overloaded_error"), .streamFailed("api_error"): cause = .unavailable
@@ -382,6 +391,13 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     }
     return Self(
       cause: cause, context: context, httpStatus: status, providerCode: code, eventID: nil)
+  }
+
+  private static func endpointCause(providerID: String?) -> Cause {
+    guard let providerID, LLMEndpointPolicy(providerID: providerID) == .openAICompatible else {
+      return .httpsRequired
+    }
+    return .insecureEndpoint
   }
 
   /// 响应是否点名了一个**配置/能力类**的参数。

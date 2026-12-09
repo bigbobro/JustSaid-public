@@ -395,9 +395,11 @@ extension CaptureSleepSuspending {
 
 public protocol SystemAudioCapturing: CaptureSleepSuspending {
   var captureLossStats: CaptureLossStats { get }
-  /// 本场首次采集失败的错误与发生时刻;无失败为 nil。
-  /// stop 收尾用它换算「缺失从会议第几秒开始」,写进部分完成语义。
+  /// 停止时用于归因的最早错误。已恢复的输入错误不作为收尾失败。
   var firstCaptureFailure: (error: any Error, at: Date)? { get }
+  /// Input errors remain pending until the watchdog sees qualifying frames after the error.
+  var pendingInputFailureAt: Date? { get }
+  func acknowledgeInputFailure(at observedAt: Date)
   func start(
     outputURL: URL,
     sessionEpochHostTime: UInt64,
@@ -675,6 +677,9 @@ extension SystemAudioCapturing {
     nil
   }
 
+  public var pendingInputFailureAt: Date? { nil }
+  public func acknowledgeInputFailure(at observedAt: Date) {}
+
   public func start(
     outputURL: URL,
     sessionEpochHostTime: UInt64,
@@ -831,19 +836,20 @@ public enum AudioCaptureError: LocalizedError {
 
 final class CaptureFailureBox: @unchecked Sendable {
   private let lock = NSLock()
-  private var storedError: Error?
+  private var storedFailure: (error: any Error, at: Date)?
   private var storedFirstFailure: (error: any Error, at: Date)?
 
   @discardableResult
   func record(_ error: Error) -> Bool {
     lock.lock()
     defer { lock.unlock() }
-    guard storedError == nil else {
+    guard storedFailure == nil else {
       return false
     }
-    storedError = error
+    let failure = (error, Date())
+    storedFailure = failure
     if storedFirstFailure == nil {
-      storedFirstFailure = (error, Date())
+      storedFirstFailure = failure
     }
     return true
   }
@@ -852,9 +858,20 @@ final class CaptureFailureBox: @unchecked Sendable {
   func take() -> Error? {
     lock.lock()
     defer { lock.unlock() }
-    let error = storedError
-    storedError = nil
+    let error = storedFailure?.error
+    storedFailure = nil
     return error
+  }
+
+  var pendingFailure: (error: any Error, at: Date)? {
+    lock.withLock { storedFailure }
+  }
+
+  func clearPendingFailure(at observedAt: Date) {
+    lock.withLock {
+      guard storedFailure?.at == observedAt else { return }
+      storedFailure = nil
+    }
   }
 
   /// 首次失败的错误与发生时刻;新一场开录前由 `reset()` 清空。
@@ -867,7 +884,7 @@ final class CaptureFailureBox: @unchecked Sendable {
   /// 开录时清场:待抛错误与首错时刻一起清零,避免上一场的失败串到本场。
   func reset() {
     lock.lock()
-    storedError = nil
+    storedFailure = nil
     storedFirstFailure = nil
     lock.unlock()
   }

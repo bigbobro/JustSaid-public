@@ -471,7 +471,6 @@ public struct TodoDestinationView: View {
         meetingStore: coordinator.meetingStore,
         focus: session.directory,
         recordingSession: recordingSession,
-        postMeetingPipelineResolver: coordinator.postMeetingPipelineResolver,
         postMeetingTasks: coordinator.postMeetingTasks,
         dictionaryStore: dictionaryStore,
         transcriptJumpSeconds: session.seconds,

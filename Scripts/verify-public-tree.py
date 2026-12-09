@@ -46,6 +46,8 @@ PUBLIC_FILES = (
     "Scripts/verify-public-tree.py",
     "Scripts/verify-ci-cost-policy.py",
     "Scripts/verify-concurrency-policy.py",
+    "Scripts/ci/pr-hygiene.sh",
+    "Scripts/ci/public-policy.sh",
     ".github/workflows/pr-validation.yml",
     ".github/workflows/public-policy.yml",
     "Support/LocalModelAssets.json",
@@ -1688,13 +1690,14 @@ def _run_real_manifest_declaration_self_test() -> None:
             dropped,
             f"public Package target declaration mismatch in {name}:",
         )
+        # Add, or overwrite when the target already declares swiftSettings
+        # (JustSaidCore/JustSaidUI carry `.swiftLanguageMode(.v6)`): appending a
+        # second same-label pair would let dict() keep the original value and
+        # the drift would go unnoticed.
+        added_arguments = dict(target.arguments)
+        added_arguments["swiftSettings"] = '[ .unsafeFlags([ "-Onone" ]) ]'
         added = dict(public_targets)
-        added[name] = replace(
-            target,
-            arguments=tuple(
-                sorted(target.arguments + (("swiftSettings", '[ .unsafeFlags([ "-Onone" ]) ]'),))
-            ),
-        )
+        added[name] = replace(target, arguments=tuple(sorted(added_arguments.items())))
         _expect_mode_error(
             canonical_targets,
             added,

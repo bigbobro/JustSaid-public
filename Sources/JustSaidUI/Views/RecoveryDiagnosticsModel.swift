@@ -41,9 +41,12 @@ public final class RecoveryDiagnosticsModel: ObservableObject {
       panel.canCreateDirectories = true
       panel.prompt = "导出"
       panel.message = "选择本场诊断包的保存文件夹；不包含会议正文和密钥。"
-      panel.begin { [weak self] response in
-        guard response == .OK, let url = panel.url else { return }
-        self?.start(to: url, paths: paths, settings: settings, advice: advice)
+      // NSSavePanel.h 没写完成回调在哪个线程：入口不隔离，再交给主 actor。
+      panel.begin { @Sendable [weak self] response in
+        MainActorDelivery.run {
+          guard response == .OK, let url = panel.url else { return }
+          self?.start(to: url, paths: paths, settings: settings, advice: advice)
+        }
       }
     } else {
       let panel = NSSavePanel()
@@ -52,9 +55,11 @@ public final class RecoveryDiagnosticsModel: ObservableObject {
       panel.canCreateDirectories = true
       panel.prompt = "导出"
       panel.message = "诊断包不含会议正文与密钥，由你手动发送给 JustSaid 开发者。"
-      panel.begin { [weak self] response in
-        guard response == .OK, let url = panel.url else { return }
-        self?.start(to: url, paths: nil, settings: settings, advice: advice)
+      panel.begin { @Sendable [weak self] response in
+        MainActorDelivery.run {
+          guard response == .OK, let url = panel.url else { return }
+          self?.start(to: url, paths: nil, settings: settings, advice: advice)
+        }
       }
     }
   }

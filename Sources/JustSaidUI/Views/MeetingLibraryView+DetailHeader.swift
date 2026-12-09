@@ -59,10 +59,9 @@ extension MeetingLibraryView {
         Text("·")
         Text(item.compactDurationLabel)
         Text("·")
+        // 部分录音胶囊 2026-12-09 去掉(capture-source-exit 票 04 第二轮):缺口不露在外层,
+        // 只在完整转写里缺口发生处插一行。
         Text(item.isImportedRecording ? "导入录音" : "本机录制")
-        if let label = item.partialCaptureLabel {
-          PartialCaptureBadge(label: label, summary: item.partialCaptureSummary)
-        }
         Divider().frame(height: Tokens.V1.Text.meta.size)
         let directory = todoPage?.tagDirectory ?? model.tagDirectory
         EditableTagChip(
@@ -119,21 +118,14 @@ extension MeetingLibraryView {
       if !item.inMeetingFailures.isEmpty || !item.captureGapSummary.recovered.isEmpty {
         inMeetingFailureNotice(item)
       }
+      if let note = item.sourceGoneNote {
+        sourceGoneNotice(note)
+      }
       if let titleError = model.titleError {
         Text(titleError)
           .font(.system(size: Tokens.V1.Text.meta.size))
           .foregroundStyle(Tokens.V1.Color.warn)
       }
-      CompletenessDetailCard(
-        item: item,
-        ackError: model.completenessAckError,
-        onAcknowledge: { gap, reason, note in
-          model.acknowledgeCompletenessGap(gap, reason: reason, note: note, for: item)
-        },
-        onRevoke: { gapKey in
-          model.revokeCompletenessAck(gapKey: gapKey, for: item)
-        }
-      )
     }
     .padding(.horizontal, Tokens.V1.Space.lg)
     .padding(.vertical, Tokens.V1.Space.sm)
@@ -206,8 +198,6 @@ extension MeetingLibraryView {
   /// 这条和 F2 v3 第 5 条(列表行「有下一步动作就是按钮,否则一枚状态字形」)同源,
   /// 两边共用同一个 `pipelineState.nextAction`,不各说各话。
   ///
-  /// 「去确认」不在这里出现:完备度卡就在本页下方,不需要一颗按钮把你送到自己身上。
-  /// 它只属于首页与会议库那种「你还不在这一页」的入口。
   private func headerNextActions(_ item: MeetingLibraryItem) -> some View {
     let state = model.pipelineState(for: item)
     let cleaningRemoteAudio = model.isCleaningRemoteAudio(for: item)
@@ -295,7 +285,7 @@ extension MeetingLibraryView {
         .buttonStyle(.v1Primary)
         .disabled(!model.canGenerateMinutes(for: item))
         .runtimeAccessibilityIdentifier("library.generate-minutes")
-    case .confirmCompleteness, .none:
+    case .none:
       EmptyView()
     }
   }
@@ -316,8 +306,7 @@ extension MeetingLibraryView {
         progress: pipeline.minutes,
         help: nil
       )
-      pipelineChevron
-      completenessStep(pipeline.completeness)
+      // 完整性那一格 2026-12-09 去掉(capture-source-exit 票 04 第二轮):带只说精转和纪要。
     }
     .padding(.top, Tokens.V1.Space.s3xs)
     .accessibilityElement(children: .contain)
@@ -354,32 +343,6 @@ extension MeetingLibraryView {
     .accessibilityLabel("\(label):\(pipelineStateLabel(progress))")
     .help(help ?? "\(label)·\(pipelineStateLabel(progress))")
     .runtimeAccessibilityIdentifier("library.detail.pipeline.\(key)-\(progress.rawValue)")
-  }
-
-  @ViewBuilder
-  private func completenessStep(_ verdict: EffectiveCompletenessVerdict?) -> some View {
-    let (text, color): (String, Color) = {
-      switch verdict {
-      case .green: return ("完备", Tokens.V1.Color.ok)
-      case .acknowledged: return ("已确认", Tokens.V1.Color.ok)
-      case .red: return ("有缺口", Tokens.V1.Color.warn)
-      case .undetermined, nil: return ("未查", Tokens.V1.Color.ink3)
-      }
-    }()
-    HStack(spacing: Tokens.V1.Space.s3xs) {
-      Circle()
-        .fill(color)
-        .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
-      Text(text)
-        .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
-        .foregroundStyle(color)
-    }
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel("完备度：\(text)")
-    .help("散会后自动检测录音/转写/纪要是否齐整；详情见下方完备度卡")
-    .runtimeAccessibilityIdentifier(
-      "library.detail.pipeline.completeness-\(verdict?.rawValue ?? "none")"
-    )
   }
 
   private func pipelineColor(_ progress: MeetingArtifactProgress) -> Color {
@@ -419,6 +382,13 @@ extension MeetingLibraryView {
         .runtimeAccessibilityIdentifier("library.in-meeting-failures.export")
     }
     .runtimeAccessibilityIdentifier("library.in-meeting-failures")
+  }
+
+  /// 按 App 录制时被录的 App 中途退出、之后录的是全部系统声音(capture-source-exit 已批 W2):
+  /// 中性一行,和「会中出过问题」同样式但单独一行,没有按钮。转写里可能出现别的声音,这一句能解释。
+  func sourceGoneNotice(_ note: String) -> some View {
+    NoticeShell(level: .hint, systemImage: "speaker.wave.2", text: note) { EmptyView() }
+      .runtimeAccessibilityIdentifier("library.source-gone")
   }
 
   /// 云端临时录音正在清理中（票 03 第 4 项）：明确说明「重新精转」为什么暂不可用。

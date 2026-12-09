@@ -9,19 +9,49 @@ public struct PostMeetingPipelineConfiguration: Equatable, Sendable {
   public let maximumPollAttempts: Int
   public let maximumPollingDuration: TimeInterval
   public let signedURLLifetime: TimeInterval
+  public let submissionProbe: SubmissionProbePolicy
 
   public init(
     pollInterval: TimeInterval = 30,
     maximumPollAttempts: Int = 360,
     maximumPollingDuration: TimeInterval = 10_800,
     signedURLLifetime: TimeInterval = 86_400,
-    microphoneEchoCancellationEnabled: Bool = true
+    microphoneEchoCancellationEnabled: Bool = true,
+    submissionProbe: SubmissionProbePolicy = SubmissionProbePolicy()
   ) {
     self.microphoneEchoCancellationEnabled = microphoneEchoCancellationEnabled
     self.pollInterval = pollInterval
     self.maximumPollAttempts = maximumPollAttempts
     self.maximumPollingDuration = maximumPollingDuration
     self.signedURLLifetime = signedURLLifetime
+    self.submissionProbe = submissionProbe
+  }
+}
+
+/// 提交结果不明时怎么查(票 27,依据 2026-12-08 真实云端实验)。
+/// - 客户端读超时放弃后,任务仍会在几秒内建成:放弃后 0.24 秒查是「查无此任务」,约 2 秒后变成处理中。
+///   所以宽限之内查到「查无此任务」不算数,只有查到任务才算数(查到就续查,不用等满宽限)。
+/// - 宽限从提交发出算,用墙上时间:火山那边的时间在电脑合盖睡眠时照样走,开盖时宽限多半早过了,
+///   直接按「宽限后」计。墙上时间被往回拨时,本进程里实际等过的时长也能让宽限到期。
+/// - 宽限后连续 `requiredNotFound` 次查无此任务才算没受理,两次之间隔 `interval`。
+/// - 查询本身失败(断网、5xx、限流、繁忙)不算任何结论;连续失败 `maximumConsecutiveQueryFailures`
+///   轮就本轮作罢,保持「未知」,等下次启动或用户点重试再查。
+public struct SubmissionProbePolicy: Equatable, Sendable {
+  public let grace: TimeInterval
+  public let interval: TimeInterval
+  public let requiredNotFound: Int
+  public let maximumConsecutiveQueryFailures: Int
+
+  public init(
+    grace: TimeInterval = 180,
+    interval: TimeInterval = 20,
+    requiredNotFound: Int = 3,
+    maximumConsecutiveQueryFailures: Int = 6
+  ) {
+    self.grace = grace
+    self.interval = interval
+    self.requiredNotFound = max(1, requiredNotFound)
+    self.maximumConsecutiveQueryFailures = max(1, maximumConsecutiveQueryFailures)
   }
 }
 
@@ -214,7 +244,7 @@ public struct PostMeetingPipeline: Sendable {
   }
 
   private let storage: (any StorageProvider)?
-  private let batchTranscriber: (any BatchTranscriptionProvider)?
+  private var batchTranscriber: (any BatchTranscriptionProvider)?
   private let minutesClient: any LLMClient
   /// 认名提取专用客户端(08-20 naming-first):会中总结同款 flash 档,与纪要大模型分离。
   /// nil = 未配置/构造失败 → 提取整步静默跳过(降级到现状),绝不借用 minutesClient 顶替。
@@ -225,7 +255,12 @@ public struct PostMeetingPipeline: Sendable {
   /// 瞬时进度观测。默认 nil 时行为与今天逐字节等同;抛错被 report() 吞掉。
   private var onProgress: (@Sendable (PostMeetingProgress) throws -> Void)?
   /// 纪要逐跳计时用的时钟;只服务失败痕耗时与整组归因,验证可注入(10-06)。
+  /// 票 27 起也是提交结果不明时宽限的墙上时间。
   private var now: @Sendable () -> Date = { Date() }
+  /// 提交结果不明时两轮查询之间的等待(票 27)。验证程序换成推进虚拟时钟的实现。
+  private var sleepBetweenProbes: @Sendable (TimeInterval) async throws -> Void = { seconds in
+    try await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+  }
 
   public init(
     storage: any StorageProvider,
@@ -278,6 +313,23 @@ public struct PostMeetingPipeline: Sendable {
   public func usingClock(_ clock: @escaping @Sendable () -> Date) -> PostMeetingPipeline {
     var copy = self
     copy.now = clock
+    return copy
+  }
+
+  /// 换提交结果不明时两轮查询之间的等待(票 27)。只给验证程序推进虚拟时钟用。
+  @_spi(Verification)
+  public func usingProbeSleeperForVerification(
+    _ sleeper: @escaping @Sendable (TimeInterval) async throws -> Void
+  ) -> PostMeetingPipeline {
+    var copy = self
+    copy.sleepBetweenProbes = sleeper
+    return copy
+  }
+
+  /// 换一个 batchTranscriber(票 27:按提交时的模型查原任务)。
+  private func using(batchTranscriber: any BatchTranscriptionProvider) -> PostMeetingPipeline {
+    var copy = self
+    copy.batchTranscriber = batchTranscriber
     return copy
   }
 
@@ -335,6 +387,15 @@ public struct PostMeetingPipeline: Sendable {
   }
 
   public func run(_ input: PostMeetingInput) async throws -> PostMeetingPipelineResult {
+    try await run(input, reusingRequestIDs: [:])
+  }
+
+  /// `reusingRequestIDs`(票 27):整场重跑沿用这些来源已落盘的原 request_id(日语会议是组合身份)。
+  /// 原任务其实已被受理时,重交会回 45000001,再查一次原 ID 确认后转为续查,不会多建一个任务。
+  public func run(
+    _ input: PostMeetingInput,
+    reusingRequestIDs: [AudioSource: String]
+  ) async throws -> PostMeetingPipelineResult {
     guard let storage, batchTranscriber != nil else {
       throw PostMeetingPipelineError.transcriptionNotConfigured
     }
@@ -367,6 +428,7 @@ public struct PostMeetingPipeline: Sendable {
         meetingID: metadata.id,
         audioDurations: audioTiming.durations,
         runGeneration: runGeneration,
+        reusingRequestIDs: reusingRequestIDs,
         context: context
       )
       pendingRemoteObjects = uploads.flatMap { upload in
@@ -541,6 +603,102 @@ public struct PostMeetingPipeline: Sendable {
       }
       throw error
     }
+  }
+
+  /// 启动恢复里「提交结果不明」的会议(票 27):先按原 request_id 查清,再续查或整场重跑。
+  /// - 每笔未确认提交用**提交时的模型**去查(用户之后切了模型也不影响);宽限从提交发出算。
+  /// - 全部查到(其余任务本来就已确认受理):确认落盘、记用量(同一 request_id 只记一次)、走 `resume`,
+  ///   不上传、不提交。
+  /// - 有一笔确认没受理:沿用全部原 request_id 整场重跑(`run`);其中其实已受理的会回 45000001、
+  ///   再查确认后照常续查,不会多建任务。语种用落盘的决定,和原提交一致。
+  /// - 查询一直失败:抛最后的查询错误,记录与音频原样留着,会议仍是续查候选(不写终态失败)。
+  public func resolveUncertainSubmission(
+    _ candidate: PostMeetingRecoveryCandidate
+  ) async throws -> PostMeetingPipelineResult {
+    guard storage != nil, let batchTranscriber else {
+      throw PostMeetingPipelineError.transcriptionNotConfigured
+    }
+    let metadata = try meetingStore.beginPostMeetingRecovery(candidate)
+    let context = RunLogContext(meetingID: metadata.id)
+    let uncertain = metadata.uncertainPostMeetingSubmissions
+    Self.logger.notice(
+      "提交结果不明,按原任务号查 meeting=\(context.meetingShortID, privacy: .public) jobs=\(uncertain.count, privacy: .public)"
+    )
+    var confirmed: [(source: AudioSource, requestID: String, sentAt: Date)] = []
+    var anyNotSubmitted = false
+    var modelForResume: String?
+    for attempt in uncertain {
+      let provider = batchTranscriber.forModel(attempt.model) ?? batchTranscriber
+      let resolution: SubmissionResolution
+      do {
+        resolution = try await resolveSubmission(
+          attempt.requestID, sentAt: attempt.sentAt, requiredNotFound: nil,
+          provider: provider, paths: candidate.paths, context: context,
+          recoveryCandidate: candidate)
+      } catch let error as PostMeetingRecoveryError {
+        throw error
+      } catch {
+        recordSubmissionDiagnostic(
+          "postMeeting.submitResolved", requestID: attempt.requestID, outcome: "unresolved",
+          severity: .error)
+        _ = try? meetingStore.recordPostMeetingSubmissionUnresolved(
+          detail: "提交结果不明:查询失败", at: candidate.paths,
+          ifCurrentRecoveryJobs: candidate.jobs)
+        context.failureCause.record(error, step: .transcription)
+        throw error
+      }
+      switch resolution {
+      case .submitted(let requestID):
+        recordSubmissionDiagnostic(
+          "postMeeting.submitResolved", requestID: attempt.requestID, outcome: "confirmed",
+          charged: "yes")
+        confirmed.append((attempt.source, requestID, attempt.sentAt))
+        modelForResume = attempt.model
+      case .notSubmitted:
+        recordSubmissionDiagnostic(
+          "postMeeting.submitResolved", requestID: attempt.requestID, outcome: "notSubmitted",
+          charged: "no")
+        anyNotSubmitted = true
+      }
+    }
+    let uncertainSources = Set(uncertain.map(\.source))
+    // 没有「未确认提交」记录的任务:只有本场已有确认受理的提交时间,才算已受理(改动前的判据)。
+    let othersSubmitted =
+      metadata.postMeetingSubmittedAt != nil
+      || candidate.jobs.allSatisfy { uncertainSources.contains($0.source) }
+    if !anyNotSubmitted, othersSubmitted {
+      let updated = try meetingStore.confirmPostMeetingSubmissions(
+        confirmed, at: candidate.paths, ifCurrentRecoveryJobs: candidate.jobs)
+      let input = try PostMeetingInput.rebuild(from: candidate.paths, meetingStore: meetingStore)
+      let durations = await Self.audioTiming(for: input).durations
+      for item in confirmed {
+        var usage = CloudUsageRecord(
+          role: .batchASR,
+          provider: batchTranscriber.providerID,
+          model: uncertain.first { $0.source == item.source }?.model ?? batchTranscriber.model,
+          audioDurationSeconds: candidate.jobs.count > 1
+            ? durations[item.source] : durations.values.max())
+        usage.requestID = item.requestID
+        _ = try meetingStore.appendBatchUsageIfAbsent(
+          usage, passes: BatchCompositeJobID.parse(item.requestID) == nil ? 1 : 2,
+          to: candidate.paths)
+      }
+      let next = PostMeetingRecoveryCandidate(
+        paths: candidate.paths, jobs: updated.postMeetingRecoveryJobs)
+      let resumer =
+        modelForResume.flatMap { batchTranscriber.forModel($0) }.map { using(batchTranscriber: $0) }
+        ?? self
+      return try await resumer.resume(next)
+    }
+    // 至少一笔确认没受理(或别的任务从没确认受理过):沿用全部原 request_id 整场重跑。
+    _ = try meetingStore.requireCurrentPostMeetingRecovery(candidate)
+    let input = try PostMeetingInput.rebuild(from: candidate.paths, meetingStore: meetingStore)
+    var reuse: [AudioSource: String] = [:]
+    for job in candidate.jobs { reuse[job.source] = job.requestID }
+    Self.logger.notice(
+      "提交确认没被受理,沿用原任务号整场重跑 meeting=\(context.meetingShortID, privacy: .public)"
+    )
+    return try await run(input, reusingRequestIDs: reuse)
   }
 
   /// 续查成功、转写落盘后删这场会议还「待清理」的临时音频,只按账本、只删原存储。
@@ -1348,6 +1506,7 @@ public struct PostMeetingPipeline: Sendable {
     meetingID: UUID,
     audioDurations: [AudioSource: TimeInterval],
     runGeneration: Int?,
+    reusingRequestIDs: [AudioSource: String],
     context: RunLogContext
   ) async throws -> [TranscribedUpload] {
     // 回声消除的参考和上传都用还原后的系统声；原文件不动。
@@ -1363,14 +1522,31 @@ public struct PostMeetingPipeline: Sendable {
     ].filter { Self.isNonEmptyAudioFile($0.1) }
     let withDuration = existing.filter { audioDurations[$0.0] != nil }
 
+    // 票 27(PR #372 评审 R-1):原来就是双单声道(麦克风有原 request_id)的整场重跑不合成立体声,
+    // 两路各用自己的原 ID 分声道提交。拿系统声的原 ID 交立体声,要么麦克风音频计费两次,
+    // 要么把只有系统声的原任务当立体声结果收下、麦克风一侧没有转写。
+    if withDuration.count == 2, reusingRequestIDs[.me] != nil {
+      return try await transcribeChannels(
+        withDuration,
+        input: input,
+        meetingID: meetingID,
+        audioDurations: audioDurations,
+        runGeneration: runGeneration,
+        reusingRequestIDs: reusingRequestIDs,
+        context: context
+      )
+    }
+
     // 两路都能量出时长 → 优先合成立体声单任务。
     if withDuration.count == 2 {
       // R2/R3:request_id 生成即落盘——先于合成与上传。此后进程死亡,启动扫描凭
       // 「有 request_id + submittedAt 为 nil」判定未提交,自动重走全量(本案 2.5 分钟
       // 窗口即死于此)。立体声单任务的 source 固定为 .others(system 槽)。
-      let plannedRequestID = UUID().uuidString
+      // 票 27:整场重跑沿用原 request_id(日语会议是组合身份,这里先落主稿那一段)。
+      // 走到这里时麦克风没有原 ID(上面已把原来是双单声道的分出去),`.others` 的原 ID 就是立体声任务的。
+      let plannedRequestID = reusingRequestIDs[.others] ?? UUID().uuidString
       _ = try meetingStore.recordPostMeetingRequestID(
-        plannedRequestID,
+        BatchCompositeJobID.parse(plannedRequestID)?.primary ?? plannedRequestID,
         source: .others,
         at: input.paths
       )
@@ -1396,12 +1572,14 @@ public struct PostMeetingPipeline: Sendable {
       } catch {
         // 合成只用于省一次上传/任务；失败时退回已验证过的双单声道旧路径，母带仍是兜底。
         // 双单声道路径会各自重新生成 request_id 并覆盖落盘,预生成的立体声 ID 自然作废。
+        // 沿用原 ID 只在原来就是双单声道(两路都有原 ID)时:立体声的原任务不能当单声道结果收。
         return try await transcribeChannels(
           withDuration,
           input: input,
           meetingID: meetingID,
           audioDurations: audioDurations,
           runGeneration: runGeneration,
+          reusingRequestIDs: reusingRequestIDs[.me] != nil ? reusingRequestIDs : [:],
           context: context
         )
       }
@@ -1432,6 +1610,7 @@ public struct PostMeetingPipeline: Sendable {
         meetingID: meetingID,
         audioDurations: audioDurations,
         runGeneration: runGeneration,
+        reusingRequestIDs: reusingRequestIDs,
         context: context
       )
     }
@@ -1444,6 +1623,7 @@ public struct PostMeetingPipeline: Sendable {
         meetingID: meetingID,
         audioDurations: audioDurations,
         runGeneration: runGeneration,
+        reusingRequestIDs: reusingRequestIDs,
         context: context
       )
     }
@@ -1458,6 +1638,7 @@ public struct PostMeetingPipeline: Sendable {
       meetingID: meetingID,
       audioDurations: audioDurations,
       runGeneration: runGeneration,
+      reusingRequestIDs: reusingRequestIDs,
       context: context
     )
   }
@@ -1519,6 +1700,7 @@ public struct PostMeetingPipeline: Sendable {
     meetingID: UUID,
     audioDurations: [AudioSource: TimeInterval],
     runGeneration: Int?,
+    reusingRequestIDs: [AudioSource: String] = [:],
     context: RunLogContext
   ) async throws -> [TranscribedUpload] {
     guard let storage else { throw PostMeetingPipelineError.transcriptionNotConfigured }
@@ -1538,7 +1720,7 @@ public struct PostMeetingPipeline: Sendable {
               meetingPaths: input.paths,
               tracker: tracker,
               enableChannelSplit: false,
-              plannedRequestID: nil,
+              plannedRequestID: reusingRequestIDs[source],
               runGeneration: runGeneration,
               context: context
             )
@@ -1598,11 +1780,13 @@ public struct PostMeetingPipeline: Sendable {
     // R2:任务身份先于压缩/上传落盘。立体声路径由调用方在合成前生成并传入;
     // 单声道兜底路径在这里按路生成。提交时复用同一值(注入口),提交后以返回
     // job 的实际身份为准覆盖(provider 可能忽略注入或返回服务端 task_id)。
-    let requestID: String
-    if let plannedRequestID {
-      requestID = plannedRequestID
-    } else {
-      requestID = UUID().uuidString
+    // 票 27:`plannedRequestID` 也可能是整场重跑沿用的原身份(日语会议是组合身份),落盘主稿那一段。
+    let requestID = plannedRequestID.map { BatchCompositeJobID.parse($0)?.primary ?? $0 }
+      ?? UUID().uuidString
+    if plannedRequestID == nil
+      || (try? meetingStore.read(from: meetingPaths))?.postMeetingRecoveryJobs
+        .contains(PostMeetingRecoveryJob(source: source, requestID: requestID)) != true
+    {
       _ = try meetingStore.recordPostMeetingRequestID(
         requestID,
         source: source,
@@ -1726,16 +1910,40 @@ public struct PostMeetingPipeline: Sendable {
       let audioFormat =
         (try? meetingStore.read(from: meetingPaths).importedAudioFormat) ?? "m4a"
       report(.submitting)
-      recordStage("submitting", context: context, paths: meetingPaths)
+      // 票 27:日语、韩语会议在第一笔提交前就把主稿和每个分段的 request_id 定下来、整串落盘。
+      let submissionID: String
+      if language == .autoLang {
+        let offsets = detectionChunks.isEmpty ? [0] : detectionChunks.map(\.offset)
+        let reused = plannedRequestID.flatMap(BatchCompositeJobID.parse)?.chunks.map(\.requestID)
+        let chunkIDs =
+          reused.flatMap { ids in
+            ids.count == offsets.count
+              && !ids.contains(BatchCompositeJobID.unsubmittedChunkID) ? ids : nil
+          } ?? offsets.map { _ in UUID().uuidString }
+        submissionID = BatchCompositeJobID.make(
+          chunks: zip(chunkIDs, offsets).map { .init(requestID: $0, offset: $1) },
+          primary: requestID)
+      } else {
+        submissionID = requestID
+      }
       let job: BatchTranscriptionJob
       do {
-        job = try await batchTranscriber.submit(
-          audioFiles: [readURL],
+        job = try await submitResolvingUnknownOutcome(
+          submissionID: submissionID,
+          source: source,
           language: language,
-          enableChannelSplit: enableChannelSplit,
-          audioFormat: audioFormat,
-          requestID: requestID,
-          detectionChunks: detectionChunks
+          submit: {
+            try await batchTranscriber.submit(
+              audioFiles: [readURL],
+              language: language,
+              enableChannelSplit: enableChannelSplit,
+              audioFormat: audioFormat,
+              requestID: submissionID,
+              detectionChunks: detectionChunks
+            )
+          },
+          paths: meetingPaths,
+          context: context
         )
       } catch {
         context.failureCause.record(error, step: .transcription)
@@ -1744,7 +1952,7 @@ public struct PostMeetingPipeline: Sendable {
       awaitingTerminalStatus = true
       await tracker.didSubmit()
       let submittedAt = Date()
-      // 实际任务身份 + submittedAt + 「submitted」阶段事件一笔写入(R2)。
+      // 实际任务身份 + submittedAt + 「submitted」阶段事件一笔写入(R2),同时删「未确认提交」记录。
       _ = try meetingStore.recordPostMeetingSubmission(
         requestID: job.submissionRequestID,
         source: source,
@@ -1752,18 +1960,16 @@ public struct PostMeetingPipeline: Sendable {
         at: meetingPaths
       )
       // 时长未知记 nil 不记 0:「没查到」与「没花钱」必须可区分。
-      // 日语、韩语会议一次提交是两笔火山任务,各记一笔。
-      for _ in 0..<max(1, job.billedAudioPasses) {
-        _ = try meetingStore.appendUsage(
-          CloudUsageRecord(
-            role: .batchASR,
-            provider: batchTranscriber.providerID,
-            model: batchTranscriber.model,
-            audioDurationSeconds: usageDuration
-          ),
-          to: meetingPaths
-        )
-      }
+      // 日语、韩语会议一次提交是两笔火山任务,各记一笔。同一个 request_id 只记一次(票 27)。
+      var usage = CloudUsageRecord(
+        role: .batchASR,
+        provider: batchTranscriber.providerID,
+        model: batchTranscriber.model,
+        audioDurationSeconds: usageDuration
+      )
+      usage.requestID = job.submissionRequestID
+      _ = try meetingStore.appendBatchUsageIfAbsent(
+        usage, passes: job.billedAudioPasses, to: meetingPaths)
       // 本轮全部声道上传与复用登记完毕后,清理已确认不再复用的旧代次对象(不依赖本轮最终成败)。
       // 被任务组取消的子任务不抢一次性令牌,留给外层未取消的 catch 兜底执行。
       if !Task.isCancelled, await tracker.claimSupersededCleanup() {
@@ -1800,6 +2006,17 @@ public struct PostMeetingPipeline: Sendable {
         throw error
       }
     } catch {
+      // 票 27:提交结果不明(「未确认提交」记录还在)时同样留着:原任务可能已受理、还要读这份音频。
+      let submissionUnknown =
+        !awaitingTerminalStatus
+        && (try? meetingStore.read(from: meetingPaths))?.postMeetingPendingSubmissions?
+          .contains(where: { $0.source == source }) == true
+      if submissionUnknown {
+        for stored in [object] + detectionObjects.map(\.object) {
+          await tracker.pin(stored)
+        }
+        throw error
+      }
       if awaitingTerminalStatus {
         // submit 已返回、查询没拿到终态：火山可能还要下载，对象和账本留给续查。
         for stored in [object] + detectionObjects.map(\.object) {
@@ -2365,6 +2582,243 @@ public struct PostMeetingPipeline: Sendable {
     throw PostMeetingPipelineError.pollingTimedOut
   }
 
+  // MARK: - 提交结果不明(票 27)
+
+  /// 按原 request_id 查清的结论。
+  private enum SubmissionResolution {
+    /// 火山受理过:续查这个身份(日语会议里没受理的分段已换成占位)。
+    case submitted(String)
+    /// 宽限后连续查无此任务:没受理。
+    case notSubmitted
+  }
+
+  /// 提交一次;结果不明时按原 request_id 查清再决定,绝不换新 request_id 重交。
+  /// - 提交前先落「未确认提交」记录(写不进去就不提交);受理后由调用方的 `recordPostMeetingSubmission` 删掉。
+  /// - 结果不明(超时、断线、响应读不出):宽限内外按原 ID 查,查到就当已受理;宽限后连续查无此任务,
+  ///   用**同一个** request_id 再交一次(只一次);查询一直失败就抛原错误,记录留在盘上等下次。
+  /// - 45000001(参数无效或重复请求):用原 ID 查一次,查到就是重复、当已受理,查不到才是真的参数错误。
+  /// - 其余明确拒绝:删记录,按提交前失败抛出(调用方删本轮对象)。
+  private func submitResolvingUnknownOutcome(
+    submissionID: String,
+    source: AudioSource,
+    language: BatchLanguageDecision,
+    submit: () async throws -> BatchTranscriptionJob,
+    paths: MeetingPaths,
+    context: RunLogContext
+  ) async throws -> BatchTranscriptionJob {
+    guard let batchTranscriber else { throw PostMeetingPipelineError.transcriptionNotConfigured }
+    var resubmitted = false
+    while true {
+      let sentAt = now()
+      _ = try meetingStore.recordPostMeetingSubmissionAttempt(
+        PostMeetingPendingSubmission(
+          source: source, requestID: submissionID, sentAt: sentAt, model: batchTranscriber.model),
+        at: paths)
+      Self.logger.notice(
+        "精转阶段 meeting=\(context.meetingShortID, privacy: .public) stage=submitting elapsed=\(context.elapsedLabel, privacy: .public)"
+      )
+      do {
+        return try await submit()
+      } catch where BatchSubmitOutcome.isInvalidOrDuplicate(error) {
+        // 沿用原 ID 重交时,原任务已被受理就会回这个码;同一个码也是真正的参数错误。
+        let submitError = error
+        let resolution: SubmissionResolution
+        do {
+          resolution = try await resolveSubmission(
+            submissionID, sentAt: .distantPast, requiredNotFound: 1,
+            provider: batchTranscriber, paths: paths, context: context)
+        } catch {
+          _ = try? meetingStore.recordPostMeetingSubmissionUnresolved(
+            detail: "45000001 后查询失败", at: paths)
+          throw error is CancellationError ? error : submitError
+        }
+        if case .submitted(let confirmed) = resolution {
+          recordSubmissionDiagnostic(
+            "postMeeting.submitResolved", requestID: submissionID, outcome: "duplicateConfirmed",
+            charged: "yes")
+          return job(for: confirmed, language: language)
+        }
+        _ = try? meetingStore.clearPostMeetingSubmissionAttempt(
+          source: source, detail: "火山拒绝:45000001", at: paths)
+        throw error
+      } catch where BatchSubmitOutcome.isUnknown(error) {
+        let submitError = error
+        recordSubmissionDiagnostic(
+          "postMeeting.submitUncertain", requestID: submissionID, outcome: "unknown",
+          category: Self.submitErrorCategory(error), severity: .error)
+        _ = try? meetingStore.recordPostMeetingSubmissionUnresolved(
+          detail: "提交结果不明:\(Self.submitErrorCategory(error))", at: paths)
+        let resolution: SubmissionResolution
+        do {
+          resolution = try await resolveSubmission(
+            submissionID, sentAt: sentAt, requiredNotFound: nil,
+            provider: batchTranscriber, paths: paths, context: context)
+        } catch {
+          // 查询一直失败:保持未知,原提交错误照常抛出(界面文字与改动前相同),记录与音频留给下次。
+          recordSubmissionDiagnostic(
+            "postMeeting.submitResolved", requestID: submissionID, outcome: "unresolved",
+            severity: .error)
+          throw error is CancellationError ? error : submitError
+        }
+        switch resolution {
+        case .submitted(let confirmed):
+          recordSubmissionDiagnostic(
+            "postMeeting.submitResolved", requestID: submissionID, outcome: "confirmed",
+            charged: "yes")
+          return job(for: confirmed, language: language)
+        case .notSubmitted:
+          recordSubmissionDiagnostic(
+            "postMeeting.submitResolved", requestID: submissionID, outcome: "notSubmitted",
+            charged: "no")
+          if resubmitted {
+            _ = try? meetingStore.clearPostMeetingSubmissionAttempt(
+              source: source, detail: "两次提交都没被受理", at: paths)
+            throw submitError
+          }
+          // 确认没受理:用同一个 request_id 再交一次。万一原请求其实建成了,会回 45000001 再查确认。
+          resubmitted = true
+          continue
+        }
+      } catch {
+        _ = try? meetingStore.clearPostMeetingSubmissionAttempt(
+          source: source, detail: "火山拒绝或请求没发出", at: paths)
+        throw error
+      }
+    }
+  }
+
+  private func job(for confirmedID: String, language: BatchLanguageDecision)
+    -> BatchTranscriptionJob
+  {
+    BatchTranscriptionJob(
+      id: confirmedID, submissionRequestID: confirmedID,
+      billedAudioPasses: BatchCompositeJobID.parse(confirmedID) == nil ? 1 : 2)
+  }
+
+  /// 按原 request_id(日语会议逐段)查到有结论为止。`sentAt` 起算宽限;`requiredNotFound` 为 nil 时用配置。
+  /// 宽限之内查无此任务不算数;查到任务马上算数。查询连续失败到上限就抛最后一次查询错误。
+  private func resolveSubmission(
+    _ submissionID: String,
+    sentAt: Date,
+    requiredNotFound: Int?,
+    provider: any BatchTranscriptionProvider,
+    paths: MeetingPaths,
+    context: RunLogContext,
+    recoveryCandidate: PostMeetingRecoveryCandidate? = nil
+  ) async throws -> SubmissionResolution {
+    let policy = configuration.submissionProbe
+    let needed = requiredNotFound ?? policy.requiredNotFound
+    let composite = BatchCompositeJobID.parse(submissionID)
+    let ids = BatchCompositeJobID.submittedRequestIDs(in: submissionID)
+    var decided: [String: BatchSubmissionProbe] = [:]
+    var notFoundAfterGrace: [String: Int] = [:]
+    var consecutiveFailedRounds = 0
+    var waited: TimeInterval = 0
+    var round = 0
+    while true {
+      if let recoveryCandidate {
+        _ = try meetingStore.requireCurrentPostMeetingRecovery(recoveryCandidate)
+      }
+      round += 1
+      let graceOver = now().timeIntervalSince(sentAt) >= policy.grace || waited >= policy.grace
+      var lastError: Error?
+      for id in ids where decided[id] == nil {
+        do {
+          let probe = try await provider.probeSubmission(requestID: id)
+          recordSubmissionDiagnostic(
+            "postMeeting.submitProbe", requestID: id,
+            outcome: probe == .found ? "found" : (graceOver ? "notFound" : "notFoundInGrace"),
+            attempt: round)
+          switch probe {
+          case .found:
+            decided[id] = .found
+          case .notFound:
+            guard graceOver else { continue }
+            notFoundAfterGrace[id, default: 0] += 1
+            if notFoundAfterGrace[id, default: 0] >= needed { decided[id] = .notFound }
+          }
+        } catch is CancellationError {
+          throw CancellationError()
+        } catch {
+          lastError = error
+          recordSubmissionDiagnostic(
+            "postMeeting.submitProbe", requestID: id, outcome: "failed", attempt: round,
+            category: Self.submitErrorCategory(error), severity: .error)
+        }
+      }
+      if let lastError {
+        consecutiveFailedRounds += 1
+        if consecutiveFailedRounds >= policy.maximumConsecutiveQueryFailures { throw lastError }
+      } else {
+        consecutiveFailedRounds = 0
+      }
+      // 组合身份(日语会议)以主稿为准(PR #372 评审建议 4):provider 先交主稿,主稿出错就整体抛错、
+      // 分段一笔都不交,所以主稿没受理时分段不可能受理;主稿查无此任务就整串算没受理,不等分段。
+      if let composite, decided[composite.primary] == .notFound { return .notSubmitted }
+      if ids.allSatisfy({ decided[$0] != nil }) {
+        guard let composite else {
+          return decided[submissionID] == .found ? .submitted(submissionID) : .notSubmitted
+        }
+        // 主稿和已受理的分段照查;没受理的分段换成占位,查询时那段只用主稿。
+        let chunks = composite.chunks.map { chunk -> BatchCompositeJobID.Chunk in
+          chunk.isUnsubmitted || decided[chunk.requestID] == .found
+            ? chunk : .init(requestID: BatchCompositeJobID.unsubmittedChunkID, offset: chunk.offset)
+        }
+        return .submitted(BatchCompositeJobID.make(chunks: chunks, primary: composite.primary))
+      }
+      try await sleepBetweenProbes(policy.interval)
+      waited += policy.interval
+    }
+  }
+
+  private func recordSubmissionDiagnostic(
+    _ event: String,
+    requestID: String,
+    outcome: String,
+    attempt: Int? = nil,
+    category: String? = nil,
+    charged: String? = nil,
+    severity: DiagnosticSeverity = .notice
+  ) {
+    let fields = DiagnosticEventFields(
+      family: "batchASR",
+      operation: "submit",
+      providerID: batchTranscriber?.providerID,
+      model: batchTranscriber?.model,
+      attempt: attempt,
+      outcome: outcome,
+      category: category,
+      charged: charged
+    )
+    DiagnosticEventLedger.shared.append(
+      event: event, severity: severity, source: "post-meeting", correlationID: requestID,
+      fields: fields)
+    Self.logger.notice(
+      "\(event, privacy: .public) request_id=\(requestID, privacy: .public) outcome=\(outcome, privacy: .public) attempt=\(attempt ?? 0, privacy: .public) category=\(category ?? "无", privacy: .public)"
+    )
+  }
+
+  /// 提交或查询错误的类别(进日志与诊断账本,不带正文)。
+  private static func submitErrorCategory(_ error: Error) -> String {
+    if error is CancellationError { return "cancelled" }
+    if let urlError = error as? URLError {
+      switch urlError.code {
+      case .timedOut: return "timeout"
+      case .networkConnectionLost: return "connectionLost"
+      case .notConnectedToInternet: return "offline"
+      default: return "transport"
+      }
+    }
+    if case HTTPTransportError.unsuccessfulStatus(let code, _) = error {
+      return (500..<600).contains(code) ? "http5xx" : "http\(code)"
+    }
+    if case VolcengineBatchTranscriptionError.serviceFailed(let code, _, _) = error {
+      return "vendor\(code)"
+    }
+    if case VolcengineBatchTranscriptionError.malformedResponse = error { return "malformed" }
+    return "other"
+  }
+
   private static let maximumConsecutiveTransientQueryFailures = 2
 
   /// 只认连不上、断线、超时这类传输错误、HTTP 408/429/5xx 与火山 55000031(服务器繁忙);鉴权、解析失败等照旧当场报错。
@@ -2509,6 +2963,13 @@ private actor UploadedObjectTracker {
     if objects.contains(object), !retained.contains(object) { retained.append(object) }
   }
 
+  /// 提交结果不明的声道的对象(票 27):整场失败也不删,原任务可能还要读;留给启动时按原 ID 查。
+  private var pinned: [StoredObject] = []
+
+  func pin(_ object: StoredObject) {
+    if objects.contains(object), !pinned.contains(object) { pinned.append(object) }
+  }
+
   func didFinishChannelUploads() {
     remainingUploadChannels = max(0, remainingUploadChannels - 1)
   }
@@ -2529,7 +2990,8 @@ private actor UploadedObjectTracker {
   var allSubmitted: Bool { unsubmitted == 0 }
 
   func snapshot(includingRetained: Bool = false) -> [StoredObject] {
-    includingRetained ? objects : objects.filter { !retained.contains($0) }
+    let deletable = objects.filter { !pinned.contains($0) }
+    return includingRetained ? deletable : deletable.filter { !retained.contains($0) }
   }
 }
 
@@ -2626,10 +3088,10 @@ extension PostMeetingPipeline {
       "> **速记版·权威转写完成后可生成正式纪要**",
       "> 此版本仅由本地会中总结与速记拼装；待权威转写就绪后再生成正式纪要。",
     ]
-    // 有部分录音标记的会议在头部引言块如实标注缺失:单路缺失写哪一路、从第几分几秒起;
-    // 停止前没恢复的中断写哪一路、何时中断(2026-12-07)。已恢复的中断不写。
+    // 有部分录音标记的会议在头部引言块如实标注缺失:哪一路从第几分几秒起没录到(2026-12-07;
+    // 句子按 capture-source-exit 已批 N1,与会议页悬停共用)。已恢复的中断不写。
     for description in captureGapDescriptions {
-      lines.append("> 注意：\(description)，该路缺失时段不在录音与纪要中。")
+      lines.append("> 注意：\(description)，这段不在录音和纪要里。")
     }
     // 继续记录过的睡眠暂停各写一行(App 确定性写入);在暂停中结束的那段不写。
     lines.append(contentsOf: SleepPause.resumed(sleepPauses).compactMap(\.minutesNoticeLine))

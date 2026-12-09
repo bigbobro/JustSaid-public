@@ -13,7 +13,8 @@ public struct CompactOverlayView: View {
   static let closeZoneWidth = Tokens.V1.Size.overlayCloseZone
   private var isPending: Bool { model.pendingEvent != nil }
   private var hasTopBand: Bool {
-    isPending || model.isMicrophonePaused || model.actionConfirmation != nil
+    isPending || model.recordingPauseTitle != nil || model.isMicrophonePaused
+      || model.actionConfirmation != nil
   }
   private var transition: Animation {
     .easeInOut(
@@ -42,7 +43,10 @@ public struct CompactOverlayView: View {
           .transition(.opacity)
           .runtimeAccessibilityIdentifier("compact.name-alert")
       }
-      // 暂停是常驻状态,即使点名出现也保留恢复入口。
+      // 暂停是常驻状态,即使点名出现也保留恢复入口。整场暂停排在麦克风暂停之上。
+      if let title = model.recordingPauseTitle {
+        recordingPausedStrip(title).transition(.opacity)
+      }
       if model.isMicrophonePaused { microphonePausedStrip.transition(.opacity) }
       if let text = model.actionConfirmation { receiptStrip(text).transition(.opacity) }
       header
@@ -58,6 +62,7 @@ public struct CompactOverlayView: View {
     .overlay(alignment: .topTrailing) { closeButton }
     .animation(transition, value: model.pendingEvent?.id)
     .animation(transition, value: model.isMicrophonePaused)
+    .animation(transition, value: model.recordingPauseTitle)
     .animation(transition, value: model.actionConfirmation)
     .accessibilityElement(children: .contain)
   }
@@ -77,13 +82,27 @@ public struct CompactOverlayView: View {
 
   private var header: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
-      Circle()
-        .fill(model.lines.isEmpty ? Tokens.V1.Color.accent : Tokens.V1.Color.rec)
-        .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
-        .accessibilityHidden(true)
-      Text(model.lines.isEmpty ? "正在听…" : (model.topicTitle.map { "当前正在聊 · \($0)" } ?? "当前正在聊"))
-        .font(Tokens.V1.Text.micro.font)
-        .foregroundStyle(Tokens.V1.Color.ink2)
+      Group {
+        if model.recordingPauseTitle != nil {
+          // 红点只表示在录;整场暂停中换成同尺寸的琥珀暂停字形(与轨上录制块同一画法)。
+          Image(systemName: "pause.fill")
+            .font(.system(size: Tokens.V1.Space.xs, weight: .bold))
+            .foregroundStyle(Tokens.V1.Color.warn)
+            .runtimeAccessibilityIdentifier("compact.header.paused")
+        } else {
+          Circle()
+            .fill(model.lines.isEmpty ? Tokens.V1.Color.accent : Tokens.V1.Color.rec)
+            .runtimeAccessibilityIdentifier("compact.header.dot")
+        }
+      }
+      .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
+      .accessibilityHidden(true)
+      // 还没有内容时的「正在听…」在整场暂停中不成立:不写字,只留暂停字形和停住的计时。
+      if !(model.lines.isEmpty && model.recordingPauseTitle != nil) {
+        Text(model.lines.isEmpty ? "正在听…" : (model.topicTitle.map { "当前正在聊 · \($0)" } ?? "当前正在聊"))
+          .font(Tokens.V1.Text.micro.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+      }
       Spacer(minLength: Tokens.V1.Space.xs)
       Group {
         if model.lines.isEmpty {
@@ -116,7 +135,10 @@ public struct CompactOverlayView: View {
 
   private var summaryContent: some View {
     Group {
-      if model.lines.isEmpty {
+      if model.lines.isEmpty && model.recordingPauseTitle != nil {
+        // 暂停中不预告「第一段大约半分钟后成形」:没有在录,不会成形。
+        Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if model.lines.isEmpty {
         Text("第一段大约半分钟后成形。")
           .font(bodyFont)
           .foregroundStyle(Tokens.V1.Color.ink3)
@@ -229,6 +251,30 @@ public struct CompactOverlayView: View {
     .background(Tokens.V1.Color.warnSoft)
     .fixedSize(horizontal: false, vertical: true)
     .runtimeAccessibilityIdentifier("compact.mic-paused")
+  }
+
+  /// 整场暂停带:与麦克风暂停带同一种画法(`color-warn-soft` 底、`color-warn` 暂停字形与字、
+  /// 描边按钮),只有一行字。
+  private func recordingPausedStrip(_ title: String) -> some View {
+    HStack(spacing: Tokens.V1.Space.sm) {
+      Image(systemName: "pause").foregroundStyle(Tokens.V1.Color.warn).accessibilityHidden(true)
+      Text(title)
+        .font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.warn)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      Button(action: model.onResumeRecording) { Label("继续记录", systemImage: "play.fill") }
+        .buttonStyle(
+          .v1Outline.height(Tokens.V1.Size.controlSm).labelFont(Tokens.V1.Text.meta.font)
+        )
+        .fixedSize()
+        .disabled(model.isResumingRecording)
+        .runtimeAccessibilityIdentifier("compact.recording-paused.resume")
+    }
+    .padding(.leading, Tokens.V1.Space.md)
+    .padding(.trailing, Self.closeZoneWidth)
+    .padding(.vertical, Tokens.V1.Space.sm)
+    .background(Tokens.V1.Color.warnSoft)
+    .fixedSize(horizontal: false, vertical: true)
+    .runtimeAccessibilityIdentifier("compact.recording-paused")
   }
 
   private func receiptStrip(_ text: String) -> some View {

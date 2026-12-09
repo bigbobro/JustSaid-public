@@ -67,6 +67,18 @@ public struct DiagnosticEventFields: Codable, Equatable, Sendable {
   public var lastEventType: String?
   /// 服务端结构化错误的参数名,只保留闭合白名单(`knownErrorParams`),其余记 `other`。
   public var providerErrorParam: String?
+  /// 供应商给的请求追踪号(火山 `X-Tt-Logid`),提工单用;写入前过 `DiagnosticSanitizer.token`。
+  public var providerLogID: String?
+  /// 本进程内存采样(`memory.sample`,长会议性能票 07):只记整数 MB 与两个状态位,不含会议内容。
+  /// `footprintMB` 是内核 phys_footprint(活动监视器「内存」列同一口径),`peakFootprintMB` 是进程终身峰值;
+  /// `postMeetingActive` 指采样那一刻有会后任务在跑,`meetingActive` 指采样那一刻已在开(或正开、正收)下一场会。
+  public var footprintMB: Int?
+  public var peakFootprintMB: Int?
+  public var postMeetingActive: Bool?
+  public var meetingActive: Bool?
+  /// At the health watchdog's system audio rebuild decision. No app, PID or audio content.
+  public var sourceOutput: SystemAudioSourceOutput?
+  public var capturedFrames: UInt64?
 
   /// 允许原样进账本的错误参数名。参数名由服务端给出,可能回显请求里的任意文本,
   /// 因此不做 token 消毒后放行,只认这几个已知字段名(10-06 PR #179 评审 F3)。
@@ -127,7 +139,14 @@ public struct DiagnosticEventFields: Codable, Equatable, Sendable {
     lastByteAgoMs: Int? = nil,
     lastEventType: String? = nil,
     providerErrorParam: String? = nil,
-    safeErrorSummary: SafeErrorSummary? = nil
+    providerLogID: String? = nil,
+    safeErrorSummary: SafeErrorSummary? = nil,
+    footprintMB: Int? = nil,
+    peakFootprintMB: Int? = nil,
+    postMeetingActive: Bool? = nil,
+    meetingActive: Bool? = nil,
+    sourceOutput: SystemAudioSourceOutput? = nil,
+    capturedFrames: UInt64? = nil
   ) {
     self.family = family
     self.operation = operation
@@ -173,12 +192,19 @@ public struct DiagnosticEventFields: Codable, Equatable, Sendable {
     self.keepaliveLines = keepaliveLines
     self.maxGapMs = maxGapMs
     self.lastByteAgoMs = lastByteAgoMs
+    self.footprintMB = footprintMB
+    self.peakFootprintMB = peakFootprintMB
+    self.postMeetingActive = postMeetingActive
+    self.meetingActive = meetingActive
+    self.sourceOutput = sourceOutput
+    self.capturedFrames = capturedFrames
     self.lastEventType = lastEventType.map {
       ResponsesStreamTimeline.recordableEventTypes.contains($0) ? $0 : "other"
     }
     self.providerErrorParam = providerErrorParam.map {
       Self.knownErrorParams.contains($0) ? $0 : "other"
     }
+    self.providerLogID = providerLogID.map { DiagnosticSanitizer.token($0, fallback: "") }
     // 出处靠类型，不靠文本形状：SafeErrorSummary 只能由本文件的 sanitizer 构造，因此按原样落库；
     // 任意 String 入口一律再脱敏一次（对所有其他调用方保持纵深防御）。
     self.errorSummary = safeErrorSummary?.value ?? errorSummary.map(DiagnosticSanitizer.summary)

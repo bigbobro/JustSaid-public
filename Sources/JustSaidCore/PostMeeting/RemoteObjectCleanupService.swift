@@ -234,8 +234,37 @@ struct RemoteObjectCleanupService: Sendable {
   }
 }
 
+/// 云端临时对象账本的不变量名(agent-reliability 票 14),经 `InvariantViolationReporter` 上报,
+/// 诊断账本 `invariant.violated` 的 `operation` 只带这个名字。口径见 `docs/specs/core/justsaidcore-architecture.md`。
+enum RemoteObjectLedgerInvariant: String, CaseIterable, Sendable {
+  /// 同名同址条目两次都带代次时,写入后的代次不低于写入前。
+  case remoteObjectGenerationNeverDecreases
+  /// 同名同址、同一代次(含都无代次)的条目记为 `.deleted` 后不再回到 `.pending`。
+  case deletedRemoteObjectStaysDeletedInSameGeneration
+}
+
 /// 账本清理的共用规则(续查清理、手动重转清旧与自动重试同一份):只删原存储并核对任务代次。
 enum RemoteObjectLedger {
+  /// 在元数据锁内比较同一条目的写入前后。只上报,不改写入内容、不改控制流。
+  static func checkReplacement(
+    of previous: PostMeetingRemoteObject, with next: PostMeetingRemoteObject
+  ) {
+    if let previousGeneration = previous.runGeneration,
+      let nextGeneration = next.runGeneration,
+      nextGeneration < previousGeneration
+    {
+      InvariantViolationReporter.report(
+        .remoteObjectGenerationNeverDecreases, source: "RemoteObjectLedger", ledger: .shared)
+    }
+    if previous.runGeneration == next.runGeneration,
+      previous.state == .deleted, next.state == .pending
+    {
+      InvariantViolationReporter.report(
+        .deletedRemoteObjectStaysDeletedInSameGeneration, source: "RemoteObjectLedger",
+        ledger: .shared)
+    }
+  }
+
   /// 已确认被当前轮取代的旧条目:状态仍待清理、带明确代次且严格早于当前轮次。
   /// 升级前缺少代次(`runGeneration == nil`)的条目绝不推定已被取代。
   static func supersededEntries(

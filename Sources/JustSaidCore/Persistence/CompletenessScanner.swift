@@ -14,6 +14,18 @@ public struct CompletenessGap: Codable, Equatable, Sendable {
   public var rangeLabel: String
   public var kind: String
   public var detail: String
+
+  public init(
+    startSeconds: Int, endSeconds: Int, durationSeconds: Int, rangeLabel: String, kind: String,
+    detail: String
+  ) {
+    self.startSeconds = startSeconds
+    self.endSeconds = endSeconds
+    self.durationSeconds = durationSeconds
+    self.rangeLabel = rangeLabel
+    self.kind = kind
+    self.detail = detail
+  }
 }
 
 /// 双轨母带各自的 afinfo 时长(取整秒),互补轨提示的数据源(08-21 ack 单):
@@ -193,14 +205,15 @@ public struct CompletenessScanner: Sendable {
     )
 
     if let recordingDuration {
-      func consider(name: String, sample: AudioSample) {
+      func consider(name: String, sample: AudioSample, expectedDuration: TimeInterval) {
         if sample.state == .ok, let seconds = sample.seconds {
-          let shortfall = recordingDuration - seconds
+          let shortfall = expectedDuration - seconds
           if shortfall > Self.lateThreshold {
             let trackSeconds = Int(seconds.rounded())
-            let expectedSeconds = Int(recordingDuration.rounded())
-            let detail =
-              "\(name).m4a 录到 \(trackSeconds)s，本次录音共 \(expectedSeconds)s，短欠 \(Int(shortfall.rounded()))s(可能晚开/早停缺段,起止侧需人工听音定位)"
+            let expectedSeconds = Int(expectedDuration.rounded())
+            let detail = Self.lateDetail(
+              track: name, trackSeconds: trackSeconds, expectedSeconds: expectedSeconds,
+              shortfallSeconds: Int(shortfall.rounded()))
             redReasons.append(detail)
             gaps.append(
               CompletenessGap(
@@ -229,8 +242,19 @@ public struct CompletenessScanner: Sendable {
           )
         }
       }
-      consider(name: "mic", sample: mic)
-      consider(name: "system", sample: system)
+      consider(name: "mic", sample: mic, expectedDuration: recordingDuration)
+      let idleTailStart = metadata.systemAudioScope.flatMap { scope in
+        scope.mode == .perApp ? scope.idleTailStartedAt : nil
+      }
+      let expectedSystemDuration =
+        if let idleTailStart, idleTailStart >= 0, idleTailStart <= recordingDuration {
+          idleTailStart
+        } else {
+          recordingDuration
+        }
+      if idleTailStart != 0 {
+        consider(name: "system", sample: system, expectedDuration: expectedSystemDuration)
+      }
       if (recordingDuration - effective) > Self.lateThreshold {
         redReasons.insert(
           "\(Self.coverageShortfallReasonPrefix) "
@@ -353,6 +377,13 @@ public struct CompletenessScanner: Sendable {
       scannedAt: now,
       trackCoverage: trackCoverage
     )
+  }
+
+  /// `late` 缺口写进 completeness.json 的说明行(诊断口径,界面不显示)。
+  public static func lateDetail(
+    track name: String, trackSeconds: Int, expectedSeconds: Int, shortfallSeconds: Int
+  ) -> String {
+    "\(name).m4a 录到 \(trackSeconds)s，本次录音共 \(expectedSeconds)s，短欠 \(shortfallSeconds)s(可能晚开/早停缺段,起止侧需人工听音定位)"
   }
 
   private struct AudioSample {
@@ -532,4 +563,20 @@ public enum CompletenessBackfill {
       _ = scanner.scan(paths: paths)
     }
   }
+}
+
+extension CompletenessGap {
+  /// 这条缺口属于哪一路:只认 `late`、`track_fail`,按 `rangeLabel` 的轨名前缀(与会议页互补轨行同一做法)。
+  /// 转写缺口、用户标注缺口返回 nil。
+  public var captureLeg: CaptureLegFailure.Leg? {
+    guard kind == "late" || kind == "track_fail" else { return nil }
+    if rangeLabel.hasPrefix("mic") { return .microphone }
+    if rangeLabel.hasPrefix("system") { return .systemAudio }
+    return nil
+  }
+
+  /// 缺口身份 `start-end-kind`:重扫后核对同一缺口身份不变(票 02 F7)。独立于历史确认文件。
+  /// 2026-12-09 票 04 第二轮起完整性说明区去掉,说明行(`displayDetail`)随之删掉;界面上的缺口只剩
+  /// 完整转写里那一行(`TranscriptGapNote`)。
+  public var gapKey: String { "\(startSeconds)-\(endSeconds)-\(kind)" }
 }

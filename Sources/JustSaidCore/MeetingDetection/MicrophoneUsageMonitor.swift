@@ -111,6 +111,11 @@ public final class MicrophoneUsageMonitor: @unchecked Sendable {
   public var promptCandidates: [MeetingCallInfo] {
     lock.withLock { state.detector.promptCandidates }
   }
+
+  /// 主动暂停中可以弹开始提醒的通话(被跟踪的 App 除外),见 `MeetingCallDetector.pausedPromptCandidates`。
+  public var pausedPromptCandidates: [MeetingCallInfo] {
+    lock.withLock { state.detector.pausedPromptCandidates }
+  }
   public var trackedAppKey: String? { lock.withLock { state.detector.trackedAppKey } }
 
   public func setUserExcludedAppKeys(_ keys: Set<String>) {
@@ -124,6 +129,11 @@ public final class MicrophoneUsageMonitor: @unchecked Sendable {
   }
 
   public func recordingDidStop() { lock.withLock { state.detector.recordingDidStop() } }
+
+  /// 正在记录的这一场整场暂停或继续(见 `MeetingCallDetector.isRecordingPaused`)。
+  public func setRecordingPaused(_ paused: Bool) {
+    lock.withLock { state.detector.isRecordingPaused = paused }
+  }
 
   /// 只在私有队列上调用。`now` 为 nil 时取读完快照之后的时刻：负载高时读快照可能要几百毫秒，
   /// 在读之前取时间会让「两路首次同时停」的时刻早于真实读数。

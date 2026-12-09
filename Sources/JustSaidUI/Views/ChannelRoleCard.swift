@@ -120,6 +120,15 @@ public struct ChannelRoleCard<Extra: View>: View {
 
   private var binding: RoleProviderBinding { settingsStore.binding(for: role) }
 
+  /// 「测试连接」测的是哪一套配置;变了就清掉旧结果。Key 换没换看设置的 `secretRevision`,
+  /// 不在渲染里读钥匙串。
+  private var connectionTestSubject: [String] {
+    [
+      effectiveChannel.id, selection?.model ?? "", binding.selectedASRResourceID,
+      String(settingsStore.secretRevision),
+    ]
+  }
+
   private var descriptor: ProviderDescriptor? {
     registry.provider(id: effectiveChannel.providerID, for: role)
   }
@@ -223,16 +232,25 @@ public struct ChannelRoleCard<Extra: View>: View {
         LLMRecoveryNotice(advice: advice)
       } else if role.isLLMRole, let detail = connectionState.settingsNote {
         SettingsFormNote(detail, tone: connectionState.isFailure ? .warn : .meta)
+      } else if isVolcengineASR, let detail = BatchASRConnectionTest.note(for: connectionState) {
+        SettingsFormNote(detail, tone: connectionState.isFailure ? .warn : .meta)
+          .runtimeAccessibilityIdentifier("settings.role-test-result.\(identifierKey)")
       }
     }
     .runtimeAccessibilityIdentifier("settings.role-card.\(identifierKey)")
     .onDisappear { probeGeneration = UUID() }
+    // 测的对象变了(渠道、模型、模型版本、Key),上一次的结果不再说明现在的配置,清掉(PR #338 评审 S3)。
+    .onChange(of: connectionTestSubject) { _, _ in
+      probeGeneration = UUID()
+      connectionState = .idle
+    }
   }
 
   /// 渠道行。下拉只列**声明支持该角色**的渠道——能力不兼容的选项不该出现在界面上。
   /// 两个 LLM 角色在同一行右边带「测试连接」(08-13 D3:纪要角色此前是遗漏不是设计——
   /// ConnectionProbe 的 30 秒外层硬超时本来就为纪要角色的 600s 超时准备)。
-  /// ASR 角色不显示「测试连接」:无安全轻量探针的 adapter 不给测试入口;选豆包时只多一个「怎么申请」。
+  /// 会后精转选豆包时也有「测试连接」(2026-12-08):只发一次查询、不建任务不计费,
+  /// 见 `BatchASRConnectionTest`;另有一个「怎么申请」。会中速记(本机引擎)没有测试入口。
   @ViewBuilder
   private var channelRow: some View {
     SettingsFormRow(role == .liveTranscriber ? "转写引擎" : "渠道", isFirst: true) {
@@ -257,10 +275,12 @@ public struct ChannelRoleCard<Extra: View>: View {
           ? "自动（Qwen3-ASR，质量优先，会有数秒延迟）" : channelLabel(effectiveChannel)
       )
 
-      if role.isLLMRole {
+      if role.isLLMRole || isVolcengineASR {
         Button(connectionState.isRunning ? "测试中…" : "测试连接") {
           if let connectionTestAction {
             connectionTestAction()
+          } else if isVolcengineASR {
+            runBatchASRConnectionTest()
           } else {
             runRoleConnectionTest()
           }
@@ -579,6 +599,73 @@ public struct ChannelRoleCard<Extra: View>: View {
       }
       guard probeGeneration == generation, !Task.isCancelled else { return }
       connectionState = result
+    }
+  }
+}
+
+extension ChannelRoleCard {
+  /// 会后精转(豆包)的「测试连接」:探针只查询、不提交,见 `ProviderSettingsStore.testBatchASRConnection`。
+  fileprivate func runBatchASRConnectionTest() {
+    connectionState = .running
+    let generation = UUID()
+    probeGeneration = generation
+    Task { @MainActor in
+      let result = await BatchASRConnectionTest.run(settingsStore: settingsStore)
+      guard probeGeneration == generation, !Task.isCancelled else { return }
+      connectionState = result
+    }
+  }
+}
+
+/// 会后精转「测试连接」的结果投影。文字全部沿用现有字样,不新造:
+/// 通过 = 对象存储测试连接的「连接成功」;HTTP 401/403 或 2xx 鉴权错误码 = 会后精转失败「精转服务拒绝了请求，密钥或权限不对」;
+/// 网络错误 = 模型渠道测试连接对同一错误的说法(`LLMRecoveryAdvice`,如「当前未连接网络，请连接网络后再试」);
+/// 其余失败(配置不全、别的状态码)照对象存储测试连接的做法显示错误本身的说明。
+@MainActor
+public enum BatchASRConnectionTest {
+  public static func run(settingsStore: ProviderSettingsStore) async -> ConnectionTestState {
+    let context = settingsStore.failureContext(feature: .connectionTest, role: .batchASR)
+    let started = Date()
+    do {
+      try await settingsStore.testBatchASRConnection()
+      try Task.checkCancellation()
+      return .succeeded(
+        latencyMilliseconds: Int(Date().timeIntervalSince(started) * 1_000), replyPreview: "")
+    } catch {
+      return state(for: error, context: context)
+    }
+  }
+
+  static func state(for error: Error, context: LLMFailureContext) -> ConnectionTestState {
+    if error is CancellationError || (error as? URLError)?.code == .cancelled { return .idle }
+    if Self.isCredentialRejection(error) {
+      return .failed(
+        message: PostMeetingFailureAdvice(cause: .transcriptionCredentials, reason: "").message)
+    }
+    if error is URLError, let advice = LLMRecoveryAdvice.project(error, context: context) {
+      return .failed(message: advice.message)
+    }
+    return .failed(message: error.localizedDescription)
+  }
+
+  /// HTTP 401/403,或 2xx 但火山业务码是明确的鉴权错误(`authenticationStatusCodes`)。
+  private static func isCredentialRejection(_ error: Error) -> Bool {
+    if let status = (error as? HTTPTransportError)?.statusCode {
+      return status == 401 || status == 403
+    }
+    if case .serviceFailed(let code, _, _) = error as? VolcengineBatchTranscriptionError {
+      return VolcengineBatchTranscriptionProvider.authenticationStatusCodes.contains(code)
+    }
+    return false
+  }
+
+  /// 卡片里结果那一行。进行中不另写一行:按钮已经是「测试中…」。
+  public static func note(for state: ConnectionTestState) -> String? {
+    switch state {
+    case .idle, .running: return nil
+    case .succeeded: return "连接成功"
+    case .failed(let message): return message
+    case .recovery(let advice): return advice.message
     }
   }
 }

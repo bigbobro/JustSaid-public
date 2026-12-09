@@ -205,7 +205,21 @@ private final class ListScrollAnchorView: NSView {
     trackPosition()
   }
 
-  @objc private func boundsChanged() {
+  // 这三个通知用 selector 注册、不带 queue,在发送方线程同步送达，没有写明一定在主线程。
+  // @objc 入口不隔离(否则 Swift 6 在 thunk 里插主线程检查),再交给主 actor;在主线程时同步执行，时序不变。
+  @objc private nonisolated func boundsChanged() {
+    MainActorDelivery.run { [weak self] in self?.handleBoundsChanged() }
+  }
+
+  @objc private nonisolated func scrollStarted() {
+    MainActorDelivery.run { [weak self] in self?.handleScrollStarted() }
+  }
+
+  @objc private nonisolated func scrollEnded() {
+    MainActorDelivery.run { [weak self] in self?.handleScrollEnded() }
+  }
+
+  private func handleBoundsChanged() {
     guard !needsRestore else { return }
     trackPosition()
     // 非触控板路径（滚动条、程序性滚动）没有 live-scroll 阶段，静止后同样提交。
@@ -217,12 +231,12 @@ private final class ListScrollAnchorView: NSView {
     }
   }
 
-  @objc private func scrollStarted() {
+  private func handleScrollStarted() {
     isLiveScrolling = true
     idleCommit?.cancel()
   }
 
-  @objc private func scrollEnded() {
+  private func handleScrollEnded() {
     isLiveScrolling = false
     idleCommit?.cancel()
     trackPosition()

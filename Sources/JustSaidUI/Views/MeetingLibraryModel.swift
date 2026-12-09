@@ -123,14 +123,13 @@ public enum LibraryQueueFilter: String, CaseIterable, Equatable, Sendable {
   case all
   case transcriptionFailed = "transcription-failed"
   case awaitingMinutes = "awaiting-minutes"
-  case completenessRed = "completeness-red"
+  // 「完备度缺」(票 04 第一轮改名「有缺口」)2026-12-09 去掉:缺口不露在外层(capture-source-exit 票 04 第二轮)。
 
   public var title: String {
     switch self {
     case .all: return "全部"
     case .transcriptionFailed: return "精转失败"
     case .awaitingMinutes: return "待纪要"
-    case .completenessRed: return "完备度缺"
     }
   }
 
@@ -146,7 +145,6 @@ public enum LibraryQueueFilter: String, CaseIterable, Equatable, Sendable {
       return pipeline.transcription == .completed
         && !pipeline.hasFormalMinutes
         && pipeline.minutes != .inProgress
-    case .completenessRed: return pipeline.completeness == .red
     }
   }
 }
@@ -208,6 +206,9 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
   let captureInterruptions: [CaptureInterruption]
   /// 录音中电脑睡眠的整场暂停(meeting.json `sleepPauses`)。旧档案 = 空数组。
   let sleepPauses: [SleepPause]
+  /// 按 App 录制时被录的 App 中途找不到了、之后录的是全部系统声音的中性一行(已批 W2);
+  /// nil = 不说。判定在 `SystemAudioScopeRecord.sourceGoneNote`,读盘时算好。
+  let sourceGoneNote: String?
   /// 附加产物局部失败清单(英文纪要等)。旧档案无此字段 = 空数组。
   /// 整场 status 仍是 completed;只在纪要页提示,不惊动会议库列表与状态徽章。
   let partialArtifactFailures: [PartialArtifactFailure]
@@ -241,12 +242,10 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
   /// 右栏勾掉的待办(`SummaryActionItem.completionKey`)。勾选后就地更新,不整表 reload,
   /// 理由与 `speakerNames` 同;有默认值,只有列表读盘处需要填。
   var completedActionItems: [String] = []
-  /// 完整性(08-19 N1;08-21 ack 单改合成裁决):reload 时读 completeness.json 与
-  /// completeness-ack.json 预载,不在行视图做 IO。nil = 无报告。
-  /// var:放行/撤销走就地更新(与 `speakerNames` 同理:点个放行不该赔上页签与滚动位置)。
-  var effectiveCompleteness: EffectiveCompleteness?
-  /// 放行 sidecar 全量(含孤儿),详情卡按 gapKey 查放行原因/备注展示。var 同上。
-  var completenessAcks: [CompletenessAck]
+  /// 完整转写里缺口发生处要插的那几行(capture-source-exit 票 04 第二轮):reload 时按 meeting.json 的
+  /// 录音记录和 completeness.json 在后台算好(`TranscriptGapNote.notes`),详情页不为它再碰盘。
+  /// 缺口不再出现在列表、首页和会议页头部。
+  let transcriptGapNotes: [TranscriptGapNote]
   /// **报告已判有效母带覆盖短欠时**的实际覆盖秒数(= `trackCoverage` 两轨的较大者)。
   /// nil = 报告没判短欠、无报告、或旧快照没有 `trackCoverage` —— 三种情况时长都照旧
   /// 按会话跨度显示。
@@ -254,7 +253,7 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
   /// 判定**不在这里重算**:scanner 用未取整的音频秒数比阈值,写进 `trackCoverage` 的
   /// 却是四舍五入后的整数,拿整数重算会在阈值附近与报告给出相反结论。所以这里只认
   /// 报告自己记下的红因(`CompletenessScanner.coverageShortfallReasonPrefix`),
-  /// 标签与完整性卡片必然同进同退。与 `effectiveCompleteness` 同一次预载读出,
+  /// 与时长显示同进同退。和 `transcriptGapNotes` 同一次预载读出,
   /// 不额外碰盘;`let`:重扫走整表 reload。
   let shortCoveredSeconds: Int?
   /// 精转已完成、云端临时录音还没删掉时会议页那一行(#257);nil = 没有要说的。
@@ -334,17 +333,6 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
       captureInterruptions: captureInterruptions,
       meetingDurationSeconds: endedAt.map(recordedDuration(until:))
     )
-  }
-
-  /// 部分录音标记的短标签,如「麦克风缺 1 小时 40 分」。只算单路失败与停止前没恢复的中断;
-  /// 中断后已恢复的不挂标记,改在会议页「会中出过问题」那行记一笔。老 failed 会议
-  /// 没有这些字段,不会误挂。nil = 不挂标记。
-  var partialCaptureLabel: String? { captureGapSummary.label }
-
-  /// 部分录音标识的悬停详情:永久缺失与已恢复区间使用各自准确话术。
-  var partialCaptureSummary: String {
-    (captureLegFailures.map(\.missingDescription)
-      + captureInterruptions.map(\.displayDescription)).joined(separator: "；")
   }
 
   /// 附加产物局部缺失:整场 completed 但某份附加产物(如英文纪要)没生成。
@@ -427,6 +415,7 @@ public struct TranscriptPresentation: Equatable, Sendable {
   public let rows: [TranscriptDisplayRow]
   public let speakerLabels: [String]
   public let displaySpeakers: [String]
+  let recognitionFlagIndexes: Set<Int>
 }
 
 struct MeetingNoteEntry: Identifiable, Equatable {
@@ -596,8 +585,6 @@ public final class MeetingLibraryModel: ObservableObject {
   /// 右栏待办勾选写盘失败的原因,挂在「我要做什么」下面;同 `tagError` 的纪律:
   /// 勾上了却没存住,重开就没了,等于骗人。
   @Published var actionItemError: String?
-  /// 完整性放行/撤销写盘失败的原因,挂在完备度卡上;同 `tagError` 的纪律。
-  @Published var completenessAckError: String?
   /// 「按客户分组」(08-17 R-b):纯呈现开关,默认关(满库列表零变化)。与选中/页签
   /// 同级的用户上下文(G3):状态由 AppCoordinator 持有存活 remount,这里只是工作副本。
   /// public:视图开关直接绑定,探针驱动分组断言。
@@ -704,10 +691,9 @@ public final class MeetingLibraryModel: ObservableObject {
     restoredGroupByClient: Bool = false,
     restoredQueueFilter: LibraryQueueFilter = .all,
     recordingSession: RecordingSession? = nil,
-    postMeetingPipelineResolver: (() throws -> PostMeetingPipeline)?,
     destinationHistory: MeetingPackageDestinationHistory = .init(),
     diagnosticsDestinationHistory: MeetingDiagnosticsDestinationHistory = .init(),
-    postMeetingTasks: PostMeetingTaskCoordinator? = nil,
+    postMeetingTasks: PostMeetingTaskCoordinator,
     dictionaryStore: DictionaryStore = DictionaryStore(),
     snapshotLoader: MeetingLibrarySnapshotLoader = .live,
     artifactLoader: MeetingArtifactSnapshotLoader = .live,
@@ -756,14 +742,7 @@ public final class MeetingLibraryModel: ObservableObject {
     }
     self.deletedMeetingLedger = deletedMeetingLedger
     self.recordingSession = recordingSession
-    // 生产里由 `AppCoordinator` 注入同一个实例;不传时自建一个,让纯布局探针
-    // 与截图工具无需改动即可编译。
-    self.postMeetingTasks =
-      postMeetingTasks
-      ?? PostMeetingTaskCoordinator(
-        meetingStore: meetingStore,
-        pipelineResolver: postMeetingPipelineResolver
-      )
+    self.postMeetingTasks = postMeetingTasks
     taskObservation = self.postMeetingTasks.changes.sink { [weak self] event in
       self?.handlePostMeetingTaskEvent(event)
     }
@@ -1008,45 +987,6 @@ public final class MeetingLibraryModel: ObservableObject {
     transcriptPresentationCache.removeAll(keepingCapacity: true)
   }
 
-  /// 逐缺口放行(08-21 ack 单):写 sidecar 后就地更新该场的合成裁决与计数缓存,
-  /// 不整表 reload(保住页签与滚动位置)。只写 completeness-ack.json,
-  /// 不碰 transcript / 母带 / completeness.json 任何字节(红线)。
-  /// public:探针驱动放行→撤销闭环断言(headless 点不了 Menu)。
-  public func acknowledgeCompletenessGap(
-    _ gap: CompletenessGap,
-    reason: CompletenessAckReason,
-    note: String?,
-    for item: MeetingLibraryItem
-  ) {
-    do {
-      let acks = try CompletenessAckStore.acknowledge(
-        gapKey: gap.gapKey, reason: reason, note: note, in: item.paths)
-      applyCompletenessAcks(acks, to: item)
-    } catch {
-      completenessAckError = "放行未能写入磁盘：\(error.localizedDescription)"
-    }
-  }
-
-  public func revokeCompletenessAck(gapKey: String, for item: MeetingLibraryItem) {
-    do {
-      let acks = try CompletenessAckStore.revoke(gapKey: gapKey, in: item.paths)
-      applyCompletenessAcks(acks, to: item)
-    } catch {
-      completenessAckError = "撤销放行未能写入磁盘：\(error.localizedDescription)"
-    }
-  }
-
-  private func applyCompletenessAcks(_ acks: [CompletenessAck], to item: MeetingLibraryItem) {
-    completenessAckError = nil
-    guard let index = meetings.firstIndex(where: { $0.id == item.id }) else { return }
-    meetings[index].completenessAcks = acks
-    meetings[index].effectiveCompleteness = CompletenessReport.load(from: item.paths).map {
-      EffectiveCompleteness.resolve(report: $0, acks: acks)
-    }
-    // 合成裁决变了,「完备度缺」lane 的计数/命中集合随之失效。
-    queueSnapshotCache = nil
-  }
-
   /// 在录/在精转的会议不许删:录音进行中删除等于拔硬盘,精转进行中删除会留下野任务。
   func isDeletable(_ item: MeetingLibraryItem) -> Bool {
     item.status != .recording && item.status != .processing
@@ -1231,7 +1171,6 @@ public final class MeetingLibraryModel: ObservableObject {
     exclusionError = nil
     titleError = nil
     tagError = nil
-    completenessAckError = nil
     speakerFilters = []
     speakerHighlight = nil
     speakerHighlightIndex = 0
@@ -1321,15 +1260,10 @@ public final class MeetingLibraryModel: ObservableObject {
   }
 
   func shouldShowPipelineStrip(for item: MeetingLibraryItem) -> Bool {
+    // 只有精转或纪要还没做好(含失败)时才出状态带;缺口、未查都不单独撑开它
+    // (capture-source-exit 票 04:缺口只是历史状态,由会名旁的标签和下方说明交代)。
     let pipeline = pipelineState(for: item)
-    if pipeline.transcription == .failed || pipeline.minutes == .failed {
-      return true
-    }
-    if pipeline.transcription != .completed || pipeline.minutes != .completed {
-      return true
-    }
-    // 已确认(acknowledged)与绿同判:缺口已由用户放行销账,不再欠加工(批4 门的延伸)。
-    return pipeline.completeness != .green && pipeline.completeness != .acknowledged
+    return pipeline.transcription != .completed || pipeline.minutes != .completed
   }
 
   /// 英文版纪要存在、或有英文版局部失败记录时,显示「中/EN」切换。
@@ -1503,7 +1437,8 @@ public final class MeetingLibraryModel: ObservableObject {
     _ = artifacts(for: item)
     guard let snapshot = artifactCache[item.id]?.transcript, let transcript = snapshot.transcript
     else {
-      let empty = TranscriptPresentation(rows: [], speakerLabels: [], displaySpeakers: [])
+      let empty = TranscriptPresentation(
+        rows: [], speakerLabels: [], displaySpeakers: [], recognitionFlagIndexes: [])
       transcriptPresentationCache[item.id] = empty
       return empty
     }
@@ -1529,7 +1464,8 @@ public final class MeetingLibraryModel: ObservableObject {
     let presentation = TranscriptPresentation(
       rows: rows,
       speakerLabels: labels,
-      displaySpeakers: displayNames
+      displaySpeakers: displayNames,
+      recognitionFlagIndexes: ShortTranscriptRecognitionFlags.indexes(in: rows, metadata: snapshot.metadata)
     )
     transcriptPresentationCache[item.id] = presentation
     transcriptPresentationBuildCount += 1

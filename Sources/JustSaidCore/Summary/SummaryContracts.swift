@@ -1215,6 +1215,10 @@ public protocol SummaryFeed: ObservableObject {
   func attach(meetingDirectory: URL?)
   func ingest(_ segments: [TranscriptSegment])
 
+  /// 整场暂停(合盖暂停,以后的主动暂停)开始与结束:暂停中快、慢两个通道都不跑,继续时按正常节奏重开。
+  /// 与 `RecordingSession.sleepPause` 同步调用。
+  func setPaused(_ paused: Bool)
+
   /// 用户点「查看本场会议」:成功提示当场收掉,不等展示门那 5 秒。
   /// 运行中与失败态不收——那两种要一直看得见。
   func dismissPostMeetingNotice()
@@ -1248,6 +1252,7 @@ extension SummaryFeed {
 
   public func attach(meetingDirectory: URL?) {}
   public func ingest(_ segments: [TranscriptSegment]) {}
+  public func setPaused(_ paused: Bool) {}
 
   public func distillMark(
     id: UUID,

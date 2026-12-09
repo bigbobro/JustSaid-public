@@ -23,17 +23,28 @@ extension MainWorkspaceView {
       hasLegHealthNotice: recordingSession.startedAt != nil
         && CaptureLeg.allCases.contains { recordingSession.legHealthNotice(for: $0) != nil },
       openChatRangeStart: openChatRange?.start,
-      isMicrophonePaused: recordingSession.isMicrophonePaused,
+      // 整场暂停中(主动或合盖)两路都停了,「对方/系统声仍在录」不成立:这条收起,只留暂停那条;
+      // 继续后麦克风仍停着就再出来(manual-pause 票 06)。不动 isMicrophonePaused 本身。
+      isMicrophonePaused: recordingSession.isMicrophonePaused && recordingSession.sleepPause == nil,
       exclusionError: exclusionError,
-      partialCaptureNotice: recordingSession.partialCaptureNotice,
       hasPostMeetingProcess: summaryFeed.postMeetingStage != .none,
       postMeetingStage: isShowingPostMeetingDetail ? .none : summaryFeed.postMeetingStage,
       hasLanguageMismatch: languageMismatch != nil,
       isShowingLowRecognition: isShowingLowRecognition,
-      systemScopeNotice: recordingSession.systemAudioScopeNotice,
+      systemScopeNotice: workspaceSystemScopeNotice,
       liveEngineNotice: recordingSession.liveEngineNotice,
-      sleepPausedAt: appCoordinator.sleepWakePrompt?.sleptAt
+      sleepPausedAt: appCoordinator.pausePrompt.flatMap { $0.cause == .sleep ? $0.sleptAt : nil },
+      isRecordingPaused: recordingSession.phase == .recording
+        && recordingSession.sleepPause?.cause == .manual
     )
+  }
+
+  private var workspaceSystemScopeNotice: SystemAudioScopeNotice? {
+    let notice = recordingSession.systemAudioScopeNotice
+    if case .rebuildFailed = notice, recordingSession.legHealthNotice(for: .systemAudio) != nil {
+      return nil
+    }
+    return notice
   }
 
   /// 本场详情已有进度卡;在仲裁前排除重复提示,不占顶部空间或折叠计数。
@@ -107,11 +118,15 @@ extension MainWorkspaceView {
   private func noticeBody(_ id: String) -> some View {
     switch id {
     case "sleep-paused":
-      if let prompt = appCoordinator.sleepWakePrompt {
+      if let prompt = appCoordinator.pausePrompt, prompt.cause == .sleep {
         SleepPauseBanner(
           sleptAt: prompt.sleptAt,
-          onEnd: { appCoordinator.endSleepPausedMeetingFromPrompt() },
-          onContinue: { appCoordinator.resumeSleepPausedMeetingFromPrompt() })
+          onEnd: { appCoordinator.endPausedMeetingFromPrompt() },
+          onContinue: { appCoordinator.resumePausedMeetingFromPrompt(origin: .banner) })
+      }
+    case "recording-paused":
+      RecordingPausedBanner(isResuming: appCoordinator.isRecordingPauseTransitioning) {
+        appCoordinator.toggleRecordingPause(origin: .banner)
       }
     case "microphone-route":
       MicrophoneInputRouteBanner(status: recordingSession.microphoneInputStatus)
@@ -145,20 +160,13 @@ extension MainWorkspaceView {
       .runtimeAccessibilityIdentifier("cockpit.system-scope.fallback")
     case "system-scope-silent":
       if case .silentTap(let name) = recordingSession.systemAudioScopeNotice {
-        NoticeShell(
-          level: .warn, systemImage: "exclamationmark.triangle.fill",
-          text: "没有录到「\(name)」的声音，对方的声音可能不是从它播放的"
-        ) {
-          Button("改录全部系统声音") {
-            Task { await recordingSession.switchSystemAudioToGlobal() }
-          }
-          .buttonStyle(.textAction)
-          .font(Tokens.V1.Text.label.font)
-          .fontWeight(.semibold)
-          .foregroundStyle(Tokens.V1.Color.warn)
-          .runtimeAccessibilityIdentifier("cockpit.system-scope.switch")
-        }
+        systemScopeSwitchNotice(appName: name)
         .runtimeAccessibilityIdentifier("cockpit.system-scope.silent")
+      }
+    case "system-scope-idle":
+      if case .sourceIdle(let name) = recordingSession.systemAudioScopeNotice {
+        systemScopeSwitchNotice(appName: name)
+        .runtimeAccessibilityIdentifier("cockpit.system-scope.idle")
       }
     case "system-scope-failed":
       NoticeShell(
@@ -169,8 +177,6 @@ extension MainWorkspaceView {
     case "pro-standard-needs-repair", "pro-fell-back":
       // Pro 模式那一句:中性级,没有按钮,不自动收起,散会消失(设计系统 README「提示」)。
       ProModeNotice(fellBack: id == "pro-fell-back")
-    case "partial-capture":
-      partialCaptureBanner
     case "post-meeting":
       postMeetingStatusBanner
     case "engine-issue":
@@ -182,6 +188,22 @@ extension MainWorkspaceView {
       }
     default:
       EmptyView()
+    }
+  }
+
+  private func systemScopeSwitchNotice(appName: String?) -> some View {
+    NoticeShell(
+      level: .info, systemImage: "speaker.slash",
+      text: SystemAudioScopeNotice.sourceIdleText(appName: appName)
+    ) {
+      Button("改录全部系统声音") {
+        Task { await recordingSession.switchSystemAudioToGlobal() }
+      }
+      .buttonStyle(.textAction)
+      .font(Tokens.V1.Text.label.font)
+      .fontWeight(.semibold)
+      .foregroundStyle(Tokens.V1.Color.accent)
+      .runtimeAccessibilityIdentifier("cockpit.system-scope.switch")
     }
   }
 
@@ -198,35 +220,6 @@ extension MainWorkspaceView {
   /// ② `phase = .completed` 全仓唯一写点在 `RecordingSession.stop()` 内、且 `stop()`
   /// guard 死 `phase == .recording`——所以门要重开必先经 `.recording`,
   /// 而 `.recording` 必然触发 `summaryFeed.start()` → 把横幅打回 `.none`。
-  /// 单路失败的「部分完成」横幅(08-05 事故):非模态、不打断,如实说明哪路自何时
-  /// 起缺失、保住了什么;会后进度行照常显示在下方——纪要仍会基于可用一路生成。
-  /// 显隐由 `LiveNoticeRegistry` 判定:跟会后处理一起收(2026-12-07)。
-  ///
-  /// 2026-09-20 从 `postMeetingBanner` 里拆出来:仲裁按条给,两条都在场时如果共用
-  /// 同一个 body,同一块会被画两遍。
-  @ViewBuilder
-  private var partialCaptureBanner: some View {
-    if recordingSession.phase == .completed || recordingSession.phase == .stopping {
-      if let partialNotice = recordingSession.partialCaptureNotice {
-        HStack(spacing: Tokens.Spacing.xsm) {
-          Image(systemName: "exclamationmark.triangle.fill")
-          Text(partialNotice)
-          Spacer()
-        }
-        .font(.system(size: Tokens.FontSize.uiEmphasis))
-        .foregroundStyle(Tokens.Color.warn)
-        .padding(.horizontal, Tokens.Spacing.md)
-        .padding(.vertical, Tokens.Spacing.xs)
-        .background(Tokens.Color.amber)
-        .overlay(alignment: .bottom) {
-          Rectangle().fill(Tokens.Color.amberLine).frame(height: 1)
-        }
-        .accessibilityElement(children: .contain)
-        .runtimeAccessibilityIdentifier("cockpit.partial-capture")
-      }
-    }
-  }
-
   @ViewBuilder
   private var postMeetingStatusBanner: some View {
     if recordingSession.phase == .completed || recordingSession.phase == .stopping {
@@ -249,15 +242,10 @@ extension MainWorkspaceView {
     }
   }
 
-  /// 会中路级健康横幅(08-05 自愈单):任一采集路 stalled/recovered/givenUp 时出现,
-  /// 非模态、不打断录音;文案与结束后的 partial 结算横幅口径一致(mm:ss 起点、
-  /// 保住了什么)。与「30 秒纯零静音」细带是两套信号(那边帧在流但纯零,这边帧停摆),
-  /// 触发条件天然互斥,不合并、不叠加。恢复后 Core 侧短暂显示 recovered 再转 healthy,
-  /// 横幅随之消失。
+  /// 会中每路只显示一条停摆、已恢复或恢复失败的状态。
   @ViewBuilder
   private var legHealthBanner: some View {
     if recordingSession.phase == .recording, recordingSession.startedAt != nil {
-      // 时间码按会议时刻(扣掉睡眠暂停),与母带、转写同轴。
       let notices = CaptureLeg.allCases.compactMap { recordingSession.legHealthNotice(for: $0) }
       if !notices.isEmpty {
         VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
@@ -360,6 +348,28 @@ public struct MicrophoneInputRouteBanner: View {
       DegradedBanner(text: notice)
         .runtimeAccessibilityIdentifier("microphone.input.notice")
     }
+  }
+}
+
+/// 主动暂停的舞台下提示条(设计系统「主动暂停」):警示级,「录音已暂停」,右端描边「继续记录」。
+/// 不写钟点、不计时:轨上计时已经停住。继续的那一下按钮不可点、文字不变。
+public struct RecordingPausedBanner: View {
+  let isResuming: Bool
+  let onContinue: () -> Void
+
+  public init(isResuming: Bool, onContinue: @escaping () -> Void) {
+    self.isResuming = isResuming
+    self.onContinue = onContinue
+  }
+
+  public var body: some View {
+    NoticeShell(level: .warn, systemImage: "pause.fill", text: "录音已暂停") {
+      Button("继续记录", action: onContinue)
+        .buttonStyle(.v1Outline)
+        .disabled(isResuming)
+        .runtimeAccessibilityIdentifier("cockpit.recording-paused.continue")
+    }
+    .runtimeAccessibilityIdentifier("cockpit.recording-paused")
   }
 }
 

@@ -1,11 +1,11 @@
 import JustSaidCore
 
-/// 会后加工流水线的统一投影(2026-08-20 批3-B):三步(精转→纪要→完备度)+ 下一步动作。
+/// 会后加工流水线的统一投影(2026-08-20 批3-B):精转→纪要两步 + 下一步动作。
+/// (原来第三步是完备度;2026-12-09 capture-source-exit 票 04 第二轮起缺口不露在外层,这一步去掉。)
 ///
 /// **不是第三套事实源**:精/纪四态仍由 `MeetingLibraryModel.transcriptionProgress/minutesProgress`
-/// 派生(协调者实时快照压过磁盘事实、英文附加产物只贡献进行中不贡献失败——08-07 契约),
-/// 完备度直接取 `effectiveCompleteness`(08-21 ack 单:机器 report + 用户放行的合成裁决,
-/// 「完备度缺」lane 与徽章计数因此把已确认场次移出缺档)。本类型只做纯聚合,验证矩阵直接驱动。
+/// 派生(协调者实时快照压过磁盘事实、英文附加产物只贡献进行中不贡献失败——08-07 契约)。
+/// 本类型只做纯聚合,验证矩阵直接驱动。
 ///
 /// `nextAction` 决定详情头主按钮槽由谁坐(批3-D):它只排序既有动作,不新造动作、
 /// 不代替思考(动作的弹窗/确认/禁用原因全部沿用既有链路)。
@@ -17,15 +17,12 @@ public struct MeetingPipelineState: Equatable {
     case generateMinutes
     /// 纪要生成失败:下一步是重试同一入口。
     case regenerateMinutes
-    /// 三步产物齐了但完备度还没人放行:下一步是去确认。
-    case confirmCompleteness
     /// 在跑或无可用音频:不推任何主动作(按钮禁用态由既有链路决定)。
     case none
   }
 
   public let transcription: MeetingArtifactProgress
   public let minutes: MeetingArtifactProgress
-  public let completeness: EffectiveCompletenessVerdict?
 
   /// 三步之外的输入:无可用音频(两路都空)的会议连「重新精转」都无从谈起。
   public let hasUsableAudioChannel: Bool
@@ -35,13 +32,11 @@ public struct MeetingPipelineState: Equatable {
   public init(
     transcription: MeetingArtifactProgress,
     minutes: MeetingArtifactProgress,
-    completeness: EffectiveCompletenessVerdict?,
     hasUsableAudioChannel: Bool,
     hasFormalMinutes: Bool = false
   ) {
     self.transcription = transcription
     self.minutes = minutes
-    self.completeness = completeness
     self.hasUsableAudioChannel = hasUsableAudioChannel
     self.hasFormalMinutes = hasFormalMinutes
   }
@@ -69,12 +64,7 @@ public struct MeetingPipelineState: Equatable {
       case .failed:
         return .regenerateMinutes
       case .completed:
-        // 已经有纪要了就不该再推「重新生成纪要」——那是重做,不是下一步
-        // (owner 2026-09-20:显性按钮的含义是「这场会还差一件事,点它就做掉」)。
-        // 产物齐了还差放行就推「去确认」;全齐则不推任何主动作,重做入口收进 ⋯。
-        // 只有机器判红、还没人放行时才推「去确认」;green 与 acknowledged 都已了结,
-        // undetermined / nil 是还没算出来,没有可确认的东西。
-        return completeness == .red ? .confirmCompleteness : .none
+        return .none
       case .inProgress:
         return .none
       }
@@ -89,7 +79,6 @@ extension MeetingLibraryModel {
     MeetingPipelineState(
       transcription: transcriptionProgress(for: item),
       minutes: minutesProgress(for: item),
-      completeness: item.effectiveCompleteness?.verdict,
       hasUsableAudioChannel: item.hasUsableAudioChannel,
       hasFormalMinutes: item.hasFormalMinutes
     )

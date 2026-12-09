@@ -491,7 +491,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     guard let endpoint = Self.chatCompletionsURL(from: configuration.baseURL) else {
       throw LLMClientError.invalidEndpoint
     }
-    guard endpoint.scheme?.lowercased() == "https" else {
+    guard LLMEndpointPolicy.openAICompatible.allows(endpoint) else {
       throw LLMClientError.insecureEndpoint
     }
 
@@ -801,7 +801,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     let endpointError: LLMClientError? =
       endpoint == nil
       ? .invalidEndpoint
-      : (endpoint?.scheme?.lowercased() == "https" ? nil : .insecureEndpoint)
+      : (endpoint.map(LLMEndpointPolicy.openAICompatible.allows) == true ? nil : .insecureEndpoint)
     if let endpointError {
       appendModelProbeFinish(
         callID: callID,
