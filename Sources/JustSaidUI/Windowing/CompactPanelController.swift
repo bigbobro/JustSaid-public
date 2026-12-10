@@ -37,7 +37,7 @@ final class CompactPanelController {
   var preferredScreen: () -> NSScreen? = { NSScreen.main }
 
   private let contentScale: CompactContentScaleModel
-  private let handleState = DockHandleState()
+  let handleState = DockHandleState()
   private weak var handleContainer: DockHandleContainerView?
   private let defaults: UserDefaults
   private var cancellables: Set<AnyCancellable> = []
@@ -77,8 +77,9 @@ final class CompactPanelController {
       .receive(on: DispatchQueue.main)
       .sink { [weak self] _ in self?.applyAppearance() }
       .store(in: &cancellables)
+    // 不带 queue 的通知在发送方线程同步送达，没有写明一定在主线程：入口不隔离，再交给主 actor。
     NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
-      .sink { [weak self] _ in self?.screenParametersChanged() }
+      .sink { @Sendable [weak self] _ in MainActorDelivery.run { self?.screenParametersChanged() } }
       .store(in: &cancellables)
     mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) {
       [weak self] event in
@@ -170,7 +171,8 @@ final class CompactPanelController {
 
   /// 呈现控制器每次状态变化后调用;只改显隐与几何。
   func apply(
-    surface newSurface: MeetingPresenceSurface, isPending pending: Bool, isRecording recording: Bool
+    surface newSurface: MeetingPresenceSurface, isPending pending: Bool, isRecording recording: Bool,
+    isRecordingPaused paused: Bool = false
   ) {
     let previous = surface
     surface = newSurface
@@ -178,6 +180,8 @@ final class CompactPanelController {
     isRecording = recording
     if handleState.isPending != pending { handleState.isPending = pending }
     if handleState.isRecording != recording { handleState.isRecording = recording }
+    let handlePaused = recording && paused
+    if handleState.isPaused != handlePaused { handleState.isPaused = handlePaused }
     if newSurface != .dock {
       isDockContentExpanded = false
       cancelCollapse()
@@ -661,14 +665,17 @@ final class CompactPanelController {
     hosting.sizingOptions = [.intrinsicContentSize]
     container.embed(hosting)
     panel.contentView = container
+    // 同上：入口不隔离，再交给主 actor;在主线程送达时同步执行，isApplyingFrame 的判断时机不变。
     NotificationCenter.default.publisher(for: NSWindow.didMoveNotification, object: panel)
-      .sink { [weak self, weak panel] _ in
-        // 程序化几何过渡中的中间位置不当作用户拖动;过渡结束后以实际位置为准。
-        guard let self, let panel, !self.isApplyingFrame, self.surface == .window,
-          self.frameTargets[ObjectIdentifier(panel)] == nil
-        else { return }
-        self.windowTopLeft = CGPoint(x: panel.frame.minX, y: panel.frame.maxY)
-        self.windowDisplayID = self.displayID(of: panel.screen)
+      .sink { @Sendable [weak self, weak panel] _ in
+        MainActorDelivery.run {
+          // 程序化几何过渡中的中间位置不当作用户拖动;过渡结束后以实际位置为准。
+          guard let self, let panel, !self.isApplyingFrame, self.surface == .window,
+            self.frameTargets[ObjectIdentifier(panel)] == nil
+          else { return }
+          self.windowTopLeft = CGPoint(x: panel.frame.minX, y: panel.frame.maxY)
+          self.windowDisplayID = self.displayID(of: panel.screen)
+        }
       }
       .store(in: &cancellables)
     return panel
@@ -797,6 +804,8 @@ final class DockHandleState: ObservableObject {
   @Published var isPulled = false
   @Published var isPending = false
   @Published var isRecording = false
+  /// 整场暂停中:红点换琥珀暂停字形,声波停住。
+  @Published var isPaused = false
   /// 把手面板是否在屏(呈现数据):隐藏后声波与高光停止走帧。
   @Published var isVisible = false
 }
@@ -810,6 +819,7 @@ private struct DockHandleRoot: View {
       isPulled: state.isPulled,
       isPending: state.isPending,
       isRecording: state.isRecording,
+      isPaused: state.isPaused,
       isVisible: state.isVisible
     )
   }

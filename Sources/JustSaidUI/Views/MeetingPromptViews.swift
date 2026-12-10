@@ -98,7 +98,14 @@ struct MeetingPromptCapsule: View {
         "\(name) 从 \(time) 开始通话"
           + (MeetingBrowsers.isBrowser(appKey: info.app.key) ? "，会录整个浏览器的声音" : ""))
       .runtimeAccessibilityIdentifier("meeting-prompt.start.label")
-    case .scopeFallback, .scopeSilent, .scopeFailed:
+    case .scopeSilent, .scopeIdle:
+      Text(prompt.quietText ?? "")
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .font(Tokens.V1.Text.body.font)
+        .foregroundStyle(Tokens.V1.Color.handleInk)
+        .runtimeAccessibilityIdentifier(prompt.scopeLabelIdentifier)
+    case .scopeFallback, .scopeFailed:
       let text = prompt.scopeText
       HStack(spacing: Tokens.V1.Space.s2xs) {
         Text(name)
@@ -150,7 +157,7 @@ struct MeetingPromptCapsule: View {
             .buttonStyle(PromptCapsuleButtonStyle(role: .quiet))
             .runtimeAccessibilityIdentifier("meeting-prompt.never")
         }
-      case .scopeSilent:
+      case .scopeSilent, .scopeIdle:
         Button("改录全部系统声音", action: onScopeSwitch)
           .buttonStyle(PromptCapsuleButtonStyle(role: .main))
           .runtimeAccessibilityIdentifier("meeting-prompt.scope-switch")
@@ -178,11 +185,12 @@ struct MeetingPromptCapsule: View {
   }
 }
 
-/// 醒来提问（设计系统「电脑睡眠暂停」）：录音中电脑睡眠，醒来后仍在暂停。
-/// 和会议提醒胶囊同一块深色胶囊；月亮占 App 图标的位置，后面没有 App 名。
-/// 主按钮是「结束记录」（Shaobo 2026-12-07 定）。10:42 是暂停那一刻的钟点，按显示时区。
+/// 暂停提问（设计系统「电脑睡眠暂停」「主动暂停」）：合盖醒来后仍在暂停，或主动暂停满 15 分钟、
+/// 被跟踪的通话在暂停中结束、主动暂停中合盖醒来。和会议提醒胶囊同一块深色胶囊；月亮（合盖）或暂停字形
+/// （主动）占 App 图标的位置，后面没有 App 名。主按钮是「结束记录」（Shaobo 2026-12-07 定）。
+/// 10:42 是暂停那一刻的钟点，按显示时区。
 struct SleepPausePromptCapsule: View {
-  let prompt: SleepWakePrompt
+  let prompt: PausePrompt
   var onEnd: () -> Void = {}
   var onContinue: () -> Void = {}
   var showsShadow = true
@@ -198,14 +206,15 @@ struct SleepPausePromptCapsule: View {
     }
   }
 
-  static func text(sleptAt: Date) -> String {
-    "电脑睡眠，录音已在 \(ChineseDateText.time(sleptAt)) 暂停"
+  static func text(sleptAt: Date, cause: SleepPause.Cause = .sleep) -> String {
+    let recorded = "录音已在 \(ChineseDateText.time(sleptAt)) 暂停"
+    return cause == .manual ? recorded : "电脑睡眠，\(recorded)"
   }
 
   private var capsule: some View {
-    let text = Self.text(sleptAt: prompt.sleptAt)
+    let text = Self.text(sleptAt: prompt.sleptAt, cause: prompt.cause)
     return HStack(spacing: Tokens.V1.Space.sm) {
-      Image(systemName: "moon.fill")
+      Image(systemName: prompt.cause == .manual ? "pause.fill" : "moon.fill")
         .font(.system(size: Tokens.V1.Text.micro.size, weight: .semibold))
         .foregroundStyle(Tokens.V1.Color.handleAccent)
         .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
@@ -315,8 +324,8 @@ struct MeetingPromptPanelRoot: View {
 @MainActor
 final class MeetingPromptViewModel: ObservableObject {
   @Published var prompt: MeetingPrompt?
-  /// 醒来提问。非 nil 时胶囊只画它（排在最前）。
-  @Published var sleepPrompt: SleepWakePrompt?
+  /// 暂停提问。非 nil 时胶囊只画它（排在最前）。
+  @Published var sleepPrompt: PausePrompt?
   @Published var icon: NSImage?
   @Published var canExclude = true
   var onStart: () -> Void = {}
@@ -332,9 +341,16 @@ final class MeetingPromptViewModel: ObservableObject {
 }
 
 extension MeetingPrompt {
+  var quietText: String? {
+    switch self {
+    case .scopeSilent, .scopeIdle:
+      return SystemAudioScopeNotice.sourceIdleText(appName: info.app.displayName)
+    default: return nil
+    }
+  }
+
   fileprivate var scopeText: String {
     switch self {
-    case .scopeSilent: return "可能没录到对方的声音"
     case .scopeFailed: return "系统声音可能没有录上"
     default: return "已改为录制全部系统声音"
     }
@@ -343,6 +359,7 @@ extension MeetingPrompt {
   fileprivate var scopeLabelIdentifier: String {
     switch self {
     case .scopeSilent: return "meeting-prompt.scope-silent.label"
+    case .scopeIdle: return "meeting-prompt.scope-idle.label"
     case .scopeFailed: return "meeting-prompt.scope-failed.label"
     default: return "meeting-prompt.scope-fallback.label"
     }

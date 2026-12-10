@@ -1,8 +1,10 @@
 import Foundation
 
-/// 继续记录过的睡眠暂停在转写与纪要里的那一句(`docs/features/sleep-pause/prd.md`「转写与纪要」)。
+/// 继续记录过的整场暂停在转写与纪要里的那一句(`docs/features/sleep-pause/prd.md`「转写与纪要」、
+/// `docs/features/manual-pause/prd.md`「时间轴、时长、转写和纪要」)。
 ///
-/// 只写闭合的暂停(有 `resumedAt`):在暂停中结束的会议,会就结束在睡前那一刻,后面没有内容。
+/// 只写闭合的暂停(有 `resumedAt`):在暂停中结束的会议,会就结束在暂停那一刻,后面没有内容。
+/// 句子按原因写:合盖暂停带「电脑睡眠，」,主动暂停不写原因;纪要注意行只给合盖暂停。
 /// 这些句子只在呈现层和带给模型的那一份里插入,`transcript.md`、实时转写文件一字不动。
 extension SleepPause {
   /// 暂停了多久(墙钟,含重新起采集源的那几秒);未闭合为 nil。
@@ -28,21 +30,29 @@ extension SleepPause {
     return "暂停了" + (label.first?.isNumber == true ? " " : "") + label
   }
 
-  /// 实时转写区与「完整转写」页接缝处的分隔行:「电脑睡眠，录音暂停了 35 分钟」。
+  /// 实时转写区与「完整转写」页接缝处的分隔行:合盖「电脑睡眠，录音暂停了 35 分钟」,
+  /// 主动「录音暂停了 35 分钟」。
   public var seamText: String? {
-    pausedSeconds.map { "电脑睡眠，录音\(Self.pausedPhrase(seconds: $0))" }
+    pausedSeconds.map { seconds in
+      let paused = "录音\(Self.pausedPhrase(seconds: seconds))"
+      switch cause {
+      case .sleep: return "电脑睡眠，" + paused
+      case .manual: return paused
+      }
+    }
   }
 
-  /// 带给模型的转写在接缝处插的一行:「[电脑睡眠，录音暂停了 35 分钟]」。
+  /// 带给模型的转写在接缝处插的一行:「[电脑睡眠，录音暂停了 35 分钟]」/「[录音暂停了 35 分钟]」。
   public var modelSeamLine: String? {
     seamText.map { "[\($0)]" }
   }
 
-  /// 速记纪要引言块、正式纪要开头的注意行。会议时刻写法与「部分录音」相同(mm:ss,超一小时 h:mm:ss),
+  /// 速记纪要引言块、正式纪要开头的注意行,只给合盖暂停:主动暂停是用户自己决定的休息,
+  /// 读纪要的人不需要知道。会议时刻写法与「部分录音」相同(mm:ss,超一小时 h:mm:ss),
   /// 但先向下取整到秒,和转写时间戳(`[HH:MM:SS]` 向下取整)、整秒比较的接缝位置一致:
   /// 接缝在 1181.6 秒时写 19:41,分隔就在 [00:19:41] 那行前面。「部分录音」那边仍四舍五入,不动。
   public var minutesNoticeLine: String? {
-    guard let pausedSeconds,
+    guard cause == .sleep, let pausedSeconds,
       let timecode = CaptureLegFailure.timecode(secondsIntoMeeting: meetingTime.rounded(.down))
     else { return nil }
     return "> 注意：录音中电脑睡眠，从会议进行到 \(timecode) 起"

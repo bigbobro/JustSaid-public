@@ -27,28 +27,20 @@ jobs:
 
       - name: Check shell syntax
         shell: bash
-        run: bash -n Scripts/export-public-repo.sh
+        run: bash Scripts/ci/public-policy.sh shell-syntax
 
       - name: Check Python syntax
-        run: python3 -m py_compile Scripts/verify-public-tree.py
+        shell: bash
+        run: bash Scripts/ci/public-policy.sh python-syntax
 
       - name: Run scanner discriminative fixtures
-        run: python3 Scripts/verify-public-tree.py --self-test
+        shell: bash
+        run: bash Scripts/ci/public-policy.sh scanner-self-test
 
       - name: Export and scan a disposable candidate
         shell: bash
-        run: |
-          set -euo pipefail
-          candidate="$RUNNER_TEMP/justsaid-public-candidate"
-          bash Scripts/export-public-repo.sh --dry-run --require-clean "$candidate"
+        run: bash Scripts/ci/public-policy.sh export-candidate
 
       - name: Parse exported public package manifest
         shell: bash
-        run: |
-          set -euo pipefail
-          candidate="$RUNNER_TEMP/justsaid-public-candidate"
-          if command -v swift >/dev/null 2>&1; then
-            swift package --package-path "$candidate" dump-package >/dev/null
-          else
-            echo "Swift is not installed on this Linux image; manifest parsing skipped."
-          fi
+        run: bash Scripts/ci/public-policy.sh candidate-manifest

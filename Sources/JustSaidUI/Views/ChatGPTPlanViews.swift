@@ -3,7 +3,8 @@ import JustSaidCore
 import SwiftUI
 
 /// OpenAI 原版 ChatGPT 标识(白/黑两版 SVG,`Support/Assets/`,打包时拷进 app 资源)。
-/// 截图装置跑在 `.build/` 下没有 app 包,由装置自己注入。
+/// 截图装置跑在 `.build/` 下没有 app 包,由装置自己注入。只在界面里读写，隔离到主 actor。
+@MainActor
 public enum ChatGPTPlanArtwork {
   public static var whiteLogo: NSImage? = Bundle.main.url(
     forResource: "ChatGPTLogoWhite", withExtension: "svg"

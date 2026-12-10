@@ -79,7 +79,7 @@ canonical repository；公开仓库只接受导出脚本生成、扫描通过并
 | `Verification/` | `PUBLIC_EXCLUDE` | 整树不复制，公开 manifest 也不声明 verification target |
 | `Package.swift` | `PUBLIC_REWRITE` | 使用 `docs/publication/Package.public.swift` 模板 |
 | `Package.resolved` | `PUBLIC_COPY` | 保留锁定依赖版本 |
-| `Scripts/` | `PUBLIC_COPY` | 只复制 exporter、scanner 和低风险通用策略脚本 |
+| `Scripts/` | `PUBLIC_COPY` | 只复制 exporter、scanner、低风险通用策略脚本，以及两个 public workflow 调用的 `Scripts/ci/*.sh` |
 | `Support/` | `PUBLIC_COPY` | 只复制审查过的文本、JSON 和必要 plist |
 | `.github/workflows/` | `PUBLIC_COPY` | 只复制低权限 public workflow |
 | `README.md` / `README.en.md` / `CHANGELOG.md` | `PUBLIC_REWRITE` | 由公开模板生成 |

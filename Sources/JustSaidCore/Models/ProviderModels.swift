@@ -275,6 +275,14 @@ public enum ASRModelNaming {
       return model
     }
   }
+
+  /// 火山会后精转角色选择里的模型名(进 meeting.json 的 providers 快照)。与出厂默认
+  /// 「录音文件识别 1.0（volc.bigasr.auc）」同一写法,按当前模型版本取;未知资源 ID 返回 nil,保留原值。
+  /// 2026-12-08:切到 2.0 后快照仍写 1.0 的名字,因为这个名字只在建渠道时写过一次。
+  public static func selectionModelName(forVolcengineResource resourceID: String) -> String? {
+    let name = displayName(for: resourceID)
+    return name == resourceID ? nil : "\(name)（\(resourceID)）"
+  }
 }
 
 /// 会后精转 ASR 的两种 adapter 形状（design.md T8，2026-07-28 深夜修正）：
@@ -1058,7 +1066,7 @@ public struct ProviderConfiguration: Codable, Equatable, Sendable {
         role: selection.role,
         providerID: channel?.providerID ?? "",
         baseURL: channel?.baseURL ?? "",
-        model: selection.model,
+        model: Self.batchModelName(for: selection, providerID: channel?.providerID),
         thinkingEnabled: selection.thinkingEnabled,
         reasoningEffort: selection.reasoningEffort,
         appID: channel?.appID ?? "",
@@ -1075,6 +1083,16 @@ public struct ProviderConfiguration: Codable, Equatable, Sendable {
       }
       return binding
     }
+  }
+
+  /// 火山会后精转的模型名按当前模型版本给(`ASRModelNaming.selectionModelName`),
+  /// 不用角色选择里存的旧名:那个名字只在建渠道时写过,切换版本不会改它。其余角色原样。
+  static func batchModelName(for selection: RoleChannelSelection, providerID: String?) -> String {
+    guard selection.role == .batchASR, providerID == "volcengine-doubao-asr",
+      let name = ASRModelNaming.selectionModelName(
+        forVolcengineResource: selection.selectedASRResourceID)
+    else { return selection.model }
+    return name
   }
 
   public func binding(for role: ProviderRole) -> RoleProviderBinding? {

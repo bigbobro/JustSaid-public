@@ -336,6 +336,7 @@ public struct MeetingDiagnosticsPackageExporter: @unchecked Sendable {
     let lastGoodSeconds: Double
     /// nil = 停止前未观测到恢复。
     let recoveredSeconds: Double?
+    let sourceIdleAtSeconds: Double?
     let reason: String
   }
 
@@ -464,6 +465,7 @@ public struct MeetingDiagnosticsPackageExporter: @unchecked Sendable {
           leg: $0.leg.rawValue,
           lastGoodSeconds: $0.lastGoodSecondsIntoMeeting,
           recoveredSeconds: $0.recoveredSecondsIntoMeeting,
+          sourceIdleAtSeconds: $0.sourceIdleAtSeconds,
           // meeting.json 可被改写:原因只认闭合取值,其余记 other。
           reason: $0.reason == CaptureInterruption.rebuildExhaustedReason ? $0.reason : "other"
         )

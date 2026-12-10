@@ -59,7 +59,6 @@ struct HomeView<Notices: View>: View {
       wrappedValue: {
         let model = MeetingLibraryModel(
           meetingStore: coordinator.meetingStore, focus: nil, recordingSession: session,
-          postMeetingPipelineResolver: coordinator.postMeetingPipelineResolver,
           postMeetingTasks: coordinator.postMeetingTasks,
           dictionaryStore: dictionaryStore,
           initialMeetings: coordinator.libraryItemsCache)
@@ -315,10 +314,12 @@ struct HomeView<Notices: View>: View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       HStack(spacing: Tokens.V1.Space.xs) {
         MicLevelBar(level: session.microphoneLevel, isPaused: session.isMicrophonePaused)
-        Text(session.isMicrophonePaused ? "麦克风已暂停" : "麦克风在收音")
+        Text(liveNowStatus)
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(
-            session.isMicrophonePaused ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+            session.isMicrophonePaused || isManuallyPaused
+              ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+          .runtimeAccessibilityIdentifier("home.recording.live.status")
       }
       Text(recentTranscript ?? "还没有转写到内容")
         .font(Tokens.V1.Text.body.font)
@@ -332,6 +333,17 @@ struct HomeView<Notices: View>: View {
     .v1Glass(cornerRadius: Tokens.V1.Radius.lg)
     .accessibilityElement(children: .combine)
     .runtimeAccessibilityIdentifier("home.recording.live")
+  }
+
+  /// 「此刻」那一行:主动暂停中写「录音已暂停」(设计系统「主动暂停」),否则说麦克风收没收音。
+  private var liveNowStatus: String {
+    if isManuallyPaused { return "录音已暂停" }
+    return session.isMicrophonePaused ? "麦克风已暂停" : "麦克风在收音"
+  }
+
+  /// 主动暂停着(会还没开完、只是休息):左卡照录制中画。合盖暂停按没有在记录画(Shaobo 2026-12-08)。
+  private var isManuallyPaused: Bool {
+    session.phase == .recording && session.sleepPause?.cause == .manual
   }
 
   /// 最近几句实时转写连成一段;还没有就返回 nil。
@@ -638,23 +650,35 @@ struct HomeView<Notices: View>: View {
   /// 入口卡画「正在录的这一场」的条件。只认 `.recording`,不认 `.stopping`:结束或废弃的
   /// 收尾阶段这一场已经在退场,卡上接着画它就是那「一瞬间」的残影(owner 2026-09-21)。
   private var isRecording: Bool {
-    arrivedDuringMeeting && session.phase == .recording && !discarding && session.sleepPause == nil
+    arrivedDuringMeeting && session.phase == .recording && !discarding
+      && session.sleepPause?.cause != .sleep
   }
 
   /// 开会表单与「开始记录」何时不可用:录制链路忙时。录音中电脑睡眠、整场暂停着时照常可用,
-  /// 点了先结束暂停的那一场再开新的(设计系统「电脑睡眠暂停」)。
+  /// 点了先结束暂停的那一场再开新的(设计系统「电脑睡眠暂停」)。主动暂停中左卡照录制中画,不从首页开新会议。
   private var isStartBlocked: Bool {
-    session.phase.isBusy && !(session.phase == .recording && session.sleepPause != nil)
+    session.phase.isBusy && !(session.phase == .recording && session.sleepPause?.cause == .sleep)
   }
 
   /// 录制中左卡的头:和闲时同一个骨架。徽章里是一颗会呼吸的录制点(闲时是摄像机);
   /// 副题的位置写「正在记录 · 几点开始 · 客户 · 项目」,有才写。
   private var recordingHeadline: some View {
     HStack(spacing: Tokens.V1.Space.sm) {
-      PulsingDot(color: Tokens.V1.Color.rec, size: Tokens.V1.Space.sm)
+      Group {
+        if isManuallyPaused {
+          // 红点只表示在录(原则 4):主动暂停中换成同尺寸的琥珀暂停字形,不呼吸。
+          Image(systemName: "pause.fill")
+            .font(.system(size: Tokens.V1.Space.sm, weight: .bold))
+            .foregroundStyle(Tokens.V1.Color.warn)
+            .runtimeAccessibilityIdentifier("home.recording.paused")
+        } else {
+          PulsingDot(color: Tokens.V1.Color.rec, size: Tokens.V1.Space.sm)
+        }
+      }
         .frame(width: Tokens.V1.Size.homeEntryBadge, height: Tokens.V1.Size.homeEntryBadge)
         .background(
-          Tokens.V1.Color.recSoft, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
+          isManuallyPaused ? Tokens.V1.Color.warnSoft : Tokens.V1.Color.recSoft,
+          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
         )
         .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
@@ -663,15 +687,23 @@ struct HomeView<Notices: View>: View {
           .lineLimit(1)
           .truncationMode(.tail)
         HStack(spacing: Tokens.V1.Space.xs) {
-          Text("正在记录")
-            .foregroundStyle(Tokens.V1.Color.rec)
-          ForEach(recordingFacts, id: \.self) { fact in
-            Text("·").foregroundStyle(Tokens.V1.Color.ink4)
+          // 主动暂停中不写红字「正在记录」(原则 4:红只表示在录),副题从「几点开始」起;
+          // 徽章与「此刻」已经说了暂停,不再加字(PR #331 评审)。
+          if !isManuallyPaused {
+            Text("正在记录")
+              .foregroundStyle(Tokens.V1.Color.rec)
+              .runtimeAccessibilityIdentifier("home.recording.state")
+          }
+          ForEach(Array(recordingFacts.enumerated()), id: \.element) { index, fact in
+            if index > 0 || !isManuallyPaused {
+              Text("·").foregroundStyle(Tokens.V1.Color.ink4)
+            }
             Text(fact).foregroundStyle(Tokens.V1.Color.ink3)
           }
         }
         .font(Tokens.V1.Text.meta.font)
         .lineLimit(1)
+        .runtimeAccessibilityIdentifier("home.recording.subtitle")
       }
     }
     .runtimeAccessibilityIdentifier("home.recording")

@@ -65,20 +65,46 @@ public enum SystemPowerTransition: String, Sendable {
   case didWake
 }
 
-/// 录音中电脑睡眠的整场暂停(运行时状态,`docs/features/sleep-pause/prd.md`)。相位仍是 `recording`。
+/// 录音中的整场暂停(运行时状态):电脑睡眠或用户主动暂停,同一个状态、两种原因
+/// (`docs/features/sleep-pause/prd.md`、`docs/features/manual-pause/prd.md`)。相位仍是 `recording`。
 public struct SleepPauseState: Equatable, Sendable {
   /// 对应 meeting.json `sleepPauses` 里那条未闭合记录。
   public let id: UUID
+  /// 暂停那一刻(墙钟)。
   public let sleptAt: Date
   /// 暂停时刻在会议时间轴上的秒数(= 母带位置)。
   public let meetingTime: TimeInterval
-  /// 睡前收尾(两路收采集源、已接收样本写进母带)是否做完。
+  /// 收尾(两路收采集源、已接收样本写进母带)是否做完。
   public var isSettled: Bool
+  /// 暂停原因。暂停中合盖不改原因:主动暂停仍是主动。
+  public let cause: SleepPause.Cause
 }
 
-/// 暂停中结束的来源,写进 `recording.sleepEnd` 的 origin。
+/// 主动暂停与继续的入口,写进 `recording.manualPause`/`manualResume` 的 origin。
+/// 暂停只从前三处来;继续还可以来自胶囊、提示条、悬浮小窗。
+public enum PauseControlOrigin: String, Sendable {
+  case toolbar
+  case appMenu
+  case statusItem
+  case capsule
+  case banner
+  case overlay
+}
+
+/// 暂停提问(会议提醒胶囊「录音已在 10:42 暂停」)为什么出现,写进 `recording.pausePrompt` 的 origin
+/// (`docs/features/manual-pause/prd.md`「诊断账本」)。
+public enum PausePromptOrigin: String, Sendable {
+  /// 主动暂停满 15 分钟。
+  case elapsed
+  /// 被跟踪的通话在暂停中结束。
+  case callEnded
+  /// 暂停中合盖、醒来。
+  case wake
+}
+
+/// 暂停中结束的来源,写进 `recording.sleepEnd`(合盖)或 `recording.manualPauseEnd`(主动)的 origin。
 public enum SleepPauseEndOrigin: String, Sendable {
-  /// 醒来提问(胶囊或提示条)上的「结束记录」。
+  /// 暂停提问(胶囊或提示条)上的「结束记录」。
   case prompt
   /// 顶栏「结束会议」→ 结束选择,以及其余经 `stop()` 的结束。
   case endChoice
@@ -102,7 +128,8 @@ public enum CaptureLeg: String, CaseIterable, Sendable, Hashable {
   case microphone
   case systemAudio
 
-  /// 与 `CaptureLegFailure` 同一套用户话术(横幅口径一致红线)。
+  /// 会中单路健康提示用的路名。散会后的黄条、悬停、完整性卡与纪要已改用「麦克风」「系统声音」
+  /// (capture-source-exit 已批文字稿);会中这几句不在那份稿里,仍是旧说法,留给以后。
   public var displayName: String {
     switch self {
     case .microphone: return "你的麦克风声音"
@@ -110,13 +137,6 @@ public enum CaptureLeg: String, CaseIterable, Sendable, Hashable {
     }
   }
 
-  /// 「保住了什么」的另一路话术,同 `CaptureLegFailure.preservedLegDescription`。
-  public var preservedDescription: String {
-    switch self {
-    case .microphone: return "系统播放声音的完整录音"
-    case .systemAudio: return "你的麦克风完整录音"
-    }
-  }
 }
 
 /// 单路采集健康状态机(08-05 自愈单 design 定案):
@@ -275,7 +295,7 @@ public final class RecordingSession: ObservableObject {
     self.startedAt = startedAt
     currentTitle = title
     self.isMicrophonePaused = isMicrophonePaused
-    phase = .recording
+    transition(to: .recording, reason: .previewFixture)
   }
 
   /// 本场录音的权威起点(= meeting.json 的 startedAt)。
@@ -354,8 +374,20 @@ public final class RecordingSession: ObservableObject {
   private var finalLiveTranscriberRecord: LiveTranscriberRecord?
   private var liveEngineDrainedAt: Date?
   private var liveTranscriptWriter: LiveTranscriptWriter?
+  /// 下面两项与 `liveEngineReport` 都按整场累计:暂停中释放的引擎停下时并入,散会时再并入最后一个,
+  /// 与不暂停的会同一口径(manual-pause 票 01)。
   private var transcriberASRAnchorGapFrames: [AudioSource: UInt64] = [:]
   private var transcriberLiveEmissionStats: [AudioSource: LiveEmissionStats] = [:]
+  private var liveEngineReport: TranscriberLiveEngineReport?
+  /// 两路回调送音频去的引擎。只有开录时引擎起来了才有;暂停中释放后空着,继续时换成新建的。
+  private var liveEngineSlot: LiveTranscriberSlot?
+  /// 已停的引擎的结果任务里第一个写盘错误,散会时与最后一个引擎的一起报。
+  private var retiredLiveEngineError: Error?
+  /// 暂停中释放引擎、继续时重新加载(两件事互相等,不会同时在飞)。
+  private var liveEngineReleaseTask: Task<Void, Never>?
+  private var liveEngineReloadTask: Task<Bool, Never>?
+  /// 本次整场暂停开始的时刻(`systemUptime`,睡眠时不走),算「暂停后多久释放」。
+  private var pauseBeganUptime: TimeInterval?
   private var healthMonitorTask: Task<Void, Never>?
   /// 录音期间最近一次收到「即将睡眠」的时刻;唤醒时用来算睡了多久,不跨场。
   private var systemSleepStartedAt: Date?
@@ -363,6 +395,9 @@ public final class RecordingSession: ObservableObject {
   private let hostClock: @Sendable () -> UInt64
   /// 诊断事件账本。验证注入临时目录,产品代码一律 `.shared`。
   private let diagnosticLedger: DiagnosticEventLedger
+  /// 每场会 `stop()` 收尾完成后调一次(成功或失败都调),参数是会议 ID。App 用它排「散会 5 分钟」
+  /// 的内存采样(`ProcessMemorySampler`,长会议性能票 07);不影响结束流程。
+  public var onMeetingEnded: (@MainActor (UUID) -> Void)?
   /// 本场全部睡眠暂停记录(含未闭合的那条),整表落 meeting.json。
   /// 界面只读:实时转写区按闭合的那几条画接缝分隔行。
   @Published public private(set) var sleepPauses: [SleepPause] = []
@@ -371,12 +406,14 @@ public final class RecordingSession: ObservableObject {
   /// 历次睡眠暂停从会议时间轴上剪掉的 host time 总长。会议时间轴 epoch = 会话 epoch + 这个数。
   /// `sessionEpochHostTime` 本身不动:它还是本场麦克风操作的身份。
   private var excisedHostTicks: UInt64 = 0
+  /// 上一次查暂停不变量时的快照,给「只增不减」比较用。
+  private var lastPauseInvariantSnapshot: PauseStateSnapshot?
   /// 睡前收尾(两路收采集源)。「继续」和结束都先等它收敛。
   private var sleepSuspendTask: Task<Void, Never>?
   /// 每路各自的收源任务。暂停中结束时每路 stop 只等本路收源,一路卡在 HAL 不拖住另一路收尾。
   private var sleepLegSuspendTasks: [CaptureLeg: Task<Void, Never>] = [:]
   private var sleepPauseRequestedUptime: TimeInterval?
-  /// 进行中的「继续记录」。在飞时又收到「即将睡眠」,这次继续作废(见 `beginSleepPause`)。
+  /// 进行中的「继续记录」。在飞时又收到「即将睡眠」,这次继续作废(见 `beginPause`)。
   private var sleepResumeTask: Task<Bool, Never>?
   /// 「继续记录」进行中又收到「即将睡眠」:继续不开门,把已起的采集源再收掉,沿用同一条暂停。
   private var sleepRequestedDuringResume = false
@@ -386,6 +423,21 @@ public final class RecordingSession: ObservableObject {
     var appKey: String?
     var source: (any AppFamilyProcessSource)?
     var planner: SystemAudioScopePlanner?
+    var outputSample: (value: SystemAudioSourceOutput, at: Date)?
+    var hasShownQuietNotice = false
+    var hadPossibleOutput = false
+    var outputIdleSince: Date?
+    var reportedIdle = false
+    var continueGloballyAfterPause = false
+    var suppressGlobalSwitchNotice = false
+
+    mutating func observeOutput(_ family: [AudioProcessSample]) {
+      let activity = SystemAudioSourceOutput(family: family)
+      let now = Date()
+      outputSample = (activity, now)
+      outputIdleSince = activity == .idle ? (outputIdleSince ?? now) : nil
+      if activity != .idle { hadPossibleOutput = true }
+    }
   }
   private var systemScope: SystemScopeState?
   private var scopeMonitorTask: Task<Void, Never>?
@@ -441,6 +493,13 @@ public final class RecordingSession: ObservableObject {
     var retryBudgetExhausted = false
     /// 当前是否处于一个尚未恢复的 given-up 中断；迟到帧可将它关闭。
     var isGivenUp = false
+    /// 这一路最后一次真正出帧的会议时刻，跨暂停保留（capture-source-exit 票 02）。暂停时写：
+    /// 暂停前在正常出帧取暂停那一刻，已在停摆取停摆起点；已经有值（上次继续后还没重新出帧）不覆盖。
+    /// 继续后重新合格出帧就清掉。继续后起不来、最后放弃时，中断起点取它，不取继续那一刻的接缝
+    /// （每次继续都把 `lastProgressAt` 重置为接缝，多次继续都失败时接缝会一路往后挪）。
+    var lastGoodSecondsAcrossPause: Double?
+    var sourceIdleSince: Date?
+    var systemSwitchFailedAt: Date?
   }
 
   public init(
@@ -679,7 +738,8 @@ public final class RecordingSession: ObservableObject {
       return
     }
     guard sleepPause == nil else { return }
-    let rebuilt = await rebuildCapture(for: .microphone, timeout: healthPolicy.rebuildTimeout)
+    let rebuilt = await rebuildCapture(
+      for: .microphone, timeout: healthPolicy.rebuildTimeout, trigger: .watchdog)
     guard phase == .recording, sleepPause == nil, silenceEpisode == episode else { return }
     if case .completed(.success) = rebuilt {
       // 重建返回不等于有声音:AVCaptureSession 起来也可能是全零帧。给一个采样周期
@@ -718,6 +778,10 @@ public final class RecordingSession: ObservableObject {
     )
   }
 
+  /// 开一场会议。返回值说的是**这次调用**有没有把会议开到 `recording`:被相位门挡回(别的入口
+  /// 已经开了一场)、开工失败都返回 false。调用方据此决定开成之后的事(写标签、清草稿、重置语言偏好)
+  /// 归不归自己,不能只看调用返回时的相位(agent-reliability 票 29)。
+  @discardableResult
   public func start(
     title: String = "会议",
     language: MeetingLanguage,
@@ -726,6 +790,27 @@ public final class RecordingSession: ObservableObject {
     sourceApp: MeetingCallInfo? = nil,
     systemAudioFamily: (any AppFamilyProcessSource)? = nil,
     livePro: LiveProPlan = .off
+  ) async -> Bool {
+    var claimedGeneration: UInt64?
+    await performStart(
+      title: title, language: language, providers: providers,
+      systemAudioProcessIDs: systemAudioProcessIDs, sourceApp: sourceApp,
+      systemAudioFamily: systemAudioFamily, livePro: livePro,
+      claimedGeneration: &claimedGeneration)
+    return claimedGeneration != nil && claimedGeneration == recordingGeneration
+      && phase == .recording
+  }
+
+  /// `claimedGeneration`:这次调用转到 `starting` 时拿到的场次号;被相位门挡回时保持 nil。
+  private func performStart(
+    title: String,
+    language: MeetingLanguage,
+    providers: [RoleProviderBinding],
+    systemAudioProcessIDs: [pid_t]?,
+    sourceApp: MeetingCallInfo?,
+    systemAudioFamily: (any AppFamilyProcessSource)?,
+    livePro: LiveProPlan,
+    claimedGeneration: inout UInt64?
   ) async {
     // 暂停中开新会议:先按「结束记录」收掉暂停的那场(结束时间取睡前),再开新的一场。
     if phase == .recording, sleepPause != nil {
@@ -776,8 +861,9 @@ public final class RecordingSession: ObservableObject {
     microphoneRouteFailure = nil
     silenceEpisode = 0
     silentMicrophoneUnrecovered = false
-    phase = .starting
+    transition(to: .starting, reason: .startRequested)
     recordingGeneration &+= 1
+    claimedGeneration = recordingGeneration
     // 会议检测提醒启动的记录带着被确认的会议 App；手动开始为 nil。只在内存里，P2 按它决定录哪些进程。
     self.sourceApp = sourceApp
     systemAudioScopeNotice = nil
@@ -801,6 +887,12 @@ public final class RecordingSession: ObservableObject {
     startedAt = nil
     transcriberASRAnchorGapFrames = [:]
     transcriberLiveEmissionStats = [:]
+    liveEngineReport = nil
+    liveEngineSlot = nil
+    retiredLiveEngineError = nil
+    liveEngineReleaseTask = nil
+    liveEngineReloadTask = nil
+    pauseBeganUptime = nil
     transcriptionDelivery = nil
     finalLiveEchoCancellationStatistics = nil
     microphoneLevel = 0
@@ -813,6 +905,7 @@ public final class RecordingSession: ObservableObject {
     sleepPauses = []
     sleepCutoffHostTime = nil
     excisedHostTicks = 0
+    checkPauseInvariants()
     sleepSuspendTask = nil
     sleepLegSuspendTasks = [:]
     sleepPauseRequestedUptime = nil
@@ -865,7 +958,7 @@ public final class RecordingSession: ObservableObject {
       let delivery = RecordingTranscriptionDelivery()
       transcriptionDelivery = delivery
       let baseMicrophoneHandler = Self.makeTranscriptionHandler(
-        engine: activeTranscriber,
+        slot: liveEngineSlot,
         source: .me,
         logger: logger,
         delivery: delivery
@@ -881,7 +974,7 @@ public final class RecordingSession: ObservableObject {
       }
       liveEchoCancellationStage = stage
       let baseSystemHandler = Self.makeTranscriptionHandler(
-        engine: activeTranscriber, source: .others, logger: logger, delivery: delivery)
+        slot: liveEngineSlot, source: .others, logger: logger, delivery: delivery)
       let systemAudioHandler: AudioPCMBufferHandler?
       if let baseSystemHandler {
         systemAudioHandler = { buffer, captureTime in
@@ -898,7 +991,7 @@ public final class RecordingSession: ObservableObject {
         sourceApp != nil && systemAudioFamily != nil && (systemAudioProcessIDs ?? []).isEmpty
       let systemHandler: AudioPCMBufferHandler? =
         wantsScope
-        ? { [probe = tapPeakProbe] buffer, captureTime in
+        ? { @Sendable [probe = tapPeakProbe] buffer, captureTime in
           probe.record(rms: Self.bufferRMS(buffer))
           systemAudioHandler?(buffer, captureTime)
         } : systemAudioHandler
@@ -995,6 +1088,7 @@ public final class RecordingSession: ObservableObject {
           let appKey = sourceApp.app.key
           let family = await Task.detached { systemAudioFamily.familyProcesses(appKey: appKey) }
             .value
+          scope.observeOutput(family)
           let pids = Set(family.map(\.pid)).sorted()
           var fallback: SystemAudioScopeFallbackReason?
           if pids.isEmpty {
@@ -1070,7 +1164,7 @@ public final class RecordingSession: ObservableObject {
         throw surfacedError
       }
 
-      phase = .recording
+      transition(to: .recording, reason: .startSucceeded)
       persistSystemAudioScope()
       startHealthMonitoring()
       startScopeMonitoring()
@@ -1120,7 +1214,7 @@ public final class RecordingSession: ObservableObject {
       )
       startupWatchdog.cancel()
       sessionEpochHostTime = nil
-      phase = .failed
+      transition(to: .failed, reason: .startFailed)
       let issue = Self.makeIssue(error, action: "开始录音")
       self.issue = issue
       logger.error("开始录音失败：\(issue.message, privacy: .public)")
@@ -1154,9 +1248,10 @@ public final class RecordingSession: ObservableObject {
     }
     let directory = currentRecord?.paths.directory ?? currentMeetingDirectory
     await stop()
-    // 竞态收敛(08-20 高负载实证「废弃动作返回失败」,da39ab6 引入):stop 尾部
-    // 派发的完备度落盘必须彻底退出,删目录才不会与它的 atomic 写互撞。
-    await settlePendingCompletenessScan()
+    // 票 25:会话状态必须在 stop() 返回后、下一个 await 之前清完。stop() 在终态转移之后
+    // 没有挂起点,所以从 completed/failed 到 idle 在同一段同步代码里完成,`start()` 插不进来。
+    // 下面等落盘期间相位已经是 idle,用户可以开新的一场;等完以后这里只删本场捕获的
+    // `directory`,不再碰任何会话状态——那时的状态可能已经属于新的一场。
     currentRecord = nil
     currentMeetingDirectory = nil
     currentTitle = nil
@@ -1165,7 +1260,11 @@ public final class RecordingSession: ObservableObject {
     startedAt = nil
     liveSegments = []
     issue = nil
-    phase = .idle
+    transition(to: .idle, reason: .discarded)
+    // 竞态收敛(08-20 高负载实证「废弃动作返回失败」,da39ab6 引入):stop 尾部
+    // 派发的完备度落盘必须彻底退出,删目录才不会与它的 atomic 写互撞。
+    // 句柄在这次调用开始时(同步)就取走了,新的一场后来 stop() 派发的落盘不会被这里等到。
+    await settlePendingCompletenessScan()
     guard let directory else { return false }
     do {
       try store.deleteMeeting(at: MeetingPaths(directory: directory))
@@ -1189,10 +1288,15 @@ public final class RecordingSession: ObservableObject {
     guard phase == .recording, let record = currentRecord else {
       return
     }
-    // 暂停中结束:会议结束在睡前那一刻,暂停后没有任何新内容;只收尾 writer。
+    // 暂停中结束:会议结束在暂停那一刻,暂停后没有任何新内容;只收尾 writer。
     let endingSleepPause = sleepPause
+    let idleSystemTail = legWatchStates[.systemAudio]?.sourceIdleSince
+    let confirmedIdleTail = endingSleepPause != nil || currentSourceOutput(at: Date()) == .idle
+    if systemScope?.reportedIdle == true {
+      appendScopeDiagnostic("sourceIdleEnded", category: "stop", sourceOutput: currentSourceOutput(at: Date()))
+    }
 
-    phase = .stopping
+    transition(to: .stopping, reason: .stopRequested)
     let stopRequestedAt = Date()
     microphoneLevel = 0
     issue = nil
@@ -1217,6 +1321,19 @@ public final class RecordingSession: ObservableObject {
     async let systemAudioStop = stopCaptureLeg(.systemAudio)
     let (microphoneError, systemAudioError) = await (microphoneStop, systemAudioStop)
     let captureStoppedAt = Date()
+    if confirmedIdleTail, systemAudioError == nil, var scope = systemScope,
+      scope.record.mode == .perApp
+    {
+      if !scope.hadPossibleOutput, capturedFrames(for: .systemAudio) == 0 {
+        scope.record.idleTailStartedAt = 0
+      } else if let idleSystemTail {
+        scope.record.idleTailStartedAt = meetingElapsed(at: idleSystemTail)
+      }
+      if scope.record.idleTailStartedAt != nil {
+        systemScope = scope
+        persistSystemAudioScope()
+      }
+    }
 
     let transcriptionError = await stopTranscription()
     sessionEpochHostTime = nil
@@ -1256,18 +1373,19 @@ public final class RecordingSession: ObservableObject {
       sleepPause = nil
       sleepSuspendTask = nil
       sleepLegSuspendTasks = [:]
+      let operation = endingSleepPause.cause == .manual ? "manualPauseEnd" : "sleepEnd"
       diagnosticLedger.append(
-        event: "recording.sleepEnd",
+        event: "recording.\(operation)",
         source: "RecordingSession",
         fields: DiagnosticEventFields(
-          family: "audio", operation: "sleepEnd", purpose: "recording",
+          family: "audio", operation: operation, purpose: "recording",
           origin: sleepEndOrigin.rawValue,
           meetingHash: MeetingDiagnosticsPackageExporter.meetingHash(for: record.metadata.id),
           outcome: fatalError == nil ? "ended" : "failure"
         )
       )
       logger.notice(
-        "电脑睡眠暂停中结束会议：结束时间取睡前，会议进行到 \(endingSleepPause.meetingTime, privacy: .public) 秒，origin=\(sleepEndOrigin.rawValue, privacy: .public)"
+        "整场暂停中结束会议：结束时间取暂停那一刻，原因=\(endingSleepPause.cause.rawValue, privacy: .public)，会议进行到 \(endingSleepPause.meetingTime, privacy: .public) 秒，origin=\(sleepEndOrigin.rawValue, privacy: .public)"
       )
     }
     recordLiveEngineLedger(
@@ -1278,12 +1396,12 @@ public final class RecordingSession: ObservableObject {
     )
 
     if let fatalError {
-      phase = .failed
+      transition(to: .failed, reason: .stopFailed)
       let issue = Self.makeIssue(fatalError, action: "结束录音")
       self.issue = issue
       logger.error("结束录音失败：\(issue.message, privacy: .public)")
     } else {
-      phase = .completed
+      transition(to: .completed, reason: .stopCompleted)
       // 黄条与会议库标记取同一份口径 `CaptureGapSummary`(2026-12-07):只写单路缺失和
       // 停止前没恢复的中断;只有已恢复中断时不出黄条。有过中断(哪怕已恢复)就不说另一路「完整」。
       let gaps = CaptureGapSummary(
@@ -1291,18 +1409,14 @@ public final class RecordingSession: ObservableObject {
         captureInterruptions: captureInterruptions,
         meetingDurationSeconds: nil
       )
-      if gaps.hasMissing {
-        if captureInterruptions.isEmpty, let firstLegFailure = legFailures.first {
-          let notice = Self.makePartialCaptureNotice(firstLegFailure)
-          partialCaptureNotice = notice
+      // 句子见 `CaptureGapSummary.bannerText`(capture-source-exit 已批 B1–B3)。
+      if let notice = gaps.bannerText(otherLegComplete: captureInterruptions.isEmpty) {
+        partialCaptureNotice = notice
+        if captureInterruptions.isEmpty {
           logger.error(
             "单路采集失败，整场降级为部分完成：\(notice, privacy: .public)"
           )
         } else {
-          let notice =
-            gaps.missingDescriptions.joined(separator: "；")
-            + "；纪要将基于实际录到的内容生成。"
-          partialCaptureNotice = notice
           logger.error(
             "采集曾中断，整场按可用内容完成：\(notice, privacy: .public)"
           )
@@ -1332,6 +1446,7 @@ public final class RecordingSession: ObservableObject {
     pendingCompletenessScan = Task.detached(priority: .utility) {
       scan(scannedPaths)
     }
+    onMeetingEnded?(record.metadata.id)
   }
 
   /// 诊断账本每场一行(引擎、Pro 接手与改用、三个完成点),落在 `diagnosticsRoot`。留痕不挡散会。
@@ -1387,6 +1502,7 @@ public final class RecordingSession: ObservableObject {
     isMicrophonePaused = true
     microphoneLevel = 0
     persistMicrophonePauseIntervals()
+    appendMicrophonePauseDiagnostic(paused: true)
     logger.notice(
       "麦克风已暂停：会议第 \(captureTime, privacy: .public) 秒起写等长静音，系统声继续"
     )
@@ -1409,10 +1525,27 @@ public final class RecordingSession: ObservableObject {
     microphoneCapture.setPaused(false, at: captureTime)
     isMicrophonePaused = false
     persistMicrophonePauseIntervals()
+    appendMicrophonePauseDiagnostic(paused: false)
     logger.notice(
       "麦克风已恢复：会议第 \(captureTime, privacy: .public) 秒起恢复母带与实时转写"
     )
     return true
+  }
+
+  /// 暂停麦克风、恢复记账本(capture-source-exit 票 02)。只在调用生效时记;不带内容。
+  private func appendMicrophonePauseDiagnostic(paused: Bool) {
+    let operation = paused ? "microphonePause" : "microphoneResume"
+    diagnosticLedger.append(
+      event: "recording.\(operation)",
+      source: "RecordingSession",
+      fields: DiagnosticEventFields(
+        family: "audio", operation: operation, purpose: "recording",
+        meetingHash: currentRecord.map {
+          MeetingDiagnosticsPackageExporter.meetingHash(for: $0.metadata.id)
+        },
+        outcome: paused ? "paused" : "resumed"
+      )
+    )
   }
 
   /// 录制中改名也只提交 `meeting.json`:不停止采集、不重建 writer、不移动会议目录。
@@ -1472,11 +1605,12 @@ public final class RecordingSession: ObservableObject {
       phase == .recording,
       let previous = currentLanguage,
       previous != language,
-      let engine = transcriberEngine as? any LiveLanguageSwitching
+      canSwitchLanguageLive
     else {
       return false
     }
-    engine.switchLanguage(to: language)
+    // 暂停中引擎已释放时只记下语种:继续时按本场当前语种重新建引擎。
+    (transcriberEngine as? any LiveLanguageSwitching)?.switchLanguage(to: language)
     currentLanguage = language
     let captureTime = currentCaptureTime() ?? 0
     logger.notice(
@@ -1574,6 +1708,10 @@ public final class RecordingSession: ObservableObject {
     logger.notice(
       "\(event, privacy: .public) phase=\(self.phase.rawValue, privacy: .public) secondsIntoMeeting=\(seconds, privacy: .public) sleptMs=\(sleptMs ?? -1, privacy: .public)"
     )
+    // 合盖暂停不在睡前 5 秒里停引擎:醒来后仍在暂停就停(manual-pause prd「暂停时的资源占用」)。
+    if transition == .didWake, phase == .recording, sleepPause != nil {
+      releaseLiveEngineWhilePaused()
+    }
   }
 
   // MARK: - 录音中电脑睡眠:暂停整场(docs/features/sleep-pause/prd.md)
@@ -1591,25 +1729,32 @@ public final class RecordingSession: ObservableObject {
     SleepPause.pausedDuration(from: start, to: end, pauses: sleepPauses)
   }
 
-  /// 本场某一路的会中路级健康横幅文案,时间码按会议时间轴(扣掉睡眠暂停)。
-  /// 还没有起点或该路健康时返回 nil。
+  /// 本场某一路的会中路级健康横幅文案。
   public func legHealthNotice(for leg: CaptureLeg) -> String? {
-    guard startedAt != nil, let health = legHealth[leg] else { return nil }
-    return Self.makeLegHealthNotice(
-      leg: leg, health: health, secondsIntoMeeting: { [self] in meetingElapsed(at: $0) })
+    guard let startedAt, let health = legHealth[leg] else { return nil }
+    return Self.makeLegHealthNotice(leg: leg, health: health, startedAt: startedAt)
   }
 
-  /// 睡前:关门并开始收尾。只在 `recording` 相位生效(`starting`/`stopping`/空闲返回 nil)。
+  /// 整场暂停:关门并开始收尾。只在 `recording` 相位生效(`starting`/`stopping`/空闲返回 nil)。
+  ///
+  /// - 合盖(`.sleep`):App 收到「即将睡眠」时调,随后 `waitForSleepPauseToSettle` 等收尾、放行睡眠。
+  ///   已在暂停中(醒来没答又睡,或主动暂停中合盖)沿用同一条记录、原因不变,返回同一个收尾任务。
+  /// - 主动(`.manual`):用户点暂停时调,不经 IOKit、没有放行上限,收尾做完记 `recording.manualPause`
+  ///   (`origin` 是点的哪个入口)。已在暂停中或「继续」进行中不可进入,返回 nil。
   ///
   /// 同步部分(主线程,不做 I/O):两路关门(采集时刻不早于此刻的样本不再接收)、停路级与范围看门狗。
   /// 返回的任务依次:写一条未闭合的 `sleepPauses` 记录 → 每路先等本路在飞的重建收敛,再收采集源
-  /// (writer、处理队列、丢帧统计、麦克风暂停门不动)。暂停中重复调用(醒来没答又睡)沿用同一条记录,
-  /// 返回同一个任务。
+  /// (writer、处理队列、丢帧统计、麦克风暂停门不动)。
   @discardableResult
-  public func beginSleepPause(at sleptAt: Date = Date()) -> Task<Void, Never>? {
+  public func beginPause(
+    cause: SleepPause.Cause, origin: PauseControlOrigin? = nil, at sleptAt: Date = Date()
+  ) -> Task<Void, Never>? {
     guard phase == .recording, let record = currentRecord, let sessionEpochHostTime else {
       return nil
     }
+    defer { checkPauseInvariants() }
+    // 「继续」进行中也挡在这里:`sleepPause` 要到开门那一刻才置 nil。
+    if cause == .manual, sleepPause != nil { return nil }
     if let current = sleepPause {
       sleepPauseRequestedUptime = ProcessInfo.processInfo.systemUptime
       // 「继续记录」进行中(两路正在重新起采集源)又要睡:门还没开,这次继续作废。
@@ -1635,20 +1780,43 @@ public final class RecordingSession: ObservableObject {
         hostTime: cutoff, epochHostTime: sessionEpochHostTime &+ excisedHostTicks))
     microphoneCapture.closeForSleep(atHostTime: cutoff)
     systemAudioCapture.closeForSleep(atHostTime: cutoff)
+    // 每路记下最后真正出帧的会议时刻(跨暂停保留,见 `LegWatchState.lastGoodSecondsAcrossPause`)。
+    let pausedAtSeconds = meetingElapsed(at: sleptAt)
+    for leg in CaptureLeg.allCases {
+      guard var state = legWatchStates[leg], !state.isGivenUp,
+        state.lastGoodSecondsAcrossPause == nil
+      else { continue }
+      state.lastGoodSecondsAcrossPause =
+        state.stalledSince.map { meetingElapsed(at: $0) } ?? pausedAtSeconds
+      legWatchStates[leg] = state
+    }
     // 看门狗停下:只取消、不等(采样循环可能正 await 一次重建,物理重建由收尾按路等)。
     healthMonitorTask?.cancel()
     healthMonitorTask = nil
     scopeMonitorTask?.cancel()
     scopeMonitorTask = nil
+    if systemScope?.record.mode == .perApp, currentSourceOutput(at: sleptAt) != .idle {
+      legWatchStates[.systemAudio]?.sourceIdleSince = nil
+      systemScope?.hadPossibleOutput = true
+    }
+    if systemScope?.reportedIdle == true {
+      appendScopeDiagnostic("sourceIdleEnded", category: "pause", sourceOutput: currentSourceOutput(at: sleptAt))
+      systemScope?.reportedIdle = false
+    }
+    systemScope?.outputSample = nil
+    systemScope?.outputIdleSince = nil
+    clearSystemAudioQuietNotice()
     sleepCutoffHostTime = cutoff
-    sleepPauseRequestedUptime = ProcessInfo.processInfo.systemUptime
-    let pause = SleepPause(meetingTime: meetingTime, sleptAt: sleptAt)
+    let requestedUptime = ProcessInfo.processInfo.systemUptime
+    sleepPauseRequestedUptime = requestedUptime
+    pauseBeganUptime = requestedUptime
+    let pause = SleepPause(meetingTime: meetingTime, sleptAt: sleptAt, cause: cause)
     sleepPauses.append(pause)
     sleepPause = SleepPauseState(
-      id: pause.id, sleptAt: sleptAt, meetingTime: meetingTime, isSettled: false)
+      id: pause.id, sleptAt: sleptAt, meetingTime: meetingTime, isSettled: false, cause: cause)
     microphoneLevel = 0
     logger.notice(
-      "电脑即将睡眠：整场暂停，会议进行到 \(meetingTime, privacy: .public) 秒，两路已关门"
+      "整场暂停（原因=\(cause.rawValue, privacy: .public)）：会议进行到 \(meetingTime, privacy: .public) 秒，两路已关门"
     )
     // 暂停记录先于收采集源落盘:收尾万一被卡住、等满上限就睡了,下次启动仍能把结束时间修成睡前。
     let persisted = Task { @MainActor [weak self] in
@@ -1665,11 +1833,40 @@ public final class RecordingSession: ObservableObject {
     sleepLegSuspendTasks = legTasks
     let task = Task { @MainActor [weak self] in
       for leg in CaptureLeg.allCases { await legTasks[leg]?.value }
-      guard let self else { return }
-      if self.sleepPause?.id == pause.id { self.sleepPause?.isSettled = true }
+      guard let self, self.sleepPause?.id == pause.id else { return }
+      self.sleepPause?.isSettled = true
+      guard cause == .manual else { return }
+      // 主动暂停没有睡前上限要守:收尾做完立刻停掉并释放速记引擎(manual-pause 票 01)。
+      self.releaseLiveEngineWhilePaused()
+      self.diagnosticLedger.append(
+        event: "recording.manualPause",
+        source: "RecordingSession",
+        fields: DiagnosticEventFields(
+          family: "audio", operation: "manualPause", purpose: "recording",
+          origin: origin?.rawValue,
+          meetingHash: MeetingDiagnosticsPackageExporter.meetingHash(for: record.metadata.id),
+          latencyMs: Int(max(0, ProcessInfo.processInfo.systemUptime - requestedUptime) * 1_000)
+        )
+      )
     }
     sleepSuspendTask = task
     return task
+  }
+
+  /// 主动暂停的暂停提问出现时记 `recording.pausePrompt`(合盖暂停的醒来提问不记,它有 `system.wake`)。
+  public func notePausePromptShown(origin: PausePromptOrigin) {
+    guard phase == .recording, let pause = sleepPause, pause.cause == .manual,
+      let record = currentRecord
+    else { return }
+    diagnosticLedger.append(
+      event: "recording.pausePrompt",
+      source: "RecordingSession",
+      fields: DiagnosticEventFields(
+        family: "audio", operation: "pausePrompt", purpose: "recording",
+        origin: origin.rawValue,
+        meetingHash: MeetingDiagnosticsPackageExporter.meetingHash(for: record.metadata.id)
+      )
+    )
   }
 
   /// 放行睡眠前调用:等睡前收尾做完,最多等 `cap` 秒,并记 `recording.sleepPause`
@@ -1717,7 +1914,7 @@ public final class RecordingSession: ObservableObject {
     return outcome
   }
 
-  /// 「继续记录」:等睡前收尾收敛 → 两路用既有重建原语重新起采集源(麦克风先、沿用启动上限,
+  /// 「继续记录」(合盖、主动同一条路):等暂停时的收尾收敛 → 两路用既有重建原语重新起采集源(麦克风先、沿用启动上限,
   /// 重走路由决策)→ 两路都返回(或超时)后一次定新 epoch 开门,新样本与暂停点首尾相接
   /// → 闭合暂停记录 → 看门狗用新起点重开。一路起不来不在这里处理:看门狗照现有「判停 → 重建 → 放弃」
   /// 走,中断时间码是接缝处的会议时刻。返回 false = 当前没有可继续的暂停,或起采集期间
@@ -1725,8 +1922,11 @@ public final class RecordingSession: ObservableObject {
   ///
   /// `resumedAt` 取开门那一刻(与剪掉的 host time 同一个终点),不取点继续的时刻:起采集源的
   /// 那几秒同样没录,算进暂停段,`meetingElapsed`、`recordedDuration` 与中断时间码才与母带同轴。
+  ///
+  /// 诊断:合盖暂停记 `recording.sleepResume`(不变);主动暂停记 `recording.manualResume`,
+  /// `origin` 是点的哪个入口。
   @discardableResult
-  public func resumeAfterSleep() async -> Bool {
+  public func resumePause(origin: PauseControlOrigin? = nil) async -> Bool {
     // 上一次继续还在飞:等它。它成了就是已继续;它因为又睡了而作废,接着按这次点击重新继续。
     while let inFlight = sleepResumeTask {
       if await inFlight.value { return true }
@@ -1734,7 +1934,7 @@ public final class RecordingSession: ObservableObject {
     guard phase == .recording, sleepPause != nil, currentRecord != nil else { return false }
     let task = Task { @MainActor [weak self] () -> Bool in
       guard let self else { return false }
-      let resumed = await self.performResumeAfterSleep()
+      let resumed = await self.performResume(origin: origin)
       self.sleepResumeTask = nil
       self.sleepRequestedDuringResume = false
       return resumed
@@ -1743,13 +1943,30 @@ public final class RecordingSession: ObservableObject {
     return await task.value
   }
 
-  private func performResumeAfterSleep() async -> Bool {
+  private func performResume(origin: PauseControlOrigin?) async -> Bool {
     guard phase == .recording, let pause = sleepPause, let record = currentRecord else {
       return false
     }
+    defer { checkPauseInvariants() }
     await sleepSuspendTask?.value
+    await liveEngineReleaseTask?.value
     guard phase == .recording, sleepPause?.id == pause.id else { return false }
     let resumeStarted = ProcessInfo.processInfo.systemUptime
+
+    // 暂停中释放了速记引擎:与两路采集源同时重新起,两样都返回才开门(加载耗时落在暂停段里,不丢字)。
+    // 上一次继续被睡眠作废时已加载好的引擎沿用,不再建。
+    let reload: Task<Bool, Never>?
+    if transcriberEngine == nil, liveEngineSlot != nil {
+      reload = Task { @MainActor [weak self] in
+        guard let self else { return false }
+        let ready = await self.reloadLiveEngine()
+        self.liveEngineReloadTask = nil
+        return ready
+      }
+      liveEngineReloadTask = reload
+    } else {
+      reload = nil
+    }
 
     var outcomes: [CaptureLeg: CaptureRebuildOutcome] = [:]
     // 顺序承重:麦克风先于系统声 tap 起(见 start)。
@@ -1759,8 +1976,12 @@ public final class RecordingSession: ObservableObject {
       guard phase == .recording, sleepPause?.id == pause.id else { return false }
       let timeout =
         leg == .microphone ? healthPolicy.microphoneStartTimeout : healthPolicy.rebuildTimeout
-      outcomes[leg] = await rebuildCapture(for: leg, timeout: timeout)
+      let trigger: SystemAudioRebuildTrigger =
+        leg == .systemAudio && systemScope?.continueGloballyAfterPause == true
+        ? .callEndedContinue : .resume
+      outcomes[leg] = await rebuildCapture(for: leg, timeout: timeout, trigger: trigger)
     }
+    _ = await reload?.value
     // 等起采集期间被结束(或开了新会议)就不开门:暂停后没有任何新内容。
     guard phase == .recording, sleepPause?.id == pause.id,
       let sessionEpochHostTime, let cutoff = sleepCutoffHostTime
@@ -1804,19 +2025,21 @@ public final class RecordingSession: ObservableObject {
       if case .completed(.success) = outcomes[leg] { return false }
       return true
     }
+    let manual = pause.cause == .manual
     diagnosticLedger.append(
-      event: "recording.sleepResume",
+      event: manual ? "recording.manualResume" : "recording.sleepResume",
       severity: failedLegs.isEmpty ? .notice : .error,
       source: "RecordingSession",
       fields: DiagnosticEventFields(
-        family: "audio", operation: "sleepResume", purpose: "recording", origin: "user",
+        family: "audio", operation: manual ? "manualResume" : "sleepResume", purpose: "recording",
+        origin: manual ? origin?.rawValue : "user",
         meetingHash: MeetingDiagnosticsPackageExporter.meetingHash(for: record.metadata.id),
         outcome: failedLegs.isEmpty ? "resumed" : "legFailed",
         latencyMs: Int(max(0, ProcessInfo.processInfo.systemUptime - resumeStarted) * 1_000)
       )
     )
     logger.notice(
-      "电脑睡眠后继续录音：接在会议第 \(pause.meetingTime, privacy: .public) 秒，起不来的路=\(failedLegs.map(\.rawValue).joined(separator: ","), privacy: .public)"
+      "整场暂停后继续录音（原因=\(pause.cause.rawValue, privacy: .public)）：接在会议第 \(pause.meetingTime, privacy: .public) 秒，起不来的路=\(failedLegs.map(\.rawValue).joined(separator: ","), privacy: .public)"
     )
     return true
   }
@@ -1835,6 +2058,94 @@ public final class RecordingSession: ObservableObject {
         "\(leg.displayName, privacy: .public)睡眠暂停时收采集源失败：\(error.localizedDescription, privacy: .public)"
       )
     }
+  }
+
+  // MARK: - 暂停中释放速记引擎(docs/features/manual-pause/prd.md「暂停时的资源占用」,票 01)
+
+  /// 整场暂停中停掉并释放会中速记引擎(本机模型几百 MB 到几 GB,Pro 的 GPU 保活每秒唤醒一百多次)。
+  /// 先等暂停收尾与上一次作废的重新加载落定,再停:AEC 压着的音频先进引擎,停时把暂停前最后半句定稿,
+  /// 结果收完写进实时转写。幂等;不在暂停中、没有引擎或已在释放时什么都不做。
+  /// 合盖暂停在醒来时调,主动暂停在收尾做完后调。
+  private func releaseLiveEngineWhilePaused() {
+    guard phase == .recording, let pause = sleepPause, liveEngineReleaseTask == nil,
+      transcriberEngine != nil || liveEngineReloadTask != nil
+    else { return }
+    // 一次没被作废的继续正在起采集源:它会接着用现有的引擎,不在它脚下释放。
+    if sleepResumeTask != nil, !sleepRequestedDuringResume { return }
+    liveEngineReleaseTask = Task { @MainActor [weak self] in
+      guard let self else { return }
+      await self.sleepSuspendTask?.value
+      _ = await self.liveEngineReloadTask?.value
+      if self.phase == .recording, self.sleepPause?.id == pause.id,
+        let providerID = self.liveTranscriberProviderID, self.transcriberEngine != nil
+      {
+        let error = await self.retireLiveEngine()
+        self.retiredLiveEngineError = self.retiredLiveEngineError ?? error
+        let began = self.pauseBeganUptime ?? ProcessInfo.processInfo.systemUptime
+        let latencyMs = Int(max(0, ProcessInfo.processInfo.systemUptime - began) * 1_000)
+        self.diagnosticLedger.append(
+          event: "recording.pauseRelease",
+          source: "RecordingSession",
+          fields: DiagnosticEventFields(
+            family: "transcription", operation: "pauseRelease", purpose: "recording",
+            origin: "app",
+            meetingHash: self.currentRecord.map {
+              MeetingDiagnosticsPackageExporter.meetingHash(for: $0.metadata.id)
+            },
+            stage: providerID, outcome: "released", latencyMs: latencyMs
+          )
+        )
+        self.logger.notice(
+          "整场暂停中释放会中速记引擎：\(providerID, privacy: .public)，暂停后 \(latencyMs, privacy: .public) ms"
+        )
+      }
+      self.liveEngineReleaseTask = nil
+    }
+  }
+
+  /// 继续时按本场的绑定、Pro 计划与当前语种(会中切换过的保留)重新建会中速记引擎并接上。
+  /// 起不来走开录同一条「本地速记不可用」路径,录音照常。返回引擎是否就绪。
+  private func reloadLiveEngine() async -> Bool {
+    guard let providerID = liveTranscriberProviderID, let writer = liveTranscriptWriter,
+      let language = currentLanguage
+    else { return false }
+    let started = ProcessInfo.processInfo.systemUptime
+    var ready = false
+    do {
+      let (engine, observations) = try makeLiveEngine(providerID: providerID)
+      try await engine.start(language: language)
+      installLiveEngine(engine, observations: observations, writer: writer)
+      // 加载期间界面上切过语种时 `switchLanguage` 只记下了当前语种(那时没有引擎):装上后对齐。
+      if let current = currentLanguage, current != language {
+        (engine as? any LiveLanguageSwitching)?.switchLanguage(to: current)
+      }
+      ready = true
+    } catch {
+      inMeetingFailures.note(.liveTranscriber)
+      issue = RecordingSessionIssue(
+        title: "本地速记不可用",
+        message: "\(error.localizedDescription)\n\n双路录音仍会继续保存。",
+        settingsDestination: nil
+      )
+      logger.error("暂停后继续时本地速记启动失败：\(error.localizedDescription, privacy: .public)")
+    }
+    let latencyMs = Int(max(0, ProcessInfo.processInfo.systemUptime - started) * 1_000)
+    diagnosticLedger.append(
+      event: "recording.pauseReload",
+      severity: ready ? .notice : .error,
+      source: "RecordingSession",
+      fields: DiagnosticEventFields(
+        family: "transcription", operation: "pauseReload", purpose: "recording", origin: "app",
+        meetingHash: currentRecord.map {
+          MeetingDiagnosticsPackageExporter.meetingHash(for: $0.metadata.id)
+        },
+        stage: providerID, outcome: ready ? "ready" : "failed", latencyMs: latencyMs
+      )
+    )
+    logger.notice(
+      "暂停后继续：会中速记引擎重新加载 \(ready ? "就绪" : "失败", privacy: .public)，用时 \(latencyMs, privacy: .public) ms"
+    )
+    return ready
   }
 
   private func persistSleepPauses(record: MeetingRecord) {
@@ -1953,7 +2264,9 @@ public final class RecordingSession: ObservableObject {
     }
   }
 
-  private func appendScopeDiagnostic(_ outcome: String, category: String? = nil) {
+  private func appendScopeDiagnostic(
+    _ outcome: String, category: String? = nil, sourceOutput: SystemAudioSourceOutput? = nil
+  ) {
     diagnosticLedger.append(
       event: "audioScope.\(outcome)", source: "RecordingSession",
       fields: DiagnosticEventFields(
@@ -1962,7 +2275,8 @@ public final class RecordingSession: ObservableObject {
         meetingHash: currentRecord.map {
           MeetingDiagnosticsPackageExporter.meetingHash(for: $0.metadata.id)
         },
-        outcome: outcome, category: category))
+        outcome: outcome, category: category, sourceOutput: sourceOutput,
+        capturedFrames: sourceOutput.map { _ in capturedFrames(for: .systemAudio) }))
   }
 
   private func startScopeMonitoring() {
@@ -2000,16 +2314,41 @@ public final class RecordingSession: ObservableObject {
     else { return false }
     guard legRebuildTasks[.systemAudio] == nil else { return true }
 
-    let decision = planner.evaluate(family: family, tapPeak: tapPeakProbe.drain(), at: Date())
+    // 被录的 App 的进程全没了：改录全部系统声音。一次读到就改，不等第二次（多录比漏录好）；
+    // 不改的话 tap 照常出帧、看门狗不判停，之后电脑上的声音一点都录不到（capture-source-exit 票 01）。
+    if family.isEmpty {
+      appendScopeDiagnostic("sourceGone", category: "scopeSample")
+      logger.notice("按 App 录制：被录的 App 已没有任何进程，改录全部系统声音（范围采样）")
+      _ = await recoverToGlobal(reason: .sourceGone, generation: generation)
+      return false
+    }
+
+    state.observeOutput(family)
+    let sourceOutput = state.outputSample?.value ?? .unknown
+    let isIdle = sourceOutput == .idle
+    if isIdle != state.reportedIdle {
+      state.reportedIdle = isIdle
+      appendScopeDiagnostic(isIdle ? "sourceIdle" : "sourceIdleEnded", sourceOutput: sourceOutput)
+    }
+    let peak = tapPeakProbe.drain()
+    if case .sourceIdle = systemAudioScopeNotice, !isIdle {
+      clearSystemAudioQuietNotice()
+    } else if case .silentTap = systemAudioScopeNotice,
+      sourceOutput == .unknown || peak.map({ $0 >= SystemAudioScopePlanner.silenceThreshold }) == true
+    {
+      clearSystemAudioQuietNotice()
+    }
+    let decision = planner.evaluate(family: family, tapPeak: peak, at: Date())
     state.planner = planner
     systemScope = state
     switch decision {
     case .none:
       return true
     case .offerGlobal:
-      let name = state.record.appName ?? key
-      systemAudioScopeNotice = .silentTap(appName: name)
-      logger.error("按 App 录制：\(name, privacy: .public) 在输出，但 tap 连续为数字零，提示改录全局")
+      guard !state.hasShownQuietNotice, legHealth[.systemAudio] == .healthy else { return true }
+      systemScope?.hasShownQuietNotice = true
+      systemAudioScopeNotice = .silentTap(appName: state.record.appName)
+      logger.notice("按 App 录制：目标有输出流，收到的帧持续为数字静音")
       appendScopeDiagnostic("silentTap")
       return true
     case .expand(let pids):
@@ -2040,13 +2379,45 @@ public final class RecordingSession: ObservableObject {
       && generation == recordingGeneration
   }
 
+  private func currentSourceOutput(at now: Date) -> SystemAudioSourceOutput {
+    guard systemScope?.record.mode == .perApp, let sample = systemScope?.outputSample,
+      now.timeIntervalSince(sample.at) <= healthPolicy.scopeSampleInterval + healthPolicy.sampleInterval
+    else { return .unknown }
+    return sample.value
+  }
+
+  private func clearSystemAudioQuietNotice() {
+    switch systemAudioScopeNotice {
+    case .sourceIdle, .silentTap: systemAudioScopeNotice = nil
+    default: break
+    }
+  }
+
   private func markFellBackToGlobal(reason: SystemAudioScopeFallbackReason) {
     guard var state = systemScope else { return }
     state.record.mode = .global
     state.record.fallbackReason = reason.rawValue
     state.planner = nil
+    state.continueGloballyAfterPause = false
+    if state.reportedIdle {
+      appendScopeDiagnostic("sourceIdleEnded", category: "scopeChanged", sourceOutput: .unknown)
+      state.reportedIdle = false
+    }
     systemScope = state
-    systemAudioScopeNotice = reason == .userSwitched ? nil : .fellBackToGlobal
+    systemAudioScopeNotice =
+      reason == .userSwitched || state.suppressGlobalSwitchNotice ? nil : .fellBackToGlobal
+    if reason == .callEndedContinue, var watch = legWatchStates[.systemAudio],
+      watch.stalledSince == nil
+    {
+      // This global tap has yet to observe input. The previous app's frames cannot
+      // establish that a global stream has gone from flowing to stalled.
+      watch.hasObservedFrames = false
+      watch.lastFrames = capturedFrames(for: .systemAudio)
+      watch.lastProgressAt = Date()
+      watch.sourceIdleSince = nil
+      watch.lastGoodSecondsAcrossPause = nil
+      legWatchStates[.systemAudio] = watch
+    }
     persistSystemAudioScope()
   }
 
@@ -2054,7 +2425,7 @@ public final class RecordingSession: ObservableObject {
   /// 「可能没有录上」不再成立，降回信息级的「已改为录制全部系统声音」。
   private func clearSystemAudioRebuildFailedNotice(after leg: CaptureLeg) {
     guard leg == .systemAudio, case .rebuildFailed = systemAudioScopeNotice else { return }
-    systemAudioScopeNotice = .fellBackToGlobal
+    systemAudioScopeNotice = systemScope?.suppressGlobalSwitchNotice == true ? nil : .fellBackToGlobal
   }
 
   /// 用户在零声提示上选「改录全部系统声音」。重建失败会有界重试，仍失败就提示（不静默）。
@@ -2068,18 +2439,43 @@ public final class RecordingSession: ObservableObject {
     }
   }
 
+  /// Only the call-end prompt selects this scope. Ordinary pause/resume never does.
+  public func continueAfterSourceCallEnded(appKey: String) async {
+    let generation = recordingGeneration
+    guard phase == .recording, systemScope?.record.mode == .perApp,
+      systemScope?.appKey == appKey
+    else { return }
+    systemScope?.continueGloballyAfterPause = true
+    while let pending = legRebuildTasks[.systemAudio] { await pending.value }
+    guard isCurrentScopeRun(generation), systemScope?.record.mode == .perApp,
+      systemScope?.continueGloballyAfterPause == true
+    else { return }
+    _ = await rebuildCapture(
+      for: .systemAudio, timeout: healthPolicy.rebuildTimeout, trigger: .callEndedContinue)
+  }
+
   /// 改录全局。失败时有界重试（最多 3 次，间隔一个范围采样周期）；仍失败则记为 global + `globalRebuildFailed`，
   /// 提示「没录上」，后续恢复交给路级健康看门狗（全局重建失败不回滚配置，它会按全局重建）。
   /// 返回是否成功；被新一场或停止打断时返回 false 且不改任何状态。
   private func recoverToGlobal(
     reason: SystemAudioScopeFallbackReason, generation: UInt64
   ) async -> Bool {
+    await runGlobalFallback(reason: reason, generation: generation) {
+      await applySystemAudioPIDs(nil, generation: generation, requiresPerApp: false)
+    } ?? false
+  }
+
+  /// 改录全局的内层：有界重试与记账，**不碰重建登记**。`attempt` 做一次物理重建，返回是否成功，
+  /// nil = 被放弃。范围路径经 `recoverToGlobal`（`applySystemAudioPIDs` 先等登记）调它；看门狗和继续记录
+  /// 已在 `legRebuildTasks[.systemAudio]` 登记了自己，在登记里直接调它，不能再等登记（会等到自己）。
+  /// 返回 nil = 被新一场或停止打断，不改任何状态。
+  private func runGlobalFallback(
+    reason: SystemAudioScopeFallbackReason, generation: UInt64,
+    attempt rebuildOnce: () async -> Bool?
+  ) async -> Bool? {
     let attemptLimit = 3
     for attempt in 1...attemptLimit {
-      guard
-        let succeeded = await applySystemAudioPIDs(
-          nil, generation: generation, requiresPerApp: false)
-      else { return false }
+      guard let succeeded = await rebuildOnce() else { return nil }
       if succeeded {
         markFellBackToGlobal(reason: reason)
         return true
@@ -2087,21 +2483,118 @@ public final class RecordingSession: ObservableObject {
       appendScopeDiagnostic("globalRebuildFailed", category: "attempt\(attempt)")
       if attempt < attemptLimit {
         try? await Task.sleep(nanoseconds: UInt64(healthPolicy.scopeSampleInterval * 1_000_000_000))
-        guard phase == .recording, generation == recordingGeneration else { return false }
+        guard phase == .recording, generation == recordingGeneration else { return nil }
       }
     }
     guard phase == .recording, generation == recordingGeneration, var state = systemScope else {
-      return false
+      return nil
     }
     state.record.mode = .global
     state.record.fallbackReason = SystemAudioScopeFallbackReason.globalRebuildFailed.rawValue
     state.planner = nil
+    state.continueGloballyAfterPause = false
     systemScope = state
     systemAudioScopeNotice = .rebuildFailed(appName: state.record.appName ?? state.appKey ?? "")
+    if reason == .callEndedContinue {
+      let failedAt = Date()
+      legWatchStates[.systemAudio]?.systemSwitchFailedAt = failedAt
+      legHealth[.systemAudio] = .stalled(since: failedAt, attempts: 0)
+    }
     inMeetingFailures.note(.systemAudio)
     persistSystemAudioScope()
     logger.error("系统声改录全局连续 \(attemptLimit, privacy: .public) 次重建失败，交给路级健康看门狗恢复")
     return false
+  }
+
+  /// 系统声路物理重建是谁派的；按 App 录制时重新读家族记账本的 `category`（范围采样记 `scopeSample`）。
+  private enum SystemAudioRebuildTrigger: String {
+    case resume
+    case watchdog
+    case callEndedContinue
+  }
+
+  /// 继续记录或看门狗的一次系统声物理重建。调用方已在 `legRebuildTasks[.systemAudio]` 登记，这里
+  /// **不再等登记**（会等到自己），改全局走不碰登记的 `runGlobalFallback`。
+  ///
+  /// 按 App 录制且有家族来源时先重新读家族（capture-source-exit 票 01）：家族为空 → 改录全部系统声音
+  /// （`sourceGone`）；家族当前全集与生效集合不同 → 按新集合重建，成功后记一次范围变化（`reresolved`），
+  /// 失败和扩集失败一样立刻改全局（`expandFailed`）；没变 → 照旧重建。手动开始、`--pid` 显式集合、已改全局的场次照旧 `rebuild()`。
+  /// 读家族期间散会或开了新一场：不重建、不动范围记录，按失败返回。
+  private func rebuildSystemAudioLeg(
+    trigger: SystemAudioRebuildTrigger, generation: UInt64
+  ) async throws {
+    if trigger == .callEndedContinue {
+      systemScope?.continueGloballyAfterPause = false
+      systemScope?.suppressGlobalSwitchNotice = true
+      try await fallBackToGlobalInRegistration(reason: .callEndedContinue, generation: generation)
+      appendScopeDiagnostic("callEndedContinue", category: "stopPrompt")
+      return
+    }
+    guard let scope = systemScope, scope.record.mode == .perApp, let source = scope.source,
+      let key = scope.appKey, let applied = scope.planner?.appliedPIDs
+    else {
+      try await systemAudioCapture.rebuild()
+      return
+    }
+    // 读进程对象是同步 Core Audio 调用，不占主线程。
+    let family = await Task.detached { source.familyProcesses(appKey: key) }.value
+    guard phase == .recording, generation == recordingGeneration else {
+      throw CancellationError()
+    }
+    systemScope?.observeOutput(family)
+    let pids = Set(family.map(\.pid)).sorted()
+    if pids.isEmpty {
+      appendScopeDiagnostic("sourceGone", category: trigger.rawValue)
+      logger.notice(
+        "按 App 录制：被录的 App 已没有任何进程，改录全部系统声音（\(trigger.rawValue, privacy: .public)）")
+      try await fallBackToGlobalInRegistration(reason: .sourceGone, generation: generation)
+      return
+    }
+    if Set(pids) == applied {
+      try await systemAudioCapture.rebuild()
+      return
+    }
+    do {
+      try await systemAudioCapture.rebuild(processIDs: pids)
+    } catch {
+      // 和扩集失败同一口径：按家族新全集建不起来就立刻改录全部系统声音，不再按进程重试
+      // （否则继续 legFailed、看门狗拿同一个集合试满三次后放弃，后半场漏录；PR #377 评审）。
+      appendScopeDiagnostic("expandFailed", category: trigger.rawValue)
+      logger.error(
+        "按 App 录制：按家族当前进程重建失败，改录全部系统声音（\(trigger.rawValue, privacy: .public)）：\(error.localizedDescription, privacy: .public)")
+      try await fallBackToGlobalInRegistration(reason: .expandFailed, generation: generation)
+      return
+    }
+    guard phase == .recording, generation == recordingGeneration, var state = systemScope else {
+      return
+    }
+    state.planner?.didApply(pids: pids)
+    state.record.pidSetChanges += 1
+    systemScope = state
+    persistSystemAudioScope()
+    appendScopeDiagnostic("reresolved", category: trigger.rawValue)
+    logger.notice(
+      "按 App 录制：被录的 App 换了进程，按家族当前 \(pids.count, privacy: .public) 个进程重建（\(trigger.rawValue, privacy: .public)）")
+  }
+
+  /// 在调用方已登记的系统声重建里改录全局（不等登记）：成功返回；仍失败抛最后一次的错误，
+  /// 被散会或新一场打断抛 `CancellationError`（不改范围记录）。
+  private func fallBackToGlobalInRegistration(
+    reason: SystemAudioScopeFallbackReason, generation: UInt64
+  ) async throws {
+    let capture = systemAudioCapture
+    var lastError: Error?
+    let switched = await runGlobalFallback(reason: reason, generation: generation) {
+      do {
+        try await capture.rebuild(processIDs: nil)
+      } catch {
+        lastError = error
+        return false
+      }
+      return phase == .recording && generation == recordingGeneration ? true : nil
+    }
+    if switched == true { return }
+    throw lastError ?? CancellationError()
   }
 
   /// 一次重建的结果，Task 与调用方各自持有，不用会话级共享标志。
@@ -2202,6 +2695,11 @@ public final class RecordingSession: ObservableObject {
     let recovery = leg == .microphone ? microphoneCapture.runtimeRecoverySnapshot : nil
     let now = Date()
     let frames = recovery?.capturedFrames ?? capturedFrames(for: leg)
+    let sourceOutput = leg == .systemAudio ? currentSourceOutput(at: now) : nil
+    let hasApplicationScope = leg == .systemAudio
+      && systemScope?.source != nil && systemScope?.record.mode == .perApp
+    let inputErrorAt = hasApplicationScope ? systemAudioCapture.pendingInputFailureAt : nil
+    let systemErrorAt = inputErrorAt ?? state.systemSwitchFailedAt
     let runtimeRequest = recovery.flatMap {
       $0.request.generation == state.consumedRuntimeGeneration ? nil : $0.request
     }
@@ -2253,14 +2751,58 @@ public final class RecordingSession: ObservableObject {
         hasQualifyingProgress = false
       }
     }
+    // The sample that first observes an input fault may contain frames from before it.
+    if let inputErrorAt, inputErrorAt >= state.lastSampledAt {
+      hasQualifyingProgress = false
+    }
     // 速率窗口每一轮都前移;停摆阈值那条锚点(lastProgressAt)只在合格推进时才动。
     state.lastFrames = frames
     state.lastSampledAt = now
+
+    if sourceOutput == .idle, !hasQualifyingProgress, systemErrorAt == nil {
+      let idleSince = state.sourceIdleSince ?? systemScope?.outputIdleSince ?? now
+      if let stalledSince = state.stalledSince {
+        let lastGood = state.lastGoodSecondsAcrossPause ?? meetingElapsed(at: stalledSince)
+        let idleAt = meetingElapsed(at: idleSince)
+        // An input fault that began during confirmed idle did not interrupt expected audio.
+        if lastGood < idleAt { beginCaptureInterruption(for: leg, lastGoodSeconds: lastGood) }
+        if let index = captureInterruptions.lastIndex(where: { $0.leg == .systemAudio && $0.isOpen }) {
+          captureInterruptions[index].sourceIdleAtSeconds = max(lastGood, idleAt)
+        }
+        state.stalledSince = nil
+        state.recoveredAt = nil
+        state.isGivenUp = false
+        state.attempts = 0
+        state.nextRetryAt = nil
+        legHealth[leg] = .healthy
+        appendCaptureDiagnostic(event: "audioLeg.interruptionEnded", leg: leg, outcome: "sourceIdle")
+      }
+      state.sourceIdleSince = idleSince
+      state.lastGoodSecondsAcrossPause = nil
+      if now.timeIntervalSince(idleSince) >= healthPolicy.scopeSilentTapSeconds,
+        systemScope?.hasShownQuietNotice == false
+      {
+        systemScope?.hasShownQuietNotice = true
+        systemAudioScopeNotice = .sourceIdle(appName: systemScope?.record.appName)
+      }
+      legWatchStates[leg] = state
+      return
+    }
+    if state.sourceIdleSince != nil {
+      // Give the newly active source its own window for proving delivery. A stalled
+      // tap must be detectable even if this is the first output of the meeting.
+      state.sourceIdleSince = nil
+      state.lastProgressAt = now
+      clearSystemAudioQuietNotice()
+    }
     let sinceLastProgress = max(0, now.timeIntervalSince(state.lastProgressAt))
 
     // The request is consumed only after the matching replacement's own rate qualifies.
     // Retaining that identity in this existing state prevents the old fault being replayed.
     if hasQualifyingProgress {
+      state.lastGoodSecondsAcrossPause = nil
+      state.systemSwitchFailedAt = nil
+      if let inputErrorAt { systemAudioCapture.acknowledgeInputFailure(at: inputErrorAt) }
       if let runtimeRequest { state.consumedRuntimeGeneration = runtimeRequest.generation }
       state.lastProgressAt = now
       state.hasObservedFrames = true
@@ -2284,7 +2826,7 @@ public final class RecordingSession: ObservableObject {
           latencyMs: Int(gapSeconds * 1_000)
         )
         if state.cause == .runtimeError {
-          logger.notice("麦克风运行错误后已重建并接收新一代采集数据，已有录音继续保留；本场重建额度仍保持耗尽")
+          logger.notice("\(leg.displayName, privacy: .public)运行错误后已恢复出帧；本场重建额度仍保持耗尽")
         } else {
           logger.notice(
             "\(leg.displayName, privacy: .public)在停止重试后重新出帧，中断约 \(Int(gapSeconds.rounded()), privacy: .public) 秒；本场重试额度仍保持耗尽"
@@ -2305,7 +2847,7 @@ public final class RecordingSession: ObservableObject {
           latencyMs: Int(gapSeconds * 1_000)
         )
         if state.cause == .runtimeError {
-          logger.notice("麦克风运行错误后已重建并接收新一代采集数据，已有录音继续保留")
+          logger.notice("\(leg.displayName, privacy: .public)运行错误后已恢复出帧")
         } else {
           logger.notice(
             "\(leg.displayName, privacy: .public)已恢复出帧，中断约 \(Int(gapSeconds.rounded()), privacy: .public) 秒（缺口按等长静音保留）"
@@ -2338,21 +2880,21 @@ public final class RecordingSession: ObservableObject {
       return
     }
 
-    // 系统音频是「系统正在播放的声音」，本场可能合法地从未有过输入（例如
-    // 面对面交流且 Mac 没有播放任何声音）。只有曾经观察到帧、之后才停止，
-    // 才能证明是采集链路中断并进入 stalled/rebuild；麦克风路保持原有零帧判定。
-    if leg == .systemAudio, !state.hasObservedFrames {
+    // 全局录制可能从未有输入。按 App 采集只有确认空闲时才免除无帧检查。
+    if leg == .systemAudio, !state.hasObservedFrames, systemErrorAt == nil, !hasApplicationScope {
       legWatchStates[leg] = state
       return
     }
 
     if state.stalledSince == nil {
-      guard runtimeRequest != nil || sinceLastProgress >= healthPolicy.stallThreshold else {
+      guard runtimeRequest != nil || systemErrorAt != nil
+        || sinceLastProgress >= healthPolicy.stallThreshold
+      else {
         legWatchStates[leg] = state
         return
       }
-      let faultAt = runtimeRequest?.observedAt ?? state.lastProgressAt
-      state.cause = runtimeRequest == nil ? .noFrameProgress : .runtimeError
+      let faultAt = runtimeRequest?.observedAt ?? systemErrorAt ?? state.lastProgressAt
+      state.cause = runtimeRequest == nil && systemErrorAt == nil ? .noFrameProgress : .runtimeError
       state.runtimeErrorAt = runtimeRequest?.observedAt
       state.stalledSince = faultAt
       state.recoveredAt = nil
@@ -2371,6 +2913,7 @@ public final class RecordingSession: ObservableObject {
       state.attempts = 0
       state.nextRetryAt = now
       legHealth[leg] = .stalled(since: faultAt, attempts: 0, cause: state.cause)
+      if leg == .systemAudio { clearSystemAudioQuietNotice() }
       appendCaptureDiagnostic(
         event: "audioLeg.stalled",
         leg: leg,
@@ -2378,7 +2921,7 @@ public final class RecordingSession: ObservableObject {
         category: state.cause == .runtimeError ? "runtimeError" : "noFrameProgress"
       )
       if state.cause == .runtimeError {
-        logger.error("麦克风采集运行错误，准备自动重建；当前帧计数不能确认恢复")
+        logger.error("\(leg.displayName, privacy: .public)采集报告运行错误，准备自动重建")
       } else {
         logger.error(
           "\(leg.displayName, privacy: .public)采集停摆：capturedFrames 连续 \(Int(self.healthPolicy.stallThreshold), privacy: .public) 秒以上无增长，准备自动重建"
@@ -2414,7 +2957,7 @@ public final class RecordingSession: ObservableObject {
           leg: leg,
           outcome: "stillInFlight",
           category: "rebuildStillInFlight",
-          attempt: skippedAttempt
+          attempt: skippedAttempt, sourceOutput: sourceOutput, capturedFrames: frames
         )
         logger.error(
           "\(leg.displayName, privacy: .public)第 \(skippedAttempt, privacy: .public)/\(self.healthPolicy.maximumAttempts, privacy: .public) 次重建未派出：上一次重建仍未返回，本次按失败计入尝试额度"
@@ -2438,7 +2981,8 @@ public final class RecordingSession: ObservableObject {
       )
       let rebuildOutcome = await rebuildCapture(
         for: leg,
-        timeout: healthPolicy.rebuildTimeout
+        timeout: healthPolicy.rebuildTimeout,
+        trigger: .watchdog
       )
       switch rebuildOutcome {
       case .completed(.success):
@@ -2446,7 +2990,7 @@ public final class RecordingSession: ObservableObject {
           event: "audioLeg.rebuild",
           leg: leg,
           outcome: "requested",
-          attempt: attempt
+          attempt: attempt, sourceOutput: sourceOutput, capturedFrames: frames
         )
         logger.notice(
           "\(leg.displayName, privacy: .public)第 \(attempt, privacy: .public) 次重建完成，等待帧恢复"
@@ -2458,7 +3002,7 @@ public final class RecordingSession: ObservableObject {
           outcome: "failure",
           category: DiagnosticSanitizer.category(for: error),
           attempt: attempt,
-          error: error
+          error: error, sourceOutput: sourceOutput, capturedFrames: frames
         )
         logger.error(
           "\(leg.displayName, privacy: .public)第 \(attempt, privacy: .public) 次重建失败：\(error.localizedDescription, privacy: .public)"
@@ -2470,7 +3014,8 @@ public final class RecordingSession: ObservableObject {
           outcome: "timeout",
           category: "rebuildTimeout",
           attempt: attempt,
-          latencyMs: Int(healthPolicy.rebuildTimeout * 1_000)
+          latencyMs: Int(healthPolicy.rebuildTimeout * 1_000),
+          sourceOutput: sourceOutput, capturedFrames: frames
         )
         logger.error(
           "\(leg.displayName, privacy: .public)第 \(attempt, privacy: .public) 次重建 \(Int(self.healthPolicy.rebuildTimeout), privacy: .public) 秒未返回，不再等它；监测继续按节奏推进"
@@ -2520,8 +3065,9 @@ public final class RecordingSession: ObservableObject {
     state.retryBudgetExhausted = true
     state.nextRetryAt = nil
     state.recoveredAt = nil
-    // 会议时刻扣掉睡眠暂停:继续后一路起不来,中断起点就是接缝处的会议时刻。
-    let lastGoodSeconds = meetingElapsed(at: stalledSince)
+    // 会议时刻扣掉睡眠暂停。继续后一路起不来:中断起点取这一路暂停前最后出帧的会议时刻
+    // (跨多次暂停保留),不取最后一次继续的接缝;没有暂停时照旧是停摆起点。
+    let lastGoodSeconds = state.lastGoodSecondsAcrossPause ?? meetingElapsed(at: stalledSince)
     beginCaptureInterruption(for: leg, lastGoodSeconds: lastGoodSeconds)
     let noticeSeconds = state.runtimeErrorAt.map { meetingElapsed(at: $0) } ?? lastGoodSeconds
     legHealth[leg] = .givenUp(lastGoodSecondsIntoMeeting: noticeSeconds, cause: state.cause)
@@ -2536,7 +3082,7 @@ public final class RecordingSession: ObservableObject {
     let timecode =
       CaptureLegFailure.timecode(secondsIntoMeeting: lastGoodSeconds) ?? "未知时刻"
     if state.cause == .runtimeError {
-      logger.error("麦克风采集运行错误仍未确认恢复，本场自动重建额度已耗尽；已收到的录音继续保留，另一路不受影响")
+      logger.error("\(leg.displayName, privacy: .public)采集运行错误仍未确认恢复，本场自动重建额度已耗尽")
     } else if isRepeatedInterruption {
       logger.error(
         "\(leg.displayName, privacy: .public)自 \(timecode, privacy: .public) 起再次停摆；本场自动重建额度已耗尽，不再发起新的重建"
@@ -2555,7 +3101,7 @@ public final class RecordingSession: ObservableObject {
     let persistedLeg = Self.persistedLeg(for: leg)
     guard
       !captureInterruptions.contains(where: {
-        $0.leg == persistedLeg && $0.recoveredSecondsIntoMeeting == nil
+        $0.leg == persistedLeg && $0.isOpen
       })
     else {
       return
@@ -2572,7 +3118,7 @@ public final class RecordingSession: ObservableObject {
     let persistedLeg = Self.persistedLeg(for: leg)
     guard
       let index = captureInterruptions.lastIndex(where: {
-        $0.leg == persistedLeg && $0.recoveredSecondsIntoMeeting == nil
+        $0.leg == persistedLeg && $0.isOpen
       })
     else {
       return
@@ -2607,9 +3153,11 @@ public final class RecordingSession: ObservableObject {
   /// 重建本身的所有权登记在 `legRebuildTasks`:同一路不会有第二个物理重建
   /// (调用点先查),`stop()` 也要等它收敛后才拆采集(`stopCaptureLeg`)。
   /// 形状与 `startMicrophoneWithTimeout` 同源(非结构化 Task + 流 vs 睡眠竞速)。
+  /// `trigger` 只对系统声路有意义(按 App 录制时重新读家族的账本 `category`)。
   private func rebuildCapture(
     for leg: CaptureLeg,
-    timeout: TimeInterval
+    timeout: TimeInterval,
+    trigger: SystemAudioRebuildTrigger
   ) async -> CaptureRebuildOutcome {
     let (stream, signal) = AsyncStream<CaptureRebuildOutcome>.makeStream()
     let microphoneCapture = self.microphoneCapture
@@ -2624,12 +3172,23 @@ public final class RecordingSession: ObservableObject {
       operation = nil
     }
     let token = UUID()
+    let generation = recordingGeneration
+    let pendingSystemInputFailureAt =
+      leg == .systemAudio && trigger == .watchdog ? systemAudioCapture.pendingInputFailureAt : nil
     let rebuildTask = Task { @MainActor [weak self] in
       let outcome: CaptureRebuildOutcome
       do {
         if let operation {
           let binding = try await microphoneCapture.rebuild(target: operation.target)
           self?.finishMicrophoneOperation(operation, result: .success(binding))
+        } else if let self {
+          try await self.rebuildSystemAudioLeg(trigger: trigger, generation: generation)
+          // A successful replacement may legitimately receive no frames until the app resumes output.
+          if let pendingSystemInputFailureAt, generation == self.recordingGeneration,
+            self.currentSourceOutput(at: Date()) == .idle
+          {
+            systemAudioCapture.acknowledgeInputFailure(at: pendingSystemInputFailureAt)
+          }
         } else {
           try await systemAudioCapture.rebuild()
         }
@@ -2683,7 +3242,9 @@ public final class RecordingSession: ObservableObject {
     category: String? = nil,
     attempt: Int? = nil,
     latencyMs: Int? = nil,
-    error: Error? = nil
+    error: Error? = nil,
+    sourceOutput: SystemAudioSourceOutput? = nil,
+    capturedFrames: UInt64? = nil
   ) {
     diagnosticLedger.append(
       event: event,
@@ -2704,62 +3265,29 @@ public final class RecordingSession: ObservableObject {
         outcome: outcome,
         category: category,
         latencyMs: latencyMs,
-        errorSummary: error.map { DiagnosticSanitizer.summary($0.localizedDescription) }
+        errorSummary: error.map { DiagnosticSanitizer.summary($0.localizedDescription) },
+        sourceOutput: sourceOutput,
+        capturedFrames: capturedFrames
       )
     )
   }
 
-  /// 会中路级健康横幅文案;与结束后的 partial 结算横幅口径一致
-  /// (mm:ss 起点、说清「保住了什么」,不做未经证实的归因)。healthy 返回 nil。
+  /// 会中只说这一路是否中断、正在恢复或已经恢复。具体缺口由会后结果给出。
   public nonisolated static func makeLegHealthNotice(
     leg: CaptureLeg,
     health: CaptureLegHealth,
-    startedAt: Date
+    startedAt _: Date
   ) -> String? {
-    makeLegHealthNotice(
-      leg: leg, health: health,
-      secondsIntoMeeting: { max(0, $0.timeIntervalSince(startedAt)) })
-  }
-
-  /// 同上;`secondsIntoMeeting` 把墙钟时刻换成会议时刻(会话内用 `meetingElapsed(at:)`)。
-  public nonisolated static func makeLegHealthNotice(
-    leg: CaptureLeg,
-    health: CaptureLegHealth,
-    secondsIntoMeeting: (Date) -> TimeInterval
-  ) -> String? {
+    let name = CaptureGapSummary.shortLegName(Self.persistedLeg(for: leg))
     switch health {
     case .healthy:
       return nil
-    case .stalled(let since, let attempts, let cause):
-      let timecode =
-        CaptureLegFailure.timecode(
-          secondsIntoMeeting: secondsIntoMeeting(since)
-        ) ?? "未知时刻"
-      let attemptText =
-        attempts == 0
-        ? "即将自动重建采集" : "正在第 \(attempts) 次自动重建采集"
-      if cause == .runtimeError {
-        return "\(leg.displayName)在 \(timecode) 报告采集运行错误，\(attemptText)；"
-          + "已收到的录音继续保留，另一条录音不受影响。"
-      }
-      return "\(leg.displayName)自 \(timecode) 起无新数据，\(attemptText)；"
-        + "录音其余部分不受影响。"
-    case .recovered(let gapSeconds, let cause):
-      if cause == .runtimeError {
-        return "\(leg.displayName)已重建并恢复接收采集数据，已有录音与时间轴继续保留。"
-      }
-      let gap = max(1, Int(gapSeconds.rounded()))
-      return "\(leg.displayName)已恢复，中断的约 \(gap) 秒已按等长静音保留，"
-        + "时间轴不受影响。"
-    case .givenUp(let lastGoodSeconds, let cause):
-      let timecode =
-        CaptureLegFailure.timecode(secondsIntoMeeting: lastGoodSeconds) ?? "未知时刻"
-      if cause == .runtimeError {
-        return "\(leg.displayName)在 \(timecode) 报告的采集运行错误尚未确认恢复，已停止自动重建；"
-          + "已收到的录音与\(leg.preservedDescription)继续保留。"
-      }
-      return "\(leg.displayName)自 \(timecode) 起持续无新数据，自动重建未成功，已停止重试；"
-        + "已保住 \(timecode) 前的内容与\(leg.preservedDescription)。"
+    case .stalled:
+      return "\(name)采集中断，正在恢复。"
+    case .recovered:
+      return "\(name)录制已恢复。"
+    case .givenUp:
+      return "\(name)录制未能恢复。"
     }
   }
 
@@ -2873,70 +3401,14 @@ public final class RecordingSession: ObservableObject {
       }
 
       let isQwen = binding.providerID == LocalModelKnownIDs.qwenProvider
-      let engine: any TranscriberEngine
-      if case .pro(let modelURL) = liveProPlan, isQwen {
-        engine = try proTranscriberFactory(binding.providerID, modelURL)
-      } else {
-        engine = try transcriberFactory(binding.providerID)
-      }
-      // 观察流按需建立,必须在引擎开始解码前取得。
-      let observations = (engine as? any LiveDecodeObservationProviding)?.decodeObservations
+      let (engine, observations) = try makeLiveEngine(providerID: binding.providerID)
       try await engine.start(language: language)
-      transcriberEngine = engine
       liveTranscriberProviderID = binding.providerID
       if liveProPlan == .standardNeedsRepair, isQwen {
         liveEngineNotice = .standardNeedsRepair
       }
-      if let events = (engine as? any LiveEngineEventProviding)?.engineEvents {
-        // 引擎 stop 结束事件流,任务随之结束;stopTranscription 等它收尾。
-        liveEngineEventsTask = Task { [weak self] in
-          for await event in events {
-            self?.receive(event)
-          }
-        }
-      }
-      guard let observations else {
-        transcriberResultsTask = Task { [weak self] in
-          var firstError: Error?
-          for await segment in engine.results {
-            if Self.isLikelyNoiseHallucination(segment) {
-              continue
-            }
-            do {
-              try await writer.append(segment)
-            } catch {
-              firstError = firstError ?? error
-            }
-            self?.receive(segment)
-          }
-          return firstError
-        }
-        return
-      }
-      // 同一个结果任务改读观察流:segment 仍按「幻听过滤 → 写盘 → receive」处理。
-      // 接收边界:观察过滤后立即发布,再等写盘;点名提醒的资格按这里收到的时刻判定,
-      // 写盘挂起期间切换提醒开关不会让已收到的观察获得新资格。没有 segment 的观察只经同一过滤规则,
-      // 不写盘也不进 liveSegments。
-      transcriberResultsTask = Task { [weak self] in
-        var firstError: Error?
-        for await observation in observations {
-          if let segment = observation.emittedSegment {
-            if Self.isLikelyNoiseHallucination(segment) {
-              continue
-            }
-            self?.liveDecodeObservationSubject.send(observation)
-            do {
-              try await writer.append(segment)
-            } catch {
-              firstError = firstError ?? error
-            }
-            self?.receive(segment)
-          } else if !Self.isLikelyNoiseHallucination(Self.screeningSegment(for: observation)) {
-            self?.liveDecodeObservationSubject.send(observation)
-          }
-        }
-        return firstError
-      }
+      liveEngineSlot = LiveTranscriberSlot(engine)
+      installLiveEngine(engine, observations: observations, writer: writer)
     } catch {
       inMeetingFailures.note(.liveTranscriber)
       issue = RecordingSessionIssue(
@@ -2945,6 +3417,80 @@ public final class RecordingSession: ObservableObject {
         settingsDestination: nil
       )
       logger.error("本地速记启动失败：\(error.localizedDescription, privacy: .public)")
+    }
+  }
+
+  /// 按本场开会时定的 Pro 计划建会中引擎(开录与暂停后继续同一个绑定、同一种建法)。
+  /// 观察流按需建立,必须在引擎开始解码前取得。
+  private func makeLiveEngine(
+    providerID: String
+  ) throws -> (any TranscriberEngine, AsyncStream<LiveDecodeObservation>?) {
+    let engine: any TranscriberEngine
+    if case .pro(let modelURL) = liveProPlan, providerID == LocalModelKnownIDs.qwenProvider {
+      engine = try proTranscriberFactory(providerID, modelURL)
+    } else {
+      engine = try transcriberFactory(providerID)
+    }
+    return (engine, (engine as? any LiveDecodeObservationProviding)?.decodeObservations)
+  }
+
+  /// 接上一个已经 start 的引擎:两路回调改送它,结果与事件各起一个任务。
+  private func installLiveEngine(
+    _ engine: any TranscriberEngine,
+    observations: AsyncStream<LiveDecodeObservation>?,
+    writer: LiveTranscriptWriter
+  ) {
+    transcriberEngine = engine
+    liveEngineSlot?.replace(with: engine)
+    if let events = (engine as? any LiveEngineEventProviding)?.engineEvents {
+      // 引擎 stop 结束事件流,任务随之结束;retireLiveEngine 等它收尾。
+      liveEngineEventsTask = Task { [weak self] in
+        for await event in events {
+          self?.receive(event)
+        }
+      }
+    }
+    guard let observations else {
+      transcriberResultsTask = Task { [weak self] in
+        var firstError: Error?
+        for await segment in engine.results {
+          if Self.isLikelyNoiseHallucination(segment) {
+            continue
+          }
+          do {
+            try await writer.append(segment)
+          } catch {
+            firstError = firstError ?? error
+          }
+          self?.receive(segment)
+        }
+        return firstError
+      }
+      return
+    }
+    // 同一个结果任务改读观察流:segment 仍按「幻听过滤 → 写盘 → receive」处理。
+    // 接收边界:观察过滤后立即发布,再等写盘;点名提醒的资格按这里收到的时刻判定,
+    // 写盘挂起期间切换提醒开关不会让已收到的观察获得新资格。没有 segment 的观察只经同一过滤规则,
+    // 不写盘也不进 liveSegments。
+    transcriberResultsTask = Task { [weak self] in
+      var firstError: Error?
+      for await observation in observations {
+        if let segment = observation.emittedSegment {
+          if Self.isLikelyNoiseHallucination(segment) {
+            continue
+          }
+          self?.liveDecodeObservationSubject.send(observation)
+          do {
+            try await writer.append(segment)
+          } catch {
+            firstError = firstError ?? error
+          }
+          self?.receive(segment)
+        } else if !Self.isLikelyNoiseHallucination(Self.screeningSegment(for: observation)) {
+          self?.liveDecodeObservationSubject.send(observation)
+        }
+      }
+      return firstError
     }
   }
 
@@ -2966,6 +3512,11 @@ public final class RecordingSession: ObservableObject {
 
   @_spi(Verification) public var liveCaptureLossStats: MeetingCaptureLossStats { captureLossStats }
 
+  /// 会话或两路采集回调是否还持有会中速记引擎(暂停中释放后应为 false)。
+  @_spi(Verification) public var liveEngineLoaded: Bool {
+    transcriberEngine != nil || liveEngineSlot?.current != nil
+  }
+
   /// 幻听过滤只看 isFinal、text 与 source;没有 segment 的观察按同一规则筛,不另立口径。
   private nonisolated static func screeningSegment(
     for observation: LiveDecodeObservation
@@ -2979,7 +3530,12 @@ public final class RecordingSession: ObservableObject {
     )
   }
 
+  /// 散会收尾:AEC 排空并取统计,停当前引擎(暂停中已释放就没有引擎可停),把整场累计的引擎记录
+  /// 与统计定下来,最后收尾实时转写文件。
   private func stopTranscription() async -> Error? {
+    // 暂停中释放或继续时重新加载还在飞:先等它落定,引擎只由这里或它们之一停一次。
+    await liveEngineReleaseTask?.value
+    _ = await liveEngineReloadTask?.value
     // Every capture cleanup/stop path converges here. Producers have drained before
     // this barrier; keep the engine and result writer alive while held audio is fed.
     if let stage = liveEchoCancellationStage {
@@ -2987,41 +3543,21 @@ public final class RecordingSession: ObservableObject {
       finalLiveEchoCancellationStatistics = await stage.statistics()
       liveEchoCancellationStage = nil
     }
-    let engine = transcriberEngine
-    let resultsTask = transcriberResultsTask
-    let eventsTask = liveEngineEventsTask
     let writer = liveTranscriptWriter
-    transcriberEngine = nil
-    transcriberResultsTask = nil
-    liveEngineEventsTask = nil
     liveTranscriptWriter = nil
-
-    await engine?.stop()
-    if let engine, let providerID = liveTranscriberProviderID {
-      // 引擎排空(stop 返回)的时刻与本场引擎记录;散会写进 meeting.json 与诊断账本。
-      liveEngineDrainedAt = Date()
-      await eventsTask?.value
-      let report = (engine as? any TranscriberLiveEngineReporting)?.liveEngineReport
-      finalLiveEngineReport = report
-      finalLiveTranscriberRecord = LiveTranscriberRecord(providerID: providerID, report: report)
-    }
-    if let statsProvider = engine as? any TranscriberASRAnchorGapFramesProviding {
-      transcriberASRAnchorGapFrames = Dictionary(
-        uniqueKeysWithValues: AudioSource.allCases.map { source in
-          (source, statsProvider.asrAnchorGapFrames(for: source))
-        }
-      )
-    }
-    if let statsProvider = engine as? any TranscriberLiveEmissionStatsProviding {
-      transcriberLiveEmissionStats = Dictionary(
-        uniqueKeysWithValues: AudioSource.allCases.map { source in
-          (source, statsProvider.liveEmissionStats(for: source))
-        }
-      )
-    }
-    var firstError: Error?
-    if let resultsTask {
-      firstError = await resultsTask.value
+    var firstError = retiredLiveEngineError
+    retiredLiveEngineError = nil
+    let hadEngine = transcriberEngine != nil
+    let retireError = await retireLiveEngine()
+    firstError = firstError ?? retireError
+    liveEngineSlot = nil
+    if let providerID = liveTranscriberProviderID {
+      // 引擎排空(stop 返回)的时刻在 retireLiveEngine 里取;散会写进 meeting.json 与诊断账本。
+      // 暂停中已释放的,引擎早已排空,这一刻即排空。
+      if !hadEngine { liveEngineDrainedAt = Date() }
+      finalLiveEngineReport = liveEngineReport
+      finalLiveTranscriberRecord = LiveTranscriberRecord(
+        providerID: providerID, report: liveEngineReport)
     }
     do {
       try await writer?.finish()
@@ -3029,6 +3565,64 @@ public final class RecordingSession: ObservableObject {
       firstError = firstError ?? error
     }
     return firstError
+  }
+
+  /// 停当前引擎并把它并入整场:先让 AEC 里压着的麦克风音频进引擎,再停引擎(停时把最后半句定稿),
+  /// 等事件与结果任务收完(结果写进实时转写),报告与统计按整场累计。实时转写文件不收尾。
+  /// 返回结果任务里第一个写盘错误。没有引擎时什么都不做。
+  private func retireLiveEngine() async -> Error? {
+    if let stage = liveEchoCancellationStage { await stage.flush() }
+    guard let engine = transcriberEngine else { return nil }
+    let resultsTask = transcriberResultsTask
+    let eventsTask = liveEngineEventsTask
+    transcriberEngine = nil
+    transcriberResultsTask = nil
+    liveEngineEventsTask = nil
+    liveEngineSlot?.replace(with: nil)
+
+    await engine.stop()
+    liveEngineDrainedAt = Date()
+    await eventsTask?.value
+    if let report = (engine as? any TranscriberLiveEngineReporting)?.liveEngineReport {
+      liveEngineReport = Self.mergedLiveEngineReport(liveEngineReport, report)
+    }
+    if let statsProvider = engine as? any TranscriberASRAnchorGapFramesProviding {
+      for source in AudioSource.allCases {
+        transcriberASRAnchorGapFrames[source, default: 0] += statsProvider.asrAnchorGapFrames(
+          for: source)
+      }
+    }
+    if let statsProvider = engine as? any TranscriberLiveEmissionStatsProviding {
+      for source in AudioSource.allCases {
+        let stats = statsProvider.liveEmissionStats(for: source)
+        var total = transcriberLiveEmissionStats[source] ?? LiveEmissionStats()
+        total.partialsEmitted += stats.partialsEmitted
+        total.partialsSkipped += stats.partialsSkipped
+        total.finalsEmitted += stats.finalsEmitted
+        transcriberLiveEmissionStats[source] = total
+      }
+    }
+    return await resultsTask?.value
+  }
+
+  /// 整场的会中引擎报告:第一个引擎的为准(模型、设备、Pro 加载与接手用时都是「开录后」的口径),
+  /// 它缺的项取后来的引擎;任何一个改用过标准识别,整场就算改用过。
+  nonisolated static func mergedLiveEngineReport(
+    _ earlier: TranscriberLiveEngineReport?, _ later: TranscriberLiveEngineReport
+  ) -> TranscriberLiveEngineReport {
+    guard let earlier else { return later }
+    return TranscriberLiveEngineReport(
+      modelAssetID: earlier.modelAssetID,
+      fellBack: earlier.fellBack || later.fellBack,
+      fallbackCallIndex: earlier.fallbackCallIndex ?? later.fallbackCallIndex,
+      deviceName: earlier.deviceName ?? later.deviceName,
+      deviceDescription: earlier.deviceDescription ?? later.deviceDescription,
+      hasTensor: earlier.hasTensor ?? later.hasTensor,
+      requestedThreads: earlier.requestedThreads ?? later.requestedThreads,
+      proLoadSeconds: earlier.proLoadSeconds ?? later.proLoadSeconds,
+      proWarmupSeconds: earlier.proWarmupSeconds ?? later.proWarmupSeconds,
+      proReadyAfterSeconds: earlier.proReadyAfterSeconds ?? later.proReadyAfterSeconds
+    )
   }
 
   /// 会中改用标准识别:提示只置一次;散会途中(引擎排空时)才到的不再亮出来,记录照样从报告里取。
@@ -3205,15 +3799,20 @@ public final class RecordingSession: ObservableObject {
   }
 
   private static func makeTranscriptionHandler(
-    engine: (any TranscriberEngine)?,
+    slot: LiveTranscriberSlot?,
     source: AudioSource,
     logger: Logger,
     delivery: RecordingTranscriptionDelivery
   ) -> AudioPCMBufferHandler? {
-    guard let engine else {
+    guard let slot else {
       return nil
     }
     return { buffer, captureTime in
+      // 暂停中引擎已释放(门关着,正常不会有音频到这里),或继续时重新加载失败:没被速记接收。
+      guard let engine = slot.current else {
+        delivery.rejected(buffer, source: source)
+        return
+      }
       do {
         try engine.feed(buffer, source: source, at: captureTime)
         delivery.fed(buffer, source: source)
@@ -3285,15 +3884,6 @@ public final class RecordingSession: ObservableObject {
       firstFailureSecondsIntoMeeting: seconds,
       message: message
     )
-  }
-
-  /// 部分完成横幅的文案红线:必须说清「哪路自何时起缺失」与「保住了什么」,
-  /// 不做任何未经证实的归因(08-05 事故里的「独占设备」文案教训)。
-  public nonisolated static func makePartialCaptureNotice(
-    _ failure: CaptureLegFailure
-  ) -> String {
-    "\(failure.missingDescription)，已保住\(failure.preservedLegDescription)；"
-      + "纪要将基于可用的一路生成。"
   }
 
   private var captureLossStats: MeetingCaptureLossStats {
@@ -3378,5 +3968,51 @@ public final class RecordingSession: ObservableObject {
       depth += 1
     }
     return false
+  }
+}
+
+// MARK: - 相位转移与暂停不变量(agent-reliability 票 13)
+
+extension RecordingSession {
+  /// 相位只经这里改。转移不在 `RecordingPhaseTransitions` 表里时照样赋值(不改控制流),
+  /// 只报 `phaseTransitionAllowed`;之后查一次暂停不变量。
+  private func transition(to next: RecordingSessionPhase, reason: RecordingPhaseTransitionReason) {
+    let previous = phase
+    if !RecordingPhaseTransitions.isAllowed(from: previous, to: next, reason: reason) {
+      InvariantViolationReporter.report(
+        .phaseTransitionAllowed,
+        source: "RecordingSession",
+        detail:
+          "from=\(previous.rawValue) to=\(next.rawValue) reason=\(reason.rawValue)",
+        ledger: diagnosticLedger
+      )
+    }
+    phase = next
+    checkPauseInvariants()
+  }
+
+  /// 暂停不变量要看的当前状态。只读;协调层补上 `pauseResumesInFlight` 后用同一个纯函数查。
+  public func pauseInvariantSnapshot() -> PauseStateSnapshot {
+    PauseStateSnapshot(
+      phase: phase,
+      activePauseID: sleepPause?.id,
+      pauses: sleepPauses,
+      excisedHostTicks: excisedHostTicks,
+      recordingGeneration: recordingGeneration
+    )
+  }
+
+  /// 在相位转移点和暂停状态写入点调。违反时报告,不改任何状态。
+  private func checkPauseInvariants() {
+    let snapshot = pauseInvariantSnapshot()
+    for invariant in PauseInvariants.violations(in: snapshot, previous: lastPauseInvariantSnapshot) {
+      InvariantViolationReporter.report(
+        invariant,
+        source: "RecordingSession",
+        detail: "phase=\(snapshot.phase.rawValue) pauses=\(snapshot.pauses.count)",
+        ledger: diagnosticLedger
+      )
+    }
+    lastPauseInvariantSnapshot = snapshot
   }
 }

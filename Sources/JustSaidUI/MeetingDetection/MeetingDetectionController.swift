@@ -12,13 +12,14 @@ public enum MeetingPrompt: Equatable, Sendable {
   case scopeFallback(MeetingCallInfo)
   /// 按 App 录制时 tap 里一直是零，建议改录全部系统声音（要用户处理，不自动改）。
   case scopeSilent(MeetingCallInfo)
+  case scopeIdle(MeetingCallInfo)
   /// 改录全局也失败，系统声音可能没在录（警示级，比全零建议更要紧）。
   case scopeFailed(MeetingCallInfo)
 
   public var info: MeetingCallInfo {
     switch self {
     case .start(let info), .stop(let info), .scopeFallback(let info), .scopeSilent(let info),
-      .scopeFailed(let info):
+      .scopeFailed(let info), .scopeIdle(let info):
       return info
     }
   }
@@ -33,9 +34,8 @@ public enum MeetingPrompt: Equatable, Sendable {
 /// - 结束提醒只在记录中、被跟踪的 App 通话结束时出现，点「继续」或该 App 再次通话才收起，不会自己消失
 ///   （owner 常忘记结束，不能让它消失）。
 /// - 记录结束后，仍在通话的那个 App 不会马上再弹开始提醒（自动忽略这一次通话）。
-/// - 系统声录制范围的两条通知（回退、tap 全零）也走这块胶囊，因为由提醒开始的记录主窗在后台。
-///   胶囊一次只显示一种，记录中的优先级：结束提醒 > 录制失败提示 > 全零建议 > 回退通知。
-///   结束提醒最高：通话已结束就不必再追问「有没有录到对方」；点「继续记录」后全零建议会重新出现。
+/// - 系统声音的范围和无声提示也走这块胶囊，因为由提醒开始的记录主窗在后台。
+///   结束提醒优先，点它的「继续记录」则改录全部系统声音。
 @MainActor
 public final class MeetingDetectionController: ObservableObject {
   public struct Actions {
@@ -45,14 +45,17 @@ public final class MeetingDetectionController: ObservableObject {
     public var end: () -> Void
     /// 废弃：走主窗既有的废弃确认（「废弃这场会议？」），不直接删。
     public var discard: () -> Void
+    /// 被跟踪的 App 通话在主动暂停中结束：不出结束提醒，改出暂停提问（manual-pause prd「暂停中遇到别的事」）。
+    public var pausedCallEnded: () -> Void
 
     public init(
       start: @escaping (MeetingCallInfo) async -> Void, end: @escaping () -> Void,
-      discard: @escaping () -> Void = {}
+      discard: @escaping () -> Void = {}, pausedCallEnded: @escaping () -> Void = {}
     ) {
       self.start = start
       self.end = end
       self.discard = discard
+      self.pausedCallEnded = pausedCallEnded
     }
   }
 
@@ -85,6 +88,8 @@ public final class MeetingDetectionController: ObservableObject {
   /// 别处正在「先结束暂停那场、再开新的一场」(首页开始记录):这段空隙开始提醒保持隐藏,
   /// 不然旧会议一结束、新会议还没进 starting,进行中的通话会闪出一下开始提醒。
   private var startsElsewhere = 0
+  /// 整场暂停的原因(没在暂停是 nil)。`@Published` 的订阅先于属性赋值收到新值,所以自己存一份。
+  private var pauseCause: SleepPause.Cause?
 
   public init(
     monitor: MicrophoneUsageMonitor,
@@ -116,8 +121,20 @@ public final class MeetingDetectionController: ObservableObject {
     recordingSession.$sleepPause
       .removeDuplicates()
       .sink { [weak self] pause in
-        guard let self, pause == nil, self.phase == .stopping else { return }
-        self.endedWhileSleepPaused = true
+        guard let self else { return }
+        let enteringManualPause = pause?.cause == .manual && self.pauseCause != .manual
+        self.pauseCause = pause?.cause
+        // 暂停中进入通话的 App 不认领成这一场的被跟踪 App(面对面开的会休息时,那是另一场会)。
+        self.monitor.setRecordingPaused(pause != nil)
+        if pause == nil, self.phase == .stopping { self.endedWhileSleepPaused = true }
+        // 暂停前胶囊上已有「通话已结束，结束记录？」:进入主动暂停后它的「继续记录」意思含糊,
+        // 换成暂停提问(与通话在暂停中结束同一个处理)。订阅先于属性赋值收到新值,协调者下一拍再读暂停。
+        if enteringManualPause, self.stopInfo != nil {
+          self.stopInfo = nil
+          let pausedCallEnded = self.actions.pausedCallEnded
+          Task { @MainActor in pausedCallEnded() }
+        }
+        self.refresh()
       }
       .store(in: &cancellables)
     recordingSession.$systemAudioScopeNotice
@@ -184,7 +201,13 @@ public final class MeetingDetectionController: ObservableObject {
     for event in events {
       switch event {
       case .stopPromptDue(let info, _) where phase == .recording:
-        stopInfo = info
+        if pauseCause == .manual {
+          // 主动暂停中「继续记录」意思含糊，暂停提问本来就是「结束还是继续」。合盖暂停醒来已经在问，
+          // 结束提醒照旧记下、被醒来提问压住，继续以后再出（sleep-pause prd 不变）。
+          actions.pausedCallEnded()
+        } else {
+          stopInfo = info
+        }
       case .callStarted(let info) where info.app.key == stopInfo?.app.key:
         // 被跟踪的 App 又进入通话：之前的「通话已结束」作废。
         stopInfo = nil
@@ -230,9 +253,17 @@ public final class MeetingDetectionController: ObservableObject {
     switch phase {
     case .recording:
       if let stopInfo { return .stop(stopInfo) }
+      // 主动暂停中只是休息，不挡另一场通话的开始提醒；胶囊上有暂停提问时由面板压住它。
+      // 合盖暂停照旧不出（Shaobo 2026-12-07）。
+      if pauseCause == .manual, !isStartingFromPrompt, startsElsewhere == 0,
+        let info = monitor.pausedPromptCandidates.first(where: { !excludedKeys.contains($0.app.key) })
+      {
+        return .start(info)
+      }
       guard !scopeNoticeHandled, let info = recordingSession?.sourceApp else { return nil }
       switch scopeNotice {
       case .silentTap: return .scopeSilent(info)
+      case .sourceIdle: return .scopeIdle(info)
       case .rebuildFailed: return .scopeFailed(info)
       case .fellBackToGlobal: return .scopeFallback(info)
       case nil: return nil
@@ -310,11 +341,21 @@ public final class MeetingDetectionController: ObservableObject {
     monitor.recordPromptAction("stop-continue", appKey: info.app.key)
     stopInfo = nil
     refresh()
+    guard let session = recordingSession else { return }
+    let directory = session.currentMeetingDirectory
+    Task { @MainActor in
+      guard session.currentMeetingDirectory == directory else { return }
+      await session.continueAfterSourceCallEnded(appKey: info.app.key)
+    }
   }
 
   /// 全零建议上的主按钮：改录全部系统声音。只由用户点击触发，不自动改。
   public func switchScopeToGlobal() {
-    guard case .scopeSilent(let info) = prompt else { return }
+    switch prompt {
+    case .scopeSilent, .scopeIdle: break
+    default: return
+    }
+    guard let info = prompt?.info else { return }
     monitor.recordPromptAction("scope-switch", appKey: info.app.key)
     scopeNoticeHandled = true
     refresh()
@@ -325,7 +366,7 @@ public final class MeetingDetectionController: ObservableObject {
   public func dismissScopeNotice() {
     let action: String
     switch prompt {
-    case .scopeSilent: action = "scope-dismiss"
+    case .scopeSilent, .scopeIdle: action = "scope-dismiss"
     case .scopeFallback: action = "scope-ack"
     case .scopeFailed: action = "scope-failed-ack"
     default: return

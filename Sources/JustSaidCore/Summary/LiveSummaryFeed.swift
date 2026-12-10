@@ -274,6 +274,8 @@ public final class LiveSummaryFeed: SummaryFeed {
   private var observedPostMeetingIdentity: String?
   private var postMeetingObservation: AnyCancellable?
   private var isActive = false
+  /// 整场暂停中(`setPaused`):两个通道都不起新的一轮;在飞的那一轮照常收完。
+  private var isPaused = false
   private var pendingSlowCommit: PendingSlowCommit?
   /// 最后一次 transcript **真的长出新内容**的墙钟时刻。判饥饿只认它,不认
   /// 「又被 ingest 了一次」:采集死后工作台照样周期性送同一份快照进来。
@@ -310,16 +312,14 @@ public final class LiveSummaryFeed: SummaryFeed {
   public convenience init(
     clientResolver: @escaping ClientResolver,
     failureContextResolver: (() -> LLMFailureContext)? = nil,
-    postMeetingPipelineResolver: PostMeetingPipelineResolver? = nil,
     cadence: SummaryCadenceConfiguration = SummaryCadenceConfiguration(),
     meetingStore: MeetingStore = MeetingStore(),
     dictionaryStore: DictionaryStore = DictionaryStore(),
-    postMeetingTasks: PostMeetingTaskCoordinator? = nil
+    postMeetingTasks: PostMeetingTaskCoordinator
   ) {
     self.init(
       laneClientResolver: { _ in try clientResolver() },
       laneFailureContextResolver: failureContextResolver.map { resolve in { _ in resolve() } },
-      postMeetingPipelineResolver: postMeetingPipelineResolver,
       cadence: cadence,
       meetingStore: meetingStore,
       dictionaryStore: dictionaryStore,
@@ -330,25 +330,17 @@ public final class LiveSummaryFeed: SummaryFeed {
   public init(
     laneClientResolver: @escaping LaneClientResolver,
     laneFailureContextResolver: ((LLMLane) -> LLMFailureContext)? = nil,
-    postMeetingPipelineResolver: PostMeetingPipelineResolver? = nil,
     cadence: SummaryCadenceConfiguration = SummaryCadenceConfiguration(),
     meetingStore: MeetingStore = MeetingStore(),
     dictionaryStore: DictionaryStore = DictionaryStore(),
-    postMeetingTasks: PostMeetingTaskCoordinator? = nil
+    postMeetingTasks: PostMeetingTaskCoordinator
   ) {
     self.clientResolver = laneClientResolver
     self.failureContextResolver = laneFailureContextResolver
     self.cadence = cadence
     self.meetingStore = meetingStore
     self.dictionaryStore = dictionaryStore
-    // 生产里由 `JustSaidApp.init()` 传入与 `AppCoordinator` 同一个实例;
-    // 不传时自建一个,让只关心会中总结的验证与预览无需改动即可编译。
-    self.postMeetingTasks =
-      postMeetingTasks
-      ?? PostMeetingTaskCoordinator(
-        meetingStore: meetingStore,
-        pipelineResolver: postMeetingPipelineResolver
-      )
+    self.postMeetingTasks = postMeetingTasks
     postMeetingObservation = self.postMeetingTasks.changes.sink { [weak self] event in
       self?.handlePostMeetingTaskEvent(event)
     }
@@ -512,6 +504,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     setPostMeetingBanner(.none, for: nil)
     observedPostMeetingIdentity = nil
     isActive = true
+    isPaused = false
     lastTranscriptGrowthAt = Date()
     startLaneRunner(.fast, delay: cadence.fastInterval, origin: .cadence)
     startLaneRunner(.slow, delay: cadence.slowInterval, origin: .cadence)
@@ -519,6 +512,30 @@ public final class LiveSummaryFeed: SummaryFeed {
 
   public func stop() {
     stop(runPostMeeting: true)
+  }
+
+  /// 整场暂停开始与结束(manual-pause prd「暂停时的资源占用」)。暂停中两个通道都不发请求,
+  /// 不靠模型回报的覆盖点判断有没有新内容:正在等下一轮的通道当场停掉,在飞的那一轮收完就停。
+  /// 继续时按正常节奏重开(快 40 秒、慢 150 秒后第一轮);暂停那段不算速记断流。会中问答不经这里。
+  public func setPaused(_ paused: Bool) {
+    guard isActive, paused != isPaused else { return }
+    isPaused = paused
+    if paused {
+      for lane in [SummaryLane.fast, .slow] where !isLaneInFlight(lane) {
+        self[lane].task?.cancel()
+        self[lane].task = nil
+        self[lane].runnerRevision &+= 1
+        self[lane].activity = nil
+      }
+      logger.notice("lane=all transition=paused")
+    } else {
+      lastTranscriptGrowthAt = Date()
+      for lane in [SummaryLane.fast, .slow] where self[lane].task == nil {
+        startLaneRunner(lane, delay: interval(for: lane), origin: .cadence)
+      }
+      logger.notice("lane=all transition=resumed")
+    }
+    refreshStatus()
   }
 
   public func stop(runPostMeeting: Bool) {
@@ -1886,7 +1903,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     delay: TimeInterval,
     origin: SummaryAttemptOrigin
   ) {
-    guard isActive else { return }
+    guard isActive, !isPaused else { return }
     self[lane].task?.cancel()
     self[lane].runnerRevision &+= 1
     let runnerRevision = self[lane].runnerRevision
@@ -1928,6 +1945,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     }
     while !Task.isCancelled {
       guard
+        !isPaused,
         isRunnerCurrent(
           lane,
           generation: expectedGeneration,

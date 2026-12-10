@@ -257,11 +257,26 @@ public struct DegradedBanner: View {
   }
 }
 
+/// 循环动画(微光、脉冲点、三点呼吸、录制扫光)的走帧间隔。
+///
+/// 这几种循环动画都用 `TimelineView(.animation(minimumInterval:paused:))` 按时刻算这一帧的样子:
+/// 不动的时候 `paused`,一帧都不画;视图离开界面树就停。不用 `onAppear` 里起一个
+/// `repeatForever`:那样起了就停不掉,而且只在出现那一刻看一次闸门(long-meeting-perf 票 08:
+/// 散会后舞台留着的三点呼吸让主窗一直重画,空闲 CPU 55%~65%)。
+let loopAnimationFrameInterval: TimeInterval = 1.0 / 30.0
+
+/// 往返一轮的进度:0 → 1 → 0,单程 `duration` 秒,两端缓入缓出。`delay` 让几颗点错峰。
+func loopPingPongProgress(at date: Date, duration: Double, delay: Double = 0) -> Double {
+  let position = (date.timeIntervalSinceReferenceDate - delay) / duration
+  let cycle = position - 2 * (position / 2).rounded(.down)
+  let linear = cycle < 1 ? cycle : 2 - cycle
+  return linear * linear * (3 - 2 * linear)
+}
+
 /// 骨架屏微光：1.5s/轮横扫（ui-spec §4）。开启系统“减弱动态效果”时降级为静态浅灰块。
 struct ShimmerLine: View {
   var widthFraction: CGFloat = 1
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var animate = false
 
   var body: some View {
     GeometryReader { geometry in
@@ -269,16 +284,22 @@ struct ShimmerLine: View {
       ZStack(alignment: .leading) {
         RoundedRectangle(cornerRadius: Tokens.Radius.chip).fill(Tokens.Color.line2)
         if !reduceMotion {
-          RoundedRectangle(cornerRadius: Tokens.Radius.chip)
-            .fill(
-              LinearGradient(
-                colors: [.clear, Tokens.Color.shimmer.opacity(0.85), .clear],
-                startPoint: .leading,
-                endPoint: .trailing
+          TimelineView(.animation(minimumInterval: loopAnimationFrameInterval)) { context in
+            let period = Tokens.Motion.shimmer
+            let phase =
+              context.date.timeIntervalSinceReferenceDate
+              .truncatingRemainder(dividingBy: period) / period
+            RoundedRectangle(cornerRadius: Tokens.Radius.chip)
+              .fill(
+                LinearGradient(
+                  colors: [.clear, Tokens.Color.shimmer.opacity(0.85), .clear],
+                  startPoint: .leading,
+                  endPoint: .trailing
+                )
               )
-            )
-            .frame(width: max(width * 0.5, 1))
-            .offset(x: animate ? width : -width * 0.5)
+              .frame(width: max(width * 0.5, 1))
+              .offset(x: -width * 0.5 + phase * width * 1.5)
+          }
         }
       }
       .frame(width: width, alignment: .leading)
@@ -286,12 +307,6 @@ struct ShimmerLine: View {
     }
     .frame(height: 10)
     .accessibilityHidden(true)
-    .onAppear {
-      guard !reduceMotion else { return }
-      withAnimation(.linear(duration: Tokens.Motion.shimmer).repeatForever(autoreverses: false)) {
-        animate = true
-      }
-    }
   }
 }
 
@@ -308,7 +323,7 @@ struct SkeletonCard: View {
   }
 }
 
-/// 脉冲圆点：录制中指示灯 / 「当前正在聊」活跃指示灯共用，1.8s ease-in-out。
+/// 脉冲圆点：录制中指示灯共用，1.8s ease-in-out。舞台「当前正在聊」旁那颗用它的静止画法（`isPulsing: false`）。
 struct PulsingDot: View {
   var color: Color
   var size: CGFloat = 7
@@ -316,26 +331,26 @@ struct PulsingDot: View {
   /// false 时画同一颗点但**不呼吸**(2026-08-21 走查 N-5):脉冲的语义是「这里正在发生事情」,
   /// 空闲态还在呼吸就是拿动效撒谎。默认 true = 既有调用点行为不变。
   var isPulsing = true
+  /// 闸门随时生效:`isPulsing` 变 false 当场停下(画实心点),变 true 当场开始呼吸。
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var dimmed = false
 
   var body: some View {
-    Circle()
-      .fill(color)
-      .frame(width: size, height: size)
-      .background(alignment: .center) {
-        if let haloColor {
-          Circle().fill(haloColor).frame(width: size + 7, height: size + 7)
+    let animates = isPulsing && !reduceMotion
+    TimelineView(.animation(minimumInterval: loopAnimationFrameInterval, paused: !animates)) {
+      context in
+      Circle()
+        .fill(color)
+        .frame(width: size, height: size)
+        .background(alignment: .center) {
+          if let haloColor {
+            Circle().fill(haloColor).frame(width: size + 7, height: size + 7)
+          }
         }
-      }
-      .opacity(reduceMotion || !isPulsing ? 1 : (dimmed ? 0.3 : 1))
-      .onAppear {
-        guard !reduceMotion, isPulsing else { return }
-        withAnimation(.easeInOut(duration: Tokens.Motion.pulse).repeatForever(autoreverses: true)) {
-          dimmed = true
-        }
-      }
-      .accessibilityHidden(true)
+        .opacity(
+          animates
+            ? 1 - 0.7 * loopPingPongProgress(at: context.date, duration: Tokens.Motion.pulse) : 1)
+    }
+    .accessibilityHidden(true)
   }
 }
 
@@ -343,27 +358,26 @@ struct PulsingDot: View {
 struct BreathingDots: View {
   var color: Color = Tokens.Color.ac
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var animate = false
 
   var body: some View {
-    HStack(spacing: Tokens.Spacing.hairline) {
-      ForEach(0..<3, id: \.self) { index in
-        Circle()
-          .fill(color)
-          .frame(width: 3.5, height: 3.5)
-          .opacity(reduceMotion ? 1 : (animate ? 1 : 0.3))
-          .offset(y: reduceMotion ? 0 : (animate ? -2.5 : 0))
-          .animation(
+    TimelineView(.animation(minimumInterval: loopAnimationFrameInterval, paused: reduceMotion)) {
+      context in
+      HStack(spacing: Tokens.Spacing.hairline) {
+        ForEach(0..<3, id: \.self) { index in
+          let lift =
             reduceMotion
-              ? nil
-              : .easeInOut(duration: Tokens.Motion.breath)
-                .repeatForever(autoreverses: true)
-                .delay(Double(index) * Tokens.Motion.breathStagger),
-            value: animate
-          )
+            ? 1
+            : loopPingPongProgress(
+              at: context.date, duration: Tokens.Motion.breath,
+              delay: Double(index) * Tokens.Motion.breathStagger)
+          Circle()
+            .fill(color)
+            .frame(width: 3.5, height: 3.5)
+            .opacity(reduceMotion ? 1 : 0.3 + 0.7 * lift)
+            .offset(y: reduceMotion ? 0 : -2.5 * lift)
+        }
       }
     }
-    .onAppear { animate = true }
     .accessibilityHidden(true)
   }
 }
@@ -398,9 +412,12 @@ struct ToolbarPillButtonStyle: ButtonStyle {
   /// 色彩口径:用户拍板不用录制红(过重且与 rec 录制指示语义混淆),也不用 warn
   /// 警示橙,定 Claude 品牌橙 cue;扫光在 Reduce Motion 下退化为静态描边。
   var isRecording = false
+  /// 录制档的扫光只在真正在录时走;整场暂停中停掉(连同 30 帧/秒的走帧),留静态橙描边/橙字。
+  var sweeps = true
 
   func makeBody(configuration: Configuration) -> some View {
-    PillBody(configuration: configuration, isAccent: isAccent, isRecording: isRecording)
+    PillBody(
+      configuration: configuration, isAccent: isAccent, isRecording: isRecording, sweeps: sweeps)
   }
 
   /// 悬停态要存 `@State`，而 `ButtonStyle` 自己不是 `View`、存不住状态——
@@ -412,6 +429,7 @@ struct ToolbarPillButtonStyle: ButtonStyle {
     let configuration: ButtonStyleConfiguration
     let isAccent: Bool
     let isRecording: Bool
+    let sweeps: Bool
 
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -472,8 +490,8 @@ struct ToolbarPillButtonStyle: ButtonStyle {
           // 用 TimelineView 驱动:ButtonStyle 内嵌视图的 onAppear+withAnimation 会被
           // 首次渲染事务吞掉(实测不动),TimelineView 只要可见就持续走帧,没有这个坑。
           // Reduce Motion 下不挂这层,保留静态橙描边/橙字。
-          if isRecording && !reduceMotion {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+          if isRecording && sweeps && !reduceMotion {
+            TimelineView(.animation(minimumInterval: loopAnimationFrameInterval)) { context in
               let period: TimeInterval = Tokens.Motion.sweep
               let phase =
                 context.date.timeIntervalSinceReferenceDate
@@ -490,6 +508,7 @@ struct ToolbarPillButtonStyle: ButtonStyle {
                 )
                 .allowsHitTesting(false)
             }
+            .runtimeAccessibilityIdentifier("toolbar.pill.sweep")
           }
         }
         .opacity(configuration.isPressed ? 0.7 : 1)
@@ -506,6 +525,10 @@ extension ButtonStyle where Self == ToolbarPillButtonStyle {
   static var toolbarPillAccent: ToolbarPillButtonStyle { ToolbarPillButtonStyle(isAccent: true) }
   static var toolbarPillRecording: ToolbarPillButtonStyle {
     ToolbarPillButtonStyle(isRecording: true)
+  }
+  /// 录制胶囊的暂停态:同一套橙描边/橙字,不扫光。
+  static var toolbarPillRecordingPaused: ToolbarPillButtonStyle {
+    ToolbarPillButtonStyle(isRecording: true, sweeps: false)
   }
 }
 

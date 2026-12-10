@@ -24,9 +24,14 @@ struct CockpitRailControls: View {
     recordingSession.phase == .recording || recordingSession.phase == .stopping
   }
 
-  /// 录音中电脑睡眠、整场暂停着(醒来提问在不在场都算)。
+  /// 录音中整场暂停着(电脑睡眠或主动暂停;醒来提问在不在场都算)。
   private var isSleepPaused: Bool {
     recordingSession.phase == .recording && recordingSession.sleepPause != nil
+  }
+
+  /// 录制块暂停态的悬停第一行:合盖暂停「电脑睡眠，已暂停」,主动暂停「已暂停」(设计系统「主动暂停」)。
+  private var pausedLabel: String {
+    recordingSession.sleepPause?.cause == .manual ? "已暂停" : "电脑睡眠，已暂停"
   }
 
   var body: some View {
@@ -75,8 +80,8 @@ struct CockpitRailControls: View {
         }
       }
       .buttonStyle(.plain)
-      .help(isSleepPaused ? "电脑睡眠，已暂停\n返回会议" : "返回会议")
-      .accessibilityLabel(isSleepPaused ? "电脑睡眠，已暂停，返回会议" : "正在录制，返回会议")
+      .help(isSleepPaused ? "\(pausedLabel)\n返回会议" : "返回会议")
+      .accessibilityLabel(isSleepPaused ? "\(pausedLabel)，返回会议" : "正在录制，返回会议")
       .runtimeAccessibilityIdentifier("cockpit.rail.recording")
       .runtimeAccessibilityIdentifier("app.rail.recording")
     }
@@ -95,8 +100,22 @@ struct CockpitRailControls: View {
   /// 点名 / 章节 / 转写(都是 `RailButton`)是整格可点的,只有这一格例外。
   /// 图标与状态字一起做 label,并借用 `RailButton` 的悬停画法(scrim + Radius.md);
   /// 之前那句 `hoverRowBackground()` 用的是 `line2` + 圆角 8,和邻居也对不上。
+  ///
+  /// **第一行是「暂停麦克风」/「恢复麦克风」(⌥⌘P)**(2026-12-08 方案 C):麦克风那一路的动作放在麦克风那一格,
+  /// 顶栏不再放这颗。整场暂停中不可点(隐私选择不替用户撤销,也不在暂停中改)。⌥⌘P 的 owner 仍在 App 菜单命令,
+  /// 这里的键帽只是显示;菜单关着时不注册。
   private var microphoneIndicator: some View {
     Menu {
+      Button(recordingSession.isMicrophonePaused ? "恢复麦克风" : "暂停麦克风") {
+        if recordingSession.isMicrophonePaused {
+          recordingSession.resumeMicrophone()
+        } else {
+          recordingSession.pauseMicrophone()
+        }
+      }
+      .keyboardShortcut("p", modifiers: [.command, .option])
+      .disabled(recordingSession.phase != .recording || recordingSession.sleepPause != nil)
+      Divider()
       microphoneChoice(.automatic, title: "自动跟随系统")
       Divider()
       ForEach(recordingSession.microphoneInputDevices) { device in
@@ -110,14 +129,21 @@ struct CockpitRailControls: View {
       }
     } label: {
       VStack(spacing: Tokens.V1.Space.s2xs) {
+        // 图标只在有状态字时对无障碍隐藏:菜单标签里没有一个可读的子项时,SwiftUI 会把整颗菜单按钮
+        // 从无障碍树里去掉(VoiceOver 找不到这一格)。整场暂停中图标就是唯一的子项,不隐藏;
+        // 读出来的仍是下面 `accessibilityLabel` 那句「麦克风输入，…」。
         Image(systemName: "mic.fill")
           .font(.system(size: Tokens.V1.Size.railIcon))
-          .accessibilityHidden(true)
-        Text(microphoneStatusLabel)
-          .font(Tokens.V1.Text.micro.font)
-          .multilineTextAlignment(.center)
-          .lineLimit(1)
-          .runtimeAccessibilityIdentifier("cockpit.rail.mic.status")
+          .accessibilityHidden(recordingSession.sleepPause == nil)
+        // 整场暂停中(主动或合盖)不写状态字:两路采集已拆,「使用中」是错的(manual-pause 票 06)。
+        // 只留图标;悬停「当前使用:设备名」与菜单不变。只暂停麦克风时照旧。
+        if recordingSession.sleepPause == nil {
+          Text(microphoneStatusLabel)
+            .font(Tokens.V1.Text.micro.font)
+            .multilineTextAlignment(.center)
+            .lineLimit(1)
+            .runtimeAccessibilityIdentifier("cockpit.rail.mic.status")
+        }
         // 设备名**不**在这里加第三行:轨格固定 48×44(图标 + 一行状态已占满),
         // 再塞一行会被裁切,本机渲染验证里 OCR 直接读不到字。
         // 「用哪台」放在菜单里的「正在使用」标记 + 悬停提示 + 无障碍标签三处。
@@ -208,6 +234,7 @@ struct CockpitRailControls: View {
       preferences: nameAlertPreferences,
       session: nameAlertSession,
       placement: .rail,
+      isMeetingPaused: recordingSession.sleepPause != nil,
       onOpenSettings: onOpenSettings
     )
     .runtimeAccessibilityIdentifier("cockpit.rail.name-alerts")

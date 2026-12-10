@@ -400,6 +400,7 @@ struct DockHandleVisual: View {
   let isPulled: Bool
   let isPending: Bool
   let isRecording: Bool
+  var isPaused = false
   let isVisible: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -410,6 +411,7 @@ struct DockHandleVisual: View {
       pendingLevel: isPending ? 1 : 0,
       isPending: isPending,
       isRecording: isRecording,
+      isPaused: isPaused,
       isVisible: isVisible,
       reduceMotion: reduceMotion
     )
@@ -429,10 +431,15 @@ private struct DockHandleBody: View, Animatable {
   var pendingLevel: CGFloat
   let isPending: Bool
   let isRecording: Bool
+  let isPaused: Bool
   let isVisible: Bool
   let reduceMotion: Bool
 
-  var animatableData: AnimatablePair<CGFloat, CGFloat> {
+  /// 声波只在真正在录时起伏;整场暂停中停住(没有在听,也不白走 30 帧/秒)。
+  private var wavesAnimate: Bool { isRecording && !isPaused && isVisible && !reduceMotion }
+
+  // Animatable 的要求不隔离：SwiftUI 插值时不保证在主线程取值。只读写两个 CGFloat,不碰主 actor 状态。
+  nonisolated var animatableData: AnimatablePair<CGFloat, CGFloat> {
     get { AnimatablePair(depth, pendingLevel) }
     set {
       depth = newValue.first
@@ -463,10 +470,7 @@ private struct DockHandleBody: View, Animatable {
         }
         .opacity(pendingLevel)
       }
-      TimelineView(
-        .animation(
-          minimumInterval: 1.0 / 30.0, paused: !(isRecording && isVisible && !reduceMotion))
-      ) { context in
+      TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !wavesAnimate)) { context in
         cluster(time: context.date.timeIntervalSinceReferenceDate)
       }
     }
@@ -495,7 +499,7 @@ private struct DockHandleBody: View, Animatable {
 
   /// 红点与四根声波条排成一组,中心落在当前露出区域中线上(随深度过渡一起移动)。
   private func cluster(time: TimeInterval) -> some View {
-    let animated = isRecording && isVisible && !reduceMotion
+    let animated = wavesAnimate
     let scales: [CGFloat] = Self.barLengths.indices.map { index in
       guard animated else { return 1 }
       let wave = sin(time * 2 * .pi / 1.1 + Double(index) * 0.9)
@@ -509,9 +513,23 @@ private struct DockHandleBody: View, Animatable {
           height: edge.isVertical ? 1.6 : Self.barLengths[index] * scales[index]
         )
     }
-    let dot = Circle()
-      .fill(isRecording ? Self.dotColor : Tokens.V1.Color.handleRule2)
-      .frame(width: 4.2, height: 4.2)
+    // 红点只表示在录;整场暂停中换成同尺寸的琥珀暂停字形。把手是固定深色玻璃,
+    // `color-warn` 取深色值。
+    let dot = Group {
+      if isRecording && isPaused {
+        Image(systemName: "pause.fill")
+          .resizable()
+          .scaledToFit()
+          .foregroundStyle(Tokens.V1.Color.warn)
+          .environment(\.colorScheme, .dark)
+          .runtimeAccessibilityIdentifier("dock.handle.paused")
+      } else {
+        Circle()
+          .fill(isRecording ? Self.dotColor : Tokens.V1.Color.handleRule2)
+          .runtimeAccessibilityIdentifier("dock.handle.dot")
+      }
+    }
+    .frame(width: 4.2, height: 4.2)
     let group =
       edge.isVertical
       ? AnyView(
@@ -612,6 +630,8 @@ struct NameAlertToolbarMenu: View {
   @ObservedObject var preferences: NameAlertPreferencesStore
   let session: NameAlertSession?
   var placement: NameAlertMenuPlacement = .toolbar
+  /// 整场暂停中(主动或合盖):「提醒中」画成没在录那一态(manual-pause 票 06)。
+  var isMeetingPaused = false
   let onOpenSettings: () -> Void
 
   var body: some View {
@@ -619,12 +639,12 @@ struct NameAlertToolbarMenu: View {
       NameAlertReminderStateReader(session: session) { state in
         NameAlertToolbarMenuContent(
           preferences: preferences, reminderState: state, placement: placement,
-          onOpenSettings: onOpenSettings)
+          isMeetingPaused: isMeetingPaused, onOpenSettings: onOpenSettings)
       }
     } else {
       NameAlertToolbarMenuContent(
         preferences: preferences, reminderState: .notRecording, placement: placement,
-        onOpenSettings: onOpenSettings)
+        isMeetingPaused: isMeetingPaused, onOpenSettings: onOpenSettings)
     }
   }
 }
@@ -642,6 +662,7 @@ private struct NameAlertToolbarMenuContent: View {
   @ObservedObject var preferences: NameAlertPreferencesStore
   let reminderState: NameAlertReminderState
   var placement: NameAlertMenuPlacement = .toolbar
+  var isMeetingPaused = false
   let onOpenSettings: () -> Void
 
   @State private var isHovering = false
@@ -655,11 +676,13 @@ private struct NameAlertToolbarMenuContent: View {
     case paused
     case needsAliases
     case idleReady
+    /// 整场暂停中本该是「提醒中」:没在录,不写「录制中…」,也不写「开始录制后生效」(票 06)。
+    case meetingPaused
   }
 
   private var status: Status {
     switch reminderState {
-    case .active: return .active
+    case .active: return isMeetingPaused ? .meetingPaused : .active
     case .paused: return .paused
     case .needsAliases: return .needsAliases
     case .notRecording:
@@ -673,22 +696,24 @@ private struct NameAlertToolbarMenuContent: View {
     case .active: return "点名提醒中"
     case .paused: return "点名已暂停"
     case .needsAliases: return "点名需设置名字"
-    case .idleReady: return "点名提醒"
+    case .idleReady, .meetingPaused: return "点名提醒"
     }
   }
 
-  private var detail: String {
+  /// nil = 不写说明(悬停、菜单第二行、无障碍标签都只剩标题)。
+  private var detail: String? {
     switch status {
     case .active: return "录制中，系统声音叫到你的名字会提醒"
     case .paused: return "提醒已暂停；录制时仍在本机识别以免恢复后重复提醒"
     case .needsAliases: return "还没有有效的名字或昵称，不会提醒"
     case .idleReady: return "开始录制后生效"
+    case .meetingPaused: return nil
     }
   }
 
   private var symbol: String {
     switch status {
-    case .active, .idleReady: return "bell.fill"
+    case .active, .idleReady, .meetingPaused: return "bell.fill"
     case .paused: return "bell.slash"
     case .needsAliases: return "bell.badge"
     }
@@ -703,7 +728,9 @@ private struct NameAlertToolbarMenuContent: View {
           set: { preferences.setRemindersEnabled($0) }
         )
       )
-      Text(detail)
+      if let detail {
+        Text(detail)
+      }
       Divider()
       Picker(
         "悬浮显示",
@@ -755,8 +782,8 @@ private struct NameAlertToolbarMenuContent: View {
     .menuStyle(.button)
     .menuIndicator(.hidden)
     .modifier(NameAlertMenuChrome(placement: placement))
-    .help(detail)
-    .accessibilityLabel("\(title)，\(detail)")
+    .help(detail ?? "")
+    .accessibilityLabel(detail.map { "\(title)，\($0)" } ?? title)
   }
 }
 
@@ -800,7 +827,7 @@ extension NameAlertToolbarMenuContent {
     switch status {
     case .active: return Tokens.V1.Color.accent
     case .needsAliases: return Tokens.V1.Color.warn
-    case .paused, .idleReady: return nil
+    case .paused, .idleReady, .meetingPaused: return nil
     }
   }
 

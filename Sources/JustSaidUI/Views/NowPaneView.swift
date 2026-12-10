@@ -20,6 +20,10 @@ struct NowPaneView: View {
   /// 新鲜度指示器只报时不告警;默认 true = 既有调用点行为不变。
   /// 08-19:空态不再自带「开始记录」按钮——驾驶舱唯一入口在顶栏。
   var isSessionLive = true
+  /// 整场暂停中(主动或合盖,manual-pause 票 06):不画「X 正在发言」、不显示新鲜度
+  /// (暂停超过 90 秒会变「更新较慢」),空态不写「正在听…」。话题标题和要点照留。不借 `isSessionLive = false`:
+  /// 那会让没要点时的空态写「未在录制」。
+  var isPaused = false
   @Environment(\.textScale) private var textScale
   var onJumpToTranscript: (TimeInterval) -> Void = { _ in }
 
@@ -63,7 +67,7 @@ struct NowPaneView: View {
           .font(.system(size: textScale.size(Tokens.FontSize.stageTitle), weight: .semibold))
           .foregroundStyle(Tokens.Color.ink)
           .fixedSize(horizontal: false, vertical: true)
-        if let speaker = context.speaker, !speaker.isEmpty {
+        if isSessionLive, !isPaused, let speaker = context.speaker, !speaker.isEmpty {
           HStack(spacing: Tokens.Spacing.xxs) {
             BreathingDots()
             Text(
@@ -73,6 +77,7 @@ struct NowPaneView: View {
             .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
             .foregroundStyle(Tokens.Color.ink2)
           }
+          .runtimeAccessibilityIdentifier("cockpit.now.speaker")
         }
         // 2026-07-31 用户拍板:当前区不放转写原文(原文自有转写栏,这里要的是轻加工)。
         // recentLines 仍在数据里,只用作「看这段原文」的回跳锚点,不再逐行渲染。
@@ -94,11 +99,13 @@ struct NowPaneView: View {
 
   private var header: some View {
     HStack(spacing: Tokens.Spacing.xsm) {
+      // 这颗点不呼吸,会中、暂停、散会都一样(Shaobo 2026-12-09 定「不跳，保持以前的样子」:
+      // 旧写法只在 onAppear 看一次闸门,主窗一般开会前就开着,会中实际一直不跳)。
       PulsingDot(
         color: Tokens.Color.ac,
         size: 7,
         haloColor: Tokens.Color.ac.opacity(0.14),
-        isPulsing: isSessionLive
+        isPulsing: false
       )
       Text("当前正在聊")
         .font(.system(size: Tokens.FontSize.bodyMinimum, weight: .bold))
@@ -106,22 +113,28 @@ struct NowPaneView: View {
       Spacer()
       // G4:告警(琥珀点+「更新较慢」)只在会话活跃时进入;空闲态没有「总结覆盖进度」
       // 这回事,指示器照常报时但永不转告警语气。
-      FreshnessIndicator(
-        coveredUntilLabel: state.coveredUntilLabel,
-        updatedAt: state.updatedAt,
-        allowsStaleAlert: isSessionLive
-      )
+      if !isPaused {
+        FreshnessIndicator(
+          coveredUntilLabel: state.coveredUntilLabel,
+          updatedAt: state.updatedAt,
+          allowsStaleAlert: isSessionLive
+        )
+      }
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
-      "当前正在聊，\(state.coveredUntilLabel.isEmpty ? "" : "覆盖至 \(state.coveredUntilLabel)")")
+      isPaused || state.coveredUntilLabel.isEmpty
+        ? "当前正在聊，" : "当前正在聊，覆盖至 \(state.coveredUntilLabel)")
   }
 
   private var emptyState: some View {
     VStack(alignment: .leading, spacing: Tokens.Spacing.xsm) {
       HStack {
         Spacer(minLength: 0)
-        if isSessionLive {
+        if isPaused {
+          // 整场暂停中空态不写字(票 06):「正在听…」不成立,也不换成「未在录制」。
+          EmptyView()
+        } else if isSessionLive {
           VStack(spacing: Tokens.Spacing.xs) {
             Text("正在听…有内容后会出现第一个话题")
               .font(.system(size: textScale.size(Tokens.FontSize.body)))

@@ -719,8 +719,11 @@ public final class LiveEchoCancellationStage: @unchecked Sendable {
         let buffer = AVAudioPCMBuffer(
           pcmFormat: mono, frameCapacity: AVAudioFrameCount(item.processed.count))!
         buffer.frameLength = AVAudioFrameCount(item.processed.count)
-        item.processed.withUnsafeBufferPointer {
-          buffer.floatChannelData![0].update(from: $0.baseAddress!, count: item.processed.count)
+        // 先取出 [Float] 值(写时复制，不分配)：直接在 item 上取指针会把新 buffer 并进 item 的
+        // 隔离区域，Swift 6 就不让把它 sending 给转换器。
+        let processed = item.processed
+        processed.withUnsafeBufferPointer {
+          buffer.floatChannelData![0].update(from: $0.baseAddress!, count: processed.count)
         }
         let restored = try outputConverter!.convert(buffer)
         restoredSamples.append(

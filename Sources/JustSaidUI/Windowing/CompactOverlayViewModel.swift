@@ -22,6 +22,11 @@ public final class CompactOverlayViewModel: ObservableObject {
   /// `RecordingSession.isMicrophonePaused` 同步,暂停小条的显隐收在视图内部。
   /// public 是因为 UIHierarchy 探针在模块外直接构造暂停态(与 update(from:) 同理)。
   @Published public var isMicrophonePaused = false
+  /// 整场暂停(录音中电脑睡眠)时暂停带的那一句;nil = 没有暂停。由呈现控制器从
+  /// `RecordingSession.sleepPause` 同步,视图不自己推断。
+  @Published public var recordingPauseTitle: String?
+  /// 暂停带「继续记录」已点、两路还在起采集源:按钮不可点,文字不变。
+  @Published var isResumingRecording = false
   /// 正在展示的未确认点名;「知道了」绑定渲染时的事件 id。
   @Published public var pendingEvent: NameAlertEvent?
   @Published var carrier: Carrier = .window
@@ -33,6 +38,7 @@ public final class CompactOverlayViewModel: ObservableObject {
   /// ×:只把显示模式设为关闭,不暂停提醒、不清未确认事件。
   var onClose: () -> Void = {}
   var onResumeMicrophone: () -> Void = {}
+  var onResumeRecording: () -> Void = {}
   var onAcknowledge: (NameAlertEvent.ID) -> Void = { _ in }
   /// Dock 内容里的「保持展开」= 切到小窗;小窗里的「收起到侧边」= 切回 Dock。
   var onKeepOpen: () -> Void = {}

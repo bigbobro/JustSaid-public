@@ -460,6 +460,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       // 此处注册后异步补发(补发在 onAppear 整段跑完之后,状态已装载)。
       appCoordinator.registerRequestMarkHandler { notesController.beginMark() }
       appCoordinator.registerRequestToggleChatHandler { toggleChatExclusion() }
+      appCoordinator.registerFinishPausedMeetingHandler { await finishPausedMeetingForNewMeeting() }
       if (recordingSession.phase == .recording || recordingSession.phase == .stopping)
         && !appCoordinator.hasPendingLibraryCommand
       {
@@ -498,6 +499,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       appCoordinator.registerRequestDiscardMeetingHandler(nil)
       appCoordinator.registerRequestMarkHandler(nil)
       appCoordinator.registerRequestToggleChatHandler(nil)
+      appCoordinator.registerFinishPausedMeetingHandler(nil)
       appCoordinator.registerLibraryCommandHandlers(importRecording: nil, rescan: nil)
     }
     .onChange(of: appCoordinator.pendingSettingsRequest) { _, pending in
@@ -549,6 +551,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         NowPaneView(
           state: summaryFeed.now,
           isSessionLive: isSessionLive,
+          isPaused: recordingSession.sleepPause != nil,
           onJumpToTranscript: showTranscript
         )
         .frame(height: Tokens.Layout.nowStageHeight)
@@ -571,6 +574,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
           onExcludeTopicRange: canWriteExclusions ? { excludeTopicRange($0) } : nil,
           // G4:空态两态切换;「开始记录」复用既有 startMeeting 入口,不新造开始路径。
           isSessionLive: isSessionLive,
+          isPaused: recordingSession.sleepPause != nil,
           transcriptPresentation: $transcriptPresentation,
           transcriptSegments: displaySegments,
           transcriptExcludedRanges: exclusionRanges,
@@ -634,7 +638,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         meetingStore: appCoordinator.meetingStore,
         focus: appCoordinator.libraryFocus,
         recordingSession: recordingSession,
-        postMeetingPipelineResolver: appCoordinator.postMeetingPipelineResolver,
         postMeetingTasks: appCoordinator.postMeetingTasks,
         dictionaryStore: dictionaryPane.store,
         selectedMeetingID: $appCoordinator.librarySelectedMeetingID,
@@ -755,16 +758,12 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         let detection = endsSleepPausedMeeting ? appCoordinator.meetingDetection : nil
         detection?.beginStartingElsewhere()
         defer { detection?.endStartingElsewhere() }
-        if endsSleepPausedMeeting {
-          dismissMeetingConfirmations()
-          if openChatRange != nil { closeChatExclusion() }
-          appCoordinator.beginFinishingMeeting()
-          await finishMeeting(sleepEndOrigin: .newMeeting, opensLibrary: false)
-          appCoordinator.endFinishingMeeting()
-        }
-        await recordingSession.start(
+        if endsSleepPausedMeeting { await finishPausedMeetingForNewMeeting() }
+        // 只认这次调用自己开成的会议:等收尾期间别的入口(⌘R、通话提醒)可能已经开了一场,
+        // 这次 start 被相位门挡回,那场的语言偏好、标签和首页草稿都不归这里管(agent-reliability 票 29)。
+        let opened = await recordingSession.start(
           title: title, language: language, providers: providers, livePro: livePro)
-        guard recordingSession.phase == .recording else { return }
+        guard opened else { return }
         if canStart {
           appCoordinator.resetMeetingLanguagePreference(defaults: .standard)
           // 参数 language 是本场开录语言。这里写的是偏好绑定,选择器跟着回到 Auto。
@@ -847,7 +846,12 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     summaryFeed.abandon()
     Task {
       await recordingSession.discardCurrentMeeting()
-      notesController.attachWriter(directory: nil)
+      // 票 25:废弃在等完备度落盘时相位已经是 idle,这期间可能已开了新的一场、
+      // 新目录的 onChange 已把补充记录接到新目录上。只有还没有新目录时才摘掉,
+      // 否则新会议的补充记录会写不进盘。
+      if recordingSession.currentMeetingDirectory == nil {
+        notesController.attachWriter(directory: nil)
+      }
       isDiscardingMeeting = false
     }
   }
@@ -860,6 +864,17 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       defer { appCoordinator.endFinishingMeeting() }
       await finishMeeting(sleepEndOrigin: sleepEndOrigin, opensLibrary: true)
     }
+  }
+
+  /// 整场暂停中开新会议:先按「结束记录」收掉暂停的那一场(结束在暂停那一刻、会后处理照常、不跳会议库)。
+  /// 未封口的闲聊按结束选择的默认动作封口在暂停点,不另弹框。首页与会议检测开始提醒共用。
+  func finishPausedMeetingForNewMeeting() async {
+    guard recordingSession.phase == .recording, recordingSession.sleepPause != nil else { return }
+    dismissMeetingConfirmations()
+    if openChatRange != nil { closeChatExclusion() }
+    appCoordinator.beginFinishingMeeting()
+    await finishMeeting(sleepEndOrigin: .newMeeting, opensLibrary: false)
+    appCoordinator.endFinishingMeeting()
   }
 
   /// 结束这一场:停录 → 补充记录落盘 → 启动会后处理。`opensLibrary` 为 false 时不跳会议库
@@ -877,7 +892,11 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     }
     await notesController.flushPendingWrites()
     summaryFeed.startPostMeetingProcessing(for: completedDirectory)
-    if opensLibrary { appCoordinator.openLibrary(focus: completedDirectory) }
+    // 等补充记录落盘期间相位已是 completed,可能已经开了(或正在开)新的一场:
+    // 那时当前目录已不是这场,留在新会议,不跳去上一场的会议库(agent-reliability 票 29)。
+    if opensLibrary, recordingSession.currentMeetingDirectory == completedDirectory {
+      appCoordinator.openLibrary(focus: completedDirectory)
+    }
   }
 }
 

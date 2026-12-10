@@ -65,11 +65,7 @@ private enum MeetingLibraryDiskSnapshot {
       let paths = record.paths
       let microphoneOK = isNonEmptyFile(paths.microphoneAudio)
       let systemOK = isNonEmptyFile(paths.systemAudio)
-      let completenessAcks = CompletenessAckStore.load(from: paths)
       let completenessReport = CompletenessReport.load(from: paths)
-      let completeness = completenessReport.map {
-        EffectiveCompleteness.resolve(report: $0, acks: completenessAcks)
-      }
       // 判定在 Core(`CompletenessReport.shortCoveredSeconds`),与导出会议包的文件头共用。
       // 同一份已读出的报告里顺手取,行视图不为这个数字再碰一次盘。
       let shortCoveredSeconds = completenessReport?.shortCoveredSeconds
@@ -109,6 +105,8 @@ private enum MeetingLibraryDiskSnapshot {
           captureLegFailures: record.metadata.captureLegFailures ?? [],
           captureInterruptions: record.metadata.captureInterruptions ?? [],
           sleepPauses: record.metadata.sleepPauses ?? [],
+          sourceGoneNote: record.metadata.systemAudioScope?.sourceGoneNote(
+            systemAudioMissing: record.metadata.captureGapSummary.missingGap(for: .systemAudio) != nil),
           partialArtifactFailures: record.metadata.partialArtifactFailures ?? [],
           isImportedRecording: record.metadata.importedRecording == true,
           speakerNames: record.metadata.speakerNames ?? [:],
@@ -120,8 +118,8 @@ private enum MeetingLibraryDiskSnapshot {
           client: record.metadata.client,
           project: record.metadata.project,
           completedActionItems: record.metadata.completedActionItems ?? [],
-          effectiveCompleteness: completeness,
-          completenessAcks: completenessAcks,
+          transcriptGapNotes: TranscriptGapNote.notes(
+            summary: record.metadata.captureGapSummary, report: completenessReport),
           shortCoveredSeconds: shortCoveredSeconds,
           remoteAudioCleanupNotice: record.metadata.remoteAudioCleanupNotice
         )

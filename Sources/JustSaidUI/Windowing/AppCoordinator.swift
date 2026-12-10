@@ -152,6 +152,9 @@ public final class AppCoordinator: ObservableObject {
   /// 排除区间等状态在 onAppear 后段才装载,同拍直调会让「闲聊未封口」确认被跳过——
   /// 那正是 F-C4 要修的病,不能从后门再放回来)。
   var endMeetingDirectly: (() -> Void)?
+  /// 暂停中开新会议、主窗不在时的收尾(`installEndMeetingRoute` 装)。
+  var finishPausedMeetingDirectly: (() async -> Void)?
+  private var finishPausedMeetingHandler: (() async -> Void)?
   @Published public var isChatExclusionOpen = false
   private enum LibraryCommand: Equatable { case importRecording, rescan }
   private var pendingLibraryCommand: LibraryCommand?
@@ -174,15 +177,20 @@ public final class AppCoordinator: ObservableObject {
   private var remoteAudioExpirySchedule: RemoteAudioExpiryCheckSchedule?
   private var remoteAudioExpiryTimer: Timer?
   private var remoteAudioExpiryWakeObserver: NSObjectProtocol?
-  /// 醒来提问(录音中电脑睡眠,`docs/features/sleep-pause/prd.md`「醒来」):醒来且仍在暂停时非 nil,
-  /// 会议提醒胶囊与主窗提示条都读它,选完一起收起。见 `AppCoordinator+SleepPause`。
-  @Published public internal(set) var sleepWakePrompt: SleepWakePrompt?
+  /// 暂停提问:合盖暂停醒来且仍在暂停(`docs/features/sleep-pause/prd.md`「醒来」),或主动暂停满 15 分钟、
+  /// 通话在暂停中结束、主动暂停中合盖醒来(`docs/features/manual-pause/prd.md`「忘了继续」)时非 nil。
+  /// 会议提醒胶囊读它;合盖暂停的主窗提示条也读它。选完一起收起。见 `AppCoordinator+SleepPause`。
+  @Published public internal(set) var pausePrompt: PausePrompt?
   /// 收到「即将睡眠」到「已唤醒」之间为真:继续被睡眠打断时,醒来再问,不在睡着时问。
   var isSystemAsleep = false
   /// 本次睡眠的唤醒已处理过(两路唤醒通知谁先到用谁,`system.wake` 只记一次)。
   var hasHandledWakeSinceSleep = false
-  /// 醒来提问「继续记录」发起、还没返回的继续次数。
-  var promptResumesInFlight = 0
+  /// 「继续记录」(任一入口)发起、还没返回的继续次数。非 0 时继续入口不可点、文字不变。
+  @Published var pauseResumesInFlight = 0
+  /// 主动暂停满 15 分钟提醒的计时;暂停结束或换了一次暂停就作废。
+  var manualPauseReminderTask: Task<Void, Never>?
+  /// 15 分钟提醒用的时钟,验证程序换成假时钟。
+  public var pauseReminderClock = PauseReminderClock.system
   /// 下一次结束写进 `recording.sleepEnd` 的来源;胶囊或提示条「结束记录」置成 `.prompt`,结束时取走。
   var pendingSleepEndOrigin: SleepPauseEndOrigin?
   var sleepPauseObservation: AnyCancellable?
@@ -193,7 +201,7 @@ public final class AppCoordinator: ObservableObject {
   public init(
     meetingStore: MeetingStore = MeetingStore(),
     postMeetingPipelineResolver: (() throws -> PostMeetingPipeline)? = nil,
-    postMeetingTasks: PostMeetingTaskCoordinator? = nil,
+    postMeetingTasks: PostMeetingTaskCoordinator,
     nameAlertDefaults: UserDefaults = .standard,
     todoStore: TodoStore = TodoStore(),
     deletedMeetingLedger: TodoDeletedMeetingLedger? = nil
@@ -212,12 +220,7 @@ public final class AppCoordinator: ObservableObject {
     // 格式化路径从这里取时区,而不是各自去问系统。
     SystemTimeZone.use(timeZone)
     self.postMeetingPipelineResolver = postMeetingPipelineResolver
-    self.postMeetingTasks =
-      postMeetingTasks
-      ?? PostMeetingTaskCoordinator(
-        meetingStore: meetingStore,
-        pipelineResolver: postMeetingPipelineResolver
-      )
+    self.postMeetingTasks = postMeetingTasks
     let store = meetingStore
     Task.detached(priority: .utility) {
       CompletenessBackfill.reconcile(in: store)
@@ -263,11 +266,15 @@ public final class AppCoordinator: ObservableObject {
     )
     presence.observe(mainWindow: mainWindow)
     presence.bindMeetingDetection(meetingDetection)
-    presence.bindSleepWakePrompt(
-      $sleepWakePrompt.eraseToAnyPublisher(),
-      onEnd: { [weak self] in self?.endSleepPausedMeetingFromPrompt() },
-      onContinue: { [weak self] in self?.resumeSleepPausedMeetingFromPrompt() }
+    presence.bindPausePrompt(
+      $pausePrompt.eraseToAnyPublisher(),
+      onEnd: { [weak self] in self?.endPausedMeetingFromPrompt() },
+      onContinue: { [weak self] in self?.resumePausedMeetingFromPrompt(origin: .capsule) }
     )
+    // 小窗暂停带「继续记录」与其他入口同一条路:在飞计数、提问收起、被睡眠打断后再问。
+    presence.bindRecordingResume(
+      { [weak self] in self?.resumePausedMeeting(origin: .overlay) },
+      isResuming: $pauseResumesInFlight.map { $0 > 0 }.eraseToAnyPublisher())
     meetingPresence = presence
   }
 
@@ -294,7 +301,8 @@ public final class AppCoordinator: ObservableObject {
         start: { [weak self] info in await self?.startRecordingFromPrompt(info) },
         // 胶囊已经给了「结束记录 / 继续记录 / 废弃」三个选择,不再叠一层结束选择。
         end: { [weak self] in self?.requestEndMeetingFromPrompt() },
-        discard: { [weak self] in self?.requestDiscardMeeting() }
+        discard: { [weak self] in self?.requestDiscardMeeting() },
+        pausedCallEnded: { [weak self] in self?.pausedCallEnded() }
       ),
       scopeFallbackDuration: scopeFallbackDuration
     )
@@ -314,7 +322,11 @@ public final class AppCoordinator: ObservableObject {
   /// 被确认的会议 App 记在录制会话上（`RecordingSession.sourceApp`），系统声只录它的进程家族。
   func startRecordingFromPrompt(_ info: MeetingCallInfo) async {
     guard let session = recordingSession, let services = promptStartServices else { return }
-    guard session.phase == .idle || session.phase == .completed || session.phase == .failed
+    // 整场暂停中(主动暂停时开始提醒照常出):先按「结束记录」收掉暂停那场,再开新的一场。
+    let endsPausedMeeting = session.phase == .recording && session.sleepPause != nil
+    guard
+      session.phase == .idle || session.phase == .completed || session.phase == .failed
+        || endsPausedMeeting
     else { return }
     HangSentinel.shared.note("meeting-start:from-prompt")
     let language =
@@ -331,6 +343,10 @@ public final class AppCoordinator: ObservableObject {
     }
     switch decision {
     case .ready, .systemManaged:
+      if endsPausedMeeting {
+        await finishPausedMeetingForNewMeeting()
+        guard session.phase != .recording, !session.phase.isBusy else { return }
+      }
       // 由提醒开始的记录只录被确认 App 家族的系统声（浏览器即整个浏览器）；手动开始仍是全局 tap。
       // 本场语言由 start 写入 RecordingSession。成功才把偏好写回 auto；模型未就绪走下面的 case，不写回。
       await session.start(
@@ -434,6 +450,21 @@ public final class AppCoordinator: ObservableObject {
   public func registerRequestToggleChatHandler(_ handler: (() -> Void)?) {
     requestToggleChatHandler = handler
     flushPendingMenuRequests()
+  }
+
+  /// 主窗出现时注册「开新会议前收掉暂停那场」(收起确认框、闲聊封口在暂停点、结束在暂停那一刻、
+  /// 会后处理照常,不跳会议库),消失时注销。主窗不在时退回 `finishPausedMeetingDirectly`。
+  public func registerFinishPausedMeetingHandler(_ handler: (() async -> Void)?) {
+    finishPausedMeetingHandler = handler
+  }
+
+  /// 暂停中开新会议:先收掉暂停的那一场(`recording.manualPauseEnd`/`sleepEnd` 的来源记 newMeeting)。
+  func finishPausedMeetingForNewMeeting() async {
+    if let finishPausedMeetingHandler {
+      await finishPausedMeetingHandler()
+    } else {
+      await finishPausedMeetingDirectly?()
+    }
   }
 
   /// App 菜单与菜单栏的「结束会议」:与顶栏按钮同一个结束选择,不直接结束。
@@ -618,7 +649,10 @@ public final class AppCoordinator: ObservableObject {
   /// 返回新的「闲聊中」态;相位门未过、双投被门住、或主窗不在(挂起)时返回 nil。
   @discardableResult
   public func requestToggleChat() -> Bool? {
-    guard recordingSession?.phase == .recording, recordingSession?.startedAt != nil else {
+    // 整场暂停中闲聊不可点(与顶栏、App 菜单同口径;⌥⌘X 全局热键也走这里)。
+    guard recordingSession?.phase == .recording, recordingSession?.startedAt != nil,
+      recordingSession?.sleepPause == nil
+    else {
       return nil
     }
     if let requestToggleChatHandler, let recordingSession {
@@ -930,6 +964,33 @@ public final class AppCoordinator: ObservableObject {
         self?.openLibrary(focus: directory)
       }
     }
+    finishPausedMeetingDirectly = { [weak self, weak recordingSession, weak summaryFeed] in
+      guard let self, let recordingSession, recordingSession.phase == .recording,
+        recordingSession.sleepPause != nil
+      else { return }
+      // 未封口的闲聊按结束选择的默认动作封口在暂停点(与主窗那条路一致),不另弹框。
+      self.closeOpenChatRangeAtPause(recordingSession: recordingSession)
+      self.beginFinishingMeeting()
+      defer { self.endFinishingMeeting() }
+      await recordingSession.stop(sleepEndOrigin: .newMeeting)
+      summaryFeed?.ingest(recordingSession.liveSegments)
+      let directory = recordingSession.currentMeetingDirectory
+      summaryFeed?.stop(runPostMeeting: false)
+      if recordingSession.phase == .completed {
+        summaryFeed?.startPostMeetingProcessing(for: directory)
+      }
+    }
+  }
+
+  private func closeOpenChatRangeAtPause(recordingSession: RecordingSession) {
+    guard let directory = recordingSession.currentMeetingDirectory else { return }
+    let paths = MeetingPaths(directory: directory)
+    guard let metadata = try? meetingStore.read(from: paths),
+      let open = ExclusionUI.openRange(in: metadata.excludedRanges ?? [])
+    else { return }
+    _ = try? meetingStore.closeExcludedRange(
+      id: open.id, end: recordingSession.meetingElapsed(), at: paths)
+    isChatExclusionOpen = false
   }
 
   public func installMenuBarIfNeeded(
@@ -945,23 +1006,7 @@ public final class AppCoordinator: ObservableObject {
 
     installEndMeetingRoute(recordingSession: recordingSession, summaryFeed: summaryFeed)
 
-    let controller = MenuBarController(
-      recordingSession: recordingSession,
-      onStartMeeting: { [weak self] in
-        self?.requestStartMeeting()
-      },
-      onEndMeeting: { [weak self] in self?.requestEndMeeting() },
-      onMarkNote: { [weak self] in
-        // 与右栏补充记录区「标记重点」同一入口(G9/F-C7);全局热键也走 requestMark()。
-        self?.requestMark()
-      },
-      onActivateMainWindow: { [weak self] in
-        self?.bringUpMainWindow()
-      },
-      onOpenLibrary: { [weak self] focus in
-        self?.openLibrary(focus: focus)
-      }
-    )
+    let controller = makeMenuBarController(recordingSession: recordingSession)
     controller.install()
     menuBar = controller
     GlobalHotkeyManager.shared.install { [weak self] action in
@@ -978,6 +1023,30 @@ public final class AppCoordinator: ObservableObject {
         }
       }
     }
+  }
+
+  /// 菜单栏图标与它的右键菜单接到协调者的各个入口。拆出来让验证程序不装进系统菜单栏也能拿到同一套接线。
+  func makeMenuBarController(recordingSession: RecordingSession) -> MenuBarController {
+    MenuBarController(
+      recordingSession: recordingSession,
+      onStartMeeting: { [weak self] in
+        self?.requestStartMeeting()
+      },
+      onEndMeeting: { [weak self] in self?.requestEndMeeting() },
+      onMarkNote: { [weak self] in
+        // 与右栏补充记录区「标记重点」同一入口(G9/F-C7);全局热键也走 requestMark()。
+        self?.requestMark()
+      },
+      onActivateMainWindow: { [weak self] in
+        self?.bringUpMainWindow()
+      },
+      onOpenLibrary: { [weak self] focus in
+        self?.openLibrary(focus: focus)
+      },
+      onToggleRecordingPause: { [weak self] in
+        self?.toggleRecordingPause(origin: .statusItem)
+      }
+    )
   }
 }
 

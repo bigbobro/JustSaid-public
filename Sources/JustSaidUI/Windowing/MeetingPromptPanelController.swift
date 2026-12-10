@@ -13,10 +13,10 @@ final class MeetingPromptPanelController {
   static let stackGap = Tokens.V1.Space.sm
 
   let model = MeetingPromptViewModel()
-  /// 会议检测给的提醒。醒来提问在场时它被压住,不显示。
+  /// 会议检测给的提醒。暂停提问在场时它被压住,不显示。
   private(set) var prompt: MeetingPrompt?
-  /// 醒来提问(录音中电脑睡眠)。同一时刻只显示一种,它排在最前。
-  private(set) var sleepPrompt: SleepWakePrompt?
+  /// 暂停提问(合盖醒来、主动暂停)。同一时刻只显示一种,它排在最前。
+  private(set) var sleepPrompt: PausePrompt?
   private var isShowingAny: Bool { prompt != nil || sleepPrompt != nil }
   private(set) var isStackedBelowStrongAlert = false
   private var iconCache: [String: NSImage] = [:]
@@ -28,9 +28,12 @@ final class MeetingPromptPanelController {
     // 拔显示器、改分辨率：有提醒时重排回顶部居中，不能留在屏外（结束提醒不会自己消失）。
     screenObserver = NotificationCenter.default
       .publisher(for: NSApplication.didChangeScreenParametersNotification)
-      .sink { [weak self] _ in
-        guard let self, self.isShowingAny else { return }
-        self.layout()
+      // 不带 queue 的通知在发送方线程同步送达，没有写明一定在主线程：入口不隔离，再交给主 actor。
+      .sink { @Sendable [weak self] _ in
+        MainActorDelivery.run {
+          guard let self, self.isShowingAny else { return }
+          self.layout()
+        }
       }
   }
 
@@ -62,7 +65,7 @@ final class MeetingPromptPanelController {
     model.onScopeDismiss = { [weak controller] in controller?.dismissScopeNotice() }
   }
 
-  func apply(prompt: MeetingPrompt?, sleepPrompt: SleepWakePrompt? = nil, belowStrongAlert: Bool) {
+  func apply(prompt: MeetingPrompt?, sleepPrompt: PausePrompt? = nil, belowStrongAlert: Bool) {
     self.prompt = prompt
     self.sleepPrompt = sleepPrompt
     isStackedBelowStrongAlert = belowStrongAlert

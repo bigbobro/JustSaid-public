@@ -175,7 +175,7 @@ public enum AppUpdateInteraction {
     completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
   ) {
     let alert = makeAlert()
-    let present = {
+    let present: @MainActor () -> Void = {
       RunLoop.main.perform(inModes: [.common]) {
         MainActor.assumeIsolated {
           if forceActivation { NSApp.activate(ignoringOtherApps: true) }

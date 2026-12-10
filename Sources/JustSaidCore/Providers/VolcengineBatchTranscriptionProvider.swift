@@ -58,6 +58,42 @@ public enum VolcengineBatchTranscriptionError: LocalizedError, Sendable {
   }
 }
 
+/// 一次精转提交失败后,火山到底受理没受理(票 27,2026-12-08 真实云端实验)。
+/// 客户端在服务端处理中途放弃(读超时)时任务照样建成、跑完、计费;只有请求根本没发出去、
+/// 或火山明确回了拒绝(非 20000000 的业务码、4xx),才能确定没受理。
+public enum BatchSubmitOutcome {
+  /// 抛这个错时提交**可能已被受理**:不能当成提交前失败去删音频、换新 request_id 重交。
+  public static func isUnknown(_ error: Error) -> Bool {
+    if error is CancellationError { return true }
+    if let urlError = error as? URLError {
+      switch urlError.code {
+      // 连接都没建起来:请求没发出去。
+      case .cannotFindHost, .dnsLookupFailed, .notConnectedToInternet, .cannotConnectToHost,
+        .secureConnectionFailed, .badURL, .unsupportedURL, .appTransportSecurityRequiresSecureConnection:
+        return false
+      default:
+        return true
+      }
+    }
+    if case HTTPTransportError.unsuccessfulStatus(let code, _) = error {
+      // 网关超时、过载类:可能已经转给了火山。其余 4xx(鉴权、参数)是明确拒绝。
+      return code == 408 || code == 429 || (500..<600).contains(code)
+    }
+    if case HTTPTransportError.nonHTTPResponse = error { return true }
+    if case VolcengineBatchTranscriptionError.malformedResponse = error { return true }
+    return false
+  }
+
+  /// 火山回 45000001「请求参数无效」:文档写明也包括「重复请求」,复用已被受理的 request_id 时
+  /// 实测就回它(2026-12-08)。同一个码也是真正的参数错误,必须再查一次原 ID 才能区分。
+  public static func isInvalidOrDuplicate(_ error: Error) -> Bool {
+    if case VolcengineBatchTranscriptionError.serviceFailed(let code, _, _) = error {
+      return code == "45000001"
+    }
+    return false
+  }
+}
+
 public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
   /// D4 `volc-batch`:提交/查询的 HTTP 层证据。request_id 是客户端随机 UUID,可 public;
   /// 供应商 message 是自由文本走 private;签名 URL 与凭证绝不进日志。
@@ -123,18 +159,164 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
   private let transport: any HTTPTransport
   private let requestID: @Sendable () -> UUID
   private let dictionaryStore: DictionaryStore
+  private let diagnosticsLedger: DiagnosticEventLedger
 
   public init(
     configuration: VolcengineBatchTranscriptionConfiguration,
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     requestID: @escaping @Sendable () -> UUID = { UUID() },
-    dictionaryStore: DictionaryStore = DictionaryStore()
+    dictionaryStore: DictionaryStore = DictionaryStore(),
+    diagnosticsLedger: DiagnosticEventLedger = .shared
   ) {
     self.configuration = configuration
     self.transport = transport
     self.requestID = requestID
     self.dictionaryStore = dictionaryStore
+    self.diagnosticsLedger = diagnosticsLedger
     model = configuration.resourceID
+  }
+
+  /// 「测试连接」(2026-12-08,docs/features/doubao-asr-diagnostics):用一个随机 request_id
+  /// 调一次**查询**,只看鉴权过没过。只发 query,绝不发 submit,不建识别任务、不产生费用。
+  /// 实测:1.0 有效 Key 回 HTTP 200 + `45000092`(查无此任务,2026-12-04);假 Key 在 1.0、2.0
+  /// 都回 HTTP 401 + `45000010`(2026-12-08)。2.0 有效 Key 实测(2026-12-08 build 1705,真实 App,
+  /// `volc.seedasr.auc`)同样回 HTTP 200 + `45000092`,卡片显示「连接成功」。判定仍保持放宽
+  /// (PR #338 评审 S1),宁可放过也不把有效 Key 误报成失败:
+  /// - 非 2xx:抛与精转相同的 `HTTPTransportError`(并按 submit/query 同一口径记日志和账本);
+  /// - 2xx 但没有 `X-Api-Status-Code`:对端不像火山,抛 `malformedResponse`;
+  /// - 2xx 且业务码是明确的鉴权错误(`authenticationStatusCodes`):抛 `serviceFailed`;
+  /// - 其余 2xx 判通过,实际业务码照样记进日志和账本,第一次真实结果可补进契约。
+  /// 网络错误原样抛出。
+  public func verifyCredentials(timeout: TimeInterval = 15) async throws {
+    guard configuration.endpoint.scheme?.lowercased() == "https" else {
+      throw VolcengineBatchTranscriptionError.insecureEndpoint
+    }
+    let probeID = requestID().uuidString
+    var request = URLRequest(
+      url: configuration.endpoint.appendingPathComponent("api/v3/auc/bigmodel/query"),
+      cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
+      timeoutInterval: timeout
+    )
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    addAuthenticationHeaders(to: &request)
+    request.setValue(configuration.resourceID, forHTTPHeaderField: "X-Api-Resource-Id")
+    request.setValue(probeID, forHTTPHeaderField: "X-Api-Request-Id")
+    request.httpBody = Data("{}".utf8)
+    let response: HTTPURLResponse
+    do {
+      (_, response) = try await checkedData(
+        for: request, operation: "connectionTest", requestID: probeID)
+    } catch {
+      Self.logger.error(
+        "connectionTest 失败 request_id=\(probeID, privacy: .public) error=\(Self.summarize(error), privacy: .private)"
+      )
+      throw error
+    }
+    let fields = diagnosticHeaders(response)
+    let rawCode = response.value(forHTTPHeaderField: "X-Api-Status-Code")?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let failure: VolcengineBatchTranscriptionError?
+    if rawCode?.isEmpty != false {
+      failure = .malformedResponse
+    } else if Self.authenticationStatusCodes.contains(rawCode ?? "") {
+      failure = .serviceFailed(code: fields.code, message: "", logID: fields.logID)
+    } else {
+      failure = nil
+    }
+    Self.logger.notice(
+      "connectionTest \(failure == nil ? "通过" : "未通过", privacy: .public) request_id=\(probeID, privacy: .public) http=\(response.statusCode, privacy: .public) code=\(fields.code, privacy: .public) logid=\(fields.logID, privacy: .public) resource=\(configuration.resourceID, privacy: .public)"
+    )
+    diagnosticsLedger.append(
+      event: "volcBatch.connectionTest",
+      severity: failure == nil ? .notice : .error,
+      source: "volc-batch",
+      correlationID: probeID,
+      fields: DiagnosticEventFields(
+        family: "batchASR",
+        operation: "connectionTest",
+        providerID: providerID,
+        model: configuration.resourceID,
+        outcome: failure == nil ? "success" : "failure",
+        httpStatus: response.statusCode,
+        providerErrorCode: fields.code,
+        providerLogID: fields.logID
+      )
+    )
+    if let failure { throw failure }
+  }
+
+  /// 2xx 时也表示鉴权没过的火山业务码:`45000010` Key 无效、`45000000` 没带 Key。
+  /// 实测这两种都走 HTTP 401/400,列在这里防火山改成 200 回。
+  public static let authenticationStatusCodes: Set<String> = ["45000000", "45000010"]
+
+  /// 与 `validatedData` 同一判定,但非 2xx 时先把 HTTP 状态、火山业务码(`X-Api-Status-Code`)和
+  /// `X-Tt-Logid` 记进日志(.public)和诊断账本,再抛**同一个** `HTTPTransportError.unsuccessfulStatus`
+  /// ——失败原因文字、401/403 → 精转密钥的归类不变。2026-12-08 精转 401 时这几项被 `validatedData`
+  /// 丢掉,只能推断是 Key 失效。`X-Api-Message` 是供应商自由文本(可能回显签名 URL),不记(PR #338 评审 R1)。
+  private func checkedData(
+    for request: URLRequest,
+    operation: String,
+    requestID: String
+  ) async throws -> (Data, HTTPURLResponse) {
+    let (data, response) = try await transport.data(for: request)
+    guard (200..<300).contains(response.statusCode) else {
+      recordHTTPRejection(response, operation: operation, requestID: requestID)
+      let body = String(data: data.prefix(2_048), encoding: .utf8) ?? ""
+      throw HTTPTransportError.unsuccessfulStatus(code: response.statusCode, body: body)
+    }
+    return (data, response)
+  }
+
+  private func recordHTTPRejection(
+    _ response: HTTPURLResponse,
+    operation: String,
+    requestID: String
+  ) {
+    let fields = diagnosticHeaders(response)
+    Self.logger.error(
+      "\(operation, privacy: .public) HTTP 被拒 request_id=\(requestID, privacy: .public) http=\(response.statusCode, privacy: .public) code=\(fields.code, privacy: .public) logid=\(fields.logID, privacy: .public)"
+    )
+    diagnosticsLedger.append(
+      event: "volcBatch.httpRejected",
+      severity: .error,
+      source: "volc-batch",
+      correlationID: requestID,
+      fields: DiagnosticEventFields(
+        family: "batchASR",
+        operation: operation,
+        providerID: providerID,
+        model: configuration.resourceID,
+        outcome: "failure",
+        category: (500..<600).contains(response.statusCode) ? "http5xx" : "http4xx",
+        httpStatus: response.statusCode,
+        providerErrorCode: fields.code,
+        providerLogID: fields.logID
+      )
+    )
+  }
+
+  /// 进日志和账本的只有业务码与 logid:先把本次凭证换成 `***`(纵深防御),再按
+  /// `DiagnosticSanitizer.token` 只留字母数字与 `._-`,缺失记「无」。
+  private func diagnosticHeaders(_ response: HTTPURLResponse) -> (code: String, logID: String) {
+    let secrets: [String]
+    switch configuration.authentication {
+    case .apiKey(let key):
+      secrets = [key]
+    case .legacy(_, let accessToken):
+      secrets = [accessToken]
+    }
+    func clean(_ name: String) -> String {
+      let redacted =
+        secrets
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+        .reduce(headerValue(name, from: response)) {
+          $0.replacingOccurrences(of: $1, with: "***")
+        }
+      return DiagnosticSanitizer.token(redacted, fallback: "无")
+    }
+    return (clean("X-Api-Status-Code"), clean("X-Tt-Logid"))
   }
 
   public func submit(
@@ -191,62 +373,65 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
         language: language,
         enableChannelSplit: enableChannelSplit,
         audioFormat: audioFormat,
-        requestID: injectedRequestID
+        requestID: injectedRequestID.map { BatchCompositeJobID.parse($0)?.primary ?? $0 }
       )
     }
+    let chunks =
+      detectionChunks.isEmpty
+      ? audioFiles.first.map { [BatchDetectionChunk(url: $0, offset: 0)] } ?? []
+      : detectionChunks
+    // 票 27:管线在第一笔提交前就把主稿和每个分段的 request_id 生成并落盘成组合身份,这里照用。
+    // 段数对不上(旧调用方只注入主稿 ID)时分段现场生成,行为同改动前。
+    let planned = injectedRequestID.flatMap(BatchCompositeJobID.parse)
+    let primaryRequestID = planned?.primary ?? injectedRequestID
+    let plannedChunkIDs: [String?] =
+      planned.map { $0.chunks.map(\.requestID) }.flatMap { $0.count == chunks.count ? $0 : nil }
+      ?? Array(repeating: nil, count: chunks.count)
     let primary = try await submitSingle(
       audioFiles: audioFiles,
       language: .auto,
       enableChannelSplit: enableChannelSplit,
       audioFormat: audioFormat,
-      requestID: injectedRequestID
+      requestID: primaryRequestID
     )
-    let chunks =
-      detectionChunks.isEmpty
-      ? audioFiles.first.map { [BatchDetectionChunk(url: $0, offset: 0)] } ?? []
-      : detectionChunks
-    var parts: [String] = []
+    var parts: [BatchCompositeJobID.Chunk] = []
     do {
-      for chunk in chunks {
-        let detected = try await submitSingle(
-          audioFiles: [chunk.url],
-          language: .autoLang,
-          enableChannelSplit: enableChannelSplit,
-          audioFormat: detectionChunks.isEmpty ? audioFormat : "m4a",
-          requestID: nil
-        )
-        parts.append(
-          detected.submissionRequestID + Self.offsetSeparator
-            + String(format: "%.3f", chunk.offset)
-        )
+      for (index, chunk) in chunks.enumerated() {
+        let chunkID = plannedChunkIDs[index] ?? requestID().uuidString
+        do {
+          let detected = try await submitSingle(
+            audioFiles: [chunk.url],
+            language: .autoLang,
+            enableChannelSplit: enableChannelSplit,
+            audioFormat: detectionChunks.isEmpty ? audioFormat : "m4a",
+            requestID: chunkID
+          )
+          parts.append(.init(requestID: detected.submissionRequestID, offset: chunk.offset))
+        } catch where BatchSubmitOutcome.isUnknown(error) {
+          // 这一段可能已被受理:留着它的 ID 照样查,查无此任务时按失败段处理(那段用主稿)。
+          parts.append(.init(requestID: chunkID, offset: chunk.offset))
+          throw error
+        }
       }
     } catch {
       // 已提交的分段照样查;一段都没交上就只用主稿。
       Self.logger.error(
         "自动判语种分段提交失败 request_id=\(primary.submissionRequestID, privacy: .public) submitted=\(parts.count, privacy: .public)/\(chunks.count, privacy: .public) error=\(Self.summarize(error), privacy: .private)"
       )
-      if parts.isEmpty { return primary }
+      if parts.isEmpty, planned == nil { return primary }
       // 没交上的段留占位,查询时按失败段处理:那段用主稿;主稿也失败时整体失败,
       // 不拿已交的几段冒充整场。
       for chunk in chunks.dropFirst(parts.count) {
-        parts.append(
-          Self.unsubmittedChunkID + Self.offsetSeparator
-            + String(format: "%.3f", chunk.offset)
-        )
+        parts.append(.init(requestID: BatchCompositeJobID.unsubmittedChunkID, offset: chunk.offset))
       }
     }
-    let compositeID = (parts + [primary.submissionRequestID])
-      .joined(separator: Self.compositeSeparator)
+    let compositeID = BatchCompositeJobID.make(chunks: parts, primary: primary.submissionRequestID)
     return BatchTranscriptionJob(
       id: compositeID,
       submissionRequestID: compositeID,
       billedAudioPasses: 2
     )
   }
-
-  private static let compositeSeparator = "+"
-  private static let offsetSeparator = "@"
-  private static let unsubmittedChunkID = "unsubmitted"
 
   private func submitSingle(
     audioFiles: [URL],
@@ -313,7 +498,8 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
     let data: Data
     let response: HTTPURLResponse
     do {
-      (data, response) = try await transport.validatedData(for: request)
+      (data, response) = try await checkedData(
+        for: request, operation: "submit", requestID: submissionRequestID)
     } catch {
       // HTTP 层失败留痕(R4):状态码/错误摘要;正文与凭证不进日志。
       Self.logger.error(
@@ -351,13 +537,12 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
   public func status(
     for job: BatchTranscriptionJob
   ) async throws -> BatchTranscriptionStatus {
-    let parts = job.id.components(separatedBy: Self.compositeSeparator)
-    guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty }) else {
+    guard let composite = BatchCompositeJobID.parse(job.id) else {
       return try await singleStatus(for: job)
     }
-    let requestIDs = parts.map { $0.components(separatedBy: Self.offsetSeparator)[0] }
+    let requestIDs = composite.chunks.map(\.requestID) + [composite.primary]
     func partStatus(_ requestID: String) async throws -> BatchTranscriptionStatus {
-      if requestID == Self.unsubmittedChunkID { return .failed("分段未提交") }
+      if requestID == BatchCompositeJobID.unsubmittedChunkID { return .failed("分段未提交") }
       if let cached = CompletedPartCache.shared.status(for: requestID) { return cached }
       let status = try await singleStatus(for: BatchTranscriptionJob(id: requestID))
       switch status {
@@ -368,10 +553,8 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
     }
     let primary = try await partStatus(requestIDs[requestIDs.count - 1])
     var detected: [(status: BatchTranscriptionStatus, offset: TimeInterval)] = []
-    for part in parts.dropLast() {
-      let pieces = part.components(separatedBy: Self.offsetSeparator)
-      let offset = pieces.count == 2 ? TimeInterval(pieces[1]) ?? 0 : 0
-      detected.append((try await partStatus(pieces[0]), offset))
+    for chunk in composite.chunks {
+      detected.append((try await partStatus(chunk.requestID), chunk.offset))
     }
     let statuses = [primary] + detected.map(\.status)
     let terminal = statuses.filter {
@@ -438,6 +621,77 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
     }
   }
 
+  /// 票 27:提交结果不明时按原 request_id 查任务在不在。`45000092`(查无此任务)回 `.notFound`;
+  /// 处理中、排队、完成与其它终态码都说明火山受理过这个 ID,回 `.found`。查询本身失败
+  /// (传输错误、非 2xx、缺状态码、55000031 繁忙)照样抛,调用方保持「未知」。
+  /// 2026-12-08 实测:客户端读超时放弃后 0.24 秒查是 45000092,约 2 秒后才变成处理中。
+  public func probeSubmission(requestID: String) async throws -> BatchSubmissionProbe {
+    guard configuration.endpoint.scheme?.lowercased() == "https" else {
+      throw VolcengineBatchTranscriptionError.insecureEndpoint
+    }
+    var request = URLRequest(
+      url: configuration.endpoint.appendingPathComponent("api/v3/auc/bigmodel/query"))
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    addAuthenticationHeaders(to: &request)
+    request.setValue(configuration.resourceID, forHTTPHeaderField: "X-Api-Resource-Id")
+    request.setValue(requestID, forHTTPHeaderField: "X-Api-Request-Id")
+    request.httpBody = Data("{}".utf8)
+    let response: HTTPURLResponse
+    do {
+      (_, response) = try await checkedData(
+        for: request, operation: "submitProbe", requestID: requestID)
+    } catch {
+      Self.logger.error(
+        "submitProbe 传输失败 request_id=\(requestID, privacy: .public) error=\(Self.summarize(error), privacy: .private)"
+      )
+      throw error
+    }
+    let fields = diagnosticHeaders(response)
+    guard let code = response.value(forHTTPHeaderField: "X-Api-Status-Code") else {
+      throw VolcengineBatchTranscriptionError.malformedResponse
+    }
+    switch code {
+    case Self.taskNotFoundStatusCode:
+      Self.logger.notice(
+        "submitProbe 查无此任务 request_id=\(requestID, privacy: .public) logid=\(fields.logID, privacy: .public)"
+      )
+      return .notFound
+    case "55000031":
+      throw VolcengineBatchTranscriptionError.serviceFailed(
+        code: code, message: headerValue("X-Api-Message", from: response), logID: fields.logID)
+    default:
+      if Self.authenticationStatusCodes.contains(code) {
+        throw VolcengineBatchTranscriptionError.serviceFailed(
+          code: code, message: "", logID: fields.logID)
+      }
+      Self.logger.notice(
+        "submitProbe 查到任务 request_id=\(requestID, privacy: .public) code=\(fields.code, privacy: .public) logid=\(fields.logID, privacy: .public)"
+      )
+      return .found
+    }
+  }
+
+  /// 查无此任务(2026-12-04/08 实测,1.0 与 2.0 相同)。
+  public static let taskNotFoundStatusCode = "45000092"
+
+  public func forModel(_ model: String) -> (any BatchTranscriptionProvider)? {
+    guard model != configuration.resourceID else { return self }
+    guard model.hasPrefix("volc.") else { return nil }
+    return VolcengineBatchTranscriptionProvider(
+      configuration: VolcengineBatchTranscriptionConfiguration(
+        authentication: configuration.authentication,
+        resourceID: model,
+        endpoint: configuration.endpoint,
+        hotwordContextEncoding: configuration.hotwordContextEncoding
+      ),
+      transport: transport,
+      requestID: requestID,
+      dictionaryStore: dictionaryStore,
+      diagnosticsLedger: diagnosticsLedger
+    )
+  }
+
   private func singleStatus(
     for job: BatchTranscriptionJob
   ) async throws -> BatchTranscriptionStatus {
@@ -458,7 +712,8 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
     let data: Data
     let response: HTTPURLResponse
     do {
-      (data, response) = try await transport.validatedData(for: request)
+      (data, response) = try await checkedData(
+        for: request, operation: "query", requestID: job.id)
     } catch {
       Self.logger.error(
         "query 传输失败 request_id=\(job.id, privacy: .public) error=\(Self.summarize(error), privacy: .private)"

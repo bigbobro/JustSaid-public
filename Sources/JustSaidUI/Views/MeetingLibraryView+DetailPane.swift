@@ -102,6 +102,7 @@ extension MeetingLibraryView {
                 }
           TranscriptDocumentView(
             rows: presentation.rows,
+            recognitionFlagIndexes: presentation.recognitionFlagIndexes,
             speakerFilters: model.speakerFilters,
             searchQuery: transcriptSearchQuery,
             speakers: presentation.displaySpeakers,
@@ -117,6 +118,7 @@ extension MeetingLibraryView {
             excludedRanges: selected.excludedRanges,
             excludedSpeakers: selected.excludedSpeakers,
             sleepPauses: selected.sleepPauses,
+            captureGapNotes: selected.transcriptGapNotes,
                   onExcludeLine: { line in
                     guard isCurrentContext() else { return }
                     model.excludeTranscriptLine(line, of: selected)

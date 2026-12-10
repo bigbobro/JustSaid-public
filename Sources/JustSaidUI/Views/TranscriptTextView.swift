@@ -1,6 +1,7 @@
 import AppKit
 import JustSaidCore
 import SwiftUI
+import Synchronization
 
 /// 独立压力目标读取的轻量计数器。计数只记录真正的 attributed rebuild 与滚动提交，
 /// 不参与渲染快照，因此 verification 自己不会制造额外更新。
@@ -83,6 +84,7 @@ public enum TranscriptTextKitDiagnostics {
 
 private struct TranscriptDocumentSnapshot: Equatable, Sendable {
   let rows: [TranscriptDisplayRow]
+  let recognitionFlagIndexes: Set<Int>
   let speakers: [String]
   let isSpeakerFiltered: Bool
   let bodyFontSize: CGFloat
@@ -109,8 +111,10 @@ private struct RenderedSpeechRange: Sendable {
 private struct BuiltTranscriptDocument: Sendable {
   let string: String
   let speechRanges: [RenderedSpeechRange]
-  /// 睡眠暂停接缝分隔行的正文 range(不含换行)。
+  /// 分隔行(睡眠暂停接缝与缺口行)的正文 range(不含换行)。
   var seamRanges: [NSRange] = []
+  /// 其中缺口行的那几条(capture-source-exit 票 04 第二轮),只用来给标识区分。
+  var captureGapSeamRanges: [NSRange] = []
 }
 
 private enum TranscriptDocumentBuildResult: Sendable {
@@ -146,13 +150,25 @@ private struct TranscriptTextActions {
   var beginProgrammaticScroll: () -> Void = {}
 }
 
-@MainActor
+/// 无障碍动作元素。AppKit 的无障碍方法没有隔离标注(NSAccessibilityProtocols.h 无 NS_SWIFT_UI_ACTOR),
+/// 所以这个类不隔离到主 actor,按下回调可以在任何线程进来：读动作不依赖调用线程，执行动作再切到主 actor。
 private final class TranscriptAccessibilityActionElement: NSAccessibilityElement {
-  var onPress: (() -> Void)?
+  // Mutex 保护：宿主视图在主 actor 上设置，无障碍回调在任意线程读取。
+  private let pressAction = Mutex<(@MainActor @Sendable () -> Void)?>(nil)
+
+  var onPress: (@MainActor @Sendable () -> Void)? {
+    get { pressAction.withLock { $0 } }
+    set { pressAction.withLock { $0 = newValue } }
+  }
 
   override func accessibilityPerformPress() -> Bool {
-    guard let onPress else { return false }
-    onPress()
+    guard let action = pressAction.withLock({ $0 }) else { return false }
+    if Thread.isMainThread {
+      // Safety invariant: 上一行已确认在主线程，主线程即主 actor 的执行器；就地执行，保持同步按下的时序。
+      MainActor.assumeIsolated { action() }
+    } else {
+      Task { @MainActor in action() }
+    }
     return true
   }
 }
@@ -160,6 +176,7 @@ private final class TranscriptAccessibilityActionElement: NSAccessibilityElement
 /// SwiftUI 只在此 seam 与 AppKit 交接；真正的文档树始终是一份 TextKit 2 storage。
 struct TranscriptTextView: NSViewRepresentable {
   let rows: [TranscriptDisplayRow]
+  var recognitionFlagIndexes: Set<Int> = []
   let speakers: [String]
   let isSpeakerFiltered: Bool
   let bodyFontSize: CGFloat
@@ -263,6 +280,7 @@ struct TranscriptTextView: NSViewRepresentable {
 
     let documentSnapshot = TranscriptDocumentSnapshot(
       rows: rows,
+      recognitionFlagIndexes: recognitionFlagIndexes,
       speakers: speakers,
       isSpeakerFiltered: isSpeakerFiltered,
       bodyFontSize: bodyFontSize
@@ -616,6 +634,7 @@ private enum TranscriptDocumentBuilder {
     var utf16Length = 0
     var speechRanges: [RenderedSpeechRange] = []
     var seamRanges: [NSRange] = []
+    var captureGapSeamRanges: [NSRange] = []
 
     // AppKit's character ranges are UTF-16 based. Track that offset explicitly while building a
     // Swift String so this detached phase stays Foundation-value-only and does not repeatedly walk
@@ -638,6 +657,14 @@ private enum TranscriptDocumentBuilder {
       case .sleepPauseSeam(let text):
         let start = append(text)
         seamRanges.append(NSRange(location: start, length: text.utf16.count))
+        _ = append("\n")
+      case .captureGapSeam(let text):
+        // 缺口分隔行和暂停接缝同一种样子(capture-source-exit 票 04 第二轮):同进 seamRanges 排版、画两侧细线,
+        // 另记一份只为标识区分。
+        let start = append(text)
+        let range = NSRange(location: start, length: text.utf16.count)
+        seamRanges.append(range)
+        captureGapSeamRanges.append(range)
         _ = append("\n")
       case .speech(let line):
         let paragraphStart = utf16Length
@@ -681,10 +708,15 @@ private enum TranscriptDocumentBuilder {
       BuiltTranscriptDocument(
         string: output,
         speechRanges: speechRanges,
-        seamRanges: seamRanges
+        seamRanges: seamRanges,
+        captureGapSeamRanges: captureGapSeamRanges
       )
     )
   }
+}
+
+private final class TranscriptRecognitionFlagLabel: NSTextField {
+  override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 @MainActor
@@ -711,6 +743,7 @@ private final class InteractiveTranscriptTextView: NSTextView {
   private var speechRanges: [RenderedSpeechRange] = []
   /// 睡眠暂停接缝分隔行;两侧细线在 `draw` 里按可见的那几条画。
   private var seamRanges: [NSRange] = []
+  private var captureGapSeamCount = 0
   private var visibleSeamRects: [NSRect] = []
   private var speechRangeByLineIndex: [Int: RenderedSpeechRange] = [:]
   /// Rendering attributes are installed only for the current viewport. Keeping this set lets us
@@ -721,6 +754,8 @@ private final class InteractiveTranscriptTextView: NSTextView {
   private var menuActions: [() -> Void] = []
   private var markerViews: [NSView] = []
   private var visibleDecorations: [VisibleTranscriptDecoration] = []
+  private var recognitionFlagLabels: [TranscriptRecognitionFlagLabel] = []
+  private lazy var recognitionFlagSize = makeRecognitionFlagLabel().fittingSize
   /// 视口最上面那一句的时间。筛选发言人会把可见行整组换掉,原来的滚动偏移在新内容里
   /// 指向别处,于是画面直接弹走,人不知道自己刚才看到哪了(owner 2026-09-20)。
   /// 记住这个时间,换完内容再落回同一处。
@@ -845,6 +880,7 @@ private final class InteractiveTranscriptTextView: NSTextView {
     documentSnapshot = snapshot
     speechRanges = document.speechRanges
     seamRanges = document.seamRanges
+    captureGapSeamCount = document.captureGapSeamRanges.count
     speechRangeByLineIndex = Dictionary(
       uniqueKeysWithValues: document.speechRanges.map { ($0.line.index, $0) }
     )
@@ -1337,6 +1373,23 @@ private final class InteractiveTranscriptTextView: NSTextView {
 
   /// 「不进纪要」标签的命中区,draw 时记下。
   private var badgeRects: [Int: NSRect] = [:]
+  private lazy var exclusionBadgeText = NSAttributedString(
+    string: "不进纪要",
+    attributes: [
+      .font: NSFont.systemFont(ofSize: Tokens.FontSize.micro, weight: .semibold),
+      .foregroundColor: NSColor(Tokens.V1.Color.ink2),
+    ]
+  )
+
+  private func exclusionBadgeFrame(after timestamp: NSRect) -> NSRect {
+    let textSize = exclusionBadgeText.size()
+    let padX = Tokens.Spacing.xxs
+    let padY: CGFloat = 1
+    return NSRect(
+      x: timestamp.maxX + Tokens.Spacing.xxs, y: timestamp.minY - padY,
+      width: textSize.width + padX * 2, height: textSize.height + padY * 2
+    )
+  }
 
   override func resetCursorRects() {
     super.resetCursorRects()
@@ -1415,24 +1468,11 @@ private final class InteractiveTranscriptTextView: NSTextView {
 
         // 标签画成一枚实心胶囊,不再是半透明的字。它同时是撤销入口,点一下就恢复,
         // 半透明的东西看着像装饰,没人会去点。
-        let attributes: [NSAttributedString.Key: Any] = [
-          .font: NSFont.systemFont(ofSize: Tokens.FontSize.micro, weight: .semibold),
-          .foregroundColor: NSColor(Tokens.V1.Color.ink2),
-        ]
-        let label = NSString(string: "不进纪要")
-        let textSize = label.size(withAttributes: attributes)
-        let padX = Tokens.Spacing.xxs
-        let padY: CGFloat = 1
-        let pill = NSRect(
-          x: timestampRect.maxX + Tokens.Spacing.xxs,
-          y: timestampRect.minY - padY,
-          width: textSize.width + padX * 2,
-          height: textSize.height + padY * 2
-        )
+        let pill = exclusionBadgeFrame(after: timestampRect)
         NSColor(Tokens.V1.Color.paper3).setFill()
         NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
-        label.draw(
-          at: NSPoint(x: pill.minX + padX, y: timestampRect.minY), withAttributes: attributes)
+        exclusionBadgeText.draw(
+          at: NSPoint(x: pill.minX + Tokens.Spacing.xxs, y: timestampRect.minY))
         badgeRects[range.line.index] = pill.insetBy(dx: -2, dy: -2)
       }
     }
@@ -1677,6 +1717,7 @@ private final class InteractiveTranscriptTextView: NSTextView {
         timestampRect: localRect(for: range.timestampRange)
       )
     }
+    updateRecognitionFlagLabels()
     updateExcludedForeground(for: visibleRanges)
     // 只量可见发言段附近的分隔行:远处的 range 去 ensureLayout 会把长转写整段排版一遍。
     let nearbyStart = (visibleRanges.first?.paragraphRange.location ?? 0) - 256
@@ -1691,6 +1732,47 @@ private final class InteractiveTranscriptTextView: NSTextView {
     reportViewportAnchor()
     window?.invalidateCursorRects(for: self)
     needsDisplay = true
+  }
+
+  private func updateRecognitionFlagLabels() {
+    let indexes = documentSnapshot?.recognitionFlagIndexes ?? []
+    let viewport = visibleRect
+    let positions = visibleDecorations.compactMap { decoration -> (index: Int, frame: NSRect)? in
+      let range = decoration.rendered
+      guard indexes.contains(range.line.index), let timestamp = decoration.timestampRect else {
+        return nil
+      }
+      let trailingX = isExcluded(range, snapshot: styleSnapshot)
+        ? exclusionBadgeFrame(after: timestamp).maxX : timestamp.maxX
+      let size = recognitionFlagSize
+      let frame = NSRect(
+        x: trailingX + Tokens.V1.Space.xs, y: timestamp.midY - size.height / 2,
+        width: size.width, height: size.height)
+      return viewport.contains(frame) ? (range.line.index, frame) : nil
+    }
+
+    // Reuse the visible labels as rows scroll by. They stay outside the text layout and storage.
+    while recognitionFlagLabels.count > positions.count {
+      recognitionFlagLabels.removeLast().removeFromSuperview()
+    }
+    while recognitionFlagLabels.count < positions.count {
+      let label = makeRecognitionFlagLabel()
+      addSubview(label)
+      recognitionFlagLabels.append(label)
+    }
+    for (label, position) in zip(recognitionFlagLabels, positions) {
+      let identifier = NSUserInterfaceItemIdentifier(
+        "transcript.document.recognition-flag.\(position.index)")
+      if label.identifier != identifier { label.identifier = identifier }
+      if label.frame != position.frame { label.frame = position.frame }
+    }
+  }
+
+  private func makeRecognitionFlagLabel() -> TranscriptRecognitionFlagLabel {
+    let label = TranscriptRecognitionFlagLabel(labelWithString: "疑似误识别")
+    label.font = NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size, weight: .regular)
+    label.textColor = NSColor(Tokens.V1.Color.ink3)
+    return label
   }
 
   private func reportViewportAnchor() {
@@ -1765,11 +1847,13 @@ private final class InteractiveTranscriptTextView: NSTextView {
         .compactMap { $0 }
         .joined(separator: "；")
     )
-    timestampAccessibilityElement.onPress =
-      selectionEnabled
-      ? { [weak self] in
+    if selectionEnabled {
+      timestampAccessibilityElement.onPress = { [weak self] in
         self?.actions.onSelectTimestamp(range.line.index, false)
-      } : nil
+      }
+    } else {
+      timestampAccessibilityElement.onPress = nil
+    }
   }
 
   private func accessibilityStateHelp(for range: RenderedSpeechRange) -> String? {
@@ -1788,8 +1872,11 @@ private final class InteractiveTranscriptTextView: NSTextView {
     markerViews.removeAll(keepingCapacity: true)
     guard !speechRanges.isEmpty else { return }
     addMarker("transcript.document.chrome.timestamp")
-    for _ in seamRanges {
+    for _ in 0..<max(0, seamRanges.count - captureGapSeamCount) {
       addMarker("transcript.document.sleep-seam")
+    }
+    for _ in 0..<captureGapSeamCount {
+      addMarker("transcript.document.capture-gap-seam")
     }
     if speechRanges.contains(where: { isExcluded($0, snapshot: styleSnapshot) }) {
       addMarker("transcript.document.excluded")

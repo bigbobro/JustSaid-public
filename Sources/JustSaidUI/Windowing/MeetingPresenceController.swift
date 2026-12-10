@@ -49,9 +49,11 @@ public final class MeetingPresenceController: ObservableObject {
   let promptPanel = MeetingPromptPanelController()
   private var promptCancellable: AnyCancellable?
   private var sleepPromptCancellable: AnyCancellable?
-  /// 会议检测给的提醒与醒来提问各存一份,胶囊上同一时刻只显示一种,醒来提问排在最前。
+  private var resumeInFlightCancellable: AnyCancellable?
+  private var resumeRecording: (() -> Void)?
+  /// 会议检测给的提醒与暂停提问各存一份,胶囊上同一时刻只显示一种,暂停提问排在最前。
   private var detectionPrompt: MeetingPrompt?
-  private var sleepWakePrompt: SleepWakePrompt?
+  private var pausePrompt: PausePrompt?
   private(set) weak var recordingSession: RecordingSession?
   private weak var mainWindow: NSWindow?
   private let sound: NameAlertSoundPlaying
@@ -59,6 +61,8 @@ public final class MeetingPresenceController: ObservableObject {
   private var windowTokens: [NSObjectProtocol] = []
   private var backgroundTask: Task<Void, Never>?
   private var isRecording = false
+  /// 整场暂停(录音相位内 `sleepPause != nil`):把手换暂停字形、小窗出暂停带。
+  private var isRecordingPaused = false
   private var hasPending = false
   private var displayMode: NameAlertPreferences.DisplayMode
   private var reminderStyle: NameAlertPreferences.ReminderStyle
@@ -116,10 +120,10 @@ public final class MeetingPresenceController: ObservableObject {
       }
   }
 
-  /// 接入醒来提问(录音中电脑睡眠):内容由协调者给,两颗按钮回到协调者。
+  /// 接入暂停提问(合盖醒来,或主动暂停的 15 分钟、通话结束、醒来):内容由协调者给,两颗按钮回到协调者。
   /// 与会议检测开关无关:检测提醒关着时它也出现。
-  func bindSleepWakePrompt(
-    _ prompts: AnyPublisher<SleepWakePrompt?, Never>,
+  func bindPausePrompt(
+    _ prompts: AnyPublisher<PausePrompt?, Never>,
     onEnd: @escaping () -> Void,
     onContinue: @escaping () -> Void
   ) {
@@ -129,14 +133,22 @@ public final class MeetingPresenceController: ObservableObject {
       .removeDuplicates()
       .sink { [weak self] prompt in
         guard let self else { return }
-        self.sleepWakePrompt = prompt
+        self.pausePrompt = prompt
         self.applyPrompt()
       }
   }
 
+  /// 小窗暂停带「继续记录」交给协调者(`resumePausedMeeting(origin: .overlay)`),继续进行中按钮不可点。
+  func bindRecordingResume(_ resume: @escaping () -> Void, isResuming: AnyPublisher<Bool, Never>) {
+    resumeRecording = resume
+    resumeInFlightCancellable = isResuming
+      .removeDuplicates()
+      .sink { [weak self] resuming in self?.overlayModel.isResumingRecording = resuming }
+  }
+
   private func applyPrompt() {
     promptPanel.apply(
-      prompt: detectionPrompt, sleepPrompt: sleepWakePrompt,
+      prompt: detectionPrompt, sleepPrompt: pausePrompt,
       belowStrongAlert: surface == .strongAlert)
   }
 
@@ -153,6 +165,8 @@ public final class MeetingPresenceController: ObservableObject {
     panels.apply(surface: .none, isPending: false, isRecording: false)
     promptCancellable = nil
     sleepPromptCancellable = nil
+    resumeInFlightCancellable = nil
+    resumeRecording = nil
     promptPanel.invalidate()
   }
 
@@ -220,6 +234,21 @@ public final class MeetingPresenceController: ObservableObject {
     overlayModel.onResumeMicrophone = { [weak self] in
       self?.recordingSession?.resumeMicrophone()
     }
+    // 暂停带「继续记录」:与醒来提问的「继续记录」做同一件事;两路起好、开门以后暂停带自己收起。
+    // 协调者接上以后走它(`bindRecordingResume`);没接时(只装呈现宿主的验证)直接继续。
+    overlayModel.onResumeRecording = { [weak self] in
+      guard let self, !self.overlayModel.isResumingRecording else { return }
+      if let resumeRecording = self.resumeRecording {
+        resumeRecording()
+        return
+      }
+      guard let session = self.recordingSession else { return }
+      self.overlayModel.isResumingRecording = true
+      Task { @MainActor [weak self] in
+        _ = await session.resumePause(origin: .overlay)
+        self?.overlayModel.isResumingRecording = false
+      }
+    }
     overlayModel.onAcknowledge = { [weak self] eventID in
       self?.nameAlerts.acknowledge(eventID: eventID)
     }
@@ -266,6 +295,17 @@ public final class MeetingPresenceController: ObservableObject {
         summaryFeed.ingest(recordingSession.liveSegments)
       }
       .store(in: &cancellables)
+    // 整场暂停中会中总结两个通道都不跑,继续时重开(manual-pause 票 01)。
+    recordingSession.$sleepPause
+      .map { $0 != nil }
+      .removeDuplicates()
+      .dropFirst()
+      .sink { [weak summaryFeed, weak recordingSession] paused in
+        // 暂停中结束会议时暂停态也会清掉,那不是继续:不重开通道,由结束路径停掉总结。
+        guard paused || recordingSession?.phase == .recording else { return }
+        summaryFeed?.setPaused(paused)
+      }
+      .store(in: &cancellables)
     // 结果任务一次追加会连发 removeAll/append/sort 几次发布;合并到本轮末尾只 ingest 一次,
     // 与原先主窗 onChange 每次视图更新一次的节奏一致(ingest 会读 meeting.json)。
     recordingSession.$liveSegments
@@ -286,6 +326,20 @@ public final class MeetingPresenceController: ObservableObject {
       .removeDuplicates()
       .sink { [weak self] paused in
         self?.overlayModel.isMicrophonePaused = paused
+      }
+      .store(in: &cancellables)
+    // 整场暂停只在录音相位内有意义(与轨上录制块同一判定)。
+    recordingSession.$sleepPause
+      .combineLatest(recordingSession.$phase)
+      .map { pause, phase in phase == .recording ? pause?.surfaceTitle : nil }
+      .removeDuplicates()
+      .sink { [weak self] title in
+        guard let self else { return }
+        if self.overlayModel.recordingPauseTitle != title {
+          self.overlayModel.recordingPauseTitle = title
+        }
+        self.isRecordingPaused = title != nil
+        self.recompute()
       }
       .store(in: &cancellables)
   }
@@ -348,7 +402,9 @@ public final class MeetingPresenceController: ObservableObject {
     if surface != next {
       surface = next
     }
-    panels.apply(surface: next, isPending: hasPending, isRecording: isRecording)
+    panels.apply(
+      surface: next, isPending: hasPending, isRecording: isRecording,
+      isRecordingPaused: isRecordingPaused)
     promptPanel.restack(belowStrongAlert: next == .strongAlert)
   }
 }

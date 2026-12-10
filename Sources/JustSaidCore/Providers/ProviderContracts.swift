@@ -257,6 +257,21 @@ public protocol BatchTranscriptionProvider: Sendable {
     detectionChunks: [BatchDetectionChunk]
   ) async throws -> BatchTranscriptionJob
   func status(for job: BatchTranscriptionJob) async throws -> BatchTranscriptionStatus
+  /// 提交结果不明(超时、断线、响应读不出)时,按原 request_id 查一次任务在不在(票 27)。
+  /// 单个 request_id,不认组合身份;查询本身失败就抛错,调用方保持「未知」,绝不当成查无此任务。
+  /// 必须是协议要求(同上)。默认实现见扩展。
+  func probeSubmission(requestID: String) async throws -> BatchSubmissionProbe
+  /// 换成指定模型(火山资源 ID)的同一渠道 provider:提交结果未知期间用户切了模型,
+  /// 仍要用提交时的模型去查原任务。不支持时返回 nil。
+  func forModel(_ model: String) -> (any BatchTranscriptionProvider)?
+}
+
+/// 按原 request_id 查到的任务存在性(票 27)。
+public enum BatchSubmissionProbe: Equatable, Sendable {
+  /// 火山有这个任务(排队、处理中或任何终态):提交已被受理。
+  case found
+  /// 火山明确回「查无此任务」。提交后头几秒也会这样回(2026-12-08 实测),只有过了宽限才可信。
+  case notFound
 }
 
 extension BatchTranscriptionProvider {
@@ -311,6 +326,61 @@ extension BatchTranscriptionProvider {
 extension BatchTranscriptionProvider {
   public var providerID: String { "batch-asr" }
   public var model: String { "unknown" }
+
+  /// 桩与不区分「查无此任务」的实现:查得到任何状态都当作已受理(保守:宁可只续查,不重交)。
+  public func probeSubmission(requestID: String) async throws -> BatchSubmissionProbe {
+    _ = try await status(for: BatchTranscriptionJob(id: requestID))
+    return .found
+  }
+
+  public func forModel(_ model: String) -> (any BatchTranscriptionProvider)? {
+    model == self.model ? self : nil
+  }
+}
+
+/// 日语、韩语会议的组合任务身份 `段1@起点秒+段2@起点秒+…+主稿`(主稿放最后)。
+/// 管线在第一笔提交前就生成并落盘整串(票 27),provider 按它提交、按它查询。
+public enum BatchCompositeJobID {
+  public static let separator = "+"
+  public static let offsetSeparator = "@"
+  /// 没交上的分段占位:查询时当作失败段,那段只用主稿。
+  public static let unsubmittedChunkID = "unsubmitted"
+
+  public struct Chunk: Equatable, Sendable {
+    public let requestID: String
+    public let offset: TimeInterval
+
+    public init(requestID: String, offset: TimeInterval) {
+      self.requestID = requestID
+      self.offset = offset
+    }
+
+    public var isUnsubmitted: Bool { requestID == BatchCompositeJobID.unsubmittedChunkID }
+  }
+
+  public static func make(chunks: [Chunk], primary: String) -> String {
+    (chunks.map { $0.requestID + offsetSeparator + String(format: "%.3f", $0.offset) } + [primary])
+      .joined(separator: separator)
+  }
+
+  /// 不是组合身份(单个 request_id)时返回 nil。
+  public static func parse(_ id: String) -> (chunks: [Chunk], primary: String)? {
+    let parts = id.components(separatedBy: separator)
+    guard parts.count >= 2, parts.allSatisfy({ !$0.isEmpty }) else { return nil }
+    let chunks = parts.dropLast().map { part -> Chunk in
+      let pieces = part.components(separatedBy: offsetSeparator)
+      return Chunk(
+        requestID: pieces[0],
+        offset: pieces.count == 2 ? TimeInterval(pieces[1]) ?? 0 : 0)
+    }
+    return (chunks, parts[parts.count - 1])
+  }
+
+  /// 组合身份里真正发给火山的 request_id(主稿与各分段,不含占位);单个 ID 原样返回。
+  public static func submittedRequestIDs(in id: String) -> [String] {
+    guard let parsed = parse(id) else { return [id] }
+    return [parsed.primary] + parsed.chunks.filter { !$0.isUnsubmitted }.map(\.requestID)
+  }
 }
 
 public struct StoredObject: Equatable, Sendable {

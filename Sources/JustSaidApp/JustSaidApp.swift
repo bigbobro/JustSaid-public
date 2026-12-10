@@ -114,7 +114,6 @@ struct JustSaidApp: App {
         laneFailureContextResolver: { lane in
           providerSettings.failureContext(feature: .liveSummary, lane: lane)
         },
-        postMeetingPipelineResolver: postMeetingPipelineResolver,
         meetingStore: meetingStore,
         postMeetingTasks: postMeetingTasks
       )
@@ -145,6 +144,9 @@ struct JustSaidApp: App {
       modelAssets: modelAssetManager
     )
     appCoordinator.appUpdates = appUpdater?.model
+    // 长会议性能票 07:启动 1 分钟、每场散会 5 分钟各记一次本进程内存,只进诊断账本,不上界面。
+    // 退出时没到点的不记。接线在 `install` 里,由 RecordingSessionVerification 覆盖。
+    ProcessMemorySampler.install(recordingSession: recordingSession, postMeetingTasks: postMeetingTasks)
     QuitConfirmation.install(recordingSession: recordingSession, appCoordinator: appCoordinator)
     SystemPowerHook.install(appCoordinator: appCoordinator, recordingSession: recordingSession)
   }
@@ -339,12 +341,14 @@ private struct MeetingSessionCommands: Commands {
         appCoordinator.requestToggleChat()
       }
       .keyboardShortcut("x", modifiers: [.command, .option])
-      .disabled(recordingSession.startedAt == nil || !isRecording)
+      .disabled(
+        recordingSession.startedAt == nil || !isRecording || recordingSession.sleepPause != nil)
       Button(recordingSession.isMicrophonePaused ? "恢复麦克风" : "暂停麦克风") {
         appCoordinator.requestToggleMicrophonePause()
       }
       .keyboardShortcut("p", modifiers: [.command, .option])
-      .disabled(!isRecording)
+      .disabled(!isRecording || recordingSession.sleepPause != nil)
+      RecordingPauseMenuItem(appCoordinator: appCoordinator, recordingSession: recordingSession)
       Divider()
       Button("结束会议") { appCoordinator.requestEndMeeting() }
         .disabled(!isRecording)

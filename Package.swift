@@ -50,6 +50,7 @@ let package = Package(
         .target(name: "JustSaidWebRTCApm", condition: .when(platforms: [.macOS])),
         .target(name: "JustSaidTranscribe", condition: .when(platforms: [.macOS])),
       ],
+      swiftSettings: [.swiftLanguageMode(.v6)],
       linkerSettings: [
         .linkedFramework("AudioToolbox"),
         .linkedFramework("AVFoundation"),
@@ -63,6 +64,7 @@ let package = Package(
     .target(
       name: "JustSaidUI",
       dependencies: ["JustSaidCore"],
+      swiftSettings: [.swiftLanguageMode(.v6)],
       linkerSettings: [
         .linkedFramework("Carbon")
       ]

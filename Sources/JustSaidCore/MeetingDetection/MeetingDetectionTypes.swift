@@ -9,7 +9,12 @@ public struct AudioProcessSample: Equatable, Sendable {
   /// `proc_name`，bundle ID 为空时用来区分不同的命令行进程。
   public var processName: String
   public var isRunningInput: Bool
-  public var isRunningOutput: Bool
+  /// nil means Core Audio could not read this property.
+  public var runningOutput: Bool?
+  public var isRunningOutput: Bool {
+    get { runningOutput == true }
+    set { runningOutput = newValue }
+  }
 
   public init(
     pid: Int32,
@@ -17,14 +22,14 @@ public struct AudioProcessSample: Equatable, Sendable {
     bundleID: String = "",
     processName: String = "",
     isRunningInput: Bool,
-    isRunningOutput: Bool
+    isRunningOutput: Bool?
   ) {
     self.pid = pid
     self.parentPID = parentPID
     self.bundleID = bundleID
     self.processName = processName
     self.isRunningInput = isRunningInput
-    self.isRunningOutput = isRunningOutput
+    self.runningOutput = isRunningOutput
   }
 }
 

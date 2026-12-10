@@ -13,25 +13,29 @@ public struct SystemAudioScopeRecord: Codable, Equatable, Sendable {
   public var mode: Mode
   /// 按 App 时的显示名与主程序 bundle ID；全局为 nil（回退的场次保留，说明原本想录谁）。
   public var appName: String?
+  /// Only written for a confirmed idle tail with no effective system audio.
+  public var idleTailStartedAt: TimeInterval?
   public var bundleID: String?
   /// 录制中 pid 集合扩大的次数。
   public var pidSetChanges: Int
-  /// 回退成全局的原因：`noProcesses`、`tapFailed`、`expandFailed`、`userSwitched`。
+  /// 回退成全局的原因：`noProcesses`、`tapFailed`、`expandFailed`、`userSwitched`、`sourceGone`、
+  /// `globalRebuildFailed`（取值见 `SystemAudioScopeFallbackReason`）。
   public var fallbackReason: String?
 
   public init(
     mode: Mode, appName: String? = nil, bundleID: String? = nil,
-    pidSetChanges: Int = 0, fallbackReason: String? = nil
+    pidSetChanges: Int = 0, fallbackReason: String? = nil, idleTailStartedAt: TimeInterval? = nil
   ) {
     self.mode = mode
     self.appName = appName
     self.bundleID = bundleID
     self.pidSetChanges = pidSetChanges
     self.fallbackReason = fallbackReason
+    self.idleTailStartedAt = idleTailStartedAt
   }
 
   private enum CodingKeys: String, CodingKey {
-    case mode, appName, bundleID, pidSetChanges, fallbackReason
+    case mode, appName, bundleID, pidSetChanges, fallbackReason, idleTailStartedAt
   }
 
   public init(from decoder: Decoder) throws {
@@ -42,6 +46,20 @@ public struct SystemAudioScopeRecord: Codable, Equatable, Sendable {
     bundleID = try container.decodeIfPresent(String.self, forKey: .bundleID)
     pidSetChanges = try container.decodeIfPresent(Int.self, forKey: .pidSetChanges) ?? 0
     fallbackReason = try container.decodeIfPresent(String.self, forKey: .fallbackReason)
+    idleTailStartedAt = try container.decodeIfPresent(TimeInterval.self, forKey: .idleTailStartedAt)
+  }
+}
+
+extension SystemAudioScopeRecord {
+  /// 散会后会议页的中性一行(capture-source-exit 已批 W2):按 App 录制时这个 App 中途找不到了
+  /// (`sourceGone`),改录全部系统声音,且系统声音没有缺失。只认 `sourceGone`:`expandFailed`
+  /// (家族还在、新进程接不上)时 App 并没有找不到,不说。没有 App 名时不说(说不清是谁)。
+  /// - Parameter systemAudioMissing: 这场的系统声音有没有缺失(`CaptureGapSummary.missingGap(for: .systemAudio)`)。
+  public func sourceGoneNote(systemAudioMissing: Bool) -> String? {
+    guard fallbackReason == SystemAudioScopeFallbackReason.sourceGone.rawValue, !systemAudioMissing,
+      let appName, !appName.isEmpty
+    else { return nil }
+    return "\(appName)中途退出，之后录的是全部系统声音。"
   }
 }
 
@@ -50,6 +68,9 @@ public enum SystemAudioScopeFallbackReason: String, Sendable {
   case tapFailed
   case expandFailed
   case userSwitched
+  case callEndedContinue
+  /// 录制中被录的 App 的进程全没了（范围采样、继续记录或看门狗重建时重新读家族为空），改录全部系统声音。
+  case sourceGone
   /// 改录全局的重建连续失败，采集可能已断，交给路级健康看门狗继续恢复。
   case globalRebuildFailed
 }
@@ -58,10 +79,31 @@ public enum SystemAudioScopeFallbackReason: String, Sendable {
 public enum SystemAudioScopeNotice: Equatable, Sendable {
   /// 按 App 录没成，已改为录制全部系统声音。信息级，不丢内容。
   case fellBackToGlobal
-  /// 按 App 的 tap 建好了，但该 App 在出声时 tap 里一直是数字零：声音很可能来自它之外的进程。
-  case silentTap(appName: String)
+  /// 应用有输出 I/O，收到的有效帧持续为数字静音。
+  case silentTap(appName: String?)
+  case sourceIdle(appName: String?)
   /// 改录全局也没成功（重试仍失败）：系统声音现在可能没在录。警示级。
   case rebuildFailed(appName: String)
+
+  public static func sourceIdleText(appName: String?) -> String {
+    guard let appName, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return "当前录制范围内没有系统声音。"
+    }
+    let trimmedName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let needsSpace = trimmedName.range(of: "[\\p{Latin}\\p{Nd}]$", options: .regularExpression) != nil
+    return trimmedName + (needsSpace ? " " : "") + "现在没有声音。"
+  }
+}
+
+/// Output I/O indicates whether the source can supply frames, regardless of its volume.
+public enum SystemAudioSourceOutput: String, Codable, Sendable {
+  case active, idle, unknown
+
+  init(family: [AudioProcessSample]) {
+    if family.contains(where: \.isRunningOutput) { self = .active }
+    else if !family.isEmpty && family.allSatisfy({ $0.runningOutput == false }) { self = .idle }
+    else { self = .unknown }
+  }
 }
 
 /// 按 App 录制中的决策（纯逻辑，输入是带时间的家族读数与 tap 峰值，便于合成验证）。
@@ -94,8 +136,7 @@ public struct SystemAudioScopePlanner: Sendable {
     self.zeroOfferSeconds = zeroOfferSeconds
   }
 
-  /// `tapPeak` 是上次读数以来 tap 收到的最大 RMS；nil = 这段时间一帧都没收到，同样按「没听到」算
-  /// （帧停摆另由路级健康看门狗处理）。
+  /// `tapPeak` 是上次读数以来 tap 收到的最大 RMS。nil 表示没收到帧，由健康看门狗处理。
   public mutating func evaluate(
     family: [AudioProcessSample], tapPeak: Float?, at now: Date
   ) -> Decision {
@@ -107,8 +148,8 @@ public struct SystemAudioScopePlanner: Sendable {
       return .expand(pids: Set(family.map(\.pid)).sorted())
     }
 
-    let outputRunning = family.contains { $0.isRunningOutput }
-    if outputRunning, (tapPeak ?? 0) < Self.silenceThreshold {
+    let sourceOutput = SystemAudioSourceOutput(family: family)
+    if sourceOutput != .unknown, let tapPeak, tapPeak < Self.silenceThreshold {
       zeroRunSeconds += elapsed
     } else {
       zeroRunSeconds = 0

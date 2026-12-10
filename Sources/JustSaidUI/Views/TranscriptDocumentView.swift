@@ -9,6 +9,7 @@ import SwiftUI
 /// `transcript.md` 始终保持权威原文。
 public struct TranscriptDocumentView: View {
   let rows: [TranscriptDisplayRow]
+  let recognitionFlagIndexes: Set<Int>
   /// 空集 = 不筛。原来是 `String?`,只能盯一个人;实际读会是「发言人 1 和 3 聊得多,
   /// 把 2 关掉」,一次只能看一个人等于每看一句都要切一次(owner 2026-09-20)。
   let speakerFilters: Set<String>
@@ -21,6 +22,8 @@ public struct TranscriptDocumentView: View {
   var excludedSpeakers: [String] = []
   /// 本场睡眠暂停;闭合的那几条在接缝处画一条分隔行(只在呈现层,`transcript.md` 不动)。
   var sleepPauses: [SleepPause] = []
+  /// 缺口发生处的分隔行(capture-source-exit 票 04 第二轮),和暂停接缝同样插入、同样排版。
+  var captureGapNotes: [TranscriptGapNote] = []
   var onExcludeLine: ((TranscriptSpeechLine) -> Void)? = nil
   var onRemoveExclusion: ((UUID) -> Void)? = nil
   var onSetSpeakerExcluded: ((String, Bool) -> Void)? = nil
@@ -42,6 +45,7 @@ public struct TranscriptDocumentView: View {
 
   public init(
     rows: [TranscriptDisplayRow],
+    recognitionFlagIndexes: Set<Int> = [],
     speakerFilter: String? = nil,
     speakerFilters: Set<String>? = nil,
     searchQuery: String = "",
@@ -52,6 +56,7 @@ public struct TranscriptDocumentView: View {
     excludedRanges: [ExcludedRange] = [],
     excludedSpeakers: [String] = [],
     sleepPauses: [SleepPause] = [],
+    captureGapNotes: [TranscriptGapNote] = [],
     onExcludeLine: ((TranscriptSpeechLine) -> Void)? = nil,
     onRemoveExclusion: ((UUID) -> Void)? = nil,
     onSetSpeakerExcluded: ((String, Bool) -> Void)? = nil,
@@ -69,6 +74,7 @@ public struct TranscriptDocumentView: View {
     jumpRequest: Binding<TranscriptJumpRequest?> = .constant(nil)
   ) {
     self.rows = rows
+    self.recognitionFlagIndexes = recognitionFlagIndexes
     // 单人入口保留:验证程序与旧调用点照原样传 `speakerFilter:`。
     self.speakerFilters = speakerFilters ?? Set([speakerFilter].compactMap { $0 })
     self.onViewportAnchor = onViewportAnchor
@@ -80,6 +86,7 @@ public struct TranscriptDocumentView: View {
     self.excludedRanges = excludedRanges
     self.excludedSpeakers = excludedSpeakers
     self.sleepPauses = sleepPauses
+    self.captureGapNotes = captureGapNotes
     self.onExcludeLine = onExcludeLine
     self.onRemoveExclusion = onRemoveExclusion
     self.onSetSpeakerExcluded = onSetSpeakerExcluded
@@ -98,8 +105,10 @@ public struct TranscriptDocumentView: View {
 
   public var body: some View {
     // 分隔行在筛选之前插入:筛选或搜索时只留发言行,分隔行和 plain 行一样隐藏。
+    // 缺口行在暂停接缝之后插:缺口正好从暂停处开始时,先说暂停了多久,再说这里起没录到。
     let visibleRows = Self.filtering(
-      SleepPause.insertingSeams(into: rows, pauses: sleepPauses),
+      TranscriptGapNote.inserting(
+        into: SleepPause.insertingSeams(into: rows, pauses: sleepPauses), notes: captureGapNotes),
       to: speakerFilters, matching: searchQuery)
     let selectedIndexes = selectedLineIndexes
     ZStack(alignment: .bottom) {
@@ -113,6 +122,7 @@ public struct TranscriptDocumentView: View {
       } else {
         TranscriptTextView(
           rows: visibleRows,
+          recognitionFlagIndexes: recognitionFlagIndexes,
           speakers: speakers,
           isSpeakerFiltered: !speakerFilters.isEmpty,
           bodyFontSize: textScale.size(Tokens.FontSize.body),
@@ -133,7 +143,7 @@ public struct TranscriptDocumentView: View {
           onExcludeLine: onExcludeLine,
           // 批量标记与底部动作条共用 applySelection:选中多段后右键标记闲聊,
           // 结算的是整个选区,不是光标底下那一段(issue #25)。
-          onExcludeSelection: onExcludeRange == nil ? nil : applySelection,
+          onExcludeSelection: onExcludeRange == nil ? nil : { applySelection() },
           onRemoveExclusion: onRemoveExclusion,
           onSetSpeakerExcluded: onSetSpeakerExcluded,
           onRequestNaming: onRequestNaming,

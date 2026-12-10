@@ -3,14 +3,13 @@ import SwiftUI
 /// A fixed status column. Callers supply the full, contextual spoken/hover description.
 public struct StatusGlyph: View {
   public enum State: String, CaseIterable {
-    case done, running, attention, confirmed, none
+    case done, running, attention, none
 
     public var systemImage: String {
       switch self {
       case .done: return "checkmark"
       case .running: return "clock.arrow.circlepath"
       case .attention: return "exclamationmark.triangle"
-      case .confirmed: return "checkmark.circle"
       case .none: return "minus"
       }
     }
@@ -20,7 +19,6 @@ public struct StatusGlyph: View {
       case .done: return Tokens.V1.Color.ink3
       case .running: return Tokens.V1.Color.accent
       case .attention: return Tokens.V1.Color.warn
-      case .confirmed: return Tokens.V1.Color.ink2
       case .none: return Tokens.V1.Color.ink4
       }
     }
