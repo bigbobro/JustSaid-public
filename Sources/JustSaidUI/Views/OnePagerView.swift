@@ -112,7 +112,7 @@ struct OnePagerView<Trailing: View>: View {
       // 纪要生成失败时盘上只有速记:说它是「旧会议」会误导(10-06 现场截图)。
       Text(
         isQuickDraft
-          ? "正式纪要还没生成，下面是会中速记拼出的要点，未经精转核对。"
+          ? "正式纪要还没生成，下面是会中速记拼出的要点。"
           : "这场旧会议没有类型化骨架，已退化为纪要要点；原文没有被改写。"
       )
       .font(.system(size: textScale.size(Tokens.FontSize.secondary)))

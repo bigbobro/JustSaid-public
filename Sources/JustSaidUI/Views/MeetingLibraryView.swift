@@ -25,6 +25,8 @@ public struct MeetingLibraryView: View {
   @Environment(\.minutesUsesChatGPTPlan) var minutesUsesChatGPTPlan
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   @Environment(\.openStorageSettings) var openStorageSettings
+  @Environment(\.recheckCloudTranscription) var recheckCloudTranscription
+  @Environment(\.postMeetingTranscriptionSettings) var transcriptionSettings
   @FocusState var focusedMeetingTitleID: String?
   @FocusState var isTranscriptSearchFocused: Bool
   @FocusState var isLibrarySearchFocused: Bool
@@ -144,6 +146,9 @@ public struct MeetingLibraryView: View {
 
   public var body: some View {
     meetingActionDialogs(libraryBody)
+      .onChange(of: transcriptionSettings, initial: true) { _, settings in
+        model.transcriptionSettings = settings
+      }
   }
 
   // 修饰链按原顺序拆成几段，各段分别类型检查：托管 macOS runner 的工具链对整条约 30 个

@@ -51,7 +51,9 @@ struct TranscriptHistoryWriter {
 
   /// 完整归档且当前正文已不同，才阻止无版本凭据的旧 minutes 建议。
   /// 准备归档后失败/回滚仍是旧正文，不会仅因目录存在改变旧会议行为。
-  static func hasReplacedTranscript(at paths: MeetingPaths, transcriptData: Data) -> Bool {
+  static func hasReplacedTranscript(
+    at paths: MeetingPaths, transcriptData: Data, requirePreviousTranscript: Bool = false
+  ) -> Bool {
     let writer = Self(paths: paths, fileManager: .default)
     guard (try? writer.requireDirectory(paths.transcriptHistory)) != nil,
       let entries = try? writer.fileManager.contentsOfDirectory(
@@ -63,7 +65,8 @@ struct TranscriptHistoryWriter {
         (try? writer.requireDirectory(entry)) != nil,
         let data = try? writer.readRegularIfPresent(entry.appendingPathComponent("receipt.json")),
         let receipt = try? StructuredArtifactCodec.decode(Receipt.self, from: data),
-        receipt.version == 1
+        receipt.version == 1,
+        !requirePreviousTranscript || receipt.transcriptFingerprint != nil
       else { return false }
       return receipt.transcriptFingerprint != current
     }

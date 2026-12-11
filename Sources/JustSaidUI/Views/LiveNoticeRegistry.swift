@@ -174,10 +174,11 @@ public enum LiveNoticeRegistry {
     // 完整转写里缺口发生处插一行(capture-source-exit 票 04 第二轮)。会中的路级提示不受影响。
     // PostMeetingStatusBanner(同上 81):同一道 phase 门;`.none` 时整条结构不存在。
     // 失败是警示,进行中与完成是信息(README 第 73–74 行)。
-    if inputs.isAfterMeeting, inputs.postMeetingStage != .none {
+    if inputs.isAfterMeeting, inputs.postMeetingStage.hasPostMeetingBanner {
       let isFailure: Bool
       if case .failed = inputs.postMeetingStage { isFailure = true } else { isFailure = false }
-      let level: LiveNoticeLevel = isFailure ? .warn : .info
+      let isNeutral = inputs.postMeetingStage.unavailableBannerText != nil
+      let level: LiveNoticeLevel = isFailure ? .warn : (isNeutral ? .hint : .info)
       // **会后处理进行中永不折叠。** Banners.swift:38–40 那段注释是承重的:
       // 2026-07-29 实测反馈「点击结束之后看不到后续的内容了」——会后状态只在 Core 里
       // 有字段、界面从不呈现,且没有进入本场产物的入口。如果让「部分录音」(警示)

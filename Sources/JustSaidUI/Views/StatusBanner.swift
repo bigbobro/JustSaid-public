@@ -42,13 +42,13 @@ struct StatusBannerCore: View {
 
   @ViewBuilder
   var body: some View {
-    if stage != .none {
+    if stage.isRunning || isFailure || isFinished || stage.unavailableBannerText != nil {
       // 2026-09-20 并进 NoticeShell:原来失败态用 amber、其余用 acSoft(绿),
       // 而设计系统那张分级表写的是**警示 = warn-soft 底 + warn 图标,
       // 信息 = paper-2 底 + accent 图标**。绿底绿勾是另起的一套,
       // 在截图装置里把十三种摆在一起才看出来(owner 2026-09-20 要的验收材料)。
       NoticeShell(
-        level: isFailure ? .warn : .info,
+        level: isFailure ? .warn : (stage.unavailableBannerText != nil ? .hint : .info),
         systemImage: iconName,
         text: bodyText
       ) {
@@ -75,11 +75,17 @@ struct StatusBannerCore: View {
     return false
   }
 
+  private var isFinished: Bool {
+    if case .finished = stage { return true }
+    return false
+  }
+
   private var iconName: String {
     switch stage {
     case .running: return "arrow.triangle.2.circlepath"
     case .finished: return "checkmark.circle.fill"
     case .failed: return "exclamationmark.triangle.fill"
+    case .unavailable: return "info.circle"
     case .none: return ""
     }
   }
@@ -91,6 +97,8 @@ struct StatusBannerCore: View {
     case .running(let detail): return detail ?? "会后处理中"
     case .finished(let notice): return notice
     case .failed(let reason): return failedText(reason)
+    // M14: neutral, no retry. The two sentences belong only to their own reasons.
+    case .unavailable: return stage.unavailableBannerText ?? ""
     case .none: return ""
     }
   }
@@ -152,7 +160,7 @@ public struct PostMeetingStatusBanner: View {
       stage: stage,
       // issue #27:光说「未完成 + 原因」,用户既不知道录音还在不在、也不知道下一步去哪。
       // 右侧按钮「查看本场会议」只是导航,真正的修复动作在那一场的详情里,所以这里点名它。
-      failedText: { "会后处理未完成 · \(trimmedFailureReason($0))。录音已保留，可在本场会议重新精转。" },
+      failedText: { "会后处理未完成 · \(trimmedFailureReason($0))。录音已保留，可在本场会议处理。" },
       failedReasonProbeID: "cockpit.post-meeting.reason",
       probeID: { stage in
         let prefix = "cockpit.post-meeting"
@@ -160,6 +168,8 @@ public struct PostMeetingStatusBanner: View {
         case .running: return "\(prefix).running"
         case .finished: return "\(prefix).finished"
         case .failed: return "\(prefix).failed"
+        case .unavailable(let reason):
+          return stage.unavailableBannerText == nil ? "\(prefix).none" : "\(prefix).unavailable.\(reason)"
         case .none: return "\(prefix).none"
         }
       },
@@ -207,7 +217,7 @@ public struct MinutesGenerationStatusBanner: View {
         case .running: return "library.minutes-generation-progress"
         case .finished: return "library.minutes-generation-finished"
         case .failed: return "library.minutes-generation-failed"
-        case .none: return "library.minutes-generation-none"
+        case .none, .unavailable: return "library.minutes-generation-none"
         }
       },
       action: retryAction,

@@ -34,6 +34,7 @@ public enum EchoDeduplicator {
   public struct Result<Segment> {
     public let segments: [Segment]
     public let droppedCount: Int
+    public let trimmedCount: Int
   }
 
   /// 两路时间轴各自独立,同一句话的时间戳实测相差 0~2 秒;取 5 秒窗留足余量。
@@ -191,7 +192,8 @@ public enum EchoDeduplicator {
           if decision.wasDropped {
             count += 1
           }
-        }
+        },
+        trimmedCount: decisions.count(where: \.wasTrimmed)
       )
     }
 
@@ -265,12 +267,13 @@ public enum EchoDeduplicator {
     }
     let systemIndex = SystemWindowIndex(windows: systemWindows)
     guard !systemIndex.isEmpty else {
-      return Result(segments: segments, droppedCount: 0)
+      return Result(segments: segments, droppedCount: 0, trimmedCount: 0)
     }
 
     var kept: [Segment] = []
     kept.reserveCapacity(segments.count)
     var droppedCount = 0
+    var trimmedCount = 0
     for segment in segments {
       guard isMicrophone(segment) else {
         kept.append(segment)
@@ -285,11 +288,12 @@ public enum EchoDeduplicator {
       )
       if let output = decision.segment {
         kept.append(output)
+        if decision.wasTrimmed { trimmedCount += 1 }
       } else {
         droppedCount += 1
       }
     }
-    return Result(segments: kept, droppedCount: droppedCount)
+    return Result(segments: kept, droppedCount: droppedCount, trimmedCount: trimmedCount)
   }
 
   private static func evaluate(
@@ -297,7 +301,7 @@ public enum EchoDeduplicator {
     systemIndex: SystemWindowIndex
   ) -> TranscriptDecision {
     guard segment.source == .me else {
-      return TranscriptDecision(segment: segment, wasDropped: false)
+      return TranscriptDecision(segment: segment, wasDropped: false, wasTrimmed: false)
     }
     let decision = evaluate(
       segment,
@@ -306,7 +310,8 @@ public enum EchoDeduplicator {
       text: segment.text,
       systemIndex: systemIndex
     )
-    return TranscriptDecision(segment: decision.segment, wasDropped: decision.segment == nil)
+    return TranscriptDecision(
+      segment: decision.segment, wasDropped: decision.segment == nil, wasTrimmed: decision.wasTrimmed)
   }
 
   private static func evaluate<Segment: EchoDeduplicatableSegment>(
@@ -362,7 +367,7 @@ public enum EchoDeduplicator {
       return SegmentDecision(segment: nil)
     }
     return SegmentDecision(
-      segment: segment.replacingEchoText(with: keptFragments.joined())
+      segment: segment.replacingEchoText(with: keptFragments.joined()), wasTrimmed: true
     )
   }
 
@@ -493,11 +498,13 @@ public enum EchoDeduplicator {
 
   private struct SegmentDecision<Segment> {
     let segment: Segment?
+    var wasTrimmed = false
   }
 
   private struct TranscriptDecision {
     let segment: TranscriptSegment?
     let wasDropped: Bool
+    let wasTrimmed: Bool
   }
 
   private struct SystemWindow {

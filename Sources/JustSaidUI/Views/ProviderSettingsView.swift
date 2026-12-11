@@ -268,6 +268,7 @@ public struct ProviderSettingsView: View {
             }
             .id(lane)
           }
+          PostMeetingTranscriptionSettingsGroup(settingsStore: settingsStore)
           ChannelRoleCard(
             role: .batchASR, registry: registry, settingsStore: settingsStore,
             secretDigest: secretDigest
@@ -343,4 +344,66 @@ struct ChannelEditorRequest: Identifiable {
   var recoveryAction: LLMRecoveryAdvice.Action? = nil
 
   var id: String { channel?.id ?? "new-channel" }
+}
+
+/// 「会后精转」渠道卡上面的「会后转写」组(post-meeting-transcription-modes 票 07,S1–S6、S8)。
+/// 默认方式只决定散会时自动走哪条路;选会中速记时下面的渠道卡和对象存储照常可配(单场升级要用)。
+/// 就绪只读 `ProviderSettingsStore` 的非交互缓存,「重新检查」才重读一次。
+struct PostMeetingTranscriptionSettingsGroup: View {
+  @ObservedObject var settingsStore: ProviderSettingsStore
+
+  private var mode: PostMeetingTranscriptionMode { settingsStore.postMeetingTranscriptionMode }
+
+  private static func title(_ mode: PostMeetingTranscriptionMode) -> String {
+    switch mode {
+    case .liveTranscript: return "用会中速记"
+    case .cloudBatch: return "云端精转"
+    }
+  }
+
+  var body: some View {
+    SettingsFormGroup("会后转写") {
+      SettingsFormRow("默认方式", isFirst: true) {
+        V1Dropdown(value: Self.title(mode), identifier: "settings.post-meeting-mode.picker") {
+          ForEach([PostMeetingTranscriptionMode.liveTranscript, .cloudBatch], id: \.self) { option in
+            Button(Self.title(option)) { settingsStore.setPostMeetingTranscriptionMode(option) }
+          }
+        }
+        .frame(width: Tokens.V1.Size.settingsModelField)
+        .runtimeAccessibilityIdentifier("settings.post-meeting-mode.\(mode.rawValue)")
+      }
+      if settingsStore.postMeetingTranscriptionModeNeedsSelection {
+        SettingsFormNote("需要重新选择默认方式。", tone: .warn)
+          .runtimeAccessibilityIdentifier("settings.post-meeting-mode.needs-selection")
+      }
+      SettingsFormNote(
+        mode == .liveTranscript ? "在本机生成转写，不上传录音。" : "上传录音重新转写，按时长收费。"
+      )
+      .runtimeAccessibilityIdentifier("settings.post-meeting-mode.note")
+      if mode == .cloudBatch {
+        switch settingsStore.cloudTranscriptionReadiness {
+        case .ready:
+          EmptyView()
+        case .missing:
+          SettingsFormNote(
+            "还需配置\(settingsStore.cloudTranscriptionReadiness.missingItemsText ?? "会后精转")。",
+            tone: .warn
+          )
+          .runtimeAccessibilityIdentifier("settings.post-meeting-mode.missing")
+        case .credentialsUnconfirmed:
+          SettingsFormRow(labelWidth: .fit) {
+            Text("暂时无法确认凭证。")
+              .font(Tokens.V1.Text.meta.font)
+              .foregroundStyle(Tokens.V1.Color.warn)
+          } content: {
+            Button("重新检查") { settingsStore.refreshCloudTranscriptionReadiness() }
+              .buttonStyle(.v1Outline)
+              .runtimeAccessibilityIdentifier("settings.post-meeting-mode.recheck")
+          }
+          .runtimeAccessibilityIdentifier("settings.post-meeting-mode.credentials-unconfirmed")
+        }
+      }
+    }
+    .runtimeAccessibilityIdentifier("settings.post-meeting-mode")
+  }
 }

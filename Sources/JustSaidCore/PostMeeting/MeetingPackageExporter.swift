@@ -37,7 +37,8 @@ public struct MeetingPackageExporter {
     document: MeetingMinutesDocument,
     hasStructuredMinutes: Bool,
     to destinationDirectory: URL,
-    expectedTranscriptFingerprint: String? = nil
+    expectedTranscriptFingerprint: String? = nil,
+    minutesFreshness: MinutesFreshnessSnapshot? = nil
   ) throws -> URL {
     var isDirectory: ObjCBool = false
     guard
@@ -58,11 +59,7 @@ public struct MeetingPackageExporter {
     {
       throw MeetingStoreError.transcriptChanged
     }
-    guard
-      let activeMinutes =
-        nonEmptyData(at: paths.minutesFull)
-        ?? nonEmptyData(at: paths.minutes)
-    else {
+    guard let activeMinutes = Self.activeChineseMinutes(at: paths, fileManager: fileManager)?.data else {
       throw MeetingPackageExportError.missingMinutes
     }
     let notes: Data
@@ -90,7 +87,12 @@ public struct MeetingPackageExporter {
         to: stagingDirectory.appendingPathComponent("transcript.md"),
         options: .withoutOverwriting
       )
-      try activeMinutes.write(
+      // M25:导出说明逐份写明。中文纪要按导出实际取的那份判,一页纸跟随它所依据的中文产物。
+      var exportedMinutes = activeMinutes
+      if let notice = minutesFreshness?.exportedChinese.notice {
+        exportedMinutes = Data("> \(notice)\n\n".utf8) + activeMinutes
+      }
+      try exportedMinutes.write(
         to: stagingDirectory.appendingPathComponent("minutes.md"),
         options: .withoutOverwriting
       )
@@ -102,6 +104,7 @@ public struct MeetingPackageExporter {
         participants: participants,
         transcriptionStatus: transcriptionStatus,
         shortCoveredSeconds: CompletenessReport.load(from: paths)?.shortCoveredSeconds,
+        freshnessNotice: minutesFreshness?.onePager.notice,
         document: document
       )
       try Data(onePager.utf8).write(
@@ -127,6 +130,17 @@ public struct MeetingPackageExporter {
       try? fileManager.removeItem(at: stagingDirectory)
       throw error
     }
+  }
+
+  static func activeChineseMinutes(at paths: MeetingPaths, fileManager: FileManager)
+    -> (url: URL, data: Data)?
+  {
+    for url in [paths.minutesFull, paths.minutes] {
+      if fileManager.fileExists(atPath: url.path), let data = try? Data(contentsOf: url), !data.isEmpty {
+        return (url, data)
+      }
+    }
+    return nil
   }
 
   private func nonEmptyData(at url: URL) -> Data? {
@@ -266,6 +280,7 @@ public enum OnePagerMarkdownRenderer {
     participants: [String] = [],
     transcriptionStatus: String? = nil,
     shortCoveredSeconds: Int? = nil,
+    freshnessNotice: String? = nil,
     document: MeetingMinutesDocument
   ) -> String {
     var lines = ["# \(title)", ""]
@@ -295,6 +310,7 @@ public enum OnePagerMarkdownRenderer {
       header.append(transcriptionStatus)
     }
     lines.append("> \(header.joined(separator: " · "))")
+    if let freshnessNotice { lines.append("> \(freshnessNotice)") }
     if !document.topicTrail.isEmpty {
       lines.append("> \(document.topicTrail.joined(separator: " → "))")
     }

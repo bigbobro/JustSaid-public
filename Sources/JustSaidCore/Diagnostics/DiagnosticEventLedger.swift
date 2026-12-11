@@ -50,6 +50,9 @@ public struct DiagnosticEventFields: Codable, Equatable, Sendable {
   public var responseBytes: Int?
   public var parseShape: String?
   public var droppedCount: Int?
+  public var trimmedCount: Int?
+  public var segmentCount: Int?
+  public var characterCount: Int?
   public var charged: String?
   public var errorSummary: String?
   /// 流时间线(10-06):只记数字与固定事件类型,不含正文。毫秒均从调用开始计,
@@ -127,6 +130,9 @@ public struct DiagnosticEventFields: Codable, Equatable, Sendable {
     responseBytes: Int? = nil,
     parseShape: String? = nil,
     droppedCount: Int? = nil,
+    trimmedCount: Int? = nil,
+    segmentCount: Int? = nil,
+    characterCount: Int? = nil,
     charged: String? = nil,
     errorSummary: String? = nil,
     reasoningSummaryRequested: Bool? = nil,
@@ -183,6 +189,9 @@ public struct DiagnosticEventFields: Codable, Equatable, Sendable {
     self.responseBytes = responseBytes
     self.parseShape = parseShape
     self.droppedCount = droppedCount
+    self.trimmedCount = trimmedCount
+    self.segmentCount = segmentCount
+    self.characterCount = characterCount
     self.charged = charged
     self.reasoningSummaryRequested = reasoningSummaryRequested
     self.firstReasoningMs = firstReasoningMs

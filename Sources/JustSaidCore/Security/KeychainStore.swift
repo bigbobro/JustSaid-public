@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 import Synchronization
 
@@ -77,6 +78,44 @@ public struct KeychainStore: ProviderSecretStore, Sendable {
     self.service = service
     self.security = security
     state = .shared(for: service)
+  }
+
+  /// 一个就绪探测内只取一次总包。读取旧账户时不并入总包，也不接触运行时缓存。
+  func nonInteractiveReader() -> (String) throws -> String? {
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    var bundle: Result<[String: String], Error>?
+
+    func read(_ account: String) throws -> Data? {
+      let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: service,
+        kSecAttrAccount as String: account,
+        kSecReturnData as String: true,
+        kSecMatchLimit as String: kSecMatchLimitOne,
+        kSecUseAuthenticationContext as String: context,
+      ]
+      var result: AnyObject?
+      let status = security.copyMatchingNonInteractive(query as CFDictionary, &result)
+      if status == errSecItemNotFound { return nil }
+      guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
+      guard let data = result as? Data else { throw KeychainError.corrupted }
+      return data
+    }
+
+    return { account in
+      let snapshot = bundle ?? Result {
+        guard let data = try read(Self.bundleAccount) else { return [:] }
+        return try JSONDecoder().decode([String: String].self, from: data)
+      }
+      bundle = snapshot
+      if let secret = try snapshot.get()[account] { return secret }
+      guard let legacy = try read(account) else { return nil }
+      guard let secret = String(data: legacy, encoding: .utf8) else {
+        throw KeychainError.corruptedLegacy
+      }
+      return secret
+    }
   }
 
   // MARK: - 合并条目读写

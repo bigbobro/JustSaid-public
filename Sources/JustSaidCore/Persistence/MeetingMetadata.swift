@@ -171,6 +171,11 @@ public struct PostMeetingStageEvent: Codable, Equatable, Sendable {
   }
 }
 
+struct CloudRerunAdmission: Codable, Equatable, Sendable {
+  let id: UUID
+  let intent: String?
+}
+
 /// 账本里的一个会后临时音频。`objectURL` 是上传时存储给出的完整地址(主机加桶或容器,不含凭证),
 /// 认出它在哪个存储上;凭证仍只从钥匙串按当前存储配置取。
 public struct PostMeetingRemoteObject: Codable, Equatable, Hashable, Sendable {
@@ -668,6 +673,12 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   /// 本场最近一次发起会后精转的代次(remote-audio-cleanup-timing 票 02),单调递增、重转不清。
   /// nil = 升级前旧档或尚未发起带代次的精转。
   public var postMeetingRunGeneration: Int?
+  public var postMeetingRunIntent: String? = nil
+  /// A full rerun accepted before its new generation is written. The previous run still owns its metadata.
+  var cloudRerunAdmitted: CloudRerunAdmission? = nil
+  var minutesInputFingerprints: [String: MinutesInputFingerprint]? = nil
+
+  static let transcriptOnlyRunIntent = "transcriptOnly"
   /// 已发出、还没确认受理的精转提交(票 27)。nil = 没有(旧档、从没提交或都已确认)。
   /// 旧版本 App 读到时忽略这个键:同一场会议的阶段史末尾是 `submitting`、没有 submittedAt,
   /// 旧版本照它自己的规则判「从未提交」整场重跑(多花一笔,和改动前一样),不会崩、不丢会议。
@@ -734,6 +745,8 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   /// 本场会中速记实际用的引擎(Pro 模式 PR-08),散会时与终态一起写入。nil = 旧会议、导入录音或没开会中速记;
   /// 旧档案缺字段解码为 nil,无迁移。不放进 `cloudUsage`(那会算进用量与费用)。
   public var liveTranscriber: LiveTranscriberRecord?
+  /// Publication evidence for the current transcript. Older archives omit this key.
+  public var transcriptSource: TranscriptSource? = nil
 
   public init(
     id: UUID = UUID(),
@@ -866,6 +879,23 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     return jobs
   }
 
+  /// 本地启动标记与 processing 状态一起落盘，重启也不会被视为待提交的云端任务。
+  package var startedFromLiveTranscript: Bool {
+    postMeetingStageHistory?.first.map {
+      $0.stage == "processingStarted" && $0.detail == TranscriptSource.liveTranscript
+    } == true
+  }
+
+  /// 已准入的云端重转，或已进入云端提交前阶段，仍可能需要从母带恢复。
+  var hasCloudRunAwaitingFirstRequest: Bool {
+    guard status != .recording else { return false }
+    if cloudRerunAdmitted != nil { return true }
+    guard postMeetingRecoveryJobs.isEmpty, hasNeverSubmittedPostMeetingJob else { return false }
+    if postMeetingStageHistory?.first?.stage == "cloudRerunAdmitted" { return true }
+    return status != .completed && postMeetingRunGeneration != nil
+      && postMeetingStageHistory?.contains { $0.stage != "failed" } == true
+  }
+
   /// 「从未提交成功」判定(08-13 可观测单 D3)。为 true 时启动恢复可安全重走上传+提交
   /// (火山侧从未计费);为 false 时只许 query 原任务。三层判据,逐层保守:
   /// - `postMeetingSubmittedAt` 非空 = 确证已提交 → false;
@@ -882,12 +912,13 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     guard
       !hasUncertainPostMeetingSubmission,
       postMeetingSubmittedAt == nil,
-      let history = postMeetingStageHistory
+      let history = postMeetingStageHistory,
+      !startedFromLiveTranscript
     else {
       return false
     }
     let preSubmitStages: Set<String> = [
-      "processingStarted", "systemAudioRestoration", "composing", "micEchoCancellation",
+      "cloudRerunAdmitted", "processingStarted", "systemAudioRestoration", "composing", "micEchoCancellation",
       "uploading", "submitting",
       // 票 27:提交结果不明(记录还在时先被 `hasUncertainPostMeetingSubmission` 拦下)、火山明确拒绝。
       "submitUncertain", "submitRejected",
@@ -921,6 +952,42 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
       }
     )
     return postMeetingRecoveryJobs.contains { failedJobs.contains($0) }
+  }
+
+  package var hasRecoverablePostMeetingJobs: Bool {
+    !startedFromLiveTranscript && !finalized && status != .recording && status != .completed
+      && !postMeetingRecoveryJobs.isEmpty && !hasTerminalFailureForCurrentPostMeetingJobs
+  }
+
+  package var mayHaveUnfinishedCloudTranscription: Bool {
+    (!finalized && hasCloudRunAwaitingFirstRequest) || hasRecoverablePostMeetingJobs
+  }
+
+  /// 升级前(≤1.8.1)的会议:没有来源记录,当前任务号的转写由 1.8.1 发布成功,之后才以失败结束
+  /// (恢复时的纪要失败)。转写这一步已完成,不是「旧稿 + 云端未完」。三条都要成立,拿不准就不命中:
+  /// - 没有来源记录。本版本发布成功就写来源;`writingTranscript`(发布成功后才记,PR #395)和
+  ///   `cleaningRemote`(只在发布之后记)在本版本都意味着来源已写上。所以来源为空时,阶段史里的这两个
+  ///   阶段都是 ≤1.8.1 写的。
+  /// - 状态 `failed`。中途退出(`interrupted`)不放行。
+  /// - 最后一个 `writingTranscript` 之后有 `cleaningRemote`。1.8.1 的 run 与 resume 都是先记
+  ///   `writingTranscript`、再提交正文、提交成功后才走到删云端临时录音并记 `cleaningRemote`;提交失败或崩溃
+  ///   时后面没有它。本版本续查不清阶段史,只会在后面接 `vendorQueued`、`resultReceived`、`failed` 这类阶段,
+  ///   不会补出 `cleaningRemote`。阶段表与逐行检查见 PR #395 描述「旧会议判据逐行表」。
+  /// 账本里没有要删的对象、因而没记 `cleaningRemote` 的旧会议不放行,保持原行为。不用正文修改时间判:
+  /// 同步盘、备份恢复和手改正文都会把它改新。
+  package var legacyRunFailedAfterTranscript: Bool {
+    guard transcriptSource == nil, status == .failed, let history = postMeetingStageHistory,
+      let written = history.lastIndex(where: { $0.stage == "writingTranscript" })
+    else { return false }
+    return history[history.index(after: written)...].contains { $0.stage == "cleaningRemote" }
+  }
+
+  var hasAttemptedAutomaticMinutes: Bool {
+    postMeetingStageHistory?.contains { $0.stage == "automaticMinutesAttempted" } == true
+  }
+
+  mutating func markAutomaticMinutesAttempted() {
+    appendPostMeetingStage("automaticMinutesAttempted")
   }
 
   /// 精转最终失败(票 06):会后处理失败,且 App 不会再自动续查——当前任务号已有供应商终态失败,

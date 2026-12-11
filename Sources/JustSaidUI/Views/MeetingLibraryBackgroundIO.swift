@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import JustSaidCore
 
 /// A Sendable seam around the expensive meeting-library disk scan.  Production uses `live`;
@@ -58,6 +59,20 @@ public struct MeetingArtifactSnapshotLoader: Sendable {
 }
 
 private enum MeetingLibraryDiskSnapshot {
+  /// 处理信息「转写模型」:正文是已验证会中速记时写 M22(2026-12-10 定稿),其余照旧取最近一笔 batchASR 用量。
+  /// 来源记录说是会中速记的会议才读正文核指纹,其余会议不为这一行多读盘。
+  private static func transcriptModelDisplayName(
+    _ record: MeetingRecord, snapshot: MeetingTranscriptSnapshot?
+  ) -> String? {
+    if record.metadata.transcriptSource?.kind == TranscriptSource.liveTranscript,
+      let snapshot, snapshot.verifiedSource == .liveTranscript
+    {
+      return (["会中速记", snapshot.metadata.liveTranscriberDisplayName] as [String?])
+        .compactMap { $0 }.joined(separator: " · ")
+    }
+    return record.metadata.latestBatchASRModelDisplayName
+  }
+
   static func makeItems(from store: MeetingStore) -> [MeetingLibraryItem] {
     var items: [MeetingLibraryItem] = []
     for record in store.listMeetings() {
@@ -71,7 +86,18 @@ private enum MeetingLibraryDiskSnapshot {
       let shortCoveredSeconds = completenessReport?.shortCoveredSeconds
       let hasChineseMinutes = hasChineseMinutes(at: paths)
       let hasEnglishMinutes = isNonEmptyFile(paths.minutesEnglish)
-      items.append(
+      let hasTranscript = isNonEmptyFile(paths.transcript)
+      let recovery = PostMeetingRecoveryBinding(metadata: record.metadata)
+      let sourceKind = record.metadata.transcriptSource?.kind
+      // 只有来源记录说是会中速记、或有待恢复任务的会议才读正文核指纹,其余不为这一步多读盘。
+      let snapshot = sourceKind == TranscriptSource.liveTranscript || recovery != nil
+        ? try? store.readTranscriptSnapshot(at: paths) : nil
+      let transcriptSource: VerifiedTranscriptSource =
+        if !hasTranscript { .noTranscript }
+        else if sourceKind == TranscriptSource.liveTranscript { snapshot?.verifiedSource ?? .uncertain }
+        else if sourceKind == TranscriptSource.cloudBatch { .cloudBatch }
+        else { .uncertain }
+      var item =
         MeetingLibraryItem(
           id: paths.directory.standardizedFileURL.path,
           meetingID: record.metadata.id,
@@ -83,7 +109,9 @@ private enum MeetingLibraryDiskSnapshot {
           finalized: record.metadata.finalized,
           language: record.metadata.language,
           hasAudio: microphoneOK || systemOK,
-          hasAuthoritativeTranscript: isNonEmptyFile(paths.transcript),
+          hasAuthoritativeTranscript: hasTranscript,
+          hasUnfinishedCloudTranscription: record.metadata.mayHaveUnfinishedCloudTranscription
+            && (try? store.readTranscriptSnapshot(at: paths).hasUnfinishedCloudTranscription) != false,
           hasChineseMinutes: hasChineseMinutes,
           hasFormalMinutes: hasChineseMinutes || hasEnglishMinutes,
           hasEnglishMinutes: hasEnglishMinutes,
@@ -91,7 +119,7 @@ private enum MeetingLibraryDiskSnapshot {
           hasNotes: isNonEmptyFile(paths.notes),
           hasUsableAudioChannel: microphoneOK || systemOK,
           liveTranscriberDisplayName: record.metadata.liveTranscriberDisplayName,
-          batchASRModelDisplayName: record.metadata.latestBatchASRModelDisplayName,
+          transcriptModelDisplayName: transcriptModelDisplayName(record, snapshot: snapshot),
           minutesLLMModelName: record.metadata.latestMinutesLLMModelName,
           postMeetingFailureReason: record.metadata.postMeetingFailureReason,
           postMeetingFailureLogID: record.metadata.postMeetingFailureLogID,
@@ -121,9 +149,16 @@ private enum MeetingLibraryDiskSnapshot {
           transcriptGapNotes: TranscriptGapNote.notes(
             summary: record.metadata.captureGapSummary, report: completenessReport),
           shortCoveredSeconds: shortCoveredSeconds,
-          remoteAudioCleanupNotice: record.metadata.remoteAudioCleanupNotice
+          remoteAudioCleanupNotice: store.remoteAudioCleanupNotice(for: record)
         )
-      )
+      item.liveTranscriptMetadataAvailability = LiveTranscriptRoute.metadataAvailability(record.metadata)
+      item.transcriptSource = transcriptSource
+      item.pendingRecovery = recovery
+      // 升级前纪要失败的会议:本轮转写已写出,和「本轮新稿已发布、只差纪要」同样处理(不出 M27、不挡纪要)。
+      item.hasPublishedCurrentCloudRun = (snapshot?.hasPublishedCurrentCloudRun ?? false)
+        || record.metadata.legacyRunFailedAfterTranscript
+      item.lastRunWasLiveTranscript = record.metadata.startedFromLiveTranscript
+      items.append(item)
     }
     return items
   }
@@ -340,7 +375,8 @@ private enum MeetingLibraryExportWorker {
         document: document,
         hasStructuredMinutes: artifacts.structuredMinutes != nil,
         to: request.destinationDirectory,
-        expectedTranscriptFingerprint: snapshot.transcript.transcriptFingerprint
+        expectedTranscriptFingerprint: snapshot.transcript.transcriptFingerprint,
+        minutesFreshness: snapshot.minutesFreshness
       )
       if Task.isCancelled {
         try? FileManager.default.removeItem(at: output)
@@ -377,4 +413,84 @@ private enum MeetingLibraryExportWorker {
       worker.cancel()
     }
   }
+}
+
+// MARK: - 会中速记可用性预载(票 07,F8)
+
+/// 候选会议(没有转写、或来源是会中速记)的速记文件可用性。整份读、按与发布相同的规则判
+/// (任何一行坏都不能用,末尾坏行也算),结果按文件大小与修改时间缓存;只缓存结论,不留正文。
+public final class LiveTranscriptAvailabilityCache: Sendable {
+  private struct Entry {
+    let size: Int
+    let modified: Date
+    let usable: Bool
+  }
+
+  private let entries = Mutex<[String: Entry]>([:])
+  private let readFile: @Sendable (URL) -> Data?
+
+  public init(readFile: @escaping @Sendable (URL) -> Data? = { try? Data(contentsOf: $0) }) {
+    self.readFile = readFile
+  }
+
+  public static let shared = LiveTranscriptAvailabilityCache()
+
+  /// 读盘与解析都在调用方线程上做;会议库只从后台任务调用它。
+  public func isUsable(_ url: URL) -> Bool {
+    let key = url.standardizedFileURL.path
+    guard
+      let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+      let size = values.fileSize, let modified = values.contentModificationDate
+    else {
+      entries.withLock { $0[key] = nil }
+      return false
+    }
+    if let cached = entries.withLock({ $0[key] }), cached.size == size, cached.modified == modified {
+      return cached.usable
+    }
+    let usable = readFile(url).map(LiveTranscriptRoute.isUsable) ?? false
+    entries.withLock { $0[key] = Entry(size: size, modified: modified, usable: usable) }
+    return usable
+  }
+}
+
+/// 一场候选会议要判的东西:速记文件在哪。元数据就能判的(导入、引擎不支持)不进这里。
+public struct LiveTranscriptAvailabilityRequest: Sendable {
+  public let id: String
+  public let liveTranscript: URL
+}
+
+/// 预载的接缝:生产在后台任务里读,验证可以换成记录读了哪些文件、在哪个线程读。
+public struct LiveTranscriptAvailabilityLoader: Sendable {
+  private let operation: @Sendable ([LiveTranscriptAvailabilityRequest]) async -> [String: Bool]
+
+  public init(
+    operation: @escaping @Sendable ([LiveTranscriptAvailabilityRequest]) async -> [String: Bool]
+  ) {
+    self.operation = operation
+  }
+
+  public func load(_ requests: [LiveTranscriptAvailabilityRequest]) async -> [String: Bool] {
+    await operation(requests)
+  }
+
+  public static func background(cache: LiveTranscriptAvailabilityCache) -> Self {
+    Self { requests in
+      let worker = Task.detached(priority: .utility) {
+        var results: [String: Bool] = [:]
+        for request in requests {
+          guard !Task.isCancelled else { break }
+          results[request.id] = cache.isUsable(request.liveTranscript)
+        }
+        return results
+      }
+      return await withTaskCancellationHandler {
+        await worker.value
+      } onCancel: {
+        worker.cancel()
+      }
+    }
+  }
+
+  public static let live = background(cache: .shared)
 }

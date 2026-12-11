@@ -164,7 +164,7 @@ extension Tokens {
       static let homeEntryBadge: CGFloat = 44
       static let homeColTime: CGFloat = 116
       static let homeColState: CGFloat = 112
-      static let homeColAction: CGFloat = 78
+      static let homeColAction: CGFloat = 104
       static let rowHome: CGFloat = 44
       static let railIcon: CGFloat = 20
       /// 「Continue with ChatGPT」按钮里官方标识的边长。

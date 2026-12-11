@@ -114,6 +114,7 @@ public struct LanguageMismatchBanner: View {
 }
 
 /// 低产出提示横幅:与错配横幅同栈同视觉,但不依赖文本语种判断——音译污染骗不过它。
+/// 只在手动选中/英时出现(何时显示见 `LowRecognitionNoticeState`),`selected` 不会是 `.auto`。
 /// 「本场改用 X」直接给出当前所选的另一种语言(只有两种,翻转即具体动作);
 /// 同样只提示不自动改;切换口径与错配横幅相同(`switchesThisMeeting`)。
 public struct LowRecognitionBanner: View {
@@ -171,6 +172,37 @@ public struct LowRecognitionBanner: View {
         .runtimeAccessibilityIdentifier("low-recognition.ignore")
     }
     .runtimeAccessibilityIdentifier("banner.low-recognition")
+  }
+}
+
+/// 低产出横幅的本场状态(Shaobo 2026-12-10 item 64):只在手动选中/英时提示,
+/// 每次速记更新都重算,出字够了自动收起;「本场忽略」或会中改过语种后本场不再出现。
+/// Auto 下不提示:没有「选错的语言」可说,横幅的「本场语言选的是…」「本场改用…」都说不通
+/// (1.8.1 build 2002 实测:Auto 场开头静场亮起,写成「本场语言选的是中文」,对方说英文
+/// 正常出字后仍一直挂着)。
+public struct LowRecognitionNoticeState: Equatable, Sendable {
+  public private(set) var isShowing = false
+  public private(set) var isDismissed = false
+
+  public init() {}
+
+  public mutating func update(
+    selected: MeetingLanguage,
+    segments: [TranscriptSegment],
+    hasLanguageMismatch: Bool
+  ) {
+    guard !isDismissed else {
+      isShowing = false
+      return
+    }
+    isShowing =
+      selected != .auto && !hasLanguageMismatch
+      && LanguageMismatchBanner.detectLowOutput(segments: segments)
+  }
+
+  public mutating func dismiss() {
+    isShowing = false
+    isDismissed = true
   }
 }
 

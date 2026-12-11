@@ -230,7 +230,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     case .failed(let reason):
       postMeetingIssue = reason
       postMeetingNotice = nil
-    case .none:
+    case .none, .unavailable:
       postMeetingIssue = nil
       postMeetingNotice = nil
     case .running:
@@ -242,7 +242,10 @@ public final class LiveSummaryFeed: SummaryFeed {
   /// 用户点「查看本场会议」:成功提示当场收掉(展示门的手动触发,不等那 5 秒)。
   /// 运行中与失败态不收——那两种要一直看得见,所以这里只在 `.finished` 上动手。
   public func dismissPostMeetingNotice() {
-    guard case .finished = postMeetingStage else { return }
+    switch postMeetingStage {
+    case .finished, .unavailable: break
+    default: return
+    }
     if let directory = postMeetingDirectory {
       postMeetingTasks.dismissSuccessNotice(for: directory)
     }
@@ -372,15 +375,18 @@ public final class LiveSummaryFeed: SummaryFeed {
       // **只收成功提示**——失败态也会在 ⌘L 边界被协调者收掉,但那条横幅得一直挂着
       // (原因与重试入口都在它上面,`engineStatus` 也靠 `postMeetingIssue` 停在
       // `.unavailable`,跟着一起清会让「重试」变成一个没有说明的空按钮)。
-      if case .finished = postMeetingStage {
+      switch postMeetingStage {
+      case .finished, .unavailable:
         setPostMeetingBanner(.none, for: nil)
         refreshStatus()
+      default:
+        break
       }
       return
     }
     setPostMeetingBanner(snapshot.stage, for: meetingPaths?.directory)
     switch snapshot.stage {
-    case .finished, .failed:
+    case .finished, .failed, .unavailable:
       refreshStatus()
     case .running, .none:
       // 进度文案每帧都会来一次;`engineStatus` 只由失败态驱动,不必逐帧重算。
@@ -656,6 +662,27 @@ public final class LiveSummaryFeed: SummaryFeed {
   public func startPostMeetingProcessing(for meetingDirectory: URL?) {
     guard let directory = meetingDirectory?.standardizedFileURL else { return }
     let identity = PostMeetingTaskCoordinator.identity(for: directory)
+    if postMeetingTasks.usesLiveTranscriptOnStop {
+      switch postMeetingTasks.startPendingPostMeeting(for: directory) {
+      case .started:
+        observedPostMeetingIdentity = identity
+        syncPostMeetingState(identity: identity)
+      case .busy, .rejected(.noPendingInput):
+        // Busy keeps the input and the banner that follows the running task.
+        break
+      case .rejected(let reason):
+        // A metadata rejection does not change on a later attempt: drop the stop input instead of
+        // leaving it in the coordinator. The local route never falls back to the cloud (PRD flow 5).
+        postMeetingTasks.discardPendingInput(for: directory)
+        guard reason == .unsupportedLiveEngine || reason == .missingLiveEngine,
+          meetingPaths?.directory.standardizedFileURL == directory
+        else { return }
+        observedPostMeetingIdentity = nil
+        setPostMeetingBanner(.unavailable(reason: .unsupportedEngine), for: directory)
+        refreshStatus()
+      }
+      return
+    }
     let startedPendingInput = postMeetingTasks.startPendingInput(for: directory)
     let startedRecovery =
       !startedPendingInput
@@ -723,7 +750,7 @@ public final class LiveSummaryFeed: SummaryFeed {
       postMeetingIssue = nil
       postMeetingNotice = nil
       refreshStatus()
-      startPostMeetingPipeline()
+      startPostMeetingPipeline(retrying: true)
     case .lanes(let lanes):
       for lane in lanes {
         scheduleManualRetry(for: lane)
@@ -1613,11 +1640,35 @@ public final class LiveSummaryFeed: SummaryFeed {
       && candidate.directoryIdentity == meetingPaths?.directory.standardizedFileURL
   }
 
-  private func startPostMeetingPipeline(runCloudPipeline: Bool = true) {
+  private func startPostMeetingPipeline(runCloudPipeline: Bool = true, retrying: Bool = false) {
     guard
       let meetingPaths,
       let metadata = try? meetingStore.read(from: meetingPaths)
     else {
+      return
+    }
+    if retrying, metadata.startedFromLiveTranscript {
+      // A failed local run retries the local route. It never switches to paid cloud ASR (PRD flow 5).
+      guard !postMeetingTasks.isRunning(directory: meetingPaths.directory),
+        !postMeetingTasks.isCleaningRemoteAudio(directory: meetingPaths.directory)
+      else { return }
+      let identity = PostMeetingTaskCoordinator.identity(for: meetingPaths.directory)
+      observedPostMeetingIdentity = identity
+      _ = postMeetingTasks.startLiveTranscript(PostMeetingInput(
+        paths: meetingPaths, language: metadata.language, summaryTopics: topics,
+        actionItems: actionItems, liveTranscript: transcript))
+      syncPostMeetingState(identity: identity)
+      return
+    }
+    if postMeetingTasks.usesLiveTranscriptOnStop, !retrying {
+      // Keep the first pending input and the current banner if a duplicate stop runs while busy.
+      guard !postMeetingTasks.isRunning(directory: meetingPaths.directory),
+        !postMeetingTasks.isCleaningRemoteAudio(directory: meetingPaths.directory)
+      else { return }
+      postMeetingTasks.stashPendingInput(PostMeetingInput(
+        paths: meetingPaths, language: metadata.language, summaryTopics: topics,
+        actionItems: actionItems, liveTranscript: transcript))
+      if runCloudPipeline { startPostMeetingProcessing(for: meetingPaths.directory) }
       return
     }
     // 破坏性写盘必须在守卫**之后**:`clearPostMeetingDiagnostics` 会抹掉在飞批量任务的
@@ -1648,6 +1699,10 @@ public final class LiveSummaryFeed: SummaryFeed {
       liveTranscript: transcript,
       batchLanguageDecision: MeetingLanguageDetector.detect(transcript)
     )
+    if retrying {
+      launchPostMeetingPipeline(input, retrying: true)
+      return
+    }
     do {
       _ = try meetingStore.clearPostMeetingDiagnostics(at: meetingPaths)
       try PostMeetingPipeline.writeQuickDraft(
@@ -1686,10 +1741,10 @@ public final class LiveSummaryFeed: SummaryFeed {
   /// 任务的所有权、终态写盘与进度消费全在 `PostMeetingTaskCoordinator`;
   /// 这里只登记要观察哪一场,横幅随后由 `syncPostMeetingState` 从快照推。
   /// 凭证未配置等启动即失败的情形也走同一条快照路径,不再本地兜一份。
-  private func launchPostMeetingPipeline(_ input: PostMeetingInput) {
+  private func launchPostMeetingPipeline(_ input: PostMeetingInput, retrying: Bool = false) {
     let identity = PostMeetingTaskCoordinator.identity(for: input.paths.directory)
     observedPostMeetingIdentity = identity
-    postMeetingTasks.startFullPostMeeting(input)
+    postMeetingTasks.startCloudPostMeeting(input, retrying: retrying)
     syncPostMeetingState(identity: identity)
   }
 

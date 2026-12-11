@@ -505,6 +505,22 @@ private struct LibraryMeetingRowButton: View {
     .runtimeAccessibilityIdentifier("library.row.outcome")
   }
 
+  private var outcomePopover: some View {
+    LibraryOutcomePopover(model: model, item: item) { activeStatus = nil }
+  }
+}
+
+/// 会议库状态浮层的内容:回答「还差什么」,转写一步的动作来自单场投影(票 07)。
+/// 单独成型,验证程序可以不弹浮层直接渲染它。
+struct LibraryOutcomePopover: View {
+  @ObservedObject var model: MeetingLibraryModel
+  let item: MeetingLibraryItem
+  let dismiss: () -> Void
+  @Environment(\.openStorageSettings) private var openStorageSettings
+  @Environment(\.recheckCloudTranscription) private var recheckCloudTranscription
+
+  var body: some View { outcomePopover }
+
   @ViewBuilder
   private var outcomePopover: some View {
     Group {
@@ -513,8 +529,8 @@ private struct LibraryMeetingRowButton: View {
       // 按钮还被挤成「重新…」「生成…」,一眼全是省略号(owner 2026-09-20「太丑了」)。
       // 现在:做完的只用一行带勾的文字带过;要你动手的那一步才给说明和按钮。
       let steps: [(String, String, StatusGlyph.State)] = [
-        ("精转", "transcription", glyph(model.transcriptionProgress(for: item))),
-        ("纪要", "minutes", glyph(model.minutesProgress(for: item))),
+        ("转写", "transcription", Self.glyph(model.transcriptionProgress(for: item))),
+        ("纪要", "minutes", Self.glyph(model.minutesProgress(for: item))),
       ]
       let pending = steps.filter { $0.2 != .done }
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
@@ -525,7 +541,8 @@ private struct LibraryMeetingRowButton: View {
           Text(
             model.isCleaningRemoteAudio(for: item)
               ? "正在清理云端临时录音，完成前暂不能重新精转。"
-              : "精转和纪要都已完成。需要重跑时从下面进入。"
+              : "转写和纪要都已完成。需要重跑时从下面进入。"
+                + (model.popoverFreshnessNotice(for: item) ?? "")
           )
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
@@ -536,7 +553,9 @@ private struct LibraryMeetingRowButton: View {
               : "library.row.status.all-done"
           )
           Divider()
-          outcomeAction("重新精转", key: "transcription")
+          ForEach(model.transcriptionActions(for: item).menu, id: \.action) { option in
+            transcriptionAction(option, title: option.action.primaryTitle)
+          }
         } else {
           // 做完的步骤压成一行,不占篇幅
           ForEach(steps.filter { $0.2 == .done }, id: \.1) { step in
@@ -547,14 +566,26 @@ private struct LibraryMeetingRowButton: View {
           ForEach(pending, id: \.1) { step in
             VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
               Text("\(step.0)：\(stateLabel(step.2))").font(Tokens.V1.Text.strong.font)
-              Text(statusExplanation(step.1))
-                .font(Tokens.V1.Text.meta.font)
-                .foregroundStyle(Tokens.V1.Color.ink3)
-                .fixedSize(horizontal: false, vertical: true)
-              outcomeAction(
-                step.1 == "transcription" ? model.pipelineState(for: item).transcriptionActionTitle
-                  : "生成纪要",
-                key: step.1)
+              if let text = statusExplanation(step.1) {
+                Text(text)
+                  .font(Tokens.V1.Text.meta.font)
+                  .foregroundStyle(Tokens.V1.Color.ink3)
+                  .fixedSize(horizontal: false, vertical: true)
+                  .runtimeAccessibilityIdentifier("library.row.status.\(step.1).explanation")
+              }
+              if step.1 == "transcription" {
+                // 转写这一步的动作来自单场投影,与首页、会议页同一份(票 07)。
+                let actions = model.transcriptionActions(for: item)
+                if let primary = actions.primary {
+                  transcriptionAction(primary, title: primary.action.primaryTitle)
+                } else {
+                  ForEach(actions.menu, id: \.action) { option in
+                    transcriptionAction(option, title: option.action.primaryTitle)
+                  }
+                }
+              } else {
+                outcomeAction("生成纪要", key: step.1)
+              }
             }
           }
         }
@@ -567,39 +598,83 @@ private struct LibraryMeetingRowButton: View {
   /// 浮层里的补做按钮。文案写全不截断——按钮位置够宽,原来「重新…」是我把槽位压太窄。
   private func outcomeAction(_ title: String, key: String) -> some View {
     Button(title) {
-      activeStatus = nil
+      dismiss()
       model.select(item.id)
-      if key == "transcription" {
-        model.pendingReprocess = item
-      } else {
-        model.pendingMinutesGeneration = item
-      }
+      model.pendingMinutesGeneration = item
     }
     .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
     .fixedSize()
-    .disabled(
-      key == "transcription"
-        ? !model.canRetryPostMeeting(for: item)
-        : !model.canGenerateMinutes(for: item))
-    .help(
-      key == "transcription" && model.isCleaningRemoteAudio(for: item)
-        ? "正在清理云端临时录音，完成后即可重新精转"
-        : ""
-    )
+    .disabled(!model.canGenerateMinutes(for: item))
+    .help(model.minutesBlockedReason(for: item) ?? "")
     .runtimeAccessibilityIdentifier("library.row.status.\(key)")
   }
 
-  private func statusExplanation(_ key: String) -> String {
+  /// 转写一步的按钮:名字、可用态、置灰原因都出自单场投影。
+  private func transcriptionAction(_ option: TranscriptionActionOption, title: String) -> some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Button(title) {
+        dismiss()
+        model.select(item.id)
+        model.request(option, for: item)
+      }
+      .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
+      .fixedSize()
+      .disabled(!model.canStart(option, for: item))
+      .help(
+        model.isCleaningRemoteAudio(for: item)
+          ? "正在清理云端临时录音，完成后即可重新精转" : option.block?.text ?? ""
+      )
+      .runtimeAccessibilityIdentifier("library.row.status.transcription.\(option.probeKey)")
+      if let block = option.block {
+        Text(block.text)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+        switch block.exit {
+        case .openSettings?:
+          Button("去设置") { openStorageSettings?() }
+            .buttonStyle(.v1Quiet)
+            .disabled(openStorageSettings == nil)
+        case .recheck?:
+          Button("重新检查") { recheckCloudTranscription?() }
+            .buttonStyle(.v1Quiet)
+            .disabled(recheckCloudTranscription == nil)
+        case nil:
+          EmptyView()
+        }
+      }
+    }
+  }
+
+  /// 每句只在对应动作此刻可执行(或明确不可执行的原因成立)时显示(M18、M20)。
+  private func statusExplanation(_ key: String) -> String? {
     switch key {
     case "transcription":
       if model.isCleaningRemoteAudio(for: item) {
         return "正在清理云端临时录音，完成前暂不能重新精转。"
       }
-      return model.postMeetingFailureAdvice(for: item)?.message
-        ?? "\(model.transcriptionStatusLabel(for: item))。重新精转将按全长计费，下一步会再次确认。"
+      if let advice = model.postMeetingFailureAdvice(for: item) {
+        return model.isCloudUpgradeFailureWithUsableTranscript(item)
+          ? "云端精转失败，原转写仍可用。" : advice.message
+      }
+      guard let primary = model.transcriptionActions(for: item).primary,
+        model.canStart(primary, for: item)
+      else { return nil }
+      switch primary.action {
+      case .useLiveTranscript: return "可用会中速记生成转写。"
+      case .continueQuery: return "只查原任务，不会重新提交。"
+      case .continueCloud: return "会重新上传，按全长计费，下一步会再确认。"
+      case .verifyCloudTask:
+        return primary.needsBillingConfirmation
+          ? "先查原任务；查不到会重新上传，按全长计费，下一步会再确认。"
+          : "录音已删除，只查原任务。"
+      case .cloudTranscribe, .cloudUpgrade, .cloudRerun:
+        return "\(model.transcriptionStatusLabel(for: item))。将按全长计费，下一步会再确认。"
+      }
     default:
-      return item.hasFormalMinutes ? "已有纪要，可重新生成；下一步选择语言与计费份数。"
-        : "这场会还没有纪要。需要先完成精转，再选择语言与计费份数。"
+      if let blocked = model.minutesBlockedReason(for: item) { return blocked }
+      if item.hasFormalMinutes { return "已有纪要，可重新生成；下一步选择语言与计费份数。" }
+      if !item.hasAuthoritativeTranscript { return "先生成转写。" }
+      return model.canGenerateMinutes(for: item) ? "可以生成纪要，下一步选语言。" : nil
     }
   }
 
@@ -612,7 +687,7 @@ private struct LibraryMeetingRowButton: View {
     }
   }
 
-  private func glyph(_ progress: MeetingArtifactProgress) -> StatusGlyph.State {
+  static func glyph(_ progress: MeetingArtifactProgress) -> StatusGlyph.State {
     switch progress {
     case .completed: return .done
     case .inProgress: return .running
@@ -620,6 +695,7 @@ private struct LibraryMeetingRowButton: View {
     case .notStarted: return .none
     }
   }
+
 
 }
 

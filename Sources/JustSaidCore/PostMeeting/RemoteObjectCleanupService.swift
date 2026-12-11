@@ -99,18 +99,18 @@ struct RemoteObjectCleanupService: Sendable {
   let storage: any StorageProvider
   let meetingStore: MeetingStore
   let paths: MeetingPaths
-  let expectedRecoveryJobs: [PostMeetingRecoveryJob]?
+  let expectedRecovery: PostMeetingRecoveryCandidate?
 
   init(
     storage: any StorageProvider,
     meetingStore: MeetingStore,
     paths: MeetingPaths,
-    expectedRecoveryJobs: [PostMeetingRecoveryJob]? = nil
+    expectedRecovery: PostMeetingRecoveryCandidate? = nil
   ) {
     self.storage = storage
     self.meetingStore = meetingStore
     self.paths = paths
-    self.expectedRecoveryJobs = expectedRecoveryJobs
+    self.expectedRecovery = expectedRecovery
   }
 
   private func attemptDelete(
@@ -120,7 +120,7 @@ struct RemoteObjectCleanupService: Sendable {
       return try await RemoteObjectAddressGate.shared.withLock(for: target.object.objectURL) {
         guard
           meetingStore.canDeleteRemoteObject(
-            target, at: paths, ifCurrentRecoveryJobs: expectedRecoveryJobs)
+            target, at: paths, ifCurrentRecovery: expectedRecovery)
         else {
           return .skipped
         }
@@ -132,7 +132,7 @@ struct RemoteObjectCleanupService: Sendable {
             deleted: [target],
             failed: [],
             at: paths,
-            ifCurrentRecoveryJobs: expectedRecoveryJobs
+            ifCurrentRecovery: expectedRecovery
           )
         } catch {
           Self.logger.error(
@@ -213,7 +213,7 @@ struct RemoteObjectCleanupService: Sendable {
           return try await RemoteObjectAddressGate.shared.withLock(for: object.objectURL) {
             guard
               meetingStore.canDeleteUnrecordedRemoteObject(
-                object, at: paths, ifCurrentRecoveryJobs: expectedRecoveryJobs)
+                object, at: paths, ifCurrentRecovery: expectedRecovery)
             else {
               return .skipped
             }
@@ -387,7 +387,7 @@ enum RemoteObjectLedger {
 
 /// 云端临时录音还「待清理」的会议,再删一次(#257 第 4 条;票 06)。App 启动时、存储设置
 /// 保存并连通后由 `PostMeetingTaskCoordinator` 发起,与这场会议的其他会后任务互斥。
-/// 删哪些:已完成或最终失败会议的 `remoteAudioCleanupEntries`,加上任何状态下签名地址已失效的条目
+/// 删哪些:ASR 已结算会议的待清理条目，加上任何状态下签名地址已失效的条目
 /// (传了 `signedURLLifetime` 时)。只发删除请求:不上传、不签名、不提交、不计费;只删原存储,结果写回账本。
 public struct PendingRemoteAudioCleanup: Sendable {
   public enum Outcome: Equatable, Sendable {
@@ -396,7 +396,7 @@ public struct PendingRemoteAudioCleanup: Sendable {
   }
 
   /// 删哪些(票 06):
-  /// - `all`:已完成/最终失败会议的待清理条目加已过期条目,失败立即再试一次(启动、存储连通、「全部重试」、「现在重试」);
+  /// - `all`:ASR 已结算会议的待清理条目加已过期条目,失败立即再试一次(启动、存储连通、「全部重试」、「现在重试」);
   /// - `expiredOnly`:只删签名已失效的条目,每个对象只试一次(App 运行期间的过期检查)。未过期的待清理条目
   ///   重试频率不变,不被运行期检查提前重试。
   public enum Scope: Equatable, Sendable {
@@ -432,7 +432,8 @@ public struct PendingRemoteAudioCleanup: Sendable {
     else {
       return .nothingPending
     }
-    let settled = scope == .all ? metadata.remoteAudioCleanupEntries : []
+    let settled = scope == .all
+      ? meetingStore.settledRemoteAudioCleanupEntries(at: paths, metadata: metadata) : []
     // 已过期、但不在已完成/最终失败那份里的条目(例如中断待续查的会议):带登记时间核对,
     // 发删前在同地址闸门内确认还是那一次登记。
     var expired: [PostMeetingRemoteObject] = []

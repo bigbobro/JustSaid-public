@@ -3,9 +3,8 @@ import Foundation
 /// 会议页详情头「云端临时录音还没删掉」那一行(2026-12-03 #257,设计系统 README「提示」)。
 ///
 /// 删掉云端临时录音是 JustSaid 的事:App 启动时、存储设置保存并连通后会自动再删。
-/// 所以文案只说 App 内能做的事,不让用户去存储后台操作。已完成和最终失败(票 06,
-/// `hasFinalPostMeetingFailure`)的会议按 `remoteAudioCleanupEntries` 出这一行,最终失败的会议同时有失败提示,
-/// 两行上下排列。中断待续查与处理中的会议只看签名已失效、仍待清理且账本记过删除失败原因的条目(票 08):
+/// 所以文案只说 App 内能做的事,不让用户去存储后台操作。`MeetingStore` 按清理执行器的判据挑出已收尾的条目。
+/// 会后任务失败和清理提示可以并列。中断待续查与处理中的会议只看签名已失效、仍待清理且账本记过删除失败原因的条目(票 08):
 /// 没过期的火山可能还要读,不提示;过期了但还没试过删的,等自动清理去删,也不提示。
 public struct RemoteAudioCleanupNotice: Equatable, Sendable {
   public enum Reason: Equatable, Sendable {
@@ -142,7 +141,7 @@ extension MeetingMetadata {
   /// - 已完成:账本里全部待清理条目;
   /// - 最终失败(`hasFinalPostMeetingFailure`):`RemoteObjectLedger.terminalFailureEntries`,
   ///   不碰带代次会议里升级前缺少代次的条目(票 02 原则);
-  /// - 其余(中断待续查、处理中):空。这类会议只按保留期上界删已过期条目,提示另见 `remoteAudioCleanupNotice(at:)`。
+  /// - 其余(中断待续查、处理中):空。需要正文发布凭据的清理判定由 `MeetingStore` 负责。
   public var remoteAudioCleanupEntries: [PostMeetingRemoteObject] {
     let ledger = postMeetingRemoteObjects ?? []
     if status == .completed {
@@ -155,37 +154,11 @@ extension MeetingMetadata {
     return []
   }
 
-  /// 精转已完成或最终失败、账本里还有要删的「待清理」对象。自动重试挑这些会议（含已点「知道了」的
-  /// 会议，切回原存储后仍能自动删）。
-  public var hasPendingRemoteAudioCleanup: Bool {
-    !remoteAudioCleanupEntries.isEmpty
-  }
-
   /// 签名地址已失效、仍待清理的条目(票 06 保留期上界),不论会议状态。
   public func expiredRemoteAudioEntries(
     signedURLLifetime: TimeInterval, now: Date
   ) -> [PostMeetingRemoteObject] {
     RemoteObjectLedger.expiredEntries(
       in: postMeetingRemoteObjects ?? [], signedURLLifetime: signedURLLifetime, now: now)
-  }
-
-  public var remoteAudioCleanupNotice: RemoteAudioCleanupNotice? {
-    remoteAudioCleanupNotice(at: Date())
-  }
-
-  /// 会议页提示与设置页总览共用的口径。已完成、最终失败:`remoteAudioCleanupEntries`。
-  /// 其余(中断待续查、处理中,票 08):`now` 时签名已失效、仍待清理且有失败原因的条目;失败发生在过期前还是
-  /// 过期后不区分。没过期的条目不进提示,也不决定原因。「现在重试」「全部重试」照旧由
-  /// `PendingRemoteAudioCleanup` 只删已过期条目。点过「知道了」的一律不出。
-  public func remoteAudioCleanupNotice(
-    at now: Date,
-    signedURLLifetime: TimeInterval = PostMeetingPipelineConfiguration().signedURLLifetime
-  ) -> RemoteAudioCleanupNotice? {
-    guard remoteAudioCleanupNoticeDismissed != true else { return nil }
-    if status == .completed || hasFinalPostMeetingFailure {
-      return RemoteAudioCleanupNotice(pending: remoteAudioCleanupEntries)
-    }
-    let expired = expiredRemoteAudioEntries(signedURLLifetime: signedURLLifetime, now: now)
-    return RemoteAudioCleanupNotice(pending: expired.filter { $0.lastFailure != nil })
   }
 }

@@ -128,7 +128,7 @@ public enum LibraryQueueFilter: String, CaseIterable, Equatable, Sendable {
   public var title: String {
     switch self {
     case .all: return "全部"
-    case .transcriptionFailed: return "精转失败"
+    case .transcriptionFailed: return "转写失败"
     case .awaitingMinutes: return "待纪要"
     }
   }
@@ -151,7 +151,7 @@ public enum LibraryQueueFilter: String, CaseIterable, Equatable, Sendable {
 
 /// 列表行与详情头共用的一场会议摘要。
 /// public 但成员基本保持 internal:验证探针只需要拿着 `selectedItem` 回传给 model 方法,
-/// 不需要逐字段读它。例外是 `compactDurationLabel` 与 `liveTranscriberDisplayName`(理由见各处)。
+/// 不需要逐字段读它。例外是 `compactDurationLabel`、`liveTranscriberDisplayName` 与 `transcriptModelDisplayName`(理由见各处)。
 public struct MeetingLibraryItem: Identifiable, Sendable {
   /// 目录路径:会议目录名唯一,比 metadata.id 更稳(旧会议可能没写 id 就崩过)。
   /// public 仅因 Identifiable 要求;其余成员保持 internal,探针只拿实例回传。
@@ -168,6 +168,7 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
   let hasAudio: Bool
   /// `reload()` 时从产物快照预载；列表 LazyVStack 只读内存，不逐行碰磁盘。
   let hasAuthoritativeTranscript: Bool
+  let hasUnfinishedCloudTranscription: Bool
   /// 中文正式纪要是否存在；一页纸只从这一份或其结构化 sidecar 构建。
   let hasChineseMinutes: Bool
   /// 任一正式纪要存在；沿用历史队列语义，英文独立成功也算纪要已产出。
@@ -183,8 +184,10 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
   /// 「处理信息」的「会中速记」一行(Pro 模式 PR-08 记,PR-10 画):只读 meeting.json 的 `liveTranscriber`,
   /// 不用当前设置补,nil = 暂无用量记录。public 是第二个例外:会议库投影的验证探针要逐字读它。
   public let liveTranscriberDisplayName: String?
-  /// 来自 meeting.json 的实际 batchASR 用量记录，不读取 providers 配置快照。
-  let batchASRModelDisplayName: String?
+  /// 「处理信息」的「转写模型」一行。正文是已验证会中速记时写 M22「会中速记 · 〈本场 `liveTranscriber` 汇总〉」
+  /// (post-meeting-transcription-modes 票 06,Pro 中途改用标准时照汇总写);其余取 meeting.json 里最近一笔
+  /// batchASR 用量,不读取 providers 配置快照。nil = 暂无用量记录。public 供会议库投影的验证探针逐字读。
+  public let transcriptModelDisplayName: String?
   /// 来自 meeting.json 的实际 minutesLLM 用量记录，模型名原样展示。
   let minutesLLMModelName: String?
   let postMeetingFailureReason: String?
@@ -259,13 +262,17 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
   /// 精转已完成、云端临时录音还没删掉时会议页那一行(#257);nil = 没有要说的。
   /// var:点「知道了」后就地收起,不整表 reload(与 `dismissedSpeakerSuggestions` 同理)。
   var remoteAudioCleanupNotice: RemoteAudioCleanupNotice?
-
-  /// 失败当然能重跑;完成/中断的也能(升级重跑:换模型、换热词、提示词更新后翻新旧会议
-  /// ——2026-07-30 实测需求)。录制中/精转中不行;已定稿不许自动改写(铁律)。
-  /// 至少一路音频即可(导入单路 / 本机丢一路都能重转)。
-  var canRetryPostMeeting: Bool {
-    status != .recording && status != .processing && !finalized && hasUsableAudioChannel
-  }
+  // 以下五项是单场转写动作投影(票 07)的输入,扫盘时与其余元数据同次读出,行视图不再碰盘。
+  /// 只看元数据就能判的速记可用性(导入、引擎不支持);nil = 要读速记文件才知道。
+  var liveTranscriptMetadataAvailability: LiveTranscriptAvailability? = .unusable
+  /// 正文来源。会中速记核过指纹;云端记录不核(与不确定同样处理),不为它多读正文。
+  var transcriptSource: VerifiedTranscriptSource = .noTranscript
+  /// 待恢复的云端任务;点击时带着它走绑定入口,作业变了只刷新。
+  var pendingRecovery: PostMeetingRecoveryBinding? = nil
+  /// 本轮云端新稿已发布(或升级前的会议本轮已写出转写后才失败):转写这一步已完成。
+  var hasPublishedCurrentCloudRun = false
+  /// 阶段史表明上次是本地路线(没发布就停了时按它给「用会中速记」,M13)。
+  var lastRunWasLiveTranscript = false
 
   var startedLabel: String {
     return ChineseDateText.fullDayAndTime(startedAt)
@@ -556,7 +563,6 @@ public final class MeetingLibraryModel: ObservableObject {
   /// 待确认删除的会议(T6「整场删除」;确认框由视图层挂载,不可逆动作必须过确认)。
   @Published var pendingDeletion: MeetingLibraryItem?
   /// 待确认的「重新精转」(重跑会重新计费,入口在详情头部,过一次确认防误触)。
-  @Published var pendingReprocess: MeetingLibraryItem?
   /// F5:点「生成纪要」先落到这里弹选择,由用户决定出几份,而不是直接开跑。
   @Published var pendingMinutesGeneration: MeetingLibraryItem?
   /// D3:「查看原始数据」开关。切会议、开新一轮生成时复位到排版视图。
@@ -631,10 +637,18 @@ public final class MeetingLibraryModel: ObservableObject {
 
   let meetingStore: MeetingStore
   private let snapshotLoader: MeetingLibrarySnapshotLoader
+  let liveTranscriptLoader: LiveTranscriptAvailabilityLoader
+  var liveTranscriptTask: Task<Void, Never>?
+  /// 候选会议的速记文件能不能用(F8):会议库首帧之后在后台读,读完才进来。键 = 行 id。
+  @Published var liveTranscriptUsable: [String: Bool] = [:]
+  /// 当前设置里的默认方式与云端就绪(视图从环境同步进来,验证直接赋值)。
+  @Published public var transcriptionSettings = PostMeetingTranscriptionSettings()
+  /// 待确认的转写动作:确认框作用于打开时的这场会与这个动作。
+  @Published var pendingTranscriptionConfirmation: PendingTranscriptionConfirmation?
   private let artifactLoader: MeetingArtifactSnapshotLoader
   let exportService: MeetingLibraryExportService
   private var reloadTask: Task<Void, Never>?
-  private var reloadGeneration: UInt = 0
+  private(set) var reloadGeneration: UInt = 0
   private var artifactGeneration: UInt = 0
   private var artifactLoadTasks: [String: Task<Void, Never>] = [:]
   var exportTask: Task<Void, Never>?
@@ -696,6 +710,7 @@ public final class MeetingLibraryModel: ObservableObject {
     postMeetingTasks: PostMeetingTaskCoordinator,
     dictionaryStore: DictionaryStore = DictionaryStore(),
     snapshotLoader: MeetingLibrarySnapshotLoader = .live,
+    liveTranscriptLoader: LiveTranscriptAvailabilityLoader = .live,
     artifactLoader: MeetingArtifactSnapshotLoader = .live,
     exportService: MeetingLibraryExportService = .live,
     initialMeetings: [MeetingLibraryItem] = [],
@@ -707,6 +722,7 @@ public final class MeetingLibraryModel: ObservableObject {
     meetings = initialMeetings
     self.meetingStore = meetingStore
     self.snapshotLoader = snapshotLoader
+    self.liveTranscriptLoader = liveTranscriptLoader
     self.artifactLoader = artifactLoader
     self.exportService = exportService
     self.dictionaryStore = dictionaryStore
@@ -888,6 +904,8 @@ public final class MeetingLibraryModel: ObservableObject {
     librarySearchTask?.cancel()
     librarySearchTask = nil
     isLibrarySearching = false
+    liveTranscriptTask?.cancel()
+    liveTranscriptTask = nil
     cancelExport()
   }
 
@@ -959,6 +977,8 @@ public final class MeetingLibraryModel: ObservableObject {
 
     // 搜索跟随当前 generation 的完整快照重扫，绝不复活旧结果。
     scheduleLibrarySearch(debounce: false)
+    // 速记可用性在首帧之后才读,不挡列表(F8)。
+    scheduleLiveTranscriptAvailability(generation: generation)
   }
 
   private func resetReloadScopedPresentationState() {
@@ -1345,20 +1365,24 @@ public final class MeetingLibraryModel: ObservableObject {
   /// 无实时运行时才回落磁盘推导。
   func transcriptionStatusLabel(for item: MeetingLibraryItem) -> String {
     if case .running(let detail) = postMeetingStage(for: item) {
-      return detail ?? "精转中"
+      return detail ?? "转写中"
+    }
+    // M27:云端升级失败而原转写仍可用,不说「转写失败」。
+    if isCloudUpgradeFailureWithUsableTranscript(item) {
+      return "云端精转失败，原转写仍可用。"
     }
     if item.hasAuthoritativeTranscript {
-      return "精转完成"
+      return "转写完成"
     }
     switch item.status {
     case .processing:
-      return "精转中"
+      return "转写中"
     case .failed:
-      return "精转失败"
+      return "转写失败"
     case .recording:
       return "录制中"
     case .completed, .interrupted:
-      return "精转未完成"
+      return "转写未完成"
     }
   }
 
@@ -1401,27 +1425,49 @@ public final class MeetingLibraryModel: ObservableObject {
   /// 与 logid,中断给「下一步会发生什么」;其余保持既有文案。
   func transcriptEmptyHint(for item: MeetingLibraryItem) -> String {
     if case .running(let detail) = postMeetingStage(for: item) {
-      return "精转进行中：\(detail ?? "正在处理")。完成后权威转写会出现在这里。"
+      return "转写进行中：\(detail ?? "正在处理")。完成后会显示在这里。"
     }
-    if item.status == .failed {
+    let actions = transcriptionActions(for: item)
+    // 云端失败与中断的几句照旧,只把按钮名换成这场此刻真正的动作名。
+    let cloudAction = (actions.primary.map { [$0] } ?? actions.menu)
+      .first { $0.action.isCloud }?.action.primaryTitle ?? "云端精转"
+    let live = liveTranscriptAvailability(for: item)
+    if item.status == .failed, !item.lastRunWasLiveTranscript {
       let reason = item.postMeetingFailureReason ?? "没有留下具体失败原因"
       let logID = item.postMeetingFailureLogID.map { "(logid \($0))" } ?? ""
       // B2:有闭合原因时说人话,并指向失败行的「处理建议」;旧档原样展示。
       if item.postMeetingFailureReason != nil, let cause = item.postMeetingFailureCause {
         let message = PostMeetingFailureAdvice(cause: cause, reason: reason).message
-        return "精转失败：\(message)\(logID)。上方「处理建议」里有处理办法，处理好后点「重新精转」。"
+        return "精转失败：\(message)\(logID)。上方「处理建议」里有处理办法，处理好后点「\(cloudAction)」。"
       }
-      return "精转失败：\(reason)\(logID)。可在上方点「重新精转」。"
+      return "精转失败：\(reason)\(logID)。可在上方点「\(cloudAction)」。"
     }
-    if item.status == .interrupted {
-      if let suffix = item.postMeetingRequestIDSuffix {
+    if item.status == .interrupted || item.status == .failed {
+      // M13:只在阶段史表明上次是本地路线、且速记仍可用时。
+      if item.lastRunWasLiveTranscript {
+        if live == .available { return "上次没处理完。可用会中速记重新生成。" }
+      } else if item.pendingRecovery?.action == .verifySubmission {
+        // 提交结果不明:不说「已提交」,按钮正是去核实这件事。
+        return "上次没处理完，不确定任务是否已提交。可点「\(cloudAction)」。"
+      } else if let suffix = item.postMeetingRequestIDSuffix {
         return item.hasSubmittedPostMeetingJob
-          ? "上次精转中断：任务(…\(suffix))已提交，重新打开 App 会自动继续查询；也可点「重新精转」。"
-          : "上次精转中断且未提交成功(任务 …\(suffix))：重新打开 App 会自动重新上传提交；也可点「重新精转」。"
+          ? "上次精转中断：任务(…\(suffix))已提交，重新打开 App 会自动继续查询；也可点「\(cloudAction)」。"
+          : "上次精转中断且未提交成功(任务 …\(suffix))：重新打开 App 会自动重新上传提交；也可点「\(cloudAction)」。"
+      } else if item.status == .interrupted {
+        return "上次未正常结束，精转未提交成功；可点「\(cloudAction)」重新提交。"
       }
-      return "上次未正常结束，精转未提交成功；可点「重新精转」重新提交。"
     }
-    return "权威转写来自会后精转，还没跑完。会中的实时速记精度不够，不当证据用，不会写进这里。"
+    // M10–M12。「可以用云端精转。」只在云端动作此刻可执行时接上。
+    let cloudExecutable = (actions.primary.map { [$0] } ?? actions.menu).contains {
+      $0.action.isCloud && canStart($0, for: item)
+    }
+    let cloudTail = cloudExecutable ? "可以用云端精转。" : ""
+    switch live {
+    case .available?: return "可用会中速记生成转写。"
+    case .unusable?: return "没有可用的会中速记。" + cloudTail
+    case .unsupportedEngine?: return "这场用的速记引擎不支持直接生成转写。" + cloudTail
+    case nil: return "尚未开始转写。"
+    }
   }
 
   /// 转写页正文的结构化行(全局改名 + 单段覆盖都已结算)。
@@ -1465,7 +1511,8 @@ public final class MeetingLibraryModel: ObservableObject {
       rows: rows,
       speakerLabels: labels,
       displaySpeakers: displayNames,
-      recognitionFlagIndexes: ShortTranscriptRecognitionFlags.indexes(in: rows, metadata: snapshot.metadata)
+      recognitionFlagIndexes: ShortTranscriptRecognitionFlags.indexes(
+        in: rows, metadata: snapshot.metadata, source: snapshot.verifiedSource)
     )
     transcriptPresentationCache[item.id] = presentation
     transcriptPresentationBuildCount += 1

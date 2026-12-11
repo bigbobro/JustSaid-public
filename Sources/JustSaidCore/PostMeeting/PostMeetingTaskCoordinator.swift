@@ -25,6 +25,13 @@ public enum RemoteAudioCleanupStart: Equatable, Sendable {
   case storageUnavailable
 }
 
+public enum PostMeetingRecoveryStart: Equatable, Sendable {
+  case started
+  case changed
+  case audioDeleted
+  case unavailable
+}
+
 /// 运行期过期检查是谁发起的(票 06)。
 public enum ExpiredRemoteAudioCheckTrigger: Int, Comparable, Sendable {
   /// 某个会后任务(精转、重转、续查、生成纪要、清理)刚结束:跳过最近一个检查间隔内已经试过的会议,
@@ -110,7 +117,13 @@ public final class PostMeetingTaskCoordinator {
 
   private let meetingStore: MeetingStore
   private let pipelineResolver: PipelineResolver?
+  private let recoveryPipelineResolver: PipelineResolver?
   private let minutesPipelineResolver: PipelineResolver?
+  private let liveNamingClientResolver: (() -> (any LLMClient)?)?
+  private let postMeetingMode: () -> PostMeetingTranscriptionMode
+  private let liveTranscriptDictionary: DictionaryStore
+  package var beforeLiveTranscriptDecode: (@Sendable () -> Void)?
+  package var liveTranscriptDiagnostics: DiagnosticEventLedger = .shared
   private let failureContextResolver: (() -> LLMFailureContext)?
   /// 云端临时录音自动重试只要存储,不要求精转与纪要配置齐全。
   private let remoteCleanupStorageResolver: StorageResolver?
@@ -140,7 +153,11 @@ public final class PostMeetingTaskCoordinator {
   private var runningDirectories: [String: URL] = [:]
   /// 散会那一刻的内存态组装出的 `PostMeetingInput`,别处不存在;
   /// stop 与 `startPendingInput` 之间关窗不能把它丢掉。
-  private var pendingInputs: [String: PostMeetingInput] = [:]
+  private struct PendingInput {
+    let id = UUID()
+    let input: PostMeetingInput
+  }
+  private var pendingInputs: [String: PendingInput] = [:]
   private var nextRunID: UInt64 = 0
   private var lastImportError: String?
   /// 成功提示的展示门(约 5 秒)。计时器本体住在 `PostMeetingNoticeDismissal.swift`:
@@ -151,7 +168,12 @@ public final class PostMeetingTaskCoordinator {
   public init(
     meetingStore: MeetingStore = MeetingStore(),
     pipelineResolver: PipelineResolver? = nil,
+    recoveryPipelineResolver: PipelineResolver? = nil,
     minutesPipelineResolver: PipelineResolver? = nil,
+    liveNamingClientResolver: (() -> (any LLMClient)?)? = nil,
+    // The app passes the saved setting. Other hosts keep the cloud stop path unless they opt in.
+    postMeetingMode: @escaping () -> PostMeetingTranscriptionMode = { .cloudBatch },
+    liveTranscriptDictionary: DictionaryStore = DictionaryStore(),
     failureContextResolver: (() -> LLMFailureContext)? = nil,
     remoteCleanupStorageResolver: StorageResolver? = nil,
     remoteAudioSignedURLLifetime: TimeInterval? = PostMeetingPipelineConfiguration()
@@ -162,7 +184,11 @@ public final class PostMeetingTaskCoordinator {
     self.clock = clock
     self.meetingStore = meetingStore
     self.pipelineResolver = pipelineResolver
+    self.recoveryPipelineResolver = recoveryPipelineResolver
     self.minutesPipelineResolver = minutesPipelineResolver
+    self.liveNamingClientResolver = liveNamingClientResolver
+    self.postMeetingMode = postMeetingMode
+    self.liveTranscriptDictionary = liveTranscriptDictionary
     self.failureContextResolver = failureContextResolver
     self.remoteCleanupStorageResolver = remoteCleanupStorageResolver
     self.remoteAudioSignedURLLifetime = remoteAudioSignedURLLifetime
@@ -184,6 +210,11 @@ public final class PostMeetingTaskCoordinator {
   // MARK: - 查询
 
   public var hasPipelineResolver: Bool { pipelineResolver != nil }
+
+  /// Stop routing follows the saved default mode (ticket 07 enabled it in the product).
+  var usesLiveTranscriptOnStop: Bool {
+    postMeetingMode() == .liveTranscript
+  }
 
   /// 运行中任务占用的会议目录。`reconcileInterruptedMeetings` 必须把它排除:
   /// `PostMeetingPipeline.run` 先清 requestID 再置 `.processing`,这段窗口里会议对
@@ -348,7 +379,7 @@ public final class PostMeetingTaskCoordinator {
   // MARK: - 散会握手(原 LiveSummaryFeed.pendingPostMeetingInputs)
 
   public func stashPendingInput(_ input: PostMeetingInput) {
-    pendingInputs[Self.identity(for: input.paths.directory)] = input
+    pendingInputs[Self.identity(for: input.paths.directory)] = PendingInput(input: input)
   }
 
   public func discardPendingInput(for directory: URL?) {
@@ -361,34 +392,108 @@ public final class PostMeetingTaskCoordinator {
   /// 否则一次"已有任务在跑"就把它永久吞掉了。
   @discardableResult
   public func startPendingInput(for directory: URL?) -> Bool {
-    guard
-      let directory,
-      let input = pendingInputs[Self.identity(for: directory)],
-      startFullPostMeeting(input)
-    else {
-      return false
+    startPendingPostMeeting(for: directory).didStart
+  }
+
+  func startPendingPostMeeting(for directory: URL?) -> PostMeetingStart {
+    guard let directory else { return .rejected(.noPendingInput) }
+    let identity = Self.identity(for: directory)
+    if tasks[identity] != nil || remoteCleanupTasks[identity] != nil { return .busy }
+    guard let pending = pendingInputs[identity] else { return .rejected(.noPendingInput) }
+    let result = startFullPostMeeting(pending.input)
+    if result.didStart, pendingInputs[identity]?.id == pending.id {
+      pendingInputs.removeValue(forKey: identity)
     }
-    pendingInputs.removeValue(forKey: Self.identity(for: directory))
-    return true
+    return result
   }
 
   // MARK: - 启动入口
 
+  @discardableResult
+  public func startFullPostMeeting(_ input: PostMeetingInput) -> PostMeetingStart {
+    if usesLiveTranscriptOnStop { return startLiveTranscript(at: input.paths, input: input) }
+    let identity = Self.identity(for: input.paths.directory)
+    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil else { return .busy }
+    guard startCloudPostMeeting(input) else { return .rejected(.cloudUnavailable) }
+    return snapshots[identity].map { .started($0.runID) } ?? .rejected(.cloudUnavailable)
+  }
+
+  @discardableResult
+  public func startLiveTranscript(at paths: MeetingPaths) -> PostMeetingStart {
+    startLiveTranscript(at: paths, input: nil)
+  }
+
+  /// Retry of a stop-time local run. It stays on the local route whatever the current mode is.
+  @discardableResult
+  public func startLiveTranscript(_ input: PostMeetingInput) -> PostMeetingStart {
+    startLiveTranscript(at: input.paths, input: input)
+  }
+
+  private func startLiveTranscript(
+    at paths: MeetingPaths, input: PostMeetingInput?
+  ) -> PostMeetingStart {
+    let identity = Self.identity(for: paths.directory)
+    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil else { return .busy }
+    guard let snapshot = try? meetingStore.readTranscriptSnapshot(at: paths) else {
+      return .rejected(.meetingChanged)
+    }
+    if let rejection = LiveTranscriptRoute.rejection(in: snapshot) { return .rejected(rejection) }
+    let expected = PostMeetingRecoveryRun(snapshot.metadata)
+    let runID = launchRun(
+      identity: identity, directory: paths.directory, kind: .fullPostMeeting,
+      broadcastsRecovery: false, isLiveTranscript: true
+    ) { channel in
+      let pipeline = PostMeetingPipeline(
+        liveNamingClient: self.liveNamingClientResolver?(), meetingStore: self.meetingStore,
+        dictionaryStore: self.liveTranscriptDictionary, onProgress: { channel.yield($0) })
+      return try await pipeline.runLiveTranscript(
+        at: paths, input: input, expecting: expected, beforeDecode: self.beforeLiveTranscriptDecode,
+        diagnosticLedger: self.liveTranscriptDiagnostics
+      ).notice
+    }
+    return runID.map(PostMeetingStart.started) ?? .busy
+  }
+
   /// 会中结束后的自动流程。失败写 `failPostMeetingProcessing`,不发恢复广播
   /// (与迁移前一致:自动路径的横幅由 `LiveSummaryFeed` 自己观察快照渲染)。
   @discardableResult
-  public func startFullPostMeeting(_ input: PostMeetingInput) -> Bool {
+  func startCloudPostMeeting(_ input: PostMeetingInput, retrying: Bool = false) -> Bool {
     let paths = input.paths
+    let identity = Self.identity(for: paths.directory)
+    let audioLease: MeetingAudioReadLease?
+    let admission: UUID?
+    if retrying {
+      guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil
+      else { return false }
+      do {
+        let snapshot = try meetingStore.readTranscriptSnapshot(at: paths)
+        if let binding = PostMeetingRecoveryBinding(metadata: snapshot.metadata),
+          binding.action == .resubmit
+        {
+          return startRecovery(at: paths, expecting: binding) == .started
+        }
+        audioLease = try meetingStore.acquireAudioReadLease(at: paths)
+        admission = try meetingStore.admitCloudRerun(at: paths, intent: snapshot.cloudRerunIntent)
+      } catch {
+        publishTerminalStage(identity: identity, kind: .fullPostMeeting,
+          stage: .failed(reason: error.localizedDescription))
+        return false
+      }
+    } else {
+      audioLease = nil
+      admission = nil
+    }
     return launch(
-      identity: Self.identity(for: paths.directory),
+      identity: identity,
       directory: paths.directory,
       kind: .fullPostMeeting,
       broadcastsRecovery: false,
+      cloudRerunAdmission: admission,
       onFailureWriteDisk: { [meetingStore] reason, cause in
         _ = try? meetingStore.failPostMeetingProcessing(reason: reason, cause: cause, at: paths)
       },
       body: { pipeline in
-        try await pipeline.run(input).notice
+        try await pipeline.run(input, audioLease: audioLease, cloudRerunAdmission: admission).notice
       }
     )
   }
@@ -398,47 +503,72 @@ public final class PostMeetingTaskCoordinator {
   @discardableResult
   public func startRetranscription(at paths: MeetingPaths) -> Bool {
     let identity = Self.identity(for: paths.directory)
-    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil
+    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil,
+      let snapshot = try? meetingStore.readTranscriptSnapshot(at: paths), !snapshot.metadata.finalized
     else { return false }
     if let candidate = meetingStore.pendingPostMeetingRecoveries().first(where: {
       Self.identity(for: $0.paths.directory) == identity
     }) {
       return startRecovery(candidate)
     }
-    return startFullRerun(at: paths, identity: identity)
+    if let binding = PostMeetingRecoveryBinding(metadata: snapshot.metadata),
+      binding.action == .resubmit, binding.jobs.isEmpty
+    {
+      return startRecovery(at: paths, expecting: binding) == .started
+    }
+    let intent = snapshot.cloudRerunIntent
+    return startFullRerun(at: paths, identity: identity, metadata: snapshot.metadata, intent: intent) == .started
   }
 
-  /// 全量重跑:清诊断(任务身份从零) → run()(重新上传+提交,新 request_id 生成即落盘)。
-  /// 会议库「重新精转」与 D3 未提交窗口的启动自愈共用这一条路径。
-  private func startFullRerun(at paths: MeetingPaths, identity: String) -> Bool {
+  /// 全量重跑:开始新代次时同笔落盘意图并清旧身份,之后才允许重新上传和提交。
+  /// 会议库「重新精转」与手动继续 D3 共用这一条路径。
+  private func startFullRerun(
+    at paths: MeetingPaths, identity: String, metadata: MeetingMetadata, intent: String?,
+    recovery: PostMeetingRecoveryBinding? = nil
+  ) -> PostMeetingRecoveryStart {
+    let lease: MeetingAudioReadLease
+    let admission: UUID?
     do {
-      _ = try meetingStore.clearPostMeetingDiagnostics(at: paths)
+      lease = try meetingStore.acquireAudioReadLease(at: paths, expecting: recovery)
+      admission = try meetingStore.admitCloudRerun(at: paths, expecting: recovery, intent: intent)
+    } catch PostMeetingRecoveryError.superseded {
+      return .changed
     } catch {
       publishTerminalStage(
         identity: identity,
         kind: .fullPostMeeting,
         stage: .failed(reason: error.localizedDescription)
       )
-      return false
+      if case .audioDeleted? = error as? MeetingStoreError { return .audioDeleted }
+      return .unavailable
     }
     let store = meetingStore
-    return launch(
+    let previousRun = PostMeetingRecoveryRun(metadata)
+    let preservePreviousRun = metadata.cloudRerunAdmitted != nil && !metadata.postMeetingRecoveryJobs.isEmpty
+    let writeFailure: @MainActor (String, PostMeetingFailureCause?) -> Void = { reason, cause in
+      _ = try? store.failPostMeetingProcessing(
+        reason: reason, cause: cause, at: paths, ifCurrentRun: previousRun)
+    }
+    let started = launch(
       identity: identity,
       directory: paths.directory,
       kind: .fullPostMeeting,
+      restoringInterruptedRun: recovery != nil,
       broadcastsRecovery: true,
-      onFailureWriteDisk: { reason, cause in
-        _ = try? store.failPostMeetingProcessing(reason: reason, cause: cause, at: paths)
-      },
+      cloudRerunAdmission: admission,
+      onFailureWriteDisk: preservePreviousRun ? nil : writeFailure,
       body: { pipeline in
         let input = try PostMeetingInput.rebuild(
           from: paths,
           meetingStore: store,
           redetectingLanguage: true
         )
-        return try await pipeline.run(input).notice
+        return try await pipeline.runCloudRerun(
+          input, intent: intent, replacingRecovery: recovery, audioLease: lease,
+          cloudRerunAdmission: admission).notice
       }
     )
+    return started ? .started : .unavailable
   }
 
   /// 启动续查。`beginPostMeetingRecovery` 的抢占语义留在这里:
@@ -455,29 +585,50 @@ public final class PostMeetingTaskCoordinator {
   /// - 其余候选(旧档、或阶段史含供应商侧阶段)一律当作已提交,只许 query。
   @discardableResult
   public func startRecovery(_ candidate: PostMeetingRecoveryCandidate) -> Bool {
-    let paths = candidate.paths
-    let identity = Self.identity(for: paths.directory)
-    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil
-    else { return false }
-    let store = meetingStore
-    let metadata = try? store.read(from: paths)
-    let uncertain = metadata?.hasUncertainPostMeetingSubmission == true
-    if !uncertain, metadata?.hasNeverSubmittedPostMeetingJob == true {
-      return startFullRerun(at: paths, identity: identity)
+    if let expected = candidate.binding {
+      return startRecovery(at: candidate.paths, expecting: expected) == .started
     }
+    guard let metadata = try? meetingStore.read(from: candidate.paths),
+      let expected = PostMeetingRecoveryBinding(metadata: metadata), expected.jobs == candidate.jobs
+    else { return false }
+    return startRecovery(at: candidate.paths, expecting: expected) == .started
+  }
+
+  /// A recovery button carries the snapshot it displayed. A stale click only requests a refresh.
+  @discardableResult
+  public func startRecovery(
+    at paths: MeetingPaths, expecting expected: PostMeetingRecoveryBinding
+  ) -> PostMeetingRecoveryStart {
+    guard let metadata = try? meetingStore.read(from: paths),
+      PostMeetingRecoveryBinding(metadata: metadata) == expected
+    else { return .changed }
+
+    let identity = Self.identity(for: paths.directory)
+    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil,
+      recoveryPipelineResolver != nil || pipelineResolver != nil
+    else { return .unavailable }
+    let store = meetingStore
+    if expected.action == .resubmit,
+      expected.jobs.isEmpty || (try? store.readTranscriptSnapshot(at: paths).hasPublishedCurrentCloudRun) != true
+    {
+      return startFullRerun(
+        at: paths, identity: identity, metadata: metadata, intent: metadata.postMeetingRunIntent,
+        recovery: expected)
+    }
+    let candidate = PostMeetingRecoveryCandidate(paths: paths, binding: expected)
     do {
       _ = try store.beginPostMeetingRecovery(candidate)
     } catch PostMeetingRecoveryError.superseded {
-      return false
+      return .changed
     } catch {
       _ = try? store.failPostMeetingProcessing(
         reason: error.localizedDescription,
         at: paths,
-        ifCurrentRecoveryJobs: candidate.jobs
+        ifCurrentRecovery: candidate
       )
-      return false
+      return .unavailable
     }
-    return launch(
+    let started = launch(
       identity: identity,
       directory: paths.directory,
       kind: .recovery,
@@ -488,18 +639,19 @@ public final class PostMeetingTaskCoordinator {
             reason: reason,
             cause: cause,
             at: paths,
-            ifCurrentRecoveryJobs: candidate.jobs
+            ifCurrentRecovery: candidate
           )
         } catch {
           // superseded:新任务身份已接管;写盘本身失败时没有更安全的状态可写。
         }
       },
       body: { pipeline in
-        uncertain
+        expected.action == .verifySubmission
           ? try await pipeline.resolveUncertainSubmission(candidate).notice
           : try await pipeline.resume(candidate).notice
       }
     )
+    return started ? .started : .unavailable
   }
 
   /// 独立生成纪要:只读盘上的 `transcript.md` + `notes.md`,不上传、不 submit、
@@ -697,11 +849,17 @@ public final class PostMeetingTaskCoordinator {
 
   // MARK: - 运行
 
+  private static func isCancellation(_ error: Error) -> Bool {
+    error is CancellationError || (error as? URLError)?.code == .cancelled
+  }
+
   private func launch(
     identity: String,
     directory: URL?,
     kind: PostMeetingOperationKind,
+    restoringInterruptedRun: Bool = false,
     broadcastsRecovery: Bool,
+    cloudRerunAdmission: UUID? = nil,
     onFailureWriteDisk: (@MainActor (String, PostMeetingFailureCause?) -> Void)?,
     body: @escaping @Sendable (PostMeetingPipeline) async throws -> String
   ) -> Bool {
@@ -710,17 +868,44 @@ public final class PostMeetingTaskCoordinator {
     let resolver =
       switch kind {
       case .minutes, .englishMinutes: minutesPipelineResolver ?? pipelineResolver
+      case .recovery: recoveryPipelineResolver ?? pipelineResolver
+      case .fullPostMeeting where restoringInterruptedRun:
+        recoveryPipelineResolver ?? pipelineResolver
       default: pipelineResolver
       }
-    guard let resolver else { return false }
     // 重新精转、续查会重传或依赖同名对象,不能和正在进行的删除交叉。
-    if kind == .fullPostMeeting || kind == .recovery, remoteCleanupTasks[identity] != nil {
+    let blocksRemoteReuse = (kind == .fullPostMeeting || kind == .recovery)
+      && remoteCleanupTasks[identity] != nil
+    guard let resolver, !blocksRemoteReuse else {
+      if let cloudRerunAdmission, let directory {
+        try? meetingStore.settleCloudRerunAdmission(cloudRerunAdmission, at: MeetingPaths(directory: directory))
+      }
       return false
     }
+    return launchRun(
+      identity: identity, directory: directory, kind: kind,
+      broadcastsRecovery: broadcastsRecovery, cloudRerunAdmission: cloudRerunAdmission,
+      onFailureWriteDisk: onFailureWriteDisk
+    ) { channel in
+      let pipeline = try resolver().reportingProgress { channel.yield($0) }
+      return try await body(pipeline)
+    } != nil
+  }
+
+  private func launchRun(
+    identity: String, directory: URL?, kind: PostMeetingOperationKind,
+    broadcastsRecovery: Bool, cloudRerunAdmission: UUID? = nil,
+    isLiveTranscript: Bool = false,
+    onFailureWriteDisk: (@MainActor (String, PostMeetingFailureCause?) -> Void)? = nil,
+    body: @escaping @MainActor (PostMeetingProgressChannel) async throws -> String
+  ) -> UInt64? {
     guard let runID = beginRun(identity: identity, directory: directory, kind: kind) else {
-      return false
+      if let cloudRerunAdmission, let directory {
+        try? meetingStore.settleCloudRerunAdmission(cloudRerunAdmission, at: MeetingPaths(directory: directory))
+      }
+      return nil
     }
-    let capturedContext = failureContextResolver?()
+    let capturedContext = isLiveTranscript ? nil : failureContextResolver?()
     let failureContext = capturedContext.map { context in
       kind == .englishMinutes ? context.withFeature(.englishMinutes) : context
     }
@@ -733,8 +918,7 @@ public final class PostMeetingTaskCoordinator {
         }
       }
       do {
-        let pipeline = try resolver().reportingProgress { channel.yield($0) }
-        let notice = try await body(pipeline)
+        let notice = try await body(channel)
         channel.finish()
         await progressTask.value
         self.completeRun(
@@ -742,7 +926,8 @@ public final class PostMeetingTaskCoordinator {
           runID: runID,
           directory: directory,
           stage: .finished(notice: notice),
-          clearsDraft: true
+          clearsDraft: true,
+          notifyTaskSettled: !isLiveTranscript
         )
         if broadcastsRecovery, let directory {
           NotificationCenter.default.post(
@@ -751,19 +936,23 @@ public final class PostMeetingTaskCoordinator {
             userInfo: ["directory": directory, "notice": notice]
           )
         }
-      } catch PostMeetingRecoveryError.superseded {
+      } catch let unavailable as LiveTranscriptUnavailable {
         channel.finish()
         await progressTask.value
+        self.completeRun(
+          identity: identity, runID: runID, directory: directory,
+          stage: .unavailable(reason: unavailable), clearsDraft: true, notifyTaskSettled: false)
+      } catch where (error as? PostMeetingRecoveryError) == .superseded || Self.isCancellation(error) {
         // 抢占是**正常竞态**,不是失败(`MeetingStore.swift` 的类型注释白纸黑字写着
-        // 「不应把新任务改成失败态,也不应向用户弹一条旧错误」)。迁移前 AppCoordinator
-        // 对 `pipeline.resume` 抛出的这一支有独立 catch:只摘句柄、不写盘、不发失败态。
-        // 走通用 catch 会把 "这次自动续查已被更新的精转任务取代" 画成琥珀色横幅,
-        // 旁边「重新精转」还是活的——用户信了就再付一次全时长 batch ASR。
-        self.abandonRun(identity: identity, runID: runID, directory: directory)
-      } catch  where error is CancellationError || (error as? URLError)?.code == .cancelled {
+        // 「不应把新任务改成失败态,也不应向用户弹一条旧错误」)。取消同样只结算本轮准入。
+        if let cloudRerunAdmission, let directory {
+          try? meetingStore.settleCloudRerunAdmission(cloudRerunAdmission, at: MeetingPaths(directory: directory))
+        }
         channel.finish()
         await progressTask.value
-        self.abandonRun(identity: identity, runID: runID, directory: directory)
+        self.abandonRun(
+          identity: identity, runID: runID, directory: directory,
+          notifyTaskSettled: !isLiveTranscript)
       } catch {
         channel.finish()
         await progressTask.value
@@ -776,26 +965,35 @@ public final class PostMeetingTaskCoordinator {
           recoveryAdviceByIdentity[identity, default: [:]][failureContext.feature] = advice
         }
         // 终态写盘先于任何身份/世代卫:孤立的失败运行不得只留下无诊断的 `.processing`。
-        onFailureWriteDisk?(
-          error.localizedDescription, PostMeetingFailureAdvice.classify(error, step: nil))
-        if onFailureWriteDisk != nil, let directory, snapshots[identity]?.runID == runID,
-          let cause = (try? meetingStore.read(from: MeetingPaths(directory: directory)))?
-            .postMeetingFailureCause
+        let reason = error.localizedDescription
+        let cause = PostMeetingFailureAdvice.classify(error, step: nil)
+        if let cloudRerunAdmission, let directory {
+          try? meetingStore.settleCloudRerunAdmission(
+            cloudRerunAdmission, at: MeetingPaths(directory: directory), failure: (reason, cause))
+        } else {
+          onFailureWriteDisk?(reason, cause)
+        }
+        if let directory, snapshots[identity]?.runID == runID,
+          kind == .fullPostMeeting || kind == .recovery
         {
-          transcriptionFailureCauseByIdentity[identity] = cause
+          let persisted = try? meetingStore.read(from: MeetingPaths(directory: directory))
+          transcriptionFailureCauseByIdentity[identity] =
+            (persisted?.postMeetingFailureReason == reason ? persisted?.postMeetingFailureCause : nil)
+            ?? cause
         }
         self.completeRun(
           identity: identity,
           runID: runID,
           directory: directory,
           // 失败保留实时副本作取证(与盘上 `.md.partial` 同一份字节)。
-          stage: .failed(reason: error.localizedDescription),
-          clearsDraft: false
+          stage: .failed(reason: reason),
+          clearsDraft: false,
+          notifyTaskSettled: !isLiveTranscript
         )
       }
     }
     changes.send(.stateChanged(identity: identity))
-    return true
+    return runID
   }
 
   private func beginRun(
@@ -864,7 +1062,8 @@ public final class PostMeetingTaskCoordinator {
     runID: UInt64,
     directory: URL?,
     stage: PostMeetingStage,
-    clearsDraft: Bool
+    clearsDraft: Bool,
+    notifyTaskSettled: Bool = true
   ) {
     guard snapshots[identity]?.runID == runID else { return }
     let kind = snapshots[identity]?.kind ?? .fullPostMeeting
@@ -882,7 +1081,7 @@ public final class PostMeetingTaskCoordinator {
       scheduleSuccessNoticeDismissal(identity: identity, runID: runID)
     }
     changes.send(.artifactsChanged(identity: identity))
-    taskSettledHandler?()
+    if notifyTaskSettled { taskSettledHandler?() }
   }
 
   /// 抢占退出:快照**整条摘掉**,由调用方回落磁盘事实;不写盘、不发恢复广播,
@@ -890,7 +1089,9 @@ public final class PostMeetingTaskCoordinator {
   ///
   /// 刻意不发 `.none` 快照:`stage(for:kinds:)` 返回的是 `Optional`,`.some(.none)`
   /// 会让调用方的 `if let` 命中并**跳过磁盘兜底**——盘上真是 `.failed` 时横幅就没了。
-  private func abandonRun(identity: String, runID: UInt64, directory: URL?) {
+  private func abandonRun(
+    identity: String, runID: UInt64, directory: URL?, notifyTaskSettled: Bool = true
+  ) {
     guard snapshots[identity]?.runID == runID else { return }
     snapshots.removeValue(forKey: identity)
     liveMinutes.removeValue(forKey: identity)
@@ -903,7 +1104,7 @@ public final class PostMeetingTaskCoordinator {
       runningDirectories.removeValue(forKey: identity)
     }
     changes.send(.artifactsChanged(identity: identity))
-    taskSettledHandler?()
+    if notifyTaskSettled { taskSettledHandler?() }
   }
 
   /// 尚未起任务就失败(如清诊断写盘失败)时,直接发布终态快照。

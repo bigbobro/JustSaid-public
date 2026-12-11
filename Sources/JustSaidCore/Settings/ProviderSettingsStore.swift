@@ -19,7 +19,7 @@ public enum ProviderSecretSlot: String, Sendable {
   case r2SecretKey
 }
 
-public enum ProviderRuntimeConfigurationError: LocalizedError, Sendable {
+public enum ProviderRuntimeConfigurationError: LocalizedError, Equatable, Sendable {
   case unsupportedRole
   case missingBaseURL(ProviderRole)
   case invalidBaseURL(ProviderRole)
@@ -126,6 +126,17 @@ public enum ProviderChannelError: LocalizedError, Sendable {
 @MainActor
 public final class ProviderSettingsStore: ObservableObject {
   public nonisolated static let applicationDefaultsSuiteName = "com.justsaid.app"
+  private static let postMeetingModeKey = "justsaid.postMeetingTranscriptionMode"
+
+  @Published private var savedPostMeetingMode: PostMeetingTranscriptionMode? = .liveTranscript
+  @Published public private(set) var cloudTranscriptionReadiness: CloudTranscriptionReadiness =
+    .credentialsUnconfirmed
+
+  public var postMeetingTranscriptionMode: PostMeetingTranscriptionMode {
+    savedPostMeetingMode ?? .liveTranscript
+  }
+
+  public var postMeetingTranscriptionModeNeedsSelection: Bool { savedPostMeetingMode == nil }
 
   @Published public private(set) var configuration: ProviderConfiguration {
     didSet {
@@ -190,13 +201,16 @@ public final class ProviderSettingsStore: ObservableObject {
     self.defaults = defaults
     self.secretStore = secretStore
     self.healthCheckTransport = healthCheckTransport
+    configuration = registry.defaultConfiguration()
+    defer {
+      migratePostMeetingTranscriptionMode()
+      updateCloudTranscriptionReadiness(load: nil)
+    }
 
     guard let data = defaults.data(forKey: defaultsKey) else {
-      configuration = registry.defaultConfiguration()
       return
     }
     guard let saved = try? JSONDecoder().decode(ProviderConfiguration.self, from: data) else {
-      configuration = registry.defaultConfiguration()
       allowPersist = false
       migrationFailureMessage =
         "供应商配置数据损坏,已暂时使用出厂默认;原始数据保留未改动,重新选择并保存渠道后生效。"
@@ -224,6 +238,55 @@ public final class ProviderSettingsStore: ObservableObject {
       configuration = Self.migratingConfiguration(from: legacy, registry: registry)
     } else {
       configuration = sanitizedSaved
+    }
+  }
+
+  public func setPostMeetingTranscriptionMode(_ mode: PostMeetingTranscriptionMode) {
+    defaults.set(mode.rawValue, forKey: Self.postMeetingModeKey)
+    savedPostMeetingMode = mode
+  }
+
+  private func migratePostMeetingTranscriptionMode() {
+    if let stored = defaults.object(forKey: Self.postMeetingModeKey) {
+      savedPostMeetingMode = (stored as? String).flatMap(PostMeetingTranscriptionMode.init(rawValue:))
+      return
+    }
+    let cloudConfigured = (try? makeVolcengineBatchRequirements()) != nil
+      && (try? CloudStorageRequirements(configuration.storage)) != nil
+    setPostMeetingTranscriptionMode(cloudConfigured ? .cloudBatch : .liveTranscript)
+  }
+
+  public func refreshCloudTranscriptionReadiness() {
+    updateCloudTranscriptionReadiness(load: (secretStore as? KeychainStore)?.nonInteractiveReader())
+  }
+
+  private func updateCloudTranscriptionReadiness(load: ((String) throws -> String?)?) {
+    var missing: [ProviderRuntimeConfigurationError] = []
+    func check<Value>(_ requirements: () throws -> Value) -> Value? {
+      do {
+        return try requirements()
+      } catch let issue as ProviderRuntimeConfigurationError {
+        missing.append(issue)
+      } catch {
+        // 读取失败不算缺项。
+      }
+      return nil
+    }
+    let batch = check { try makeVolcengineBatchRequirements() }
+    let storage = check { try CloudStorageRequirements(configuration.storage) }
+    guard let batch, let storage, let load else {
+      cloudTranscriptionReadiness = missing.isEmpty ? .credentialsUnconfirmed : .missing(missing)
+      return
+    }
+    let authentication = check {
+      try batch.authentication { try Self.firstAvailableSecret($0, load: load) }
+    }
+    let storageConfiguration = check { try storage.resolve(load: load) }
+    if !missing.isEmpty {
+      cloudTranscriptionReadiness = .missing(missing)
+    } else {
+      cloudTranscriptionReadiness =
+        authentication != nil && storageConfiguration != nil ? .ready : .credentialsUnconfirmed
     }
   }
 
@@ -1125,6 +1188,7 @@ public final class ProviderSettingsStore: ObservableObject {
       try secretStore.save(value, account: account)
     }
     secretRevision += 1
+    refreshCloudTranscriptionReadiness()
     if binding.role == .batchASR {
       scheduleStorageHealthCheck()
     }
@@ -1192,6 +1256,7 @@ public final class ProviderSettingsStore: ObservableObject {
     let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
     try secretStore.save(value, account: Self.secretAccount(slot: slot, for: channel))
     secretRevision += 1
+    refreshCloudTranscriptionReadiness()
   }
 
   /// 「这把 key 存了吗」:任一候选账户(渠道账户 → 迁移来源旧账户 → 坐标派生旧账户)命中即算。
@@ -1368,8 +1433,14 @@ public final class ProviderSettingsStore: ObservableObject {
   }
 
   private func firstAvailableSecret(_ candidates: [String]) throws -> String? {
+    try Self.firstAvailableSecret(candidates, load: secretStore.load(account:))
+  }
+
+  private static func firstAvailableSecret(
+    _ candidates: [String], load: (String) throws -> String?
+  ) throws -> String? {
     for account in candidates {
-      if let value = try secretStore.load(account: account) {
+      if let value = try load(account) {
         return value
       }
     }
@@ -1747,13 +1818,28 @@ public final class ProviderSettingsStore: ObservableObject {
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
     dictionaryStore: DictionaryStore = DictionaryStore()
   ) throws -> PostMeetingPipeline {
-    try makePostMeetingPipeline(
+    try makeCloudTranscriptionPipeline(
+      transport: transport,
+      meetingStore: meetingStore,
+      configuration: configuration,
+      dictionaryStore: dictionaryStore
+    ).resolvingMinutesWith { [self] in
+      try makeLLMClient(for: LLMLane.minutes, transport: transport)
+    }
+  }
+
+  /// 普通散会和手动重转只用转写管线。认名继续用可选的会中快路。
+  public func makeCloudTranscriptionPipeline(
+    transport: any HTTPTransport = URLSessionHTTPTransport(),
+    meetingStore: MeetingStore = MeetingStore(),
+    configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
+    dictionaryStore: DictionaryStore = DictionaryStore()
+  ) throws -> PostMeetingPipeline {
+    try PostMeetingPipeline(
       storage: makeConfiguredStorageProvider(transport: transport),
       batchTranscriber: makeConfiguredBatchTranscriptionProvider(
-        transport: transport,
-        dictionaryStore: dictionaryStore
-      ),
-      transport: transport,
+        transport: transport, dictionaryStore: dictionaryStore),
+      namingClient: try? makeSpeakerNamingLLMClient(transport: transport),
       meetingStore: meetingStore,
       configuration: configuration,
       dictionaryStore: dictionaryStore
@@ -1781,53 +1867,27 @@ public final class ProviderSettingsStore: ObservableObject {
     transport: any HTTPTransport,
     dictionaryStore: DictionaryStore
   ) throws -> VolcengineBatchTranscriptionProvider {
-    let (channel, selection) = try resolveChannel(for: .batchASR)
-    guard channel.providerID == "volcengine-doubao-asr" else {
-      throw ProviderRuntimeConfigurationError.unsupportedBatchProvider(
-        channel.providerID
-      )
-    }
-    // 鉴权优先级(2026-07-30 新控制台迁移):存了新版 API Key 就用新版;
-    // 否则回落旧版 APP ID + Access Token(官方仍兼容,但"逐步下线")。
-    let authentication: VolcengineSpeechAuthentication
-    let apiKeyCandidates = channelSecretCandidates(slot: .apiKey, channel: channel, role: .batchASR)
-    if let apiKey = try firstAvailableSecret(apiKeyCandidates),
-      !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    {
-      authentication = .apiKey(apiKey)
-    } else {
-      let appID = channel.appID.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !appID.isEmpty else {
-        throw ProviderRuntimeConfigurationError.missingSecret(
-          .batchASR,
-          .apiKey,
-          key: apiKeyCandidates.joined(separator: " 或 ")
-        )
-      }
-      let tokenCandidates = channelSecretCandidates(
-        slot: .accessToken,
-        channel: channel,
-        role: .batchASR
-      )
-      guard
-        let accessToken = try firstAvailableSecret(tokenCandidates),
-        !accessToken.isEmpty
-      else {
-        throw ProviderRuntimeConfigurationError.missingSecret(
-          .batchASR,
-          .accessToken,
-          key: tokenCandidates.joined(separator: " 或 ")
-        )
-      }
-      authentication = .legacy(appID: appID, accessToken: accessToken)
-    }
+    let requirements = try makeVolcengineBatchRequirements()
     return VolcengineBatchTranscriptionProvider(
       configuration: VolcengineBatchTranscriptionConfiguration(
-        authentication: authentication,
-        resourceID: selection.selectedASRResourceID
+        authentication: try requirements.authentication(firstSecret: firstAvailableSecret),
+        resourceID: requirements.resourceID
       ),
       transport: transport,
       dictionaryStore: dictionaryStore
+    )
+  }
+
+  private func makeVolcengineBatchRequirements() throws -> VolcengineBatchRequirements {
+    let (channel, selection) = try resolveChannel(for: .batchASR)
+    guard channel.providerID == "volcengine-doubao-asr" else {
+      throw ProviderRuntimeConfigurationError.unsupportedBatchProvider(channel.providerID)
+    }
+    return VolcengineBatchRequirements(
+      appID: channel.appID.trimmingCharacters(in: .whitespacesAndNewlines),
+      resourceID: selection.selectedASRResourceID,
+      apiKeyAccounts: channelSecretCandidates(slot: .apiKey, channel: channel, role: .batchASR),
+      accessTokenAccounts: channelSecretCandidates(slot: .accessToken, channel: channel, role: .batchASR)
     )
   }
 
@@ -1848,158 +1908,9 @@ public final class ProviderSettingsStore: ObservableObject {
     secretStore: any ProviderSecretStore,
     transport: any HTTPTransport
   ) throws -> any StorageProvider {
-    func storageSecret(_ slot: ProviderSecretSlot) throws -> String? {
-      try secretStore.load(account: Self.secretAccount(slot: slot, forStorage: storage))
-    }
-    func storageAccount(_ slot: ProviderSecretSlot) -> String {
-      Self.secretAccount(slot: slot, forStorage: storage)
-    }
-    switch storage.selectedKind {
-    case .volcengineTOS:
-      let bucket = storage.tosBucket.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !bucket.isEmpty else {
-        throw ProviderRuntimeConfigurationError.missingField("TOS 桶")
-      }
-      let region = storage.tosRegion.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard !region.isEmpty else {
-        throw ProviderRuntimeConfigurationError.missingField("TOS 区域")
-      }
-      guard
-        let accessKey = try storageSecret(.tosAccessKey),
-        !accessKey.isEmpty
-      else {
-        throw ProviderRuntimeConfigurationError.missingSecret(
-          .batchASR,
-          .tosAccessKey,
-          key: storageAccount(.tosAccessKey)
-        )
-      }
-      guard
-        let secretKey = try storageSecret(.tosSecretKey),
-        !secretKey.isEmpty
-      else {
-        throw ProviderRuntimeConfigurationError.missingSecret(
-          .batchASR,
-          .tosSecretKey,
-          key: storageAccount(.tosSecretKey)
-        )
-      }
-      return VolcengineTOSStorageProvider(
-        configuration: VolcengineTOSConfiguration(
-          region: region,
-          bucket: bucket,
-          accessKey: accessKey,
-          secretKey: secretKey
-        ),
-        transport: transport
-      )
-
-    case .cloudflareR2:
-      let accountID =
-        storage.r2AccountID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      guard !accountID.isEmpty else {
-        throw ProviderRuntimeConfigurationError.missingField("R2 Account ID")
-      }
-      let bucket = storage.r2Bucket?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      guard !bucket.isEmpty else {
-        throw ProviderRuntimeConfigurationError.missingField("R2 Bucket")
-      }
-      guard
-        let accessKey = try storageSecret(.r2AccessKey),
-        !accessKey.isEmpty
-      else {
-        throw ProviderRuntimeConfigurationError.missingSecret(
-          .batchASR,
-          .r2AccessKey,
-          key: storageAccount(.r2AccessKey)
-        )
-      }
-      guard
-        let secretKey = try storageSecret(.r2SecretKey),
-        !secretKey.isEmpty
-      else {
-        throw ProviderRuntimeConfigurationError.missingSecret(
-          .batchASR,
-          .r2SecretKey,
-          key: storageAccount(.r2SecretKey)
-        )
-      }
-      return CloudflareR2StorageProvider(
-        configuration: CloudflareR2Configuration(
-          accountID: accountID,
-          bucket: bucket,
-          accessKey: accessKey,
-          secretKey: secretKey
-        ),
-        transport: transport
-      )
-
-    case .azureBlob:
-      let containerURLText =
-        storage.azureContainerURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      guard !containerURLText.isEmpty else {
-        throw ProviderRuntimeConfigurationError.missingField("Azure 容器 URL")
-      }
-      guard
-        let components = URLComponents(string: containerURLText),
-        components.query == nil,
-        components.fragment == nil,
-        components.user == nil,
-        components.password == nil,
-        let containerURL = components.url,
-        containerURL.scheme?.lowercased() == "https",
-        containerURL.host != nil
-      else {
-        throw ProviderRuntimeConfigurationError.invalidField("Azure 容器 URL")
-      }
-      let managementSAS = try storageSecret(.azureManagementSAS) ?? ""
-      let accountKey = try storageSecret(.azureAccountKey) ?? ""
-      // 仅凭账户共享密钥即可:管理操作所需的账户级 SAS 由 provider 现场派生,
-      // 用户不必额外准备管理 SAS(2026-07-29 真机实测通过)。
-      if !accountKey.isEmpty {
-        if managementSAS.isEmpty {
-          return AzureBlobStorageProvider(
-            configuration: AzureBlobStorageConfiguration(
-              containerURL: containerURL,
-              accountSharedKey: accountKey
-            ),
-            transport: transport
-          )
-        }
-        return AzureBlobStorageProvider(
-          configuration: AzureBlobStorageConfiguration(
-            containerURL: containerURL,
-            managementSASToken: managementSAS,
-            readSASAccountKey: accountKey
-          ),
-          transport: transport
-        )
-      }
-      guard !managementSAS.isEmpty else {
-        throw ProviderRuntimeConfigurationError.missingSecret(
-          .batchASR,
-          .azureAccountKey,
-          key: storageAccount(.azureAccountKey)
-        )
-      }
-      if let readOnlySAS = try storageSecret(.azureReadOnlySAS),
-        !readOnlySAS.isEmpty
-      {
-        return AzureBlobStorageProvider(
-          configuration: AzureBlobStorageConfiguration(
-            containerURL: containerURL,
-            managementSASToken: managementSAS,
-            readOnlySASToken: readOnlySAS
-          ),
-          transport: transport
-        )
-      }
-      throw ProviderRuntimeConfigurationError.missingSecret(
-        .batchASR,
-        .azureAccountKey,
-        key: storageAccount(.azureAccountKey)
-      )
-    }
+    try CloudStorageRequirements(storage)
+      .resolve(load: secretStore.load(account:))
+      .makeProvider(transport: transport)
   }
 
   /// 启动、设置保存和“测试连接”共用同一条轻量 HEAD 探测。
@@ -2246,6 +2157,7 @@ public final class ProviderSettingsStore: ObservableObject {
       return
     }
     defaults.set(data, forKey: defaultsKey)
+    refreshCloudTranscriptionReadiness()
   }
 
   private func scheduleStorageHealthCheck() {

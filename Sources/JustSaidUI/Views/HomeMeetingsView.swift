@@ -6,6 +6,7 @@ struct HomeMeetingsView: View {
   @ObservedObject var model: MeetingLibraryModel
   @ObservedObject var coordinator: AppCoordinator
   @Environment(\.minutesUsesChatGPTPlan) private var minutesUsesChatGPTPlan
+  @Environment(\.postMeetingTranscriptionSettings) private var transcriptionSettings
   @State private var filter = HomeMeetingFilter.all
   @State private var renameTarget: MeetingLibraryItem?
   @State private var renamedTitle = ""
@@ -166,19 +167,9 @@ struct HomeMeetingsView: View {
       Text("这场会议的录音、转写、补充记录和纪要会一并永久删除，无法恢复。已加入的待办与来源摘录会保留。")
         .runtimeAccessibilityIdentifier("meeting.delete.keeps-todos")
     }
-    .confirmationDialog(
-      "\(reprocessTitle)？",
-      isPresented: Binding(
-        get: { model.pendingReprocess != nil }, set: { if !$0 { model.pendingReprocess = nil } }),
-      titleVisibility: .visible, presenting: model.pendingReprocess
-    ) { item in
-      Button("\(reprocessTitle)（按全时长计费）", role: .destructive) { model.retryPostMeeting(for: item) }
-      Button("取消", role: .cancel) {}
-    } message: { item in
-      Text(
-        model.pipelineState(for: item).transcription == .notStarted
-          ? "将上传「\(item.title)」的录音做精转并按全时长计费。结果替换现有转写时会先备份；新转写的人物标注需要确认。"
-          : "将重新上传「\(item.title)」的录音并按全时长计费。新结果替换时会备份旧转写和人物标注；新转写的人物标注需重新确认。")
+    .modifier(TranscriptionConfirmationDialog(model: model, detailed: false))
+    .onChange(of: transcriptionSettings, initial: true) { _, settings in
+      model.transcriptionSettings = settings
     }
     .confirmationDialog(
       "生成纪要",
@@ -215,6 +206,7 @@ struct HomeMeetingsView: View {
 
   private func row(_ item: MeetingLibraryItem) -> some View {
     let state = model.pipelineState(for: item)
+    let transcription = model.transcriptionActions(for: item).primary
     return HStack(spacing: Tokens.V1.Space.sm) {
       Button {
         open(item)
@@ -249,16 +241,19 @@ struct HomeMeetingsView: View {
       MeetingOutcomePill(MeetingOutcomePill.outcome(for: state))
       .frame(width: Tokens.V1.Size.homeColState, alignment: .leading)
       Group {
-        if state.nextAction != .none || state.hasFormalMinutes
+        if state.nextAction != .none || state.hasFormalMinutes || transcription != nil
           || state.transcription == .inProgress || state.minutes == .inProgress
         {
-          Button(nextTitle(state)) { next(item, state: state) }
+          let title = nextTitle(state, transcription: transcription)
+          let enabled = nextEnabled(item, state: state, transcription: transcription)
+          Button(title) { next(item, state: state, transcription: transcription) }
             .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
-            .disabled(!nextEnabled(item, state: state))
+            .disabled(!enabled)
+            .help(transcription?.block?.text ?? model.minutesBlockedReason(for: item) ?? "")
             // 按钮名和可用态进标识:后台检查读不到文字,靠它核对缺口没有把真实下一步盖掉
             // (PR #381 评审:把「去确认」加回首页时没有检查变红)。
             .runtimeAccessibilityIdentifier(
-              "home.meeting.\(item.id).next.\(nextTitle(state)).\(nextEnabled(item, state: state) ? "on" : "off")")
+              "home.meeting.\(item.id).next.\(title).\(enabled ? "on" : "off")")
         } else {
           Color.clear
         }
@@ -284,40 +279,44 @@ struct HomeMeetingsView: View {
     .runtimeAccessibilityIdentifier("home.meeting.\(item.id)")
   }
 
-  /// 确认框标题跟着这场会的状态走:从没精转过叫「精转」,不是「重新精转」。
-  private var reprocessTitle: String {
-    model.pendingReprocess.map { model.pipelineState(for: $0).transcriptionActionTitle } ?? "精转"
+  /// 进行中、已有正式纪要时都是「查看」;转写这一步没完成时由单场投影给名字(票 07)。
+  private func nextEnabled(
+    _ item: MeetingLibraryItem, state: MeetingPipelineState, transcription: TranscriptionActionOption?
+  ) -> Bool {
+    if isViewing(state) { return true }
+    if let transcription { return model.canStart(transcription, for: item) }
+    return state.nextAction == .none || model.canGenerateMinutes(for: item)
   }
 
-  private func nextEnabled(_ item: MeetingLibraryItem, state: MeetingPipelineState) -> Bool {
-    if state.hasFormalMinutes || state.nextAction == .none {
-      return true
-    }
-    return state.nextAction == .retryTranscription
-      ? model.canRetryPostMeeting(for: item) : model.canGenerateMinutes(for: item)
+  private func isViewing(_ state: MeetingPipelineState) -> Bool {
+    state.transcription == .inProgress || state.minutes == .inProgress || state.hasFormalMinutes
   }
 
-  private func nextTitle(_ state: MeetingPipelineState) -> String {
+  private func nextTitle(_ state: MeetingPipelineState, transcription: TranscriptionActionOption?) -> String {
     if state.transcription == .inProgress || state.minutes == .inProgress { return "查看进度" }
     // 点进去是这场会的详情,里面不止纪要:一页纸、纪要、完整转写、会中记录都在。
     // 所以叫「查看详情」,不叫「查看纪要」。下面 .none 那支走的是同一个 open(item),
     // 原来叫「查看会议」,同一个动作不留两个名字。
     if state.hasFormalMinutes { return "查看详情" }
+    if let transcription { return transcription.action.primaryTitle }
     switch state.nextAction {
-    case .retryTranscription: return state.transcriptionActionTitle
     case .generateMinutes, .regenerateMinutes: return "生成纪要"
-    case .none: return "查看详情"
+    case .retryTranscription, .none: return "查看详情"
     }
   }
 
-  private func next(_ item: MeetingLibraryItem, state: MeetingPipelineState) {
-    HangSentinel.shared.note("home:next:\(state.nextAction.rawValue)")
-    if state.hasFormalMinutes || state.nextAction == .none {
+  private func next(
+    _ item: MeetingLibraryItem, state: MeetingPipelineState, transcription: TranscriptionActionOption?
+  ) {
+    HangSentinel.shared.note("home:next:\(transcription?.action.rawValue ?? state.nextAction.rawValue)")
+    if isViewing(state) {
       open(item)
-    } else if state.nextAction == .retryTranscription {
-      model.pendingReprocess = item
-    } else if model.canGenerateMinutes(for: item) {
-      model.pendingMinutesGeneration = item
+    } else if let transcription {
+      model.request(transcription, for: item)
+    } else if state.nextAction == .generateMinutes || state.nextAction == .regenerateMinutes {
+      if model.canGenerateMinutes(for: item) { model.pendingMinutesGeneration = item }
+    } else {
+      open(item)
     }
   }
 
@@ -344,9 +343,9 @@ enum HomeMeetingFilter: String, CaseIterable {
     switch self {
     case .all: return "近 \(HomeMeetingsView.recentLimit) 场"
     // 措辞与会议库的 LibraryQueueFilter 对齐。后两档谓词完全相同,直接用同一个词;
-    // 第一档在首页是「待精转 + 精转失败」的并集(没做过的也该出现在待办里),
-    // 所以叫「精转未完成」,而不是会议库那档只管失败的「精转失败」。
-    case .transcription: return "精转未完成"
+    // 第一档在首页是「待转写 + 转写失败」的并集(没做过的也该出现在待办里),
+    // 所以叫「转写未完成」(M4),而不是会议库那档只管失败的「转写失败」。
+    case .transcription: return "转写未完成"
     case .minutes: return "待纪要"
     }
   }

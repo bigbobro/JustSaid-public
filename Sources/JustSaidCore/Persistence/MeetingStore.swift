@@ -8,6 +8,7 @@ public enum MeetingStoreError: LocalizedError, Sendable {
   case unsafeTranscriptPublicationPath
   case transcriptPublicationRecoveryFailed
   case transcriptChanged
+  case audioDeleted
 
   public var errorDescription: String? {
     switch self {
@@ -25,6 +26,8 @@ public enum MeetingStoreError: LocalizedError, Sendable {
       return "转写发布失败且未能安全恢复原件；旧版本已保存在 transcript-history，请保留会议目录"
     case .transcriptChanged:
       return "转写已更新，请重新选择发言后再操作"
+    case .audioDeleted:
+      return "录音已删除"
     }
   }
 }
@@ -42,10 +45,81 @@ public enum PostMeetingRecoveryError: LocalizedError, Equatable, Sendable {
 public struct PostMeetingRecoveryCandidate: Sendable {
   public let paths: MeetingPaths
   public let jobs: [PostMeetingRecoveryJob]
+  public let binding: PostMeetingRecoveryBinding?
+  let run: PostMeetingRecoveryRun?
 
   public init(paths: MeetingPaths, jobs: [PostMeetingRecoveryJob]) {
     self.paths = paths
     self.jobs = jobs
+    self.binding = nil
+    self.run = nil
+  }
+
+  init(paths: MeetingPaths, binding: PostMeetingRecoveryBinding) {
+    self.paths = paths
+    self.jobs = binding.jobs
+    self.binding = binding
+    self.run = binding.run
+  }
+
+  /// Call with the metadata returned by a guarded admission or confirmation write.
+  init(paths: MeetingPaths, admitted metadata: MeetingMetadata) {
+    self.paths = paths
+    self.jobs = metadata.postMeetingRecoveryJobs
+    self.binding = nil
+    self.run = PostMeetingRecoveryRun(metadata)
+  }
+}
+
+public struct PostMeetingRecoveryRun: Equatable, Sendable {
+  private let meetingID: UUID
+  private let generation: Int?
+
+  public init(_ metadata: MeetingMetadata) {
+    meetingID = metadata.id
+    generation = metadata.postMeetingRunGeneration
+  }
+}
+
+/// Snapshot carried by a recovery action from display to admission.
+public struct PostMeetingRecoveryBinding: Equatable, Sendable {
+  public enum Action: Equatable, Sendable {
+    case query
+    case resubmit
+    case verifySubmission
+  }
+
+  public let action: Action
+  public let jobs: [PostMeetingRecoveryJob]
+  let run: PostMeetingRecoveryRun
+  private let cloudRerunAdmissionID: UUID?
+
+  public init?(metadata: MeetingMetadata) {
+    guard !metadata.finalized, metadata.status != .recording else { return nil }
+    run = PostMeetingRecoveryRun(metadata)
+    cloudRerunAdmissionID = metadata.cloudRerunAdmitted?.id
+    if cloudRerunAdmissionID != nil {
+      // Any request IDs still on disk belong to the preceding run.
+      jobs = []
+      action = .resubmit
+      return
+    }
+    guard !metadata.startedFromLiveTranscript,
+      metadata.status != .completed || metadata.hasCloudRunAwaitingFirstRequest,
+      !metadata.hasTerminalFailureForCurrentPostMeetingJobs
+    else { return nil }
+    jobs = metadata.postMeetingRecoveryJobs
+    action = if metadata.hasUncertainPostMeetingSubmission {
+      .verifySubmission
+    } else if metadata.hasNeverSubmittedPostMeetingJob {
+      .resubmit
+    } else {
+      .query
+    }
+    // A failure event alone is diagnostic, with no interrupted cloud work to resume.
+    guard !jobs.isEmpty || (action == .resubmit
+      && metadata.postMeetingStageHistory?.contains { $0.stage != "failed" } == true)
+    else { return nil }
   }
 }
 
@@ -94,7 +168,7 @@ public struct MeetingRecord: Sendable {
   }
 }
 
-/// 正文与人物关联在发布锁内一起读取；指纹只属于这份原始正文，不持久化新版本字段。
+/// 正文、人物关联与来源记录在发布锁内一起读取。指纹直接取盘上正文原字节。
 public struct MeetingTranscriptSnapshot: Sendable {
   public var metadata: MeetingMetadata
   public let transcript: String?
@@ -105,15 +179,87 @@ public struct MeetingTranscriptSnapshot: Sendable {
     self.transcript = transcript
     self.transcriptFingerprint = transcriptFingerprint
   }
+
+  public var verifiedSource: VerifiedTranscriptSource {
+    guard transcript != nil else { return .noTranscript }
+    guard let source = metadata.transcriptSource, let transcriptFingerprint,
+      source.transcriptFingerprint == transcriptFingerprint
+    else { return .uncertain }
+    switch source.kind {
+    case TranscriptSource.liveTranscript: return .liveTranscript
+    case TranscriptSource.cloudBatch: return .cloudBatch
+    default: return .uncertain
+    }
+  }
+
+  /// A matching fingerprint alone cannot establish which ASR run produced it.
+  package var hasPublishedCurrentCloudRun: Bool {
+    guard verifiedSource == .cloudBatch,
+      let jobIDs = metadata.transcriptSource?.jobIDs, !jobIDs.isEmpty
+    else { return false }
+    return jobIDs.sorted() == metadata.postMeetingRecoveryJobs.map(\.requestID).sorted()
+  }
+
+  var hasPublishedCloudRunWithFailedMinutes: Bool {
+    metadata.status == .failed && metadata.hasAttemptedAutomaticMinutes && hasPublishedCurrentCloudRun
+  }
+
+  public var hasUnfinishedCloudTranscription: Bool {
+    metadata.mayHaveUnfinishedCloudTranscription && !metadata.legacyRunFailedAfterTranscript
+      && (metadata.hasCloudRunAwaitingFirstRequest || !hasPublishedCurrentCloudRun)
+  }
+
+  var cloudRerunIntent: String? {
+    transcript == nil ? nil : MeetingMetadata.transcriptOnlyRunIntent
+  }
+}
+
+/// 各份纪要产物是否依据当前正文(M25),与正文同一把锁里读出。
+public struct MinutesFreshnessSnapshot: Equatable, Sendable {
+  /// 界面实际展示的那份中文(有 `minutes-full.md` 时是它)。
+  public var displayedChinese: MinutesInputFreshness
+  public var english: MinutesInputFreshness
+  /// 一页纸跟随它所依据的那份中文产物。
+  public var onePager: MinutesInputFreshness
+  /// 会议包导出实际取的那份中文(已有 `minutes-full.md` 时优先取它)。
+  public var exportedChinese: MinutesInputFreshness
+
+  public init(
+    displayedChinese: MinutesInputFreshness = .unmarked,
+    english: MinutesInputFreshness = .unmarked,
+    onePager: MinutesInputFreshness = .unmarked,
+    exportedChinese: MinutesInputFreshness = .unmarked
+  ) {
+    self.displayedChinese = displayedChinese
+    self.english = english
+    self.onePager = onePager
+    self.exportedChinese = exportedChinese
+  }
+}
+
+extension MinutesInputFreshness {
+  /// M25。nil = 不标。
+  public var notice: String? {
+    switch self {
+    case .stale: return "这份纪要依据旧版转写。"
+    case .possiblyStale: return "这份纪要可能依据旧版转写。"
+    case .current, .unmarked: return nil
+    }
+  }
 }
 
 public struct MeetingDetailSnapshot: Sendable {
   public let artifacts: MeetingArtifacts
   public var transcript: MeetingTranscriptSnapshot
+  public var minutesFreshness: MinutesFreshnessSnapshot
 
-  public init(artifacts: MeetingArtifacts, transcript: MeetingTranscriptSnapshot) {
+  public init(
+    artifacts: MeetingArtifacts, transcript: MeetingTranscriptSnapshot,
+    minutesFreshness: MinutesFreshnessSnapshot = MinutesFreshnessSnapshot()
+  ) {
     self.artifacts = artifacts
     self.transcript = transcript
+    self.minutesFreshness = minutesFreshness
   }
 }
 
@@ -122,21 +268,38 @@ public struct MeetingDetailSnapshot: Sendable {
 /// (previews, diagnostics and legacy convenience initializers do this), so an instance-owned lock
 /// is not a sufficient transaction boundary. This registry gives every standardized meeting root
 /// one recursive metadata lock without forcing audio/file append paths through an actor hop.
+// Safety invariant: all access to audioReaders holds metadataLock.
+private final class MeetingStoreRootState: @unchecked Sendable {
+  let metadataLock = NSRecursiveLock()
+  // Each reader releases its own token.
+  var audioReaders: [UUID: Set<UUID>] = [:]
+}
+
+final class MeetingAudioReadLease: Sendable {
+  private let relinquish: @Sendable () -> Void
+
+  init(relinquish: @escaping @Sendable () -> Void) {
+    self.relinquish = relinquish
+  }
+
+  func release() { relinquish() }
+  deinit { release() }
+}
+
 private final class MeetingStoreMetadataLockRegistry: @unchecked Sendable {
   static let shared = MeetingStoreMetadataLockRegistry()
 
-  // Safety invariant for @unchecked Sendable: `locks` is touched only while `registryLock` is held;
-  // returned NSRecursiveLock instances are themselves the synchronization primitive for metadata.
+  // Root state is looked up under registryLock. Each root has its own metadata lock.
   private let registryLock = NSLock()
-  private var locks: [String: NSRecursiveLock] = [:]
+  private var roots: [String: MeetingStoreRootState] = [:]
 
-  func lock(for rootDirectory: URL) -> NSRecursiveLock {
+  func state(for rootDirectory: URL) -> MeetingStoreRootState {
     let key = rootDirectory.path
     registryLock.lock()
     defer { registryLock.unlock() }
-    if let existing = locks[key] { return existing }
-    let created = NSRecursiveLock()
-    locks[key] = created
+    if let existing = roots[key] { return existing }
+    let created = MeetingStoreRootState()
+    roots[key] = created
     return created
   }
 }
@@ -145,7 +308,7 @@ public final class MeetingStore: @unchecked Sendable {
   public let rootDirectory: URL
 
   private let fileManager: FileManager
-  private let metadataLock: NSRecursiveLock
+  private let rootState: MeetingStoreRootState
 
   public init(
     rootDirectory: URL = MeetingStore.defaultRootDirectory(),
@@ -153,7 +316,7 @@ public final class MeetingStore: @unchecked Sendable {
   ) {
     self.rootDirectory = Self.physicalDirectory(rootDirectory)
     self.fileManager = fileManager
-    self.metadataLock = MeetingStoreMetadataLockRegistry.shared.lock(for: self.rootDirectory)
+    self.rootState = MeetingStoreMetadataLockRegistry.shared.state(for: self.rootDirectory)
   }
 
   /// 会议身份是目录路径的逐字写法(会议库行 id、会后任务协调者、聚焦都按它比较)。
@@ -249,19 +412,41 @@ public final class MeetingStore: @unchecked Sendable {
   /// 的会议。F 单正常只有 system job；历史双单声道兜底可有两条，调用方逐条续查即可。
   public func pendingPostMeetingRecoveries() -> [PostMeetingRecoveryCandidate] {
     listMeetings().compactMap { record in
-      let metadata = record.metadata
-      let jobs = metadata.postMeetingRecoveryJobs
-      guard
-        !metadata.finalized,
-        metadata.status != .recording,
-        metadata.status != .completed,
-        !jobs.isEmpty,
-        !metadata.hasTerminalFailureForCurrentPostMeetingJobs
-      else {
-        return nil
+      guard let binding = PostMeetingRecoveryBinding(metadata: record.metadata), !binding.jobs.isEmpty
+      else { return nil }
+      if record.metadata.status == .failed, record.metadata.hasAttemptedAutomaticMinutes,
+        let snapshot = try? readTranscriptSnapshot(at: record.paths),
+        snapshot.hasPublishedCloudRunWithFailedMinutes
+      {
+        return nil // Terminal minutes failure; the transcript is already available for manual generation.
       }
-      return PostMeetingRecoveryCandidate(paths: record.paths, jobs: jobs)
+      return PostMeetingRecoveryCandidate(paths: record.paths, binding: binding)
     }
+  }
+
+  func acquireAudioReadLease(
+    at paths: MeetingPaths, expecting binding: PostMeetingRecoveryBinding? = nil
+  ) throws -> MeetingAudioReadLease {
+    try synchronized {
+      let metadata = try read(from: paths)
+      try Self.requireRecoveryBinding(binding, in: metadata)
+      guard [paths.microphoneAudio, paths.systemAudio].contains(where: {
+        (try? $0.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) ?? 0 > 0
+      }) else { throw MeetingStoreError.audioDeleted }
+      let id = metadata.id
+      let token = UUID()
+      rootState.audioReaders[id, default: []].insert(token)
+      return MeetingAudioReadLease { [self] in
+        synchronized {
+          rootState.audioReaders[id]?.remove(token)
+          if rootState.audioReaders[id]?.isEmpty == true { rootState.audioReaders[id] = nil }
+        }
+      }
+    }
+  }
+
+  func hasAudioReadLease(for meetingID: UUID) -> Bool {
+    synchronized { rootState.audioReaders[meetingID]?.isEmpty == false }
   }
 
   /// 云端临时录音还有要删的「待清理」的会议(#257 第 4 条;票 06 扩到最终失败的会议与已过期条目)。
@@ -273,11 +458,59 @@ public final class MeetingStore: @unchecked Sendable {
     now: Date = Date()
   ) -> [MeetingPaths] {
     listMeetings().filter { record in
-      record.metadata.hasPendingRemoteAudioCleanup
+      !settledRemoteAudioCleanupEntries(at: record.paths, metadata: record.metadata).isEmpty
         || signedURLLifetime.map {
           !record.metadata.expiredRemoteAudioEntries(signedURLLifetime: $0, now: now).isEmpty
         } == true
     }.map(\.paths)
+  }
+
+  /// A failed automatic minutes run can leave deletions behind even though ASR is settled.
+  /// Recheck the current transcript before treating its unexpired audio as safe to delete.
+  func settledRemoteAudioCleanupEntries(at paths: MeetingPaths, metadata: MeetingMetadata)
+    -> [PostMeetingRemoteObject]
+  {
+    guard metadata.status == .failed, metadata.hasAttemptedAutomaticMinutes else {
+      return metadata.remoteAudioCleanupEntries
+    }
+    // Missing job IDs cannot prove ASR completion for a failed minutes run.
+    guard metadata.postMeetingRemoteObjects?.contains(where: { $0.state == .pending }) == true,
+      let snapshot = try? readTranscriptSnapshot(at: paths),
+      snapshot.hasPublishedCloudRunWithFailedMinutes
+    else { return [] }
+    return RemoteObjectLedger.completionEntries(
+      in: snapshot.metadata.postMeetingRemoteObjects ?? [],
+      currentRunGeneration: snapshot.metadata.postMeetingRunGeneration)
+  }
+
+  package func remoteAudioCleanupNotice(
+    at paths: MeetingPaths,
+    now: Date = Date(),
+    signedURLLifetime: TimeInterval = PostMeetingPipelineConfiguration().signedURLLifetime
+  ) -> RemoteAudioCleanupNotice? {
+    guard let metadata = try? read(from: paths) else { return nil }
+    return remoteAudioCleanupNotice(
+      for: MeetingRecord(paths: paths, metadata: metadata), at: now,
+      signedURLLifetime: signedURLLifetime)
+  }
+
+  /// 会议页与设置页共用清理执行器的终态判据。仍待续查时只提示删失败的过期条目。
+  package func remoteAudioCleanupNotice(
+    for record: MeetingRecord,
+    at now: Date = Date(),
+    signedURLLifetime: TimeInterval = PostMeetingPipelineConfiguration().signedURLLifetime
+  ) -> RemoteAudioCleanupNotice? {
+    let metadata = record.metadata
+    guard metadata.remoteAudioCleanupNoticeDismissed != true else { return nil }
+    let settled = settledRemoteAudioCleanupEntries(at: record.paths, metadata: metadata)
+    // Legacy terminal states keep their existing entry selection even when the list is empty.
+    if !settled.isEmpty || metadata.status == .completed
+      || (metadata.hasFinalPostMeetingFailure && !metadata.hasAttemptedAutomaticMinutes)
+    {
+      return RemoteAudioCleanupNotice(pending: settled)
+    }
+    let expired = metadata.expiredRemoteAudioEntries(signedURLLifetime: signedURLLifetime, now: now)
+    return RemoteAudioCleanupNotice(pending: expired.filter { $0.lastFailure != nil })
   }
 
   /// 至少有一条签名已失效的待清理条目的会议(票 06 运行期过期检查)。正在录音的会议不挑。
@@ -303,7 +536,7 @@ public final class MeetingStore: @unchecked Sendable {
     signedURLLifetime: TimeInterval = PostMeetingPipelineConfiguration().signedURLLifetime
   ) -> PendingRemoteAudioCleanupSummary {
     let notices = listMeetings().compactMap {
-      $0.metadata.remoteAudioCleanupNotice(at: now, signedURLLifetime: signedURLLifetime)
+      remoteAudioCleanupNotice(for: $0, at: now, signedURLLifetime: signedURLLifetime)
     }
     return PendingRemoteAudioCleanupSummary(notices: notices)
   }
@@ -426,17 +659,71 @@ public final class MeetingStore: @unchecked Sendable {
   /// 搜索等只需要转写的消费者不必读取纪要与全部历史。调用方应在后台执行文件 IO。
   public func readTranscriptSnapshot(at paths: MeetingPaths) throws -> MeetingTranscriptSnapshot {
     try synchronized {
+      try transcriptSnapshot(at: paths, metadata: read(from: paths))
+    }
+  }
+
+  /// Call with the metadata lock held and the metadata already read under that lock.
+  func transcriptSnapshot(at paths: MeetingPaths, metadata: MeetingMetadata) throws
+    -> MeetingTranscriptSnapshot
+  {
+    let data = fileManager.fileExists(atPath: paths.transcript.path)
+      ? try Data(contentsOf: paths.transcript) : nil
+    let text = data.flatMap { String(data: $0, encoding: .utf8) }
+    return MeetingTranscriptSnapshot(
+      metadata: metadata,
+      transcript: text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? text : nil,
+      transcriptFingerprint: data.map(MinutesFingerprint.hex)
+    )
+  }
+
+  public func verifiedTranscriptSource(at paths: MeetingPaths) throws -> VerifiedTranscriptSource {
+    try readTranscriptSnapshot(at: paths).verifiedSource
+  }
+
+  public func minutesInputFreshness(for artifact: MinutesArtifact, at paths: MeetingPaths) throws
+    -> MinutesInputFreshness
+  {
+    try synchronized {
       let metadata = try read(from: paths)
-      let data =
-        fileManager.fileExists(atPath: paths.transcript.path)
-        ? try Data(contentsOf: paths.transcript) : nil
-      let text = data.flatMap { String(data: $0, encoding: .utf8) }
-      return MeetingTranscriptSnapshot(
-        metadata: metadata,
-        transcript: text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-          ? text : nil,
-        transcriptFingerprint: data.map(MinutesFingerprint.hex)
-      )
+      guard let transcript = try? Data(contentsOf: paths.transcript), !transcript.isEmpty else {
+        return .unmarked
+      }
+      func textArtifact(_ url: URL) -> (url: URL, data: Data)? {
+        guard let data = try? Data(contentsOf: url),
+          let text = String(data: data, encoding: .utf8),
+          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+          url != paths.minutes || !MinutesHistoryWriter.isQuickDraftPlaceholder(text)
+        else { return nil }
+        return (url, data)
+      }
+      let minutes: (url: URL, data: Data)?
+      switch artifact {
+      case .chinese: minutes = textArtifact(paths.minutes)
+      case .chineseFull: minutes = textArtifact(paths.minutesFull)
+      case .english: minutes = textArtifact(paths.minutesEnglish)
+      case .displayedChinese:
+        minutes = textArtifact(paths.minutesFull) ?? textArtifact(paths.minutes)
+      case .exportedChinese:
+        minutes = MeetingPackageExporter.activeChineseMinutes(at: paths, fileManager: fileManager)
+      case .onePager:
+        if let data = try? Data(contentsOf: paths.minutesStructured),
+          (try? StructuredArtifactCodec.decode(MeetingMinutesDocument.self, from: data)) != nil
+        {
+          minutes = (paths.minutesStructured, data)
+        } else {
+          minutes = textArtifact(paths.minutesFull) ?? textArtifact(paths.minutes)
+        }
+      }
+      guard let minutes else { return .unmarked }
+      if let fingerprint = metadata.minutesInputFingerprints?[minutes.url.lastPathComponent],
+        fingerprint.artifact == MinutesFingerprint.hex(of: minutes.data)
+      {
+        return fingerprint.transcript == MinutesFingerprint.hex(of: transcript) ? .current : .stale
+      }
+      return TranscriptHistoryWriter.hasReplacedTranscript(
+        at: paths, transcriptData: transcript, requirePreviousTranscript: true)
+        ? .possiblyStale : .unmarked
     }
   }
 
@@ -444,9 +731,15 @@ public final class MeetingStore: @unchecked Sendable {
   public func readDetailSnapshot(at paths: MeetingPaths) throws -> MeetingDetailSnapshot {
     try synchronized {
       let transcript = try readTranscriptSnapshot(at: paths)
+      func freshness(_ artifact: MinutesArtifact) -> MinutesInputFreshness {
+        (try? minutesInputFreshness(for: artifact, at: paths)) ?? .unmarked
+      }
       return MeetingDetailSnapshot(
         artifacts: MeetingArtifacts.read(from: paths, fileManager: fileManager),
-        transcript: transcript)
+        transcript: transcript,
+        minutesFreshness: MinutesFreshnessSnapshot(
+          displayedChinese: freshness(.displayedChinese), english: freshness(.english),
+          onePager: freshness(.onePager), exportedChinese: freshness(.exportedChinese)))
     }
   }
 
@@ -465,7 +758,7 @@ public final class MeetingStore: @unchecked Sendable {
     to title: String,
     at paths: MeetingPaths,
     ifCurrentTitleIs expectedTitle: String? = nil,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedTitle.isEmpty else {
@@ -474,7 +767,7 @@ public final class MeetingStore: @unchecked Sendable {
     let trimmedExpectedTitle = expectedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
     return try synchronized {
       var metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       if let trimmedExpectedTitle,
         metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
           != trimmedExpectedTitle
@@ -493,10 +786,12 @@ public final class MeetingStore: @unchecked Sendable {
   public func appendUsage(
     _ usage: CloudUsageRecord,
     to paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
+    ifCurrentRun run: PostMeetingRecoveryRun? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
+      try Self.requireCurrentRun(run, in: $0)
       $0.cloudUsage.append(usage)
     }
   }
@@ -629,10 +924,10 @@ public final class MeetingStore: @unchecked Sendable {
   func recordSpeakerChannelStats(
     _ stats: [String: SpeakerChannelStats],
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
       guard !$0.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -645,10 +940,10 @@ public final class MeetingStore: @unchecked Sendable {
   func recordSpeakerAcousticObservations(
     _ observations: [String: [SpeakerAcousticObservation]],
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
       guard !$0.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -772,29 +1067,92 @@ public final class MeetingStore: @unchecked Sendable {
   }
 
   @discardableResult
-  public func clearPostMeetingDiagnostics(
-    at paths: MeetingPaths
-  ) throws -> MeetingMetadata {
+  public func clearPostMeetingDiagnostics(at paths: MeetingPaths) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
+      guard !$0.hasCloudRunAwaitingFirstRequest,
+        PostMeetingRecoveryBinding(metadata: $0)?.action != .resubmit
+      else { return }
       $0.clearPostMeetingDiagnostics()
+    }
+  }
+
+  /// Persist the new admission while the preceding run still owns its metadata and output files.
+  func admitCloudRerun(
+    at paths: MeetingPaths, expecting binding: PostMeetingRecoveryBinding? = nil, intent: String? = nil
+  ) throws -> UUID? {
+    try synchronized {
+      var metadata = try read(from: paths)
+      try Self.requireRecoveryBinding(binding, in: metadata)
+      guard !metadata.finalized else { throw MeetingStoreError.finalized }
+      // D3 already has durable protection. This attempt does not own that protection.
+      guard !metadata.hasCloudRunAwaitingFirstRequest,
+        PostMeetingRecoveryBinding(metadata: metadata)?.action != .resubmit
+      else { return nil }
+      let admission = CloudRerunAdmission(id: UUID(), intent: intent)
+      metadata.cloudRerunAdmitted = admission
+      try write(metadata, to: paths)
+      return admission.id
+    }
+  }
+
+  /// After the new generation begins, the pipeline owns settlement.
+  func settleCloudRerunAdmission(
+    _ claim: UUID, at paths: MeetingPaths,
+    failure: (reason: String, cause: PostMeetingFailureCause?)? = nil
+  ) throws {
+    try synchronized {
+      var metadata = try read(from: paths)
+      guard metadata.cloudRerunAdmitted?.id == claim else { return }
+      metadata.cloudRerunAdmitted = nil
+      // A preceding run with recorded jobs still owns the persisted result and diagnostics.
+      if let failure, metadata.postMeetingRecoveryJobs.isEmpty {
+        Self.markPostMeetingFailed(&metadata, reason: failure.reason, cause: failure.cause, at: Date())
+      }
+      try write(metadata, to: paths)
     }
   }
 
   @discardableResult
   public func beginPostMeetingProcessing(
-    at paths: MeetingPaths
+    at paths: MeetingPaths, startingCloudTranscription: Bool = false,
+    runIntent: String? = nil, language: BatchLanguageDecision? = nil,
+    replacingRecovery binding: PostMeetingRecoveryBinding? = nil, cloudRerunAdmission: UUID? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
       guard !$0.finalized else {
         throw MeetingStoreError.finalized
       }
+      try Self.requireRecoveryBinding(binding, in: $0)
+      if let cloudRerunAdmission, $0.cloudRerunAdmitted?.id != cloudRerunAdmission {
+        throw PostMeetingRecoveryError.superseded
+      }
+      let admitted = $0.cloudRerunAdmitted
       $0.clearPostMeetingDiagnostics()
       let highestGeneration = max(
         $0.postMeetingRunGeneration ?? 0,
         ($0.postMeetingRemoteObjects ?? []).compactMap(\.runGeneration).max() ?? 0
       )
+      $0.cloudRerunAdmitted = nil
       $0.postMeetingRunGeneration = highestGeneration + 1
+      $0.postMeetingRunIntent = admitted == nil ? runIntent : admitted?.intent
+      if let language { $0.batchLanguageDecision = language }
       $0.status = .processing
+      // 云端管线用首条阶段接替准入标记，与新代次一起落盘。
+      if startingCloudTranscription { $0.appendPostMeetingStage("processingStarted") }
+    }
+  }
+
+  /// Starts the local run atomically, while preserving the preceding cloud evidence.
+  func beginPostMeetingProcessing(at paths: MeetingPaths, liveTranscript expected: PostMeetingRecoveryRun)
+    throws -> MeetingMetadata
+  {
+    try mutateMetadata(at: paths) {
+      try Self.requireCurrentRun(expected, in: $0)
+      $0.clearPostMeetingFailureBanner()
+      $0.postMeetingStageHistory = nil
+      $0.postMeetingRunIntent = nil
+      $0.status = .processing
+      $0.appendPostMeetingStage("processingStarted", detail: TranscriptSource.liveTranscript)
     }
   }
 
@@ -805,7 +1163,8 @@ public final class MeetingStore: @unchecked Sendable {
     _ candidate: PostMeetingRecoveryCandidate
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: candidate.paths) {
-      try Self.requireCurrentRecoveryJobs(candidate.jobs, in: $0)
+      try Self.requireCurrentRecovery(candidate, in: $0)
+      try Self.requireRecoveryBinding(candidate.binding, in: $0)
       $0.postMeetingFailureReason = nil
       $0.postMeetingFailureLogID = nil
       $0.postMeetingFailureCause = nil
@@ -821,7 +1180,7 @@ public final class MeetingStore: @unchecked Sendable {
   ) throws -> MeetingMetadata {
     try synchronized {
       let metadata = try read(from: candidate.paths)
-      try Self.requireCurrentRecoveryJobs(candidate.jobs, in: metadata)
+      try Self.requireCurrentRecovery(candidate, in: metadata)
       return metadata
     }
   }
@@ -916,11 +1275,11 @@ public final class MeetingStore: @unchecked Sendable {
   public func recordPostMeetingSubmissionUnresolved(
     detail: String,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     try synchronized {
       var metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard metadata.appendPostMeetingStage("submitUncertain", detail: detail) else {
         return metadata
       }
@@ -936,10 +1295,10 @@ public final class MeetingStore: @unchecked Sendable {
   public func confirmPostMeetingSubmissions(
     _ confirmed: [(source: AudioSource, requestID: String, sentAt: Date)],
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
       for item in confirmed {
         switch item.source {
         case .me:
@@ -962,9 +1321,11 @@ public final class MeetingStore: @unchecked Sendable {
   public func appendBatchUsageIfAbsent(
     _ usage: CloudUsageRecord,
     passes: Int,
-    to paths: MeetingPaths
+    to paths: MeetingPaths,
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
+      try Self.requireCurrentRecovery(expected, in: $0)
       if let requestID = usage.requestID,
         $0.cloudUsage.contains(where: { $0.role == .batchASR && $0.requestID == requestID })
       {
@@ -996,11 +1357,11 @@ public final class MeetingStore: @unchecked Sendable {
     detail: String? = nil,
     timestamp: Date = Date(),
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     try synchronized {
       var metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard metadata.appendPostMeetingStage(stage, at: timestamp, detail: detail) else {
         return metadata
       }
@@ -1080,11 +1441,11 @@ public final class MeetingStore: @unchecked Sendable {
   public func canDeleteRemoteObject(
     _ target: PostMeetingRemoteCleanupTarget,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) -> Bool {
     (try? synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard let objects = metadata.postMeetingRemoteObjects else { return false }
       return objects.contains { target.matches($0) && $0.state == .pending }
     }) ?? false
@@ -1094,11 +1455,11 @@ public final class MeetingStore: @unchecked Sendable {
   public func canDeleteUnrecordedRemoteObject(
     _ object: StoredObject,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) -> Bool {
     (try? synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard let objects = metadata.postMeetingRemoteObjects else { return true }
       return !objects.contains { $0.refers(to: object) }
     }) ?? false
@@ -1114,11 +1475,11 @@ public final class MeetingStore: @unchecked Sendable {
     deleted: [PostMeetingRemoteCleanupTarget],
     failed: [(PostMeetingRemoteCleanupTarget, PostMeetingRemoteObject.CleanupFailure)],
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     try synchronized {
       var metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard var objects = metadata.postMeetingRemoteObjects,
         !deleted.isEmpty || !failed.isEmpty
       else {
@@ -1160,10 +1521,10 @@ public final class MeetingStore: @unchecked Sendable {
     detail: String,
     failedAt: Date = Date(),
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
       guard !$0.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -1191,10 +1552,10 @@ public final class MeetingStore: @unchecked Sendable {
     reason: String,
     failedAt: Date = Date(),
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
       guard !$0.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -1215,6 +1576,7 @@ public final class MeetingStore: @unchecked Sendable {
       $0.postMeetingFailureReason = reason
       $0.postMeetingFailureLogID = Self.logID(in: reason)
       $0.postMeetingFailedAt = failedAt
+      if expected.run != nil { $0.postMeetingRunIntent = nil }
       if $0.postMeetingStageHistory != nil {
         $0.appendPostMeetingStage("failed", at: failedAt, detail: reason)
       }
@@ -1227,11 +1589,19 @@ public final class MeetingStore: @unchecked Sendable {
   @discardableResult
   public func finishPostMeetingProcessing(
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
+    ifCurrentRun run: PostMeetingRecoveryRun? = nil,
+    automaticMinutesFailures: [PartialArtifactFailure]? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
+      try Self.requireCurrentRun(run, in: $0)
       $0.clearPostMeetingFailureBanner()
+      if run != nil || expected?.run != nil { $0.postMeetingRunIntent = nil }
+      if let automaticMinutesFailures {
+        $0.markAutomaticMinutesAttempted()
+        $0.partialArtifactFailures = automaticMinutesFailures.isEmpty ? nil : automaticMinutesFailures
+      }
       if !$0.finalized {
         $0.status = .completed
       }
@@ -1249,10 +1619,10 @@ public final class MeetingStore: @unchecked Sendable {
   public func recordPartialArtifactFailures(
     _ failures: [PartialArtifactFailure],
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
       guard !$0.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -1284,10 +1654,10 @@ public final class MeetingStore: @unchecked Sendable {
   public func appendMinutesFailure(
     _ failure: MinutesFailureAttempt,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
       var attempts = $0.minutesFailureAttempts ?? []
       attempts.append(failure)
       $0.minutesFailureAttempts = attempts
@@ -1315,21 +1685,38 @@ public final class MeetingStore: @unchecked Sendable {
     cause: PostMeetingFailureCause? = nil,
     failedAt: Date = Date(),
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
+    ifCurrentRun run: PostMeetingRecoveryRun? = nil,
+    automaticMinutesAttempted: Bool = false
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: $0)
+      try Self.requireCurrentRecovery(expected, in: $0)
+      try Self.requireCurrentRun(run, in: $0)
       guard !$0.finalized else { return }
-      let keepsRecordedCause =
-        $0.postMeetingFailureReason == reason && $0.postMeetingFailureCause != nil
-      if !keepsRecordedCause { $0.postMeetingFailureCause = cause }
-      $0.status = .failed
-      $0.postMeetingFailureReason = reason
-      $0.postMeetingFailureLogID = Self.logID(in: reason)
-      $0.postMeetingFailedAt = failedAt
-      if $0.postMeetingStageHistory != nil {
-        $0.appendPostMeetingStage("failed", at: failedAt, detail: reason)
+      if automaticMinutesAttempted { $0.markAutomaticMinutesAttempted() }
+      Self.markPostMeetingFailed(&$0, reason: reason, cause: cause, at: failedAt)
+      if (run != nil || expected?.run != nil),
+        $0.hasTerminalFailureForCurrentPostMeetingJobs
+          || ($0.postMeetingRecoveryJobs.isEmpty && !$0.hasCloudRunAwaitingFirstRequest)
+      {
+        $0.postMeetingRunIntent = nil
       }
+    }
+  }
+
+  private static func markPostMeetingFailed(
+    _ metadata: inout MeetingMetadata, reason: String, cause: PostMeetingFailureCause?, at failedAt: Date
+  ) {
+    guard !metadata.finalized else { return }
+    let keepsRecordedCause =
+      metadata.postMeetingFailureReason == reason && metadata.postMeetingFailureCause != nil
+    if !keepsRecordedCause { metadata.postMeetingFailureCause = cause }
+    metadata.status = .failed
+    metadata.postMeetingFailureReason = reason
+    metadata.postMeetingFailureLogID = Self.logID(in: reason)
+    metadata.postMeetingFailedAt = failedAt
+    if metadata.postMeetingStageHistory != nil {
+      metadata.appendPostMeetingStage("failed", at: failedAt, detail: reason)
     }
   }
 
@@ -1364,12 +1751,13 @@ public final class MeetingStore: @unchecked Sendable {
     _ content: String,
     expectedQuickDraft: String,
     structuredSidecar: Data? = nil,
+    inputTranscriptFingerprint: String? = nil,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> Bool {
     try synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -1409,22 +1797,29 @@ public final class MeetingStore: @unchecked Sendable {
         }
         throw error
       }
+      try recordMinutesInputs(
+        content: content, target: target, structuredSidecar: structuredSidecar,
+        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
       return wroteMinutesFull
     }
   }
 
   public func commitEnglishMinutes(
     _ content: String,
+    inputTranscriptFingerprint: String? = nil,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
     try synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else {
         throw MeetingStoreError.finalized
       }
       try Data(content.utf8).write(to: paths.minutesEnglish, options: .atomic)
+      try recordMinutesInputs(
+        content: content, target: paths.minutesEnglish,
+        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
     }
   }
 
@@ -1436,11 +1831,11 @@ public final class MeetingStore: @unchecked Sendable {
   /// 英文触发生成即建临时文件;定稿只写 `minutes-en.md`,绝不碰 `minutes.md`。
   public func beginStreamingEnglishMinutes(
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> URL {
     try synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -1464,16 +1859,20 @@ public final class MeetingStore: @unchecked Sendable {
   public func finalizeStreamingEnglishMinutes(
     _ content: String,
     partialURL: URL,
+    inputTranscriptFingerprint: String? = nil,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
     try synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else {
         throw MeetingStoreError.finalized
       }
       try Data(content.utf8).write(to: paths.minutesEnglish, options: .atomic)
+      try recordMinutesInputs(
+        content: content, target: paths.minutesEnglish,
+        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
       try? fileManager.removeItem(at: partialURL)
     }
   }
@@ -1485,13 +1884,14 @@ public final class MeetingStore: @unchecked Sendable {
     _ content: String,
     structuredSidecar: Data?,
     document: MeetingMinutesDocument?,
+    inputTranscriptFingerprint: String? = nil,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil,
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
     now: Date = Date()
   ) throws {
     try synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -1516,18 +1916,21 @@ public final class MeetingStore: @unchecked Sendable {
       if let structuredSidecar {
         try structuredSidecar.write(to: paths.minutesStructured, options: .atomic)
       }
+      try recordMinutesInputs(
+        content: content, target: paths.minutes, structuredSidecar: structuredSidecar,
+        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
     }
   }
 
   /// 中文流式:先归档可能的用户编辑,再建 `NNN-HHMMSS.md.partial`。
   public func beginStreamingChineseMinutes(
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil,
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
     now: Date = Date()
   ) throws -> StreamingChineseMinutesSession {
     try synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -1561,12 +1964,13 @@ public final class MeetingStore: @unchecked Sendable {
     content: String,
     structuredSidecar: Data?,
     document: MeetingMinutesDocument?,
+    inputTranscriptFingerprint: String? = nil,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
     try synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -1584,6 +1988,28 @@ public final class MeetingStore: @unchecked Sendable {
       if let structuredSidecar {
         try structuredSidecar.write(to: paths.minutesStructured, options: .atomic)
       }
+      try recordMinutesInputs(
+        content: content, target: paths.minutes, structuredSidecar: structuredSidecar,
+        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
+    }
+  }
+
+  private func recordMinutesInputs(
+    content: String, target: URL, structuredSidecar: Data? = nil,
+    transcriptFingerprint: String?, metadata: MeetingMetadata, at paths: MeetingPaths
+  ) throws {
+    var updated = metadata
+    var inputs = metadata.minutesInputFingerprints ?? [:]
+    func record(_ data: Data, for url: URL) {
+      inputs[url.lastPathComponent] = transcriptFingerprint.map {
+        MinutesInputFingerprint(transcript: $0, artifact: MinutesFingerprint.hex(of: data))
+      }
+    }
+    record(Data(content.utf8), for: target)
+    if let structuredSidecar { record(structuredSidecar, for: paths.minutesStructured) }
+    updated.minutesInputFingerprints = inputs.isEmpty ? nil : inputs
+    if updated.minutesInputFingerprints != metadata.minutesInputFingerprints {
+      try write(updated, to: paths)
     }
   }
 
@@ -1623,11 +2049,11 @@ public final class MeetingStore: @unchecked Sendable {
   public func commitQuickDraftIfAbsent(
     _ content: String,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
     try synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else {
         throw MeetingStoreError.finalized
       }
@@ -1642,14 +2068,15 @@ public final class MeetingStore: @unchecked Sendable {
   /// 只替换已知占位行，用户在速记正文里的编辑原样保留；正式纪要完全不碰。
   public func markQuickDraftTranscriptReady(
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
     try synchronized {
       let metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else {
         throw MeetingStoreError.finalized
       }
+      guard metadata.postMeetingRunIntent != MeetingMetadata.transcriptOnlyRunIntent else { return }
       guard fileManager.fileExists(atPath: paths.minutes.path) else {
         return
       }
@@ -1662,17 +2089,37 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
-  /// 正常完成与恢复共用发布边界：先归档原字节，再清旧人物关联，最后替换正文。
-  /// 共享锁不是跨文件磁盘事务。进程在后两步之间退出时可能留下旧正文和空标注，
-  /// 原标注已在历史中；不会留下新正文与旧标注。相同正文重放完全幂等。
+  func readCompletenessScanSnapshot(at paths: MeetingPaths) -> (
+    inputs: CompletenessScanInputs, report: CompletenessScanInputs.FileStamp?
+  ) {
+    synchronized {
+      (CompletenessScanInputs(paths: paths, metadata: try? read(from: paths)),
+       CompletenessScanInputs.FileStamp(paths.completeness))
+    }
+  }
+
+  /// 完整性报告写盘与发布正文用同一把锁。输入或扫描开始时的磁盘报告已更新就不写。
+  func writeCompletenessReport(
+    _ data: Data, at paths: MeetingPaths, ifInputsUnchanged isCurrent: () -> Bool
+  ) throws -> Bool {
+    try synchronized {
+      guard isCurrent() else { return false }
+      try data.write(to: paths.completeness, options: .atomic)
+      return true
+    }
+  }
+
+  /// 先归档原字节，再写新来源并清旧人物关联，最后替换正文。
+  /// 中途退出时旧正文和新来源的指纹不符，原标注在历史中。
   public func publishTranscript(
     _ content: String,
+    source: TranscriptSource? = nil,
     at paths: MeetingPaths,
-    ifCurrentRecoveryJobs expectedJobs: [PostMeetingRecoveryJob]? = nil
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
     try synchronized {
       var metadata = try read(from: paths)
-      try Self.requireCurrentRecoveryJobs(expectedJobs, in: metadata)
+      try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else { throw MeetingStoreError.finalized }
       let history = TranscriptHistoryWriter(paths: paths, fileManager: fileManager)
       try history.requireDirectory(paths.directory)
@@ -1680,7 +2127,17 @@ public final class MeetingStore: @unchecked Sendable {
       guard let oldMetadata else { throw CocoaError(.fileReadNoSuchFile) }
       let previous = try history.readRegularIfPresent(paths.transcript)
       let replacement = Data(content.utf8)
-      guard previous != replacement else { return }
+      var publication = source
+      publication?.transcriptFingerprint = MinutesFingerprint.hex(of: replacement)
+      if previous == replacement {
+        guard let publication, !publication.isReplay(of: metadata.transcriptSource) else { return }
+        guard try history.readRegularIfPresent(paths.metadata) == oldMetadata,
+          try history.readRegularIfPresent(paths.transcript) == previous
+        else { throw MeetingStoreError.unsafeTranscriptPublicationPath }
+        metadata.transcriptSource = publication
+        try write(metadata, to: paths)
+        return
+      }
       let suggestions = try history.readRegularIfPresent(paths.speakerSuggestionsSidecar)
       let hasOldAssociations =
         !(metadata.speakerNames ?? [:]).isEmpty
@@ -1693,6 +2150,7 @@ public final class MeetingStore: @unchecked Sendable {
       if previous != nil || hasOldAssociations || suggestions != nil {
         try history.archive(transcript: previous, metadata: oldMetadata, suggestions: suggestions)
       }
+      metadata.transcriptSource = publication
       metadata.speakerNames = nil
       metadata.speakerOverrides = nil
       metadata.excludedSpeakers = nil
@@ -1708,14 +2166,14 @@ public final class MeetingStore: @unchecked Sendable {
       let encoder = JSONEncoder()
       encoder.dateEncodingStrategy = .iso8601
       encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-      let clearedMetadata = try encoder.encode(metadata)
+      let updatedMetadata = try encoder.encode(metadata)
       do {
         // Recheck before each replacement. Never follow an output symlink or overwrite a
         // concurrent external edit observed after the archive was prepared.
         guard try history.readRegularIfPresent(paths.metadata) == oldMetadata,
           try history.readRegularIfPresent(paths.transcript) == previous
         else { throw MeetingStoreError.unsafeTranscriptPublicationPath }
-        try clearedMetadata.write(to: paths.metadata, options: .atomic)
+        try updatedMetadata.write(to: paths.metadata, options: .atomic)
         guard try history.readRegularIfPresent(paths.transcript) == previous else {
           throw MeetingStoreError.unsafeTranscriptPublicationPath
         }
@@ -1741,7 +2199,7 @@ public final class MeetingStore: @unchecked Sendable {
           }
           let currentMetadata = try history.readRegularIfPresent(paths.metadata)
           if currentMetadata != oldMetadata {
-            guard currentMetadata == clearedMetadata else {
+            guard currentMetadata == updatedMetadata else {
               throw MeetingStoreError.transcriptPublicationRecoveryFailed
             }
             try oldMetadata.write(to: paths.metadata, options: .atomic)
@@ -1757,9 +2215,10 @@ public final class MeetingStore: @unchecked Sendable {
   /// request_id 校验与发布共用 metadataLock；旧恢复结果不得覆盖手动重转的新任务。
   public func commitRecoveredTranscript(
     _ content: String,
+    source: TranscriptSource? = nil,
     for candidate: PostMeetingRecoveryCandidate
   ) throws {
-    try publishTranscript(content, at: candidate.paths, ifCurrentRecoveryJobs: candidate.jobs)
+    try publishTranscript(content, source: source, at: candidate.paths, ifCurrentRecovery: candidate)
   }
 
   @discardableResult
@@ -1850,23 +2309,44 @@ public final class MeetingStore: @unchecked Sendable {
     return logID.isEmpty || logID == "无" ? nil : logID
   }
 
-  private static func requireCurrentRecoveryJobs(
-    _ expectedJobs: [PostMeetingRecoveryJob]?,
+  private static func requireCurrentRecovery(
+    _ expected: PostMeetingRecoveryCandidate?,
     in metadata: MeetingMetadata
   ) throws {
-    guard let expectedJobs else { return }
+    guard let expected else { return }
     guard
       !metadata.finalized,
       metadata.status != .completed,
-      metadata.postMeetingRecoveryJobs == expectedJobs
+      metadata.cloudRerunAdmitted == nil,
+      metadata.postMeetingRecoveryJobs == expected.jobs,
+      expected.run.map({ $0 == PostMeetingRecoveryRun(metadata) }) != false
     else {
       throw PostMeetingRecoveryError.superseded
     }
   }
 
-  private func synchronized<T>(_ work: () throws -> T) rethrows -> T {
-    metadataLock.lock()
-    defer { metadataLock.unlock() }
+  private static func requireCurrentRun(
+    _ expected: PostMeetingRecoveryRun?, in metadata: MeetingMetadata
+  ) throws {
+    if let expected, PostMeetingRecoveryRun(metadata) != expected {
+      throw PostMeetingRecoveryError.superseded
+    }
+  }
+
+  private static func requireRecoveryBinding(
+    _ expected: PostMeetingRecoveryBinding?, in metadata: MeetingMetadata
+  ) throws {
+    if let expected, PostMeetingRecoveryBinding(metadata: metadata) != expected {
+      throw PostMeetingRecoveryError.superseded
+    }
+  }
+
+  func synchronized<T>(afterUnlock: (() -> Void)? = nil, _ work: () throws -> T) rethrows -> T {
+    rootState.metadataLock.lock()
+    defer {
+      rootState.metadataLock.unlock()
+      afterUnlock?()
+    }
     return try work()
   }
 }

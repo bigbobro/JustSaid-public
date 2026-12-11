@@ -77,11 +77,21 @@ extension MeetingLibraryView {
           if model.minutesVariant == .english, selected.englishMinutesPartialFailure != nil {
             partialEnglishMinutesBanner(selected)
           }
+          if let notice = model.minutesFreshnessNotice(for: selected) {
+            MinutesFreshnessNotice(
+              text: notice,
+              probe: "library.minutes.freshness.\(model.minutesVariant == .english ? "en" : "zh")")
+              .padding(.horizontal, Tokens.V1.Space.lg)
+          }
           // 无条件实例化(红线 6):生成中投影/原始数据/盘上产物三态的
           // 显隐判断全部收在 `MinutesDocumentPane` 内部。
           minutesPane(selected)
         } else if model.tab == .onePage, let onePager = model.onePager(for: selected) {
           formalMinutesSwitch(selected)
+          if let notice = model.onePagerFreshnessNotice(for: selected) {
+            MinutesFreshnessNotice(text: notice, probe: "library.one-pager.freshness")
+              .padding(.horizontal, Tokens.V1.Space.lg)
+          }
           OnePagerView(
             document: onePager,
             isLegacyFallback: model.isLegacyOnePager(selected),
@@ -316,7 +326,7 @@ extension MeetingLibraryView {
       case .failed(let reason):
         Image(systemName: "exclamationmark.triangle.fill")
         Text("英文版重试未成功 · \(reason)")
-      case .none:
+      case .none, .unavailable:
         Image(systemName: "exclamationmark.triangle.fill")
         Text(
           item.englishMinutesPartialFailure.map(\.displayDescription)

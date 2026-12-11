@@ -11,12 +11,14 @@ public struct AudioRetentionSweepResult: Sendable, Equatable {
   }
 }
 
-/// 按用户档位删除超期且已精转会议的顶层 m4a,以及 1.2.1 生成的回声副本录音(功能已下线,
+/// 按用户档位删除超期且有完整转写会议的顶层 m4a,以及 1.2.1 生成的回声副本录音(功能已下线,
 /// 旧会议里的副本只剩这里会清)。
 /// 不删文本或副本报告,不递归清理用户文件,不碰会议库外目录。
 public struct AudioRetentionSweeper {
   public var fileManager: FileManager
   public var calendar: Calendar
+  /// The outer critical section for this meeting's deletion decision has been released.
+  @_spi(Verification) public var afterDecisionUnlock: ((MeetingPaths) -> Void)?
 
   public init(fileManager: FileManager = .default, calendar: Calendar = .current) {
     self.fileManager = fileManager
@@ -66,28 +68,48 @@ public struct AudioRetentionSweeper {
       // 每场一个池:循环跑在一个 GCD work item 里,不包池的话 Foundation 临时对象要等整轮扫完才释放
       // (票 long-meeting-perf/05:99 场超期会议攒到 1.2 GB 峰值)。
       try autoreleasepool {
-        let meetingDay = calendar.startOfDay(for: record.metadata.startedAt)
-        guard let expiry = calendar.date(byAdding: .day, value: dayCount, to: meetingDay),
-          expiry < today
-        else {
-          result.skippedMeetings.append("\(record.paths.directory.lastPathComponent):未超期")
-          return
-        }
+        let paths = record.paths
+        let name = paths.directory.lastPathComponent
+        var deleted: [String] = []
+        let decision = Result<String?, Error> {
+          try store.synchronized(afterUnlock: { afterDecisionUnlock?(paths) }) {
+            guard let metadata = try? store.read(from: paths) else { return "会议资料不可读" }
+            let meetingDay = calendar.startOfDay(for: metadata.startedAt)
+            guard let expiry = calendar.date(byAdding: .day, value: dayCount, to: meetingDay),
+              expiry < today
+            else { return "未超期" }
 
-        // 只需要「有没有精转稿」:只读 transcript.md,判据与 `MeetingArtifacts.read(...).transcript != nil`
-        // 是同一个函数。不读整份产物(会中总结历史的 sidecar 解码加正则清洗,每场约 0.15 s CPU)。
-        guard MeetingArtifacts.hasTranscript(at: record.paths, fileManager: fileManager) else {
-          result.skippedMeetings.append("\(record.paths.directory.lastPathComponent):未精转豁免")
-          return
-        }
+            if metadata.status == .recording || metadata.status == .processing {
+              return metadata.status.rawValue
+            }
+            if store.hasAudioReadLease(for: metadata.id) { return "读录音租约" }
+            let transcript = try? store.transcriptSnapshot(at: paths, metadata: metadata)
+            // 本轮已发布且仅纪要失败时，旧任务号仍在账本中，已经无需母带。
+            if let recovery = PostMeetingRecoveryBinding(metadata: metadata),
+              metadata.hasCloudRunAwaitingFirstRequest
+                || (!recovery.jobs.isEmpty && transcript?.hasPublishedCloudRunWithFailedMinutes != true)
+            {
+              return "待恢复云端任务"
+            }
+            guard let snapshot = transcript, snapshot.transcript != nil
+            else { return "未精转豁免" }
+            if let source = metadata.transcriptSource,
+              source.transcriptFingerprint != snapshot.transcriptFingerprint
+            {
+              return "替换未完成"
+            }
 
-        let audioFiles =
-          try topLevelM4AFiles(in: record.paths.directory)
-          + echoReductionAudioFiles(in: record)
-        for file in audioFiles {
-          try fileManager.removeItem(at: file)
-          let relativePath = String(file.path.dropFirst(record.paths.directory.path.count + 1))
-          let line = "\(record.paths.directory.lastPathComponent)/\(relativePath)"
+            let audioFiles = try topLevelM4AFiles(in: paths.directory)
+              + echoReductionAudioFiles(in: MeetingRecord(paths: paths, metadata: metadata))
+            for file in audioFiles {
+              try fileManager.removeItem(at: file)
+              let relativePath = String(file.path.dropFirst(paths.directory.path.count + 1))
+              deleted.append("\(name)/\(relativePath)")
+            }
+            return nil
+          }
+        }
+        for line in deleted {
           result.deletedFiles.append(line)
           try appendLog(
             to: diagnosticsRoot,
@@ -95,6 +117,13 @@ public struct AudioRetentionSweeper {
             line:
               "\(isoFormatter.string(from: now)) policy=\(policy.rawValue) deleted \(line)"
           )
+        }
+        if let reason = try decision.get() {
+          let line = "\(name):\(reason)"
+          result.skippedMeetings.append(line)
+          try appendLog(
+            to: diagnosticsRoot, now: now,
+            line: "\(isoFormatter.string(from: now)) policy=\(policy.rawValue) skipped \(line)")
         }
       }
     }

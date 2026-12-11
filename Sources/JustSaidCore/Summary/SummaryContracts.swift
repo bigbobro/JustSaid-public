@@ -129,9 +129,11 @@ public struct TranscriptAnchor: Codable, Equatable, Sendable {
       return nil
     }
     if values.count == 2 {
+      guard values[0] <= (Int.max - values[1]) / 60 else { return nil }
       return TimeInterval(values[0] * 60 + values[1])
     }
-    guard values[1] < 60 else { return nil }
+    guard values[1] < 60, values[0] <= (Int.max - values[1] * 60 - values[2]) / 3_600
+    else { return nil }
     return TimeInterval(values[0] * 3_600 + values[1] * 60 + values[2])
   }
 
@@ -1158,6 +1160,7 @@ public enum PostMeetingStage: Equatable, Sendable {
   case running(detail: String?)
   case finished(notice: String)
   case failed(reason: String)
+  case unavailable(reason: LiveTranscriptUnavailable)
 
   /// 无进度细节的「进行中」。比较是否在跑请用 `isRunning`,不要用 `== .running`
   /// (detail 非 nil 时 `== .running` 为 false)。
@@ -1171,6 +1174,26 @@ public enum PostMeetingStage: Equatable, Sendable {
   public var runningDetail: String? {
     if case .running(let detail) = self { return detail }
     return nil
+  }
+
+  /// M14: the neutral stop-time sentence for an unavailable local route. nil = no banner.
+  /// Only the two fixed reasons speak; changed inputs (meeting deleted, finalized, replaced) stay silent.
+  public var unavailableBannerText: String? {
+    guard case .unavailable(let reason) = self else { return nil }
+    switch reason {
+    case .noWords, .invalidData: return "这场没有可用的会中速记。录音已保留。"
+    case .unsupportedEngine: return "这场用的速记引擎不支持直接生成转写。录音已保留。"
+    case .inputsChanged: return nil
+    }
+  }
+
+  /// Whether the cockpit post-meeting banner has anything to show.
+  public var hasPostMeetingBanner: Bool {
+    switch self {
+    case .none: return false
+    case .unavailable: return unavailableBannerText != nil
+    case .running, .finished, .failed: return true
+    }
   }
 }
 

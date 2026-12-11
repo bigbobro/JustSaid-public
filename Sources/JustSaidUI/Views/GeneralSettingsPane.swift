@@ -182,7 +182,7 @@ private struct AudioRetentionSettingsCard: View {
 
   var body: some View {
     SettingsFormGroup(
-      "音频保留期", hint: "到期删除已精转会议的音频，转写和纪要留下。"
+      "音频保留期", hint: "到期删除已有完整转写会议的录音，转写和纪要留下。"
     ) {
       SettingsFormRow("保留录音", isFirst: true) {
         V1Dropdown(

@@ -71,7 +71,7 @@ struct JustSaidApp: App {
       }
     )
     let postMeetingPipelineResolver: LiveSummaryFeed.PostMeetingPipelineResolver = {
-      try providerSettings.makeDefaultPostMeetingPipeline(
+      try providerSettings.makeCloudTranscriptionPipeline(
         transport: transport,
         meetingStore: meetingStore
       )
@@ -81,12 +81,22 @@ struct JustSaidApp: App {
     let postMeetingTasks = PostMeetingTaskCoordinator(
       meetingStore: meetingStore,
       pipelineResolver: postMeetingPipelineResolver,
+      recoveryPipelineResolver: {
+        try providerSettings.makeDefaultPostMeetingPipeline(
+          transport: transport,
+          meetingStore: meetingStore
+        )
+      },
       minutesPipelineResolver: {
         try providerSettings.makeMinutesOnlyPipeline(
           transport: transport,
           meetingStore: meetingStore
         )
       },
+      liveNamingClientResolver: {
+        try? providerSettings.makeSpeakerNamingLLMClient(transport: transport)
+      },
+      postMeetingMode: { providerSettings.postMeetingTranscriptionMode },
       failureContextResolver: {
         providerSettings.failureContext(feature: .minutes, lane: .minutes)
       },
@@ -184,6 +194,7 @@ struct JustSaidApp: App {
           accounts: providerSettings.configuration.channels
             .filter { $0.providerID == ChatGPTPlanContract.providerID }.map(\.id))
         await modelAssetManager.refresh()
+        providerSettings.refreshCloudTranscriptionReadiness()
         await providerSettings.refreshStorageHealthForStartup()
         startupStorageFailure = providerSettings.storageHealthFailureMessage
       }

@@ -58,12 +58,12 @@ public struct MeetingOutcomePill: View {
   /// 从精转与纪要的状态推出结论。顺序即优先级:处理中 > 要你处理 > 已完成 > 还差哪一步。
   /// 录音缺口不参与(票 04,见类型注释)。
   public static func outcome(for state: MeetingPipelineState) -> Outcome {
-    if state.transcription == .inProgress { return .processing("正在精转") }
+    if state.transcription == .inProgress { return .processing("正在转写") }
     if state.minutes == .inProgress { return .processing("正在生成纪要") }
-    if state.transcription == .failed { return .attention("精转失败") }
+    if state.transcription == .failed { return .attention("转写失败") }
     if state.minutes == .failed { return .attention("纪要失败") }
     if state.hasFormalMinutes { return .done("已完成") }
-    return .pending(state.transcription == .completed ? "待纪要" : "待精转")
+    return .pending(state.transcription == .completed ? "待纪要" : "待转写")
   }
 
   public var body: some View {

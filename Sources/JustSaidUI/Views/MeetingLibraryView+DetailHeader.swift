@@ -110,6 +110,11 @@ extension MeetingLibraryView {
       if let advice = model.postMeetingFailureAdvice(for: item) {
         postMeetingFailureNotice(item, advice: advice)
       }
+      if let block = model.transcriptionActions(for: item).primary?.block,
+        block == .audioDeleted || block.exit != nil
+      {
+        TranscriptionBlockedNotice(block: block)
+      }
       if model.isCleaningRemoteAudio(for: item) {
         remoteAudioCleanupInProgressNotice()
       } else if let notice = item.remoteAudioCleanupNotice {
@@ -131,38 +136,9 @@ extension MeetingLibraryView {
     .padding(.vertical, Tokens.V1.Space.sm)
   }
 
-  /// 精转确认框的动作名跟着这场会的状态走,从没精转过叫「精转」。
-  private var reprocessActionTitle: String {
-    model.pendingReprocess.map { model.pipelineState(for: $0).transcriptionActionTitle } ?? "精转"
-  }
-
   func meetingActionDialogs<Content: View>(_ content: Content) -> some View {
     content
-    .confirmationDialog(
-      "\(reprocessActionTitle)「\(model.pendingReprocess?.title ?? "")」?",
-      isPresented: Binding(
-        get: { model.pendingReprocess != nil },
-        set: { if !$0 { model.pendingReprocess = nil } }
-      ),
-      titleVisibility: .visible,
-      presenting: model.pendingReprocess
-    ) { target in
-      Button("\(reprocessActionTitle)（按全时长计费）", role: .destructive) {
-        model.pendingReprocess = nil
-        model.retryPostMeeting(for: target)
-      }
-      Button("取消", role: .cancel) {}
-    } message: { target in
-      if model.pipelineState(for: target).transcription == .notStarted {
-        Text("会上传录音做精转并按全时长计费 ASR。结果替换现有转写时会先备份；新转写的人物标注需要确认。")
-      } else {
-        Text(
-          "会重新上传录音并按全时长计费 ASR。重跑结果可能与上次不同(包括数字与措辞)。"
-            + "新结果替换时会备份旧转写和人物标注；新转写的人物标注需重新确认。"
-            + "若只是改了发言人名字，请改用「生成纪要」(不重新精转)。"
-        )
-      }
-    }
+    .modifier(TranscriptionConfirmationDialog(model: model, detailed: true))
     .confirmationDialog(
       "为「\(model.pendingMinutesGeneration?.title ?? "")」生成纪要",
       isPresented: Binding(
@@ -200,19 +176,22 @@ extension MeetingLibraryView {
   ///
   private func headerNextActions(_ item: MeetingLibraryItem) -> some View {
     let state = model.pipelineState(for: item)
+    let actions = model.transcriptionActions(for: item)
     let cleaningRemoteAudio = model.isCleaningRemoteAudio(for: item)
     return HStack(spacing: Tokens.V1.Space.xs) {
       Menu {
-        Button(
-          cleaningRemoteAudio
-            ? "\(state.transcriptionActionTitle)（正在清理云端临时录音）"
-            : "\(state.transcriptionActionTitle)…（按全时长计费）"
-        ) { model.pendingReprocess = item }
-        .disabled(
-          !model.canRetryPostMeeting(for: item) || model.postMeetingStage(for: item).isRunning
-        )
-        .help(cleaningRemoteAudio ? "正在清理云端临时录音，完成后即可重新精转" : "")
-        .runtimeAccessibilityIdentifier("library.reprocess-secondary")
+        // 转写动作全部来自单场投影(票 07),与首页、会议库状态浮层同一份。
+        ForEach(actions.menu, id: \.action) { option in
+          Button(menuTitle(option, cleaningRemoteAudio: cleaningRemoteAudio)) {
+            model.request(option, for: item)
+          }
+          .disabled(!model.canStart(option, for: item))
+          .help(cleaningRemoteAudio ? "正在清理云端临时录音，完成后即可重新精转" : option.block?.text ?? "")
+          .runtimeAccessibilityIdentifier("library.transcription-menu.\(option.probeKey)")
+          if let exit = option.block?.exit {
+            transcriptionExitButton(exit)
+          }
+        }
         Button("重新生成纪要…") { model.pendingMinutesGeneration = item }
           .disabled(!model.canGenerateMinutes(for: item) || model.minutesGenerationStage(for: item).isRunning)
         Divider()
@@ -255,38 +234,59 @@ extension MeetingLibraryView {
       .fixedSize()
       .accessibilityLabel("更多会议操作")
       .runtimeAccessibilityIdentifier("library.more")
-      headerPrimaryAction(item, state)
+      headerPrimaryAction(item, state, actions)
     }
     .font(Tokens.V1.Text.label.font)
   }
 
+  private func menuTitle(_ option: TranscriptionActionOption, cleaningRemoteAudio: Bool) -> String {
+    if cleaningRemoteAudio, option.action.isCloud {
+      return "\(option.action.primaryTitle)（正在清理云端临时录音）"
+    }
+    guard let block = option.block else { return option.action.menuTitle }
+    return "\(option.action.primaryTitle)（\(block.text)）"
+  }
+
+  @ViewBuilder
+  func transcriptionExitButton(_ exit: TranscriptionActionBlock.Exit) -> some View {
+    switch exit {
+    case .openSettings:
+      Button("去设置") { openStorageSettings?() }
+        .disabled(openStorageSettings == nil)
+    case .recheck:
+      Button("重新检查") { recheckCloudTranscription?() }
+        .disabled(recheckCloudTranscription == nil)
+    }
+  }
+
   @ViewBuilder
   private func headerPrimaryAction(
-    _ item: MeetingLibraryItem, _ state: MeetingPipelineState
+    _ item: MeetingLibraryItem, _ state: MeetingPipelineState, _ actions: TranscriptionActions
   ) -> some View {
-    switch state.nextAction {
-    case .retryTranscription:
-      Button(state.transcriptionActionTitle) { model.pendingReprocess = item }
+    if let primary = actions.primary {
+      // 转写这一步还没完成(含待恢复任务):主按钮由单场投影决定。
+      Button(primary.action.primaryTitle) { model.request(primary, for: item) }
         .buttonStyle(.v1Primary)
-        .disabled(!model.canRetryPostMeeting(for: item))
+        .disabled(!model.canStart(primary, for: item))
         .help(
           model.isCleaningRemoteAudio(for: item)
-            ? "正在清理云端临时录音，完成后即可重新精转" : ""
+            ? "正在清理云端临时录音，完成后即可重新精转" : primary.block?.text ?? ""
         )
-        .runtimeAccessibilityIdentifier("library.reprocess-primary")
-    case .generateMinutes:
-      Button("生成纪要") { model.pendingMinutesGeneration = item }
+        .runtimeAccessibilityIdentifier("library.transcription-primary.\(primary.probeKey)")
+    } else {
+      switch state.nextAction {
+      case .generateMinutes, .regenerateMinutes:
+        // 上一次生成失败,这确实还是「还差一件事」,不是重做。
+        Button(state.nextAction == .generateMinutes ? "生成纪要" : "重新生成纪要") {
+          model.pendingMinutesGeneration = item
+        }
         .buttonStyle(.v1Primary)
         .disabled(!model.canGenerateMinutes(for: item))
+        .help(model.minutesBlockedReason(for: item) ?? "")
         .runtimeAccessibilityIdentifier("library.generate-minutes")
-    case .regenerateMinutes:
-      // 上一次生成失败,这确实还是「还差一件事」,不是重做。
-      Button("重新生成纪要") { model.pendingMinutesGeneration = item }
-        .buttonStyle(.v1Primary)
-        .disabled(!model.canGenerateMinutes(for: item))
-        .runtimeAccessibilityIdentifier("library.generate-minutes")
-    case .none:
-      EmptyView()
+      case .retryTranscription, .none:
+        EmptyView()
+      }
     }
   }
 
@@ -294,7 +294,7 @@ extension MeetingLibraryView {
     let pipeline = model.pipelineState(for: item)
     return HStack(spacing: Tokens.V1.Space.xs) {
       pipelineStep(
-        label: "精转",
+        label: "转写",
         key: "transcription",
         progress: pipeline.transcription,
         help: model.transcriptionStatusLabel(for: item)
@@ -450,16 +450,30 @@ extension MeetingLibraryView {
     _ item: MeetingLibraryItem, advice: PostMeetingFailureAdvice
   ) -> some View {
     let expanded = expandedFailureAdviceID == item.id
+    // 失败行的描边按钮是这场此刻真正能做的转写动作(主按钮或 ⋯ 里第一项,同一份投影)。
+    let actions = model.transcriptionActions(for: item)
+    let retry = actions.primary ?? actions.menu.first
     return VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       HStack(spacing: Tokens.V1.Space.xs) {
         Image(systemName: "exclamationmark.triangle")
-        Text("会后处理未完成 · \(advice.message)")
+        // M27:云端升级失败而原转写仍可用,不说「转写失败」。
+        Text(
+          model.isCloudUpgradeFailureWithUsableTranscript(item)
+            ? "云端精转失败，原转写仍可用。" : "会后处理未完成 · \(advice.message)"
+        )
           .fixedSize(horizontal: false, vertical: true)
+          .runtimeAccessibilityIdentifier(
+            model.isCloudUpgradeFailureWithUsableTranscript(item)
+              ? "meeting.failure.cloud-upgrade-usable" : "meeting.failure.text")
         Spacer(minLength: Tokens.V1.Space.xs)
-        Button("重新精转…") { model.pendingReprocess = item }
+        if let retry {
+          Button(retry.needsBillingConfirmation ? retry.action.menuTitle : retry.action.primaryTitle) {
+            model.request(retry, for: item)
+          }
           .buttonStyle(.v1Outline)
-          .disabled(!model.canRetryPostMeeting(for: item) || model.postMeetingStage(for: item).isRunning)
+          .disabled(!model.canStart(retry, for: item))
           .runtimeAccessibilityIdentifier("meeting.failure.retry")
+        }
         Button(expanded ? "收起建议" : "处理建议") {
           expandedFailureAdviceID = expanded ? nil : item.id
         }
@@ -507,7 +521,7 @@ public struct MeetingProcessingInfoView: View {
         .fixedSize(horizontal: false, vertical: true)
       // 会中速记(Pro 模式 PR-10):只读本场散会时写下的记录,之后改开关、重新精转都不变。
       modelRow("会中速记", value: item.liveTranscriberDisplayName, id: "library.live-asr-model")
-      modelRow("转写模型", value: item.batchASRModelDisplayName, id: "library.asr-model")
+      modelRow("转写模型", value: item.transcriptModelDisplayName, id: "library.asr-model")
       modelRow("纪要模型", value: item.minutesLLMModelName, id: "library.minutes-model")
       HStack {
         Spacer()

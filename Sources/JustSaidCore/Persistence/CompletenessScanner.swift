@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -52,6 +53,9 @@ public struct CompletenessReport: Codable, Equatable, Sendable {
   /// 判定逻辑版本(见 `CompletenessScanner.version`)。旧快照无此字段,按 1 解码;
   /// `CompletenessBackfill.reconcile` 见版本落后即按新口径重新裁决。
   public var scannerVersion: Int
+  /// 按哪种正文来源的规则判的(post-meeting-transcription-modes 票 06)。只有正文是已验证会中速记时写
+  /// `liveTranscript`;云端、来源不确定和旧报告都没有这个键,报告字节与改动前相同。
+  public var transcriptSourceKind: String?
 
   public init(
     verdict: CompletenessVerdict,
@@ -60,7 +64,8 @@ public struct CompletenessReport: Codable, Equatable, Sendable {
     blocking: [String],
     scannedAt: Date,
     trackCoverage: CompletenessTrackCoverage? = nil,
-    scannerVersion: Int = CompletenessScanner.version
+    scannerVersion: Int = CompletenessScanner.version,
+    transcriptSourceKind: String? = nil
   ) {
     self.verdict = verdict
     self.redReasons = redReasons
@@ -69,6 +74,7 @@ public struct CompletenessReport: Codable, Equatable, Sendable {
     self.scannedAt = scannedAt
     self.trackCoverage = trackCoverage
     self.scannerVersion = scannerVersion
+    self.transcriptSourceKind = transcriptSourceKind
   }
 
   /// 兼容旧快照:缺 `scannerVersion` 视为版本 1;缺 `trackCoverage` 视为 nil,
@@ -83,6 +89,7 @@ public struct CompletenessReport: Codable, Equatable, Sendable {
     trackCoverage = try container.decodeIfPresent(
       CompletenessTrackCoverage.self, forKey: .trackCoverage)
     scannerVersion = try container.decodeIfPresent(Int.self, forKey: .scannerVersion) ?? 1
+    transcriptSourceKind = try container.decodeIfPresent(String.self, forKey: .transcriptSourceKind)
   }
 
   /// 报告**已判**有效母带覆盖短欠时的实际覆盖秒数(= `trackCoverage` 两轨的较大者)。
@@ -113,7 +120,8 @@ public struct CompletenessReport: Codable, Equatable, Sendable {
   }
 }
 
-/// 口径对齐 `Scripts/acceptance-completeness.py`(late 60s / gap 300s + live 旁证)。
+/// 口径对齐 `Scripts/acceptance-completeness.py`(late 60s / gap 300s + live 旁证;正文是已验证会中速记时
+/// 不做旁证比对、尾段只标待核,见 `liveTailPendingReview`)。
 public struct CompletenessScanner: Sendable {
   /// 判定逻辑版本:改判定口径必须 +1,reconcile 才会对旧快照重新裁决。
   /// v1(08-19 首版);v2(08-21):①洞内 live 旁证只算「洞中段」(t0 ≥ 洞起点+60s),
@@ -135,28 +143,61 @@ public struct CompletenessScanner: Sendable {
   /// 不成立)。文案不变,仅把前缀提成常量供两处共用。
   public static let coverageShortfallReasonPrefix = "有效母带覆盖短欠"
 
-  public init() {}
+  private static let logger = Logger(subsystem: "com.justsaid.app", category: "Completeness")
+  private let beforeCommit: (@Sendable (MeetingPaths) -> Void)?
+  private let isBackfill: Bool
 
+  public init() { self.init(beforeCommit: nil) }
+
+  /// 验证缝:判完、写盘前调用,用来在两步之间改输入(票 04 F11、票 06 F7)。
+  package init(beforeCommit: (@Sendable (MeetingPaths) -> Void)?, isBackfill: Bool = false) {
+    self.beforeCommit = beforeCommit
+    self.isBackfill = isBackfill
+  }
+
+  /// 判定并写 `completeness.json`。散会扫描和发布后的扫描可能先后到(post-meeting-transcription-modes 票 06):
+  /// 开始时记下输入与磁盘报告版本,写盘时在发布正文的同一把锁里重读核对,任一变了就丢弃结果。
   @discardableResult
   public func scan(paths: MeetingPaths, now: Date = Date()) -> CompletenessReport {
-    let report = evaluate(paths: paths, now: now)
+    scan(paths: paths, meetingStore: MeetingStore(rootDirectory: paths.directory.deletingLastPathComponent()),
+      now: now)
+  }
+
+  @discardableResult
+  func scan(paths: MeetingPaths, meetingStore: MeetingStore, now: Date = Date()) -> CompletenessReport {
+    let snapshot = meetingStore.readCompletenessScanSnapshot(at: paths)
+    let report = evaluate(paths: paths, inputs: snapshot.inputs, now: now)
+    beforeCommit?(paths)
     let encoder = JSONEncoder()
     encoder.dateEncodingStrategy = .iso8601
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     if let data = try? encoder.encode(report) {
-      try? data.write(to: paths.completeness, options: .atomic)
+      let written = try? meetingStore.writeCompletenessReport(data, at: paths, ifInputsUnchanged: {
+        let current = meetingStore.readCompletenessScanSnapshot(at: paths)
+        guard current.report == snapshot.report, current.inputs == snapshot.inputs else { return false }
+        // 保留期可能在回填决定重扫之后、扫描取样之前删掉母带。写盘时再保护已有的可读报告。
+        return !isBackfill || !Self.hasNoMasterAudio(at: paths) || CompletenessReport.load(from: paths) == nil
+      })
+      if written == false {
+        Self.logger.info(
+          "完整性扫描作废 \(paths.directory.lastPathComponent, privacy: .public):输入或报告已变,或回填需保留原报告"
+        )
+      }
     }
     return report
   }
 
   public func evaluate(paths: MeetingPaths, now: Date = Date()) -> CompletenessReport {
+    let store = MeetingStore(rootDirectory: paths.directory.deletingLastPathComponent())
+    return evaluate(paths: paths, inputs: store.readCompletenessScanSnapshot(at: paths).inputs, now: now)
+  }
+
+  private func evaluate(paths: MeetingPaths, inputs: CompletenessScanInputs, now: Date) -> CompletenessReport {
     var blocking: [String] = []
     var redReasons: [String] = []
     var gaps: [CompletenessGap] = []
 
-    guard
-      let metadata = try? MeetingStore(rootDirectory: paths.directory).read(from: paths)
-    else {
+    guard let metadata = inputs.metadata else {
       return CompletenessReport(
         verdict: .undetermined,
         redReasons: [],
@@ -166,21 +207,23 @@ public struct CompletenessScanner: Sendable {
       )
     }
 
+    // 正文是已验证会中速记(票 01 的指纹判定,匹配才算数)才走会中速记规则;云端与来源不确定照旧。
+    let liveRules = metadata.verifiedLiveTranscript
+    let sourceKind = liveRules ? TranscriptSource.liveTranscript : nil
+
     if metadata.status == .recording {
       return CompletenessReport(
         verdict: .undetermined,
         redReasons: [],
         gaps: [],
         blocking: ["会议仍在录制中,完整性检测只对已结束会议有效"],
-        scannedAt: now
+        scannedAt: now,
+        transcriptSourceKind: sourceKind
       )
     }
 
-    var recordingDuration: TimeInterval?
-    if let endedAt = metadata.endedAt, endedAt > metadata.startedAt {
-      // 录音时长扣掉睡眠暂停:母带不含暂停段,拿墙钟跨度比会把暂停误判成覆盖短欠。
-      recordingDuration = metadata.recordedDuration
-    } else {
+    let recordingDuration = metadata.recordingDuration
+    if recordingDuration == nil {
       blocking.append("meeting.json 起止时间不可用,本次录音时长对比未执行")
     }
 
@@ -195,7 +238,8 @@ public struct CompletenessScanner: Sendable {
         redReasons: [],
         gaps: [],
         blocking: ["缺母带: mic.m4a 与 system.m4a 均缺失或不可读,无法检测"],
-        scannedAt: now
+        scannedAt: now,
+        transcriptSourceKind: sourceKind
       )
     }
     // 双轨时长(v3):afinfo 已经跑过,顺手落进 report 供互补轨提示直读。
@@ -243,9 +287,7 @@ public struct CompletenessScanner: Sendable {
         }
       }
       consider(name: "mic", sample: mic, expectedDuration: recordingDuration)
-      let idleTailStart = metadata.systemAudioScope.flatMap { scope in
-        scope.mode == .perApp ? scope.idleTailStartedAt : nil
-      }
+      let idleTailStart = metadata.systemIdleTailStart
       let expectedSystemDuration =
         if let idleTailStart, idleTailStart >= 0, idleTailStart <= recordingDuration {
           idleTailStart
@@ -264,16 +306,17 @@ public struct CompletenessScanner: Sendable {
       }
     }
 
-    let timestamps = transcriptTimestamps(at: paths.transcript)
-    let live = liveSegments(at: paths.liveTranscript)
-    let notes = noteEntries(at: paths.notes)
-    // issue #27:这两行是直接给用户看的(会议库详情「完整性 · 未知」卡里逐行渲染),
-    // 所以不留文件名与内部术语——说清「为什么查不了」和「什么时候会自己查」。
+    let timestamps = transcriptTimestamps(in: Self.utf8(inputs.transcript))
+    let liveText = Self.utf8(inputs.liveTranscript)
+    let live = liveSegments(in: liveText)
+    let notes = noteEntries(in: Self.utf8(inputs.notes))
+    // 这两句只对应句间检查(M29,2026-12-10 定稿):单行的会中速记稿仍核尾段,母带时长检查独立完成。
+    // 2026-12-09 起不在界面显示,只进 completeness.json 与诊断包。
     if timestamps == nil {
-      blocking.append("完整转写还没产出(精转未完成或失败),无法检查录音有没有缺口;精转成功后会自动重查")
+      blocking.append("还没有完整转写，暂时查不了转写里有没有空白；有了转写会自动重查。")
     } else if let timestamps, timestamps.count < 2 {
-      blocking.append("完整转写不足 2 行,不够用来检查录音有没有缺口;重新精转后会自动重查")
-    } else if let timestamps {
+      blocking.append("完整转写不足 2 行，查不了句间空白。")
+    } else if let timestamps, !liveRules {
       for (a, b) in zip(timestamps, timestamps.dropFirst()) {
         let gap = b - a
         if Double(gap) > Self.gapThreshold {
@@ -360,6 +403,15 @@ public struct CompletenessScanner: Sendable {
         }
       }
     }
+    // 会中速记稿:同期速记就是正文本身,不做「转写空白 × 同期速记」旁证比对(自己比自己)。
+    // 尾段只标待核,不判红、不进缺口行(见 `liveTailPendingReview`)。
+    if liveRules,
+      let pending = Self.liveTailPendingReview(
+        segments: Self.liveTailSegments(in: liveText), effective: effective,
+        metadata: metadata)
+    {
+      gaps.append(pending)
+    }
 
     let verdict: CompletenessVerdict
     if !redReasons.isEmpty {
@@ -375,8 +427,85 @@ public struct CompletenessScanner: Sendable {
       gaps: gaps,
       blocking: blocking,
       scannedAt: now,
-      trackCoverage: trackCoverage
+      trackCoverage: trackCoverage,
+      transcriptSourceKind: sourceKind
     )
+  }
+
+  /// 「待核」缺口的 kind。只进 `completeness.json`;不进红因,`TranscriptGapNote` 不为它插行。
+  public static let tailPendingReviewKind = "tail_pending_review"
+
+  /// 只用票 01 的来源判定:记录的指纹与盘上正文字节一致、且 kind 是会中速记,才算已验证会中速记。
+  static func isVerifiedLiveTranscript(metadata: MeetingMetadata, transcriptData: Data?) -> Bool {
+    let text = transcriptData.flatMap { String(data: $0, encoding: .utf8) }
+    let snapshot = MeetingTranscriptSnapshot(
+      metadata: metadata,
+      transcript: text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? text : nil,
+      transcriptFingerprint: transcriptData.map(MinutesFingerprint.hex))
+    return snapshot.verifiedSource == .liveTranscript
+  }
+
+  fileprivate static func hasNoMasterAudio(at paths: MeetingPaths) -> Bool {
+    !FileManager.default.fileExists(atPath: paths.microphoneAudio.path)
+      && !FileManager.default.fileExists(atPath: paths.systemAudio.path)
+  }
+
+  /// 会中速记稿的尾段(票 06):末句取速记里会议轴上的最后有效 `t1`(不是正文的整秒 `t0`),只有一行也核。
+  /// 末句距母带有效末尾超过阈值、且有速记失败迹象时标「待核」:
+  /// - `inMeetingFailures` 里有 `.liveTranscriber`:两路都可能受影响,按整场最后一句算;
+  /// - 某一路 `asrRejectedFrames > 0`:只看这一路自己的最后一句(另一路一直说到结尾时整场看起来完整,
+  ///   实际少一轨),这一路一句都没有就从会议开头算。
+  /// 本批不判确定缺段:现有记录分不清真中断与无害的收尾失败(散会时 `LiveTranscriptWriter.finish()`
+  /// 再写一次失败也记 `.liveTranscriber`),最后几分钟正常安静的完整稿不能被说成「这之后没有完整转写」。
+  fileprivate static func liveTailPendingReview(
+    segments: [LiveTailSegment], effective: TimeInterval, metadata: CompletenessScanInputs.Metadata
+  ) -> CompletenessGap? {
+    func lastEnd(_ source: AudioSource?) -> TimeInterval? {
+      segments.filter { source == nil || $0.source == source }.map(\.t1).max()
+    }
+    var candidates: [(end: TimeInterval, subject: String)] = []
+    if metadata.inMeetingFailures?.contains(where: { $0.kind == .liveTranscriber }) == true,
+      let last = lastEnd(nil)
+    {
+      candidates.append((last, "会中速记"))
+    }
+    let loss = metadata.captureLossStats
+    if (loss?.microphone.asrRejectedFrames ?? 0) > 0 { candidates.append((lastEnd(.me) ?? 0, "麦克风速记")) }
+    if (loss?.systemAudio.asrRejectedFrames ?? 0) > 0 { candidates.append((lastEnd(.others) ?? 0, "系统声速记")) }
+    guard let candidate = candidates.min(by: { $0.end < $1.end }), effective - candidate.end > lateThreshold
+    else { return nil }
+    let last = candidate.end
+    let start = Int(last.rounded(.down))
+    let shortfall = Int((effective - last).rounded())
+    let label = String(
+      format: "[%02d:%02d:%02d]", start / 3600, (start % 3600) / 60, start % 60)
+    return CompletenessGap(
+      startSeconds: start,
+      endSeconds: Int(effective.rounded()),
+      durationSeconds: shortfall,
+      rangeLabel: "\(label) → 母带末尾",
+      kind: tailPendingReviewKind,
+      detail: "\(candidate.subject)止于 \(label),距母带末尾 \(shortfall)s,会中速记有失败记录 → 待核(分不清中断还是收尾失败,不判缺段)"
+    )
+  }
+
+  struct LiveTailSegment {
+    let source: AudioSource?
+    let t1: TimeInterval
+  }
+
+  /// 速记里的有效句:能解析、时间是有限非负数、`t1 ≥ t0`。坏行跳过(扫描只读,不替发布判坏稿)。
+  static func liveTailSegments(in text: String?) -> [LiveTailSegment] {
+    guard let text else { return [] }
+    return text.split(whereSeparator: \.isNewline).compactMap { line in
+      guard let data = line.data(using: .utf8),
+        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let t0 = (object["t0"] as? NSNumber)?.doubleValue,
+        let t1 = (object["t1"] as? NSNumber)?.doubleValue,
+        t0.isFinite, t1.isFinite, t0 >= 0, t1 >= t0
+      else { return nil }
+      return LiveTailSegment(source: (object["source"] as? String).flatMap(AudioSource.init(rawValue:)), t1: t1)
+    }
   }
 
   /// `late` 缺口写进 completeness.json 的说明行(诊断口径,界面不显示)。
@@ -435,8 +564,12 @@ public struct CompletenessScanner: Sendable {
     return AudioSample(seconds: number, state: .ok)
   }
 
-  private func transcriptTimestamps(at url: URL) -> [Int]? {
-    guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+  private static func utf8(_ data: Data?) -> String? {
+    data.flatMap { String(data: $0, encoding: .utf8) }
+  }
+
+  private func transcriptTimestamps(in text: String?) -> [Int]? {
+    guard let text else { return nil }
     var values = Set<Int>()
     let regex = try? NSRegularExpression(
       pattern: #"^\[(\d+):(\d+):(\d+)\]"#, options: .anchorsMatchLines)
@@ -445,15 +578,16 @@ public struct CompletenessScanner: Sendable {
       guard let match, match.numberOfRanges == 4,
         let h = Range(match.range(at: 1), in: text).flatMap({ Int(text[$0]) }),
         let m = Range(match.range(at: 2), in: text).flatMap({ Int(text[$0]) }),
-        let s = Range(match.range(at: 3), in: text).flatMap({ Int(text[$0]) })
+        let s = Range(match.range(at: 3), in: text).flatMap({ Int(text[$0]) }),
+        m <= (Int.max - s) / 60, h <= (Int.max - m * 60 - s) / 3600
       else { return }
       values.insert(h * 3600 + m * 60 + s)
     }
     return values.sorted()
   }
 
-  private func liveSegments(at url: URL) -> [(TimeInterval, TimeInterval)]? {
-    guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+  private func liveSegments(in text: String?) -> [(TimeInterval, TimeInterval)]? {
+    guard let text else { return nil }
     var segs: [(TimeInterval, TimeInterval)] = []
     for line in text.split(whereSeparator: \.isNewline) {
       let trimmed = line.trimmingCharacters(in: .whitespaces)
@@ -470,8 +604,8 @@ public struct CompletenessScanner: Sendable {
 
   /// notes.md 的 `- [HH:MM:SS] 文本` 行(`NotesWriter` 落盘格式)。
   /// 文件缺失/空返回空数组;text 为「[HH:MM:SS] 原文」形态,供 detail 直接引用。
-  private func noteEntries(at url: URL) -> [(seconds: Double, text: String)] {
-    guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+  private func noteEntries(in text: String?) -> [(seconds: Double, text: String)] {
+    guard let text else { return [] }
     var entries: [(seconds: Double, text: String)] = []
     let regex = try? NSRegularExpression(
       pattern: #"^- \[(\d+):(\d+):(\d+)\]\s*(.*)$"#, options: .anchorsMatchLines)
@@ -521,8 +655,10 @@ public enum CompletenessBackfill {
   /// `CompletenessScanner.version` 的快照,green/red 也重扫——原则防的是结论随输入
   /// mtime 抖动来回翻;判定口径本身升级属于裁决依据变了,旧结论必须按新口径重算一次,
   /// 算完落新版本号即恢复终态。
+  /// 票 06(post-meeting-transcription-modes):两轨母带都不在时保留已有可读报告(先于版本重扫);
+  /// 正文是已验证会中速记、报告不是按速记规则判的,重扫一次。
   public static func reconcile(in store: MeetingStore) {
-    let scanner = CompletenessScanner()
+    let scanner = CompletenessScanner(beforeCommit: nil, isBackfill: true)
     let fileManager = FileManager.default
     for record in store.listMeetings() {
       let paths = record.paths
@@ -537,9 +673,26 @@ public enum CompletenessBackfill {
         _ = scanner.scan(paths: paths)
         continue
       }
+      // 两轨母带都不在(保留期删了)时重扫只能得到「缺母带」的 undetermined,冲掉删录音前的结论:
+      // 已有可读报告一律保留原字节,不限来源,也先于版本重扫(post-meeting-transcription-modes 票 06)。
+      if CompletenessScanner.hasNoMasterAudio(at: paths) {
+        continue
+      }
       if report.scannerVersion < CompletenessScanner.version {
         logger.info(
           "完整性重扫 \(paths.directory.lastPathComponent, privacy: .public):快照版本 \(report.scannerVersion) < \(CompletenessScanner.version),按新口径重新裁决"
+        )
+        _ = scanner.scan(paths: paths)
+        continue
+      }
+      // 本次新增的重扫只给已验证会中速记(票 06):报告不是按会中速记规则判的就按新规则判一次。
+      // 来源记录说是会中速记才读正文核指纹;云端与来源不确定的会议照旧,不因这条多扫。
+      if report.transcriptSourceKind != TranscriptSource.liveTranscript,
+        record.metadata.transcriptSource?.kind == TranscriptSource.liveTranscript,
+        (try? store.verifiedTranscriptSource(at: paths)) == .liveTranscript
+      {
+        logger.info(
+          "完整性重扫 \(paths.directory.lastPathComponent, privacy: .public):正文是会中速记,报告按旧规则判的"
         )
         _ = scanner.scan(paths: paths)
         continue
@@ -579,4 +732,82 @@ extension CompletenessGap {
   /// 2026-12-09 票 04 第二轮起完整性说明区去掉,说明行(`displayDetail`)随之删掉;界面上的缺口只剩
   /// 完整转写里那一行(`TranscriptGapNote`)。
   public var gapKey: String { "\(startSeconds)-\(endSeconds)-\(kind)" }
+}
+
+/// 评估用同一份会议元数据和文本，写盘前在发布锁里复核。母带由 afinfo 读，前后比较文件版本。
+struct CompletenessScanInputs: Equatable {
+  struct Metadata: Equatable {
+    let id: UUID
+    let status: MeetingStatus
+    let startedAt: Date
+    let recordingDuration: TimeInterval?
+    let systemIdleTailStart: TimeInterval?
+    let transcriptSource: TranscriptSource?
+    let verifiedLiveTranscript: Bool
+    let inMeetingFailures: [InMeetingFailureRecord]?
+    let captureLossStats: MeetingCaptureLossStats?
+    let failedAt: Date?
+    let failureAttempts: [PostMeetingFailureAttempt]?
+
+    init(_ value: MeetingMetadata, transcript: Data?) {
+      id = value.id
+      status = value.status
+      startedAt = value.startedAt
+      // 母带不含暂停段，录音时长要从墙钟跨度扣掉暂停。
+      if let endedAt = value.endedAt, endedAt > startedAt {
+        recordingDuration = value.recordedDuration
+      } else {
+        recordingDuration = nil
+      }
+      systemIdleTailStart = value.systemAudioScope.flatMap { $0.mode == .perApp ? $0.idleTailStartedAt : nil }
+      transcriptSource = value.transcriptSource
+      verifiedLiveTranscript = value.transcriptSource?.kind == TranscriptSource.liveTranscript
+        && CompletenessScanner.isVerifiedLiveTranscript(metadata: value, transcriptData: transcript)
+      inMeetingFailures = value.inMeetingFailures
+      captureLossStats = value.captureLossStats
+      failedAt = value.postMeetingFailedAt
+      failureAttempts = value.postMeetingFailureAttempts
+    }
+  }
+
+  let metadata: Metadata?
+  let transcript: Data?
+  let liveTranscript: Data?
+  let notes: Data?
+  let microphoneAudio: FileStamp?
+  let systemAudio: FileStamp?
+
+  init(paths: MeetingPaths, metadata: MeetingMetadata?) {
+    let transcript = try? Data(contentsOf: paths.transcript)
+    self.transcript = transcript
+    self.metadata = metadata.map { Metadata($0, transcript: transcript) }
+    liveTranscript = try? Data(contentsOf: paths.liveTranscript)
+    notes = try? Data(contentsOf: paths.notes)
+    microphoneAudio = FileStamp(paths.microphoneAudio)
+    systemAudio = FileStamp(paths.systemAudio)
+  }
+
+  /// `stat` 跟随音频读取使用的路径。inode 识别原子替换，纳秒级 ctime 识别原地改写后恢复 mtime。
+  /// 长录音不需要在共享锁里逐字节读取。
+  struct FileStamp: Equatable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let mtimeSeconds: Int
+    let mtimeNanoseconds: Int
+    let ctimeSeconds: Int
+    let ctimeNanoseconds: Int
+
+    init?(_ url: URL) {
+      var status = stat()
+      guard stat(url.path, &status) == 0 else { return nil }
+      device = status.st_dev
+      inode = status.st_ino
+      size = status.st_size
+      mtimeSeconds = status.st_mtimespec.tv_sec
+      mtimeNanoseconds = status.st_mtimespec.tv_nsec
+      ctimeSeconds = status.st_ctimespec.tv_sec
+      ctimeNanoseconds = status.st_ctimespec.tv_nsec
+    }
+  }
 }

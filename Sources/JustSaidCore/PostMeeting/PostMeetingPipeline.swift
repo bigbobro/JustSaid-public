@@ -91,7 +91,15 @@ public struct PostMeetingInput: Sendable {
     redetectingLanguage: Bool = false
   ) throws -> PostMeetingInput {
     let metadata = try meetingStore.read(from: paths)
-    let liveTranscript = try LiveTranscriptWriter.read(from: paths.liveTranscript)
+    let liveTranscript: [TranscriptSegment]
+    do {
+      liveTranscript = try LiveTranscriptWriter.read(from: paths.liveTranscript)
+    } catch {
+      liveTranscript = []
+      DiagnosticEventLedger.shared.append(
+        event: "postMeeting.liveTranscriptFallback", severity: .notice, source: "post-meeting",
+        fields: DiagnosticEventFields(family: "batchASR", operation: "rebuild", outcome: "fallback"))
+    }
     let snapshots = MeetingArtifacts.read(from: paths).summarySnapshots
     let summaryTopics = SummaryMarkdownRenderer.topics(
       fromHistorySnapshots: snapshots
@@ -153,6 +161,7 @@ public enum PostMeetingPipelineError: LocalizedError, Sendable {
   case transcriptionNotConfigured
   case batchFailed(String)
   case pollingTimedOut
+  case unfinishedCloudTranscription
   case minutesGenerationFailed(String)
 
   public var errorDescription: String? {
@@ -165,6 +174,8 @@ public enum PostMeetingPipelineError: LocalizedError, Sendable {
       return "会后精转失败：\(detail)"
     case .pollingTimedOut:
       return "会后精转超过本地轮询期限"
+    case .unfinishedCloudTranscription:
+      return "精转未完成"
     case .minutesGenerationFailed(let detail):
       return detail
     }
@@ -217,7 +228,7 @@ public struct PostMeetingPipeline: Sendable {
         stage,
         detail: detail,
         at: paths,
-        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+        ifCurrentRecovery: recoveryCandidate
       )
     } catch {
       Self.logger.error(
@@ -245,7 +256,8 @@ public struct PostMeetingPipeline: Sendable {
 
   private let storage: (any StorageProvider)?
   private var batchTranscriber: (any BatchTranscriptionProvider)?
-  private let minutesClient: any LLMClient
+  private var minutesClient: (any LLMClient)?
+  private var minutesClientResolver: (@MainActor @Sendable () throws -> any LLMClient)?
   /// 认名提取专用客户端(08-20 naming-first):会中总结同款 flash 档,与纪要大模型分离。
   /// nil = 未配置/构造失败 → 提取整步静默跳过(降级到现状),绝不借用 minutesClient 顶替。
   private let namingClient: (any LLMClient)?
@@ -254,6 +266,16 @@ public struct PostMeetingPipeline: Sendable {
   private let dictionaryStore: DictionaryStore
   /// 瞬时进度观测。默认 nil 时行为与今天逐字节等同;抛错被 report() 吞掉。
   private var onProgress: (@Sendable (PostMeetingProgress) throws -> Void)?
+  private var afterProcessingBegins: (@Sendable () -> Void)?
+
+  @_spi(Verification)
+  public func afterProcessingBeginsForVerification(
+    _ observer: @escaping @Sendable () -> Void
+  ) -> PostMeetingPipeline {
+    var copy = self
+    copy.afterProcessingBegins = observer
+    return copy
+  }
   /// 纪要逐跳计时用的时钟;只服务失败痕耗时与整组归因,验证可注入(10-06)。
   /// 票 27 起也是提交结果不明时宽限的墙上时间。
   private var now: @Sendable () -> Date = { Date() }
@@ -265,7 +287,7 @@ public struct PostMeetingPipeline: Sendable {
   public init(
     storage: any StorageProvider,
     batchTranscriber: any BatchTranscriptionProvider,
-    minutesClient: any LLMClient,
+    minutesClient: (any LLMClient)? = nil,
     namingClient: (any LLMClient)? = nil,
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
@@ -300,6 +322,20 @@ public struct PostMeetingPipeline: Sendable {
     self.onProgress = onProgress
   }
 
+  init(
+    liveNamingClient: (any LLMClient)?, meetingStore: MeetingStore,
+    dictionaryStore: DictionaryStore, onProgress: @escaping @Sendable (PostMeetingProgress) -> Void
+  ) {
+    storage = nil
+    batchTranscriber = nil
+    minutesClient = nil
+    namingClient = liveNamingClient
+    self.meetingStore = meetingStore
+    configuration = PostMeetingPipelineConfiguration()
+    self.dictionaryStore = dictionaryStore
+    self.onProgress = onProgress
+  }
+
   /// 绑上进度回调的副本。原管线(默认 nil)不受影响;UI / 验证按需调用。
   public func reportingProgress(
     _ handler: @escaping @Sendable (PostMeetingProgress) throws -> Void
@@ -307,6 +343,24 @@ public struct PostMeetingPipeline: Sendable {
     var copy = self
     copy.onProgress = handler
     return copy
+  }
+
+  func resolvingMinutesWith(
+    _ resolver: @escaping @MainActor @Sendable () throws -> any LLMClient
+  ) -> PostMeetingPipeline {
+    var copy = self
+    copy.minutesClientResolver = resolver
+    return copy
+  }
+
+  private func configuredForMinutes() async throws -> PostMeetingPipeline {
+    if minutesClient != nil { return self }
+    guard let minutesClientResolver else {
+      throw ProviderRuntimeConfigurationError.missingRoleSelection(.minutesLLM)
+    }
+    var configured = self
+    configured.minutesClient = try await minutesClientResolver()
+    return configured
   }
 
   /// 换纪要逐跳计时的时钟(写法同 `reportingProgress`)。生产不调用,保持系统时间。
@@ -334,13 +388,17 @@ public struct PostMeetingPipeline: Sendable {
   }
 
   private func minutesAdvice(_ error: Error, language: MeetingLanguage) -> LLMRecoveryAdvice? {
-    LLMRecoveryAdvice.project(error, context: minutesFailureContext(language: language))
+    guard let minutesClient else { return nil }
+    return LLMRecoveryAdvice.project(
+      error, context: minutesFailureContext(language: language, client: minutesClient))
   }
 
-  private func minutesFailureContext(language: MeetingLanguage) -> LLMFailureContext {
+  private func minutesFailureContext(
+    language: MeetingLanguage, client: any LLMClient
+  ) -> LLMFailureContext {
     LLMFailureContext(
       feature: language == .english ? .englishMinutes : .minutes,
-      configuration: minutesClient.configuration)
+      configuration: client.configuration)
   }
 
   /// 进度是观测:回调抛错绝不能成为管线失败源(红线 R5)。
@@ -359,11 +417,13 @@ public struct PostMeetingPipeline: Sendable {
     meetingStore: MeetingStore = MeetingStore(),
     recoveryCandidate: PostMeetingRecoveryCandidate? = nil
   ) throws -> String {
-    let metadata = try meetingStore.read(from: input.paths)
-    guard !metadata.finalized else {
-      throw PostMeetingPipelineError.finalized
+    let metadata = try meetingStore.synchronized {
+      let metadata = try recoveryCandidate.map { try meetingStore.requireCurrentPostMeetingRecovery($0) }
+        ?? meetingStore.read(from: input.paths)
+      guard !metadata.finalized else { throw PostMeetingPipelineError.finalized }
+      try ensureLocalSkeleton(at: input.paths)
+      return metadata
     }
-    try ensureLocalSkeleton(at: input.paths)
     let quickDraft = quickMinutes(
       title: metadata.title,
       topics: input.summaryTopics,
@@ -375,7 +435,7 @@ public struct PostMeetingPipeline: Sendable {
       try meetingStore.commitQuickDraftIfAbsent(
         quickDraft,
         at: input.paths,
-        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+        ifCurrentRecovery: recoveryCandidate
       )
     } catch MeetingStoreError.finalized {
       throw PostMeetingPipelineError.finalized
@@ -390,17 +450,108 @@ public struct PostMeetingPipeline: Sendable {
     try await run(input, reusingRequestIDs: [:])
   }
 
+  @concurrent
+  func runLiveTranscript(
+    at paths: MeetingPaths, input: PostMeetingInput?, expecting expected: PostMeetingRecoveryRun,
+    beforeDecode: (@Sendable () -> Void)?, diagnosticLedger: DiagnosticEventLedger
+  ) async throws -> PostMeetingPipelineResult {
+    func currentSnapshot() throws -> MeetingTranscriptSnapshot {
+      guard let snapshot = try? meetingStore.readTranscriptSnapshot(at: paths),
+        PostMeetingRecoveryRun(snapshot.metadata) == expected,
+        LiveTranscriptRoute.rejection(in: snapshot) == nil
+      else { throw LiveTranscriptUnavailable.inputsChanged }
+      return snapshot
+    }
+    let initial = try currentSnapshot()
+    guard let bytes = try? Data(contentsOf: paths.liveTranscript) else {
+      throw LiveTranscriptUnavailable.invalidData
+    }
+    let started = ContinuousClock.now
+    let prepared = try LiveTranscriptRoute.prepare(bytes, beforeDecode: beforeDecode)
+    guard let engine = initial.metadata.liveTranscriber else {
+      throw LiveTranscriptUnavailable.inputsChanged
+    }
+    let source = TranscriptSource(
+      kind: TranscriptSource.liveTranscript, provider: engine.providerID, model: engine.model)
+    let quickDraft = input.map {
+      Self.quickMinutes(
+        title: initial.metadata.title, topics: $0.summaryTopics, transcript: $0.liveTranscript,
+        captureGapDescriptions: initial.metadata.captureGapSummary.missingDescriptions,
+        sleepPauses: initial.metadata.sleepPauses)
+    }
+    var run: PostMeetingRecoveryRun?
+    do {
+      try meetingStore.synchronized {
+        let latest = try currentSnapshot()
+        guard latest.transcriptFingerprint == initial.transcriptFingerprint,
+          latest.metadata.liveTranscriber == engine,
+          latest.metadata.transcriptSource == initial.metadata.transcriptSource,
+          let currentBytes = try? Data(contentsOf: paths.liveTranscript),
+          MinutesFingerprint.hex(of: currentBytes) == prepared.fingerprint
+        else { throw LiveTranscriptUnavailable.inputsChanged }
+        let processing = try meetingStore.beginPostMeetingProcessing(
+          at: paths, liveTranscript: expected)
+        run = PostMeetingRecoveryRun(processing)
+        if let quickDraft, let input {
+          try Self.ensureLocalSkeleton(at: paths, createIntermediates: false)
+          try meetingStore.commitQuickDraftIfAbsent(quickDraft, at: paths)
+          try Self.ensureFinalHistory(input, meetingStore: meetingStore)
+        }
+        report(.writingTranscript)
+        _ = try TranscriptPublisher.write(
+          prepared.publication, source: source, at: paths, meetingStore: meetingStore)
+      }
+      TranscriptPublisher.finishPublication(
+        prepared.publication, source: source, at: paths, meetingStore: meetingStore,
+        meetingID: initial.metadata.id, started: started, diagnosticLedger: diagnosticLedger)
+      await extractSpeakerSuggestions(
+        paths: paths, context: RunLogContext(meetingID: initial.metadata.id),
+        recoveryCandidate: nil, run: run)
+      _ = try meetingStore.finishPostMeetingProcessing(at: paths, ifCurrentRun: run)
+    } catch {
+      if let run, (error as? PostMeetingRecoveryError) != .superseded {
+        _ = try? meetingStore.failPostMeetingProcessing(
+          reason: error.localizedDescription, at: paths, ifCurrentRun: run)
+      }
+      throw error
+    }
+    return PostMeetingPipelineResult(
+      transcriptSegmentCount: prepared.publication.segments.count,
+      wroteMinutesFull: false, deletedRemoteObjectCount: 0)
+  }
+
+  func run(
+    _ input: PostMeetingInput, audioLease: MeetingAudioReadLease?, cloudRerunAdmission: UUID?
+  ) async throws -> PostMeetingPipelineResult {
+    try await run(
+      input, reusingRequestIDs: [:], submissionModels: [:], audioLease: audioLease,
+      cloudRerunAdmission: cloudRerunAdmission)
+  }
+
   /// `reusingRequestIDs`(票 27):整场重跑沿用这些来源已落盘的原 request_id(日语会议是组合身份)。
   /// 原任务其实已被受理时,重交会回 45000001,再查一次原 ID 确认后转为续查,不会多建一个任务。
   public func run(
     _ input: PostMeetingInput,
     reusingRequestIDs: [AudioSource: String]
   ) async throws -> PostMeetingPipelineResult {
+    try await run(input, reusingRequestIDs: reusingRequestIDs, submissionModels: [:])
+  }
+
+  private func run(
+    _ input: PostMeetingInput,
+    reusingRequestIDs: [AudioSource: String],
+    submissionModels: [String: String],
+    audioLease: MeetingAudioReadLease? = nil,
+    runIntent: String? = nil, replacingRecovery: PostMeetingRecoveryBinding? = nil,
+    cloudRerunAdmission: UUID? = nil
+  ) async throws -> PostMeetingPipelineResult {
+    defer { audioLease?.release() }
     guard let storage, batchTranscriber != nil else {
       throw PostMeetingPipelineError.transcriptionNotConfigured
     }
     var pendingRemoteObjects: [StoredObject] = []
     var runGeneration: Int?
+    var processingRun: PostMeetingRecoveryRun?
     let metadata = try meetingStore.read(from: input.paths)
     guard !metadata.finalized else {
       throw PostMeetingPipelineError.finalized
@@ -408,18 +559,18 @@ public struct PostMeetingPipeline: Sendable {
     let context = RunLogContext(meetingID: metadata.id)
 
     do {
-      _ = try meetingStore.clearPostMeetingDiagnostics(at: input.paths)
-      _ = try meetingStore.recordBatchLanguageDecision(
-        input.batchLanguageDecision,
-        at: input.paths
-      )
+      let processing = try meetingStore.beginPostMeetingProcessing(
+        at: input.paths, startingCloudTranscription: true,
+        runIntent: runIntent, language: input.batchLanguageDecision,
+        replacingRecovery: replacingRecovery, cloudRerunAdmission: cloudRerunAdmission)
+      runGeneration = processing.postMeetingRunGeneration
+      processingRun = PostMeetingRecoveryRun(processing)
+      afterProcessingBegins?()
+      audioLease?.release()
       // 速记版占位:会中总结本地拼装,不花 LLM;给用户立刻能看的东西。D1 仍保留。
-      _ = try Self.writeQuickDraft(
-        input,
-        meetingStore: meetingStore
-      )
-      runGeneration = try meetingStore.beginPostMeetingProcessing(at: input.paths)
-        .postMeetingRunGeneration
+      if processing.postMeetingRunIntent != MeetingMetadata.transcriptOnlyRunIntent {
+        _ = try Self.writeQuickDraft(input, meetingStore: meetingStore)
+      }
       recordStage("processingStarted", context: context, paths: input.paths)
 
       let audioTiming = await Self.audioTiming(for: input)
@@ -435,13 +586,17 @@ public struct PostMeetingPipeline: Sendable {
         (upload.object.map { [$0] } ?? []) + upload.auxiliaryObjects
       }
       report(.writingTranscript)
-      recordStage("writingTranscript", context: context, paths: input.paths)
-      let merged = try commitTranscript(
+      let segmentCount = try publishCloudTranscript(
         transcriptions: uploads,
         offsets: audioTiming.offsets,
         paths: input.paths,
-        recoveryCandidate: nil
+        recoveryCandidate: nil,
+        submissionModels: submissionModels
       )
+      // 发布成功之后才记这一阶段(PR #395):本版本阶段史里有 `writingTranscript` 就说明来源记录已写上。
+      // ≤1.8.1 在发布前记,判旧会议的 `legacyRunFailedAfterTranscript` 靠这一区别只认旧数据。
+      // 提交与否的判定看的是更早的 `resultReceived` 等阶段,进度显示走 `report`,都不受影响。
+      recordStage("writingTranscript", context: context, paths: input.paths)
       // 认名前置(08-20 naming-first R1):精转落盘成功后立即轻量提取,失败静默降级。
       await extractSpeakerSuggestions(
         paths: input.paths,
@@ -466,16 +621,19 @@ public struct PostMeetingPipeline: Sendable {
       // D1:会后自动停在转写完成;纪要由用户点「生成纪要」触发 regenerateMinutes。
       // writeQuickDraft 已在开头落过速记占位(不花 LLM),此处不再 completePostMeetingArtifacts。
       // finishPostMeetingProcessing 原子补「done」阶段事件并保留全部提交凭据(R2)。
-      _ = try meetingStore.finishPostMeetingProcessing(at: input.paths)
+      _ = try meetingStore.finishPostMeetingProcessing(
+        at: input.paths, ifCurrentRun: processingRun)
       Self.logger.notice(
-        "精转完成 meeting=\(context.meetingShortID, privacy: .public) segments=\(merged.count, privacy: .public) elapsed=\(context.elapsedLabel, privacy: .public)"
+        "精转完成 meeting=\(context.meetingShortID, privacy: .public) segments=\(segmentCount, privacy: .public) elapsed=\(context.elapsedLabel, privacy: .public)"
       )
       return PostMeetingPipelineResult(
-        transcriptSegmentCount: merged.count,
+        transcriptSegmentCount: segmentCount,
         wroteMinutesFull: false,
         wroteEnglishMinutes: false,
         deletedRemoteObjectCount: deletedCount
       )
+    } catch PostMeetingRecoveryError.superseded {
+      throw PostMeetingRecoveryError.superseded
     } catch {
       let surfacedError: Error
       if let storeError = error as? MeetingStoreError,
@@ -499,16 +657,26 @@ public struct PostMeetingPipeline: Sendable {
           storage: storage, meetingStore: meetingStore, paths: input.paths
         ).deleteBestEffort(catchTargets),
         paths: input.paths)
-      if (try? meetingStore.read(from: input.paths).finalized) != true {
+      if let processingRun {
         // failPostMeetingProcessing 会原子补「failed」阶段事件(含原因)。
         _ = try? meetingStore.failPostMeetingProcessing(
           reason: reason,
           cause: cause,
-          at: input.paths
+          at: input.paths,
+          ifCurrentRun: processingRun
         )
       }
       throw surfacedError
     }
+  }
+
+  func runCloudRerun(
+    _ input: PostMeetingInput, intent: String?, replacingRecovery: PostMeetingRecoveryBinding?,
+    audioLease: MeetingAudioReadLease, cloudRerunAdmission: UUID?
+  ) async throws -> PostMeetingPipelineResult {
+    try await run(
+      input, reusingRequestIDs: [:], submissionModels: [:], audioLease: audioLease,
+      runIntent: intent, replacingRecovery: replacingRecovery, cloudRerunAdmission: cloudRerunAdmission)
   }
 
   /// App 重启后的续查入口：只拿落盘 request_id 查询既有 SeedASR 任务，不上传、不提交、
@@ -516,14 +684,32 @@ public struct PostMeetingPipeline: Sendable {
   public func resume(
     _ candidate: PostMeetingRecoveryCandidate
   ) async throws -> PostMeetingPipelineResult {
+    try await resume(bindRecoveryGeneration(candidate), submissionModels: [:])
+  }
+
+  private func bindRecoveryGeneration(_ candidate: PostMeetingRecoveryCandidate) throws
+    -> PostMeetingRecoveryCandidate
+  {
+    guard candidate.run == nil else { return candidate }
+    let metadata = try meetingStore.requireCurrentPostMeetingRecovery(candidate)
+    return PostMeetingRecoveryCandidate(paths: candidate.paths, admitted: metadata)
+  }
+
+  private func resume(
+    _ expected: PostMeetingRecoveryCandidate,
+    submissionModels: [String: String]
+  ) async throws -> PostMeetingPipelineResult {
     guard storage != nil, batchTranscriber != nil else {
       throw PostMeetingPipelineError.transcriptionNotConfigured
     }
-    let context = RunLogContext(
-      meetingID: (try? meetingStore.read(from: candidate.paths).id) ?? UUID()
-    )
+    let recoveredMetadata = try meetingStore.beginPostMeetingRecovery(expected)
+    let candidate = PostMeetingRecoveryCandidate(paths: expected.paths, admitted: recoveredMetadata)
+    let context = RunLogContext(meetingID: recoveredMetadata.id)
     do {
-      let recoveredMetadata = try meetingStore.beginPostMeetingRecovery(candidate)
+      let published = try meetingStore.readTranscriptSnapshot(at: candidate.paths)
+        .hasPublishedCurrentCloudRun
+      let needsMinutes = recoveredMetadata.postMeetingRunIntent != MeetingMetadata.transcriptOnlyRunIntent
+        && !(published && recoveredMetadata.hasAttemptedAutomaticMinutes)
       Self.logger.notice(
         "跨重启续查开始 meeting=\(context.meetingShortID, privacy: .public) jobs=\(candidate.jobs.count, privacy: .public)"
       )
@@ -542,43 +728,42 @@ public struct PostMeetingPipeline: Sendable {
         from: candidate.paths,
         meetingStore: meetingStore
       )
-      let quickDraft = try Self.writeQuickDraft(
-        input,
-        meetingStore: meetingStore,
-        recoveryCandidate: candidate
-      )
-      let transcriptions = try await recoverTranscriptions(candidate, context: context)
-      _ = try meetingStore.requireCurrentPostMeetingRecovery(candidate)
       let audioTiming = await Self.audioTiming(for: input)
-      report(.writingTranscript)
-      recordStage(
-        "writingTranscript",
-        context: context,
-        paths: candidate.paths,
-        recoveryCandidate: candidate
-      )
-      let merged = try commitTranscript(
-        transcriptions: transcriptions,
-        offsets: audioTiming.offsets,
-        paths: input.paths,
-        recoveryCandidate: candidate
-      )
-      // 认名前置(08-20 naming-first R1):恢复路径同挂,失败静默降级、不碰恢复语义。
-      await extractSpeakerSuggestions(
-        paths: input.paths,
-        context: context,
-        recoveryCandidate: candidate
-      )
+      let quickDraft = needsMinutes
+        ? try Self.writeQuickDraft(input, meetingStore: meetingStore, recoveryCandidate: candidate)
+        : ""
+      var segmentCount = 0
+      if !published {
+        let transcriptions = try await recoverTranscriptions(candidate, context: context)
+        _ = try meetingStore.requireCurrentPostMeetingRecovery(candidate)
+        report(.writingTranscript)
+        segmentCount = try publishCloudTranscript(
+          transcriptions: transcriptions, offsets: audioTiming.offsets, paths: input.paths,
+          recoveryCandidate: candidate, submissionModels: submissionModels)
+        // 同 run():发布成功之后才记。
+        recordStage("writingTranscript", context: context, paths: candidate.paths,
+          recoveryCandidate: candidate)
+        // 已发布的恢复只处理剩余工作，也不重复认名。
+        await extractSpeakerSuggestions(
+          paths: input.paths, context: context, recoveryCandidate: candidate)
+      }
       let deletedCount = try await deleteRecoveredRemoteAudio(
         candidate: candidate,
         language: input.batchLanguageDecision,
         durations: audioTiming.durations,
         context: context
       )
+      guard needsMinutes else {
+        _ = try meetingStore.finishPostMeetingProcessing(
+          at: candidate.paths, ifCurrentRecovery: candidate)
+        return PostMeetingPipelineResult(
+          transcriptSegmentCount: segmentCount, wroteMinutesFull: false, wroteEnglishMinutes: false,
+          deletedRemoteObjectCount: deletedCount)
+      }
       return try await completePostMeetingArtifacts(
         input: input,
         quickDraft: quickDraft,
-        merged: merged,
+        segmentCount: segmentCount,
         deletedRemoteObjectCount: deletedCount,
         recoveryCandidate: candidate
       )
@@ -594,7 +779,7 @@ public struct PostMeetingPipeline: Sendable {
           reason: reason,
           cause: context.failureCause.cause ?? PostMeetingFailureAdvice.classify(error, step: nil),
           at: candidate.paths,
-          ifCurrentRecoveryJobs: candidate.jobs
+          ifCurrentRecovery: candidate
         )
       } catch let superseded as PostMeetingRecoveryError {
         throw superseded
@@ -613,12 +798,20 @@ public struct PostMeetingPipeline: Sendable {
   ///   再查确认后照常续查,不会多建任务。语种用落盘的决定,和原提交一致。
   /// - 查询一直失败:抛最后的查询错误,记录与音频原样留着,会议仍是续查候选(不写终态失败)。
   public func resolveUncertainSubmission(
-    _ candidate: PostMeetingRecoveryCandidate
+    _ expected: PostMeetingRecoveryCandidate
   ) async throws -> PostMeetingPipelineResult {
+    let bound = try bindRecoveryGeneration(expected)
     guard storage != nil, let batchTranscriber else {
       throw PostMeetingPipelineError.transcriptionNotConfigured
     }
-    let metadata = try meetingStore.beginPostMeetingRecovery(candidate)
+    if try meetingStore.readTranscriptSnapshot(at: bound.paths).hasPublishedCurrentCloudRun {
+      return try await resume(bound)
+    }
+    let metadata = try meetingStore.beginPostMeetingRecovery(bound)
+    let candidate = PostMeetingRecoveryCandidate(paths: expected.paths, admitted: metadata)
+    guard let binding = PostMeetingRecoveryBinding(metadata: metadata) else {
+      throw PostMeetingRecoveryError.superseded
+    }
     let context = RunLogContext(meetingID: metadata.id)
     let uncertain = metadata.uncertainPostMeetingSubmissions
     Self.logger.notice(
@@ -627,6 +820,7 @@ public struct PostMeetingPipeline: Sendable {
     var confirmed: [(source: AudioSource, requestID: String, sentAt: Date)] = []
     var anyNotSubmitted = false
     var modelForResume: String?
+    var submissionModels: [String: String] = [:]
     for attempt in uncertain {
       let provider = batchTranscriber.forModel(attempt.model) ?? batchTranscriber
       let resolution: SubmissionResolution
@@ -643,7 +837,7 @@ public struct PostMeetingPipeline: Sendable {
           severity: .error)
         _ = try? meetingStore.recordPostMeetingSubmissionUnresolved(
           detail: "提交结果不明:查询失败", at: candidate.paths,
-          ifCurrentRecoveryJobs: candidate.jobs)
+          ifCurrentRecovery: candidate)
         context.failureCause.record(error, step: .transcription)
         throw error
       }
@@ -654,6 +848,7 @@ public struct PostMeetingPipeline: Sendable {
           charged: "yes")
         confirmed.append((attempt.source, requestID, attempt.sentAt))
         modelForResume = attempt.model
+        submissionModels[requestID] = attempt.model
       case .notSubmitted:
         recordSubmissionDiagnostic(
           "postMeeting.submitResolved", requestID: attempt.requestID, outcome: "notSubmitted",
@@ -668,7 +863,8 @@ public struct PostMeetingPipeline: Sendable {
       || candidate.jobs.allSatisfy { uncertainSources.contains($0.source) }
     if !anyNotSubmitted, othersSubmitted {
       let updated = try meetingStore.confirmPostMeetingSubmissions(
-        confirmed, at: candidate.paths, ifCurrentRecoveryJobs: candidate.jobs)
+        confirmed, at: candidate.paths, ifCurrentRecovery: candidate)
+      let next = PostMeetingRecoveryCandidate(paths: candidate.paths, admitted: updated)
       let input = try PostMeetingInput.rebuild(from: candidate.paths, meetingStore: meetingStore)
       let durations = await Self.audioTiming(for: input).durations
       for item in confirmed {
@@ -681,24 +877,25 @@ public struct PostMeetingPipeline: Sendable {
         usage.requestID = item.requestID
         _ = try meetingStore.appendBatchUsageIfAbsent(
           usage, passes: BatchCompositeJobID.parse(item.requestID) == nil ? 1 : 2,
-          to: candidate.paths)
+          to: candidate.paths, ifCurrentRecovery: next)
       }
-      let next = PostMeetingRecoveryCandidate(
-        paths: candidate.paths, jobs: updated.postMeetingRecoveryJobs)
       let resumer =
         modelForResume.flatMap { batchTranscriber.forModel($0) }.map { using(batchTranscriber: $0) }
         ?? self
-      return try await resumer.resume(next)
+      return try await resumer.resume(next, submissionModels: submissionModels)
     }
     // 至少一笔确认没受理(或别的任务从没确认受理过):沿用全部原 request_id 整场重跑。
-    _ = try meetingStore.requireCurrentPostMeetingRecovery(candidate)
+    let audioLease = try meetingStore.acquireAudioReadLease(at: candidate.paths, expecting: binding)
+    defer { audioLease.release() }
     let input = try PostMeetingInput.rebuild(from: candidate.paths, meetingStore: meetingStore)
     var reuse: [AudioSource: String] = [:]
     for job in candidate.jobs { reuse[job.source] = job.requestID }
     Self.logger.notice(
       "提交确认没被受理,沿用原任务号整场重跑 meeting=\(context.meetingShortID, privacy: .public)"
     )
-    return try await run(input, reusingRequestIDs: reuse)
+    return try await run(
+      input, reusingRequestIDs: reuse, submissionModels: submissionModels,
+      audioLease: audioLease, runIntent: metadata.postMeetingRunIntent, replacingRecovery: binding)
   }
 
   /// 续查成功、转写落盘后删这场会议还「待清理」的临时音频,只按账本、只删原存储。
@@ -750,7 +947,7 @@ public struct PostMeetingPipeline: Sendable {
       storage: storage,
       meetingStore: meetingStore,
       paths: candidate.paths,
-      expectedRecoveryJobs: candidate.jobs
+      expectedRecovery: candidate
     ).deleteWithSingleRetry(targets)
     recordRemoteCleanup(
       cleanup, unreachable: unreachable, paths: candidate.paths,
@@ -783,7 +980,7 @@ public struct PostMeetingPipeline: Sendable {
       storage: storage,
       meetingStore: meetingStore,
       paths: paths,
-      expectedRecoveryJobs: recoveryCandidate?.jobs
+      expectedRecovery: recoveryCandidate
     ).deleteWithSingleRetry(targets)
     recordRemoteCleanup(
       cleanup,
@@ -817,7 +1014,7 @@ public struct PostMeetingPipeline: Sendable {
       storage: storage,
       meetingStore: meetingStore,
       paths: paths,
-      expectedRecoveryJobs: candidate.jobs
+      expectedRecovery: candidate
     ).deleteWithSingleRetry(targets)
     Self.storageLogger.notice(
       "续查前删除已过期云端临时音频 meeting=\(context.meetingShortID, privacy: .public) expired=\(expired.count, privacy: .public) deleted=\(cleanup.deletedCount, privacy: .public)"
@@ -877,7 +1074,7 @@ public struct PostMeetingPipeline: Sendable {
       storage: storage,
       meetingStore: meetingStore,
       paths: candidate.paths,
-      expectedRecoveryJobs: candidate.jobs
+      expectedRecovery: candidate
     ).deleteUnrecordedWithSingleRetry(objects)
     Self.storageLogger.notice(
       "旧会议续查清理(未确认) meeting=\(context.meetingShortID, privacy: .public) attempted=\(objects.count, privacy: .public) failed=\(failedCount, privacy: .public)"
@@ -953,7 +1150,7 @@ public struct PostMeetingPipeline: Sendable {
         deleted: cleanup.deleted,
         failed: failed,
         at: paths,
-        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+        ifCurrentRecovery: recoveryCandidate
       )
     } catch {
       Self.storageLogger.error(
@@ -983,6 +1180,7 @@ public struct PostMeetingPipeline: Sendable {
             return TranscribedUpload(
               object: nil,
               source: recoveryJob.source,
+              requestID: job.submissionRequestID,
               segments: segments
             )
           } catch let error as PostMeetingPipelineError {
@@ -995,7 +1193,7 @@ public struct PostMeetingPipeline: Sendable {
               detail: detail,
               reason: error.localizedDescription,
               at: candidate.paths,
-              ifCurrentRecoveryJobs: candidate.jobs
+              ifCurrentRecovery: candidate
             )
             // 有一笔任务终态失败，整场不再自动续查（`hasTerminalFailureForCurrentPostMeetingJobs`），
             // 另一声道的对象也没人再读，按账本一起删（不推定升级前缺少代次的旧记录已被取代）。
@@ -1023,15 +1221,24 @@ public struct PostMeetingPipeline: Sendable {
   private func completePostMeetingArtifacts(
     input: PostMeetingInput,
     quickDraft: String,
-    merged: [MergedTranscriptSegment],
+    segmentCount: Int,
     deletedRemoteObjectCount: Int,
     recoveryCandidate: PostMeetingRecoveryCandidate?
   ) async throws -> PostMeetingPipelineResult {
     if let recoveryCandidate {
       _ = try meetingStore.requireCurrentPostMeetingRecovery(recoveryCandidate)
     }
-    let transcript = try String(contentsOf: input.paths.transcript, encoding: .utf8)
+    let transcriptData = try Data(contentsOf: input.paths.transcript)
+    let transcript = String(decoding: transcriptData, as: UTF8.self)
+    let fingerprint = MinutesFingerprint.hex(of: transcriptData)
     let notes = try String(contentsOf: input.paths.notes, encoding: .utf8)
+    let reviewPrefix = actionReviewPrefix(for: transcript, at: input.paths)
+    let generator: Result<PostMeetingPipeline, Error>
+    do {
+      generator = .success(try await configuredForMinutes())
+    } catch {
+      generator = .failure(error)
+    }
     // 失败分两路:中文纪要是主产物,失败整场 failed;英文纪要是附加产物,失败只挂局部提示。
     var fatalFailures: [String] = []
     var partialFailures: [PartialArtifactFailure] = []
@@ -1039,7 +1246,7 @@ public struct PostMeetingPipeline: Sendable {
     var wroteEnglishMinutes = false
 
     do {
-      let (response, modelTranscript) = try await generateMinutes(
+      let (response, modelTranscript) = try await generator.get().generateMinutes(
         outputLanguage: .chinese,
         transcript: transcript,
         notes: notes,
@@ -1052,7 +1259,8 @@ public struct PostMeetingPipeline: Sendable {
           response.text,
           frozenActionItems: input.actionItems,
           extraction: minutesExtractionContext(
-            transcript: transcript, harvestTranscript: modelTranscript)
+            transcript: transcript, harvestTranscript: modelTranscript),
+          reviewPrefix: reviewPrefix
         )
       else {
         throw MinutesResponseError.malformed
@@ -1071,8 +1279,9 @@ public struct PostMeetingPipeline: Sendable {
         formalMinutes,
         expectedQuickDraft: quickDraft,
         structuredSidecar: structuredSidecar,
+        inputTranscriptFingerprint: fingerprint,
         at: input.paths,
-        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+        ifCurrentRecovery: recoveryCandidate
       )
       try applySuggestedTitleIfNeeded(
         document.suggestedTitle,
@@ -1085,7 +1294,9 @@ public struct PostMeetingPipeline: Sendable {
       throw PostMeetingPipelineError.finalized
     } catch {
       if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-      if let advice = minutesAdvice(error, language: .chinese) { report(.recoveryAdvice(advice)) }
+      if let advice = (try? generator.get())?.minutesAdvice(error, language: .chinese) {
+        report(.recoveryAdvice(advice))
+      }
       fatalFailures.append("中文版纪要生成失败：\(error.localizedDescription)")
     }
 
@@ -1095,7 +1306,7 @@ public struct PostMeetingPipeline: Sendable {
     // 生成条件不动(属 08-07-import-external-recording B9);本单只改失败语义。
     if input.batchLanguageDecision != .chinese {
       do {
-        let (response, modelTranscript) = try await generateMinutes(
+        let (response, modelTranscript) = try await generator.get().generateMinutes(
           outputLanguage: .english,
           transcript: transcript,
           notes: notes,
@@ -1108,7 +1319,8 @@ public struct PostMeetingPipeline: Sendable {
             response.text,
             frozenActionItems: input.actionItems,
             extraction: minutesExtractionContext(
-              transcript: transcript, harvestTranscript: modelTranscript)
+              transcript: transcript, harvestTranscript: modelTranscript),
+            reviewPrefix: reviewPrefix
           )
         else {
           throw MinutesResponseError.malformed
@@ -1123,8 +1335,9 @@ public struct PostMeetingPipeline: Sendable {
         )
         try meetingStore.commitEnglishMinutes(
           formalMinutes,
+          inputTranscriptFingerprint: fingerprint,
           at: input.paths,
-          ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+          ifCurrentRecovery: recoveryCandidate
         )
         wroteEnglishMinutes = true
       } catch let error as PostMeetingRecoveryError {
@@ -1133,7 +1346,9 @@ public struct PostMeetingPipeline: Sendable {
         throw PostMeetingPipelineError.finalized
       } catch {
         if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-        if let advice = minutesAdvice(error, language: .english) { report(.recoveryAdvice(advice)) }
+        if let advice = (try? generator.get())?.minutesAdvice(error, language: .english) {
+          report(.recoveryAdvice(advice))
+        }
         // 附加产物:不进 fatalFailures,不推翻整场;落盘后照常 completed。
         partialFailures.append(
           PartialArtifactFailure(
@@ -1144,26 +1359,23 @@ public struct PostMeetingPipeline: Sendable {
       }
     }
 
-    guard fatalFailures.isEmpty else {
-      throw PostMeetingPipelineError.minutesGenerationFailed(
+    if !fatalFailures.isEmpty {
+      let error = PostMeetingPipelineError.minutesGenerationFailed(
         fatalFailures.joined(separator: "；")
       )
+      _ = try meetingStore.failPostMeetingProcessing(
+        reason: error.localizedDescription, at: input.paths,
+        ifCurrentRecovery: recoveryCandidate,
+        automaticMinutesAttempted: true)
+      throw error
     }
     _ = try meetingStore.finishPostMeetingProcessing(
       at: input.paths,
-      ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+      ifCurrentRecovery: recoveryCandidate,
+      automaticMinutesFailures: partialFailures
     )
-    // finish 会 clearPostMeetingFailureBanner(含 partial);局部失败必须在 finish 之后再写。
-    // 红线:recordPartialArtifactFailures 绝不写 postMeetingFailureAttempts。
-    if !partialFailures.isEmpty {
-      _ = try meetingStore.recordPartialArtifactFailures(
-        partialFailures,
-        at: input.paths,
-        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
-      )
-    }
     return PostMeetingPipelineResult(
-      transcriptSegmentCount: merged.count,
+      transcriptSegmentCount: segmentCount,
       wroteMinutesFull: wroteMinutesFull,
       wroteEnglishMinutes: wroteEnglishMinutes,
       deletedRemoteObjectCount: deletedRemoteObjectCount
@@ -1181,6 +1393,12 @@ public struct PostMeetingPipeline: Sendable {
     at paths: MeetingPaths,
     languages: [MeetingLanguage]
   ) async throws -> PostMeetingPipelineResult {
+    let snapshot = try meetingStore.readTranscriptSnapshot(at: paths)
+    let metadata = snapshot.metadata
+    guard !metadata.finalized else { throw PostMeetingPipelineError.finalized }
+    guard !snapshot.hasUnfinishedCloudTranscription else {
+      throw PostMeetingPipelineError.unfinishedCloudTranscription
+    }
     // auto(08-09 R4)不是纪要输出语言:它表达"会中未指定",纪要份数由生成时 scope 决定。
     // 入口先过滤,下游所有 outputLanguage 分支只见中/英。
     let uniqueLanguages = Array(
@@ -1194,20 +1412,17 @@ public struct PostMeetingPipeline: Sendable {
       throw PostMeetingPipelineError.minutesGenerationFailed("未指定要重生成的纪要语言")
     }
 
-    let metadata = try meetingStore.read(from: paths)
-    guard !metadata.finalized else {
-      throw PostMeetingPipelineError.finalized
-    }
-    guard FileManager.default.fileExists(atPath: paths.transcript.path) else {
+    guard let transcript = snapshot.transcript, let fingerprint = snapshot.transcriptFingerprint else {
       throw PostMeetingPipelineError.minutesGenerationFailed(
         "还没有权威转写,无法单独重生成纪要"
       )
     }
+    let generator = try await configuredForMinutes()
 
-    let transcript = try String(contentsOf: paths.transcript, encoding: .utf8)
     let notes =
       (try? String(contentsOf: paths.notes, encoding: .utf8))
       ?? ""
+    let reviewPrefix = actionReviewPrefix(for: transcript, at: paths)
     let artifacts = MeetingArtifacts.read(from: paths)
     let summaryTopics = SummaryMarkdownRenderer.topics(
       fromHistorySnapshots: artifacts.summarySnapshots
@@ -1222,21 +1437,25 @@ public struct PostMeetingPipeline: Sendable {
       do {
         switch language {
         case .chinese:
-          try await regenerateChineseMinutesStreaming(
+          try await generator.regenerateChineseMinutesStreaming(
             transcript: transcript,
+            fingerprint: fingerprint,
             notes: notes,
             frozenActionItems: frozenActionItems,
             topics: summaryTopics,
-            paths: paths
+            paths: paths,
+            reviewPrefix: reviewPrefix
           )
           wroteChineseMinutes = true
         case .english:
-          try await regenerateEnglishMinutesStreaming(
+          try await generator.regenerateEnglishMinutesStreaming(
             transcript: transcript,
+            fingerprint: fingerprint,
             notes: notes,
             frozenActionItems: frozenActionItems,
             topics: summaryTopics,
-            paths: paths
+            paths: paths,
+            reviewPrefix: reviewPrefix
           )
           wroteEnglishMinutes = true
           // 成功后必须清掉对应 partial 条目,否则纪要页提示条不会消失。
@@ -1254,7 +1473,9 @@ public struct PostMeetingPipeline: Sendable {
         throw PostMeetingPipelineError.finalized
       } catch {
         if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-        if let advice = minutesAdvice(error, language: language) { report(.recoveryAdvice(advice)) }
+        if let advice = generator.minutesAdvice(error, language: language) {
+          report(.recoveryAdvice(advice))
+        }
         // 中文是主产物:失败致命;英文是附加:落 partial,不推翻中文成功。
         // 流式半成品(.md.partial)故意保留作失败证据,不进正式版本序列。
         if language == .chinese {
@@ -1287,7 +1508,8 @@ public struct PostMeetingPipeline: Sendable {
     if after.status != .completed, !after.finalized {
       let hasChinese = FileManager.default.fileExists(atPath: paths.minutes.path)
       if hasChinese {
-        _ = try meetingStore.finishPostMeetingProcessing(at: paths)
+        _ = try meetingStore.finishPostMeetingProcessing(
+          at: paths, ifCurrentRun: PostMeetingRecoveryRun(metadata))
       }
     }
 
@@ -1299,41 +1521,30 @@ public struct PostMeetingPipeline: Sendable {
     )
   }
 
-  private func commitTranscript(
+  private func publishCloudTranscript(
     transcriptions: [TranscribedUpload],
     offsets: [AudioSource: TimeInterval],
     paths: MeetingPaths,
-    recoveryCandidate: PostMeetingRecoveryCandidate?
-  ) throws -> [MergedTranscriptSegment] {
-    let merged = Self.merge(uploads: transcriptions, offsets: offsets)
-    let channelStats = Self.speakerChannelStats(merged)
-    // 纠错机制已按用户拍板彻底移除(2026-07-30):转写以 ASR 原样落盘,词典只作热词与拼写参照。
-    if let recoveryCandidate {
-      try meetingStore.commitRecoveredTranscript(
-        Self.transcriptContent(merged),
-        for: recoveryCandidate
-      )
-    } else {
-      try meetingStore.publishTranscript(Self.transcriptContent(merged), at: paths)
-    }
-    _ = try meetingStore.recordSpeakerChannelStats(
-      channelStats,
-      at: paths,
-      ifCurrentRecoveryJobs: recoveryCandidate?.jobs
-    )
-    _ = try meetingStore.recordSpeakerAcousticObservations(
-      Self.speakerAcousticObservations(merged),
-      at: paths,
-      ifCurrentRecoveryJobs: recoveryCandidate?.jobs
-    )
-    try meetingStore.markQuickDraftTranscriptReady(
-      at: paths,
-      ifCurrentRecoveryJobs: recoveryCandidate?.jobs
-    )
-    // 权威转写落盘 = 完整性输入到齐;散会时刻的 undetermined 快照在此更正为确定结论。
-    // 同步执行:流水线本就在后台,afinfo 亚秒级,后续步骤不读 completeness.json,无竞态。
-    _ = CompletenessScanner().scan(paths: recoveryCandidate?.paths ?? paths)
-    return merged
+    recoveryCandidate: PostMeetingRecoveryCandidate?,
+    submissionModels: [String: String] = [:]
+  ) throws -> Int {
+    guard let batchTranscriber else { throw PostMeetingPipelineError.transcriptionNotConfigured }
+    let usage = try meetingStore.read(from: paths).cloudUsage
+    let jobIDs = transcriptions.map(\.requestID)
+    let models = Set(jobIDs.map { requestID -> String? in
+      if let submittedModel = submissionModels[requestID] { return submittedModel }
+      let matchingModels = Set(usage.lazy.filter {
+        $0.role == .batchASR && $0.provider == batchTranscriber.providerID
+          && $0.requestID == requestID && !$0.model.isEmpty
+      }.map(\.model))
+      return matchingModels.count == 1 ? matchingModels.first : nil
+    })
+    let source = TranscriptSource(
+      kind: TranscriptSource.cloudBatch, provider: batchTranscriber.providerID,
+      model: models.count == 1 ? (models.first ?? nil) : nil, jobIDs: jobIDs, publishedAt: now())
+    return try TranscriptPublisher.publish(
+      Self.normalizedSegments(uploads: transcriptions, offsets: offsets), source: source,
+      at: paths, meetingStore: meetingStore, ifCurrentRecovery: recoveryCandidate)
   }
 
   // MARK: - 认名前置提取(08-20 naming-first R1)
@@ -1342,7 +1553,7 @@ public struct PostMeetingPipeline: Sendable {
   /// 输出 = `speaker-suggestions.json`(独立 sidecar,绝不预建/触碰 minutes.json)。
   ///
   /// 纪律(错了会烧钱或毁管线,别乱动):
-  /// - **唯二调用点**是 `run()` 与 `resume()` 的精转成功之后。**严禁**从启动 reconcile /
+  /// - 只由本轮发布成功的云端、本地或续查流程调用。**严禁**从启动 reconcile /
   ///   完整性回扫 / `regenerateMinutes` / 任何批量补跑路径调用——那等于对老会议
   ///   静默批量云消费(红线;BatchPipelineVerification 有 regenerateMinutes 零调用
   ///   的反断言看护)。保持 `private` 本身就是防线的一部分,不得公开。
@@ -1353,7 +1564,8 @@ public struct PostMeetingPipeline: Sendable {
   private func extractSpeakerSuggestions(
     paths: MeetingPaths,
     context: RunLogContext,
-    recoveryCandidate: PostMeetingRecoveryCandidate?
+    recoveryCandidate: PostMeetingRecoveryCandidate?,
+    run: PostMeetingRecoveryRun? = nil
   ) async {
     guard let namingClient else {
       Self.logger.notice(
@@ -1362,7 +1574,12 @@ public struct PostMeetingPipeline: Sendable {
       return
     }
     do {
-      let transcriptData = try Data(contentsOf: paths.transcript)
+      let transcriptData = try meetingStore.synchronized {
+        if let run, PostMeetingRecoveryRun(try meetingStore.read(from: paths)) != run {
+          throw PostMeetingRecoveryError.superseded
+        }
+        return try Data(contentsOf: paths.transcript)
+      }
       let transcript = String(decoding: transcriptData, as: UTF8.self)
       guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
         Self.logger.notice(
@@ -1397,6 +1614,7 @@ public struct PostMeetingPipeline: Sendable {
             client: namingClient,
             paths: paths,
             recoveryCandidate: recoveryCandidate,
+            run: run,
             context: context
           )
         }
@@ -1415,6 +1633,7 @@ public struct PostMeetingPipeline: Sendable {
         client: namingClient,
         paths: paths,
         recoveryCandidate: recoveryCandidate,
+        run: run,
         context: context
       )
       guard
@@ -1429,16 +1648,20 @@ public struct PostMeetingPipeline: Sendable {
         )
         return
       }
-      if let recoveryCandidate {
-        // 恢复路径写盘前确认未被抢占:被抢占说明用户已重开精转,旧建议不该落盘。
-        _ = try meetingStore.requireCurrentPostMeetingRecovery(recoveryCandidate)
-      }
       let sidecar = SpeakerSuggestionsSidecar(
         model: namingClient.configuration.model,
         transcriptFingerprint: MinutesFingerprint.hex(of: transcriptData),
         suggestions: suggestions
       )
-      try sidecar.write(to: paths)
+      try meetingStore.synchronized {
+        if let recoveryCandidate {
+          _ = try meetingStore.requireCurrentPostMeetingRecovery(recoveryCandidate)
+        }
+        if let run, PostMeetingRecoveryRun(try meetingStore.read(from: paths)) != run {
+          throw PostMeetingRecoveryError.superseded
+        }
+        try sidecar.write(to: paths)
+      }
       Self.logger.notice(
         "认名提取完成 meeting=\(context.meetingShortID, privacy: .public) suggestions=\(suggestions.count, privacy: .public) elapsed=\(context.elapsedLabel, privacy: .public)"
       )
@@ -1461,6 +1684,7 @@ public struct PostMeetingPipeline: Sendable {
     client: any LLMClient,
     paths: MeetingPaths,
     recoveryCandidate: PostMeetingRecoveryCandidate?,
+    run: PostMeetingRecoveryRun?,
     context: RunLogContext
   ) {
     do {
@@ -1480,7 +1704,8 @@ public struct PostMeetingPipeline: Sendable {
           billingSource: client.configuration.billingSource
         ),
         to: paths,
-        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+        ifCurrentRecovery: recoveryCandidate,
+        ifCurrentRun: run
       )
     } catch {
       Self.logger.error(
@@ -1989,6 +2214,7 @@ public struct PostMeetingPipeline: Sendable {
         return TranscribedUpload(
           object: object,
           source: source,
+          requestID: job.submissionRequestID,
           segments: segments,
           auxiliaryObjects: detectionObjects.map(\.object)
         )
@@ -2113,10 +2339,12 @@ public struct PostMeetingPipeline: Sendable {
   /// 中文:触发生成即建 `.md.partial`,模型返回内容流式写入;成功后再定稿进版本历史 + minutes.md。
   private func regenerateChineseMinutesStreaming(
     transcript: String,
+    fingerprint: String,
     notes: String,
     frozenActionItems: [SummaryActionItem],
     topics: [SummaryTopic],
-    paths: MeetingPaths
+    paths: MeetingPaths,
+    reviewPrefix: String
   ) async throws {
     let session = try meetingStore.beginStreamingChineseMinutes(at: paths)
     let (response, modelTranscript) = try await generateMinutes(
@@ -2137,7 +2365,8 @@ public struct PostMeetingPipeline: Sendable {
         response.text,
         frozenActionItems: frozenActionItems,
         extraction: minutesExtractionContext(
-          transcript: transcript, harvestTranscript: modelTranscript)
+          transcript: transcript, harvestTranscript: modelTranscript),
+        reviewPrefix: reviewPrefix
       )
     else {
       throw MinutesResponseError.malformed
@@ -2157,6 +2386,7 @@ public struct PostMeetingPipeline: Sendable {
       content: formalMinutes,
       structuredSidecar: structuredSidecar,
       document: document,
+      inputTranscriptFingerprint: fingerprint,
       at: paths
     )
     try applySuggestedTitleIfNeeded(document.suggestedTitle, at: paths)
@@ -2165,10 +2395,12 @@ public struct PostMeetingPipeline: Sendable {
   /// 英文:只流式写 `minutes-en.md.partial` → 定稿 `minutes-en.md`;绝不触碰 minutes.md。
   private func regenerateEnglishMinutesStreaming(
     transcript: String,
+    fingerprint: String,
     notes: String,
     frozenActionItems: [SummaryActionItem],
     topics: [SummaryTopic],
-    paths: MeetingPaths
+    paths: MeetingPaths,
+    reviewPrefix: String
   ) async throws {
     let partialURL = try meetingStore.beginStreamingEnglishMinutes(at: paths)
     let (response, modelTranscript) = try await generateMinutes(
@@ -2188,7 +2420,8 @@ public struct PostMeetingPipeline: Sendable {
         response.text,
         frozenActionItems: frozenActionItems,
         extraction: minutesExtractionContext(
-          transcript: transcript, harvestTranscript: modelTranscript)
+          transcript: transcript, harvestTranscript: modelTranscript),
+        reviewPrefix: reviewPrefix
       )
     else {
       throw MinutesResponseError.malformed
@@ -2204,8 +2437,19 @@ public struct PostMeetingPipeline: Sendable {
     try meetingStore.finalizeStreamingEnglishMinutes(
       formalMinutes,
       partialURL: partialURL,
+      inputTranscriptFingerprint: fingerprint,
       at: paths
     )
+  }
+
+  /// 替你记复核前缀(M23,post-meeting-transcription-modes 票 06):送给模型的这份正文是已验证会中速记时写
+  /// 「纪要复核：」,其余(云端、来源不确定、读的正文与记录对不上)照旧「精转复核：」。
+  private func actionReviewPrefix(for transcript: String, at paths: MeetingPaths) -> String {
+    guard let snapshot = try? meetingStore.readTranscriptSnapshot(at: paths),
+      snapshot.verifiedSource == .liveTranscript,
+      snapshot.transcriptFingerprint == MinutesFingerprint.hex(of: Data(transcript.utf8))
+    else { return ActionReviewTrace.refinedTranscript }
+    return ActionReviewTrace.minutesReview
   }
 
   private func generateMinutes(
@@ -2217,6 +2461,9 @@ public struct PostMeetingPipeline: Sendable {
     recoveryCandidate: PostMeetingRecoveryCandidate? = nil,
     onAccumulatedContent: (@Sendable (String) -> Void)? = nil
   ) async throws -> (response: LLMResponse, modelTranscript: String) {
+    guard let minutesClient else {
+      throw ProviderRuntimeConfigurationError.missingRoleSelection(.minutesLLM)
+    }
     if let recoveryCandidate {
       _ = try meetingStore.requireCurrentPostMeetingRecovery(recoveryCandidate)
     }
@@ -2226,7 +2473,7 @@ public struct PostMeetingPipeline: Sendable {
       throw MeetingStoreError.finalized
     }
     let speakerNames = metadata.speakerNames ?? [:]
-    // 说话人结算必须在这里做:`generateMinutes` 既从 `run()` / `resume()` 进来,
+    // 说话人结算必须在这里做:`generateMinutes` 既从 `resume()` 进来,
     // 也从独立入口 `regenerateMinutes` 进来。权威转写 `transcript.md` 永远保持 ASR 原样;
     // 全局改名 + 单段更正(N2)只改喂给模型的这份文本,不回写盘。
     // 独立触发时若漏掉这一步,纪要里人名会退回未纠正状态。
@@ -2302,6 +2549,7 @@ public struct PostMeetingPipeline: Sendable {
           attempt: attempt,
           elapsed: elapsed,
           reasoning: callClient.configuration.reasoningEffort,
+          configuration: minutesClient.configuration,
           notSent: notSent,
           paths: paths,
           recoveryCandidate: recoveryCandidate
@@ -2313,7 +2561,8 @@ public struct PostMeetingPipeline: Sendable {
             throw MinutesTransportExhaustedError(
               underlying: error,
               recoveryAdvice: .minutesTransportExhausted(
-                attempts: failedAttempts, context: minutesFailureContext(language: outputLanguage)))
+                attempts: failedAttempts,
+                context: minutesFailureContext(language: outputLanguage, client: minutesClient)))
           }
           throw error
         }
@@ -2337,7 +2586,7 @@ public struct PostMeetingPipeline: Sendable {
           billingSource: minutesClient.configuration.billingSource
         ),
         to: paths,
-        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+        ifCurrentRecovery: recoveryCandidate
       )
       return (response, modelTranscript)
     }
@@ -2413,6 +2662,7 @@ public struct PostMeetingPipeline: Sendable {
     attempt: Int,
     elapsed: TimeInterval,
     reasoning: ReasoningEffortLevel,
+    configuration: LLMClientConfiguration,
     notSent: Bool,
     paths: MeetingPaths,
     recoveryCandidate: PostMeetingRecoveryCandidate?
@@ -2429,7 +2679,7 @@ public struct PostMeetingPipeline: Sendable {
           reasoning: reasoning.rawValue
         ),
         at: paths,
-        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+        ifCurrentRecovery: recoveryCandidate
       )
       // R3:请求已发出就可能已计费,失败也记一笔(token 拿不到保持 nil,不用 0 兜底);
       // 发出前的失败(端点拼装/HTTPS 校验/取令牌)不记账,只留失败痕。`notSent` 由调用方
@@ -2438,13 +2688,13 @@ public struct PostMeetingPipeline: Sendable {
         _ = try meetingStore.appendUsage(
           CloudUsageRecord(
             role: .minutesLLM,
-            provider: minutesClient.configuration.providerID,
-            model: minutesClient.configuration.model,
+            provider: configuration.providerID,
+            model: configuration.model,
             outcome: CloudUsageRecord.failedOutcome,
-            billingSource: minutesClient.configuration.billingSource
+            billingSource: configuration.billingSource
           ),
           to: paths,
-          ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+          ifCurrentRecovery: recoveryCandidate
         )
       }
     } catch let superseded as PostMeetingRecoveryError {
@@ -2473,7 +2723,7 @@ public struct PostMeetingPipeline: Sendable {
         to: suggestedTitle,
         at: paths,
         ifCurrentTitleIs: "会议",
-        ifCurrentRecoveryJobs: recoveryCandidate?.jobs
+        ifCurrentRecovery: recoveryCandidate
       )
     } catch let error as PostMeetingRecoveryError {
       throw error
@@ -2896,31 +3146,10 @@ public struct PostMeetingPipeline: Sendable {
 private struct TranscribedUpload: Sendable {
   let object: StoredObject?
   let source: AudioSource
+  let requestID: String
   let segments: [BatchTranscriptSegment]
   /// 日语、韩语会议自动判语种那一遍的分段对象,与 `object` 一起清理。
   var auxiliaryObjects: [StoredObject] = []
-}
-
-/// 每轮最多一个任务占用各 upload.source 槽，恢复路径也由这两个持久化槽重建。
-/// source 缺失是独立编号域；不能先按上传槽兜底，再与明确声道的同号 speaker 合并。
-private struct SpeakerCluster: Hashable {
-  let requestSource: AudioSource
-  let declaredSource: AudioSource?
-  let rawSpeaker: String
-
-  var orderingKey: [String] {
-    [requestSource.rawValue, declaredSource?.rawValue ?? "", rawSpeaker]
-  }
-
-  /// 编号域里去掉 speaker 的部分:同一请求的同一声道。尾巴只在这个范围内归并。
-  var channel: SpeakerChannel {
-    SpeakerChannel(requestSource: requestSource, declaredSource: declaredSource)
-  }
-}
-
-private struct SpeakerChannel: Hashable {
-  let requestSource: AudioSource
-  let declaredSource: AudioSource?
 }
 
 private struct AudioTiming: Sendable {
@@ -2995,30 +3224,6 @@ private actor UploadedObjectTracker {
   }
 }
 
-private struct MergedTranscriptSegment: EchoDeduplicatableSegment {
-  let t0: TimeInterval
-  let t1: TimeInterval
-  var speaker: String
-  var speakerCluster: SpeakerCluster?
-  let text: String
-  let source: AudioSource
-  let volumeDB: Double?
-  let gender: SpeakerGender?
-
-  func replacingEchoText(with text: String) -> MergedTranscriptSegment {
-    MergedTranscriptSegment(
-      t0: t0,
-      t1: t1,
-      speaker: speaker,
-      speakerCluster: speakerCluster,
-      text: text,
-      source: source,
-      volumeDB: volumeDB,
-      gender: gender
-    )
-  }
-}
-
 // MARK: - Local artifacts
 
 extension PostMeetingPipeline {
@@ -3062,11 +3267,16 @@ extension PostMeetingPipeline {
     await audioDuration(at: url)
   }
 
-  fileprivate static func ensureLocalSkeleton(at paths: MeetingPaths) throws {
-    try FileManager.default.createDirectory(
-      at: paths.summaryHistory,
-      withIntermediateDirectories: true
-    )
+  fileprivate static func ensureLocalSkeleton(
+    at paths: MeetingPaths, createIntermediates: Bool = true
+  ) throws {
+    var isDirectory: ObjCBool = false
+    if createIntermediates || !FileManager.default.fileExists(
+      atPath: paths.summaryHistory.path, isDirectory: &isDirectory
+    ) || !isDirectory.boolValue {
+      try FileManager.default.createDirectory(
+        at: paths.summaryHistory, withIntermediateDirectories: createIntermediates)
+    }
     for url in [paths.notes, paths.liveTranscript]
     where !FileManager.default.fileExists(
       atPath: url.path
@@ -3119,7 +3329,7 @@ extension PostMeetingPipeline {
     lines.append("")
     for segment in transcript.filter(\.isFinal).sorted(by: liveSegmentOrder) {
       lines.append(
-        "[\(elapsedLabel(segment.t0))] \(segment.source == .me ? "我" : "其他人")："
+        "[\(TranscriptPublisher.elapsedLabel(segment.t0))] \(segment.source == .me ? "我" : "其他人")："
           + segment.text
       )
     }
@@ -3127,16 +3337,16 @@ extension PostMeetingPipeline {
       + "\n"
   }
 
-  fileprivate static func merge(
+  private static func normalizedSegments(
     uploads: [TranscribedUpload],
     offsets: [AudioSource: TimeInterval]
-  ) -> [MergedTranscriptSegment] {
-    let combined = uploads.flatMap { upload in
-      return upload.segments.map {
+  ) -> [NormalizedTranscriptSegment] {
+    uploads.flatMap { upload in
+      upload.segments.map {
         let source = $0.source ?? upload.source
         let offset = $0.source == nil ? (offsets[source] ?? 0) : 0
         let rawSpeaker = $0.speaker.trimmingCharacters(in: .whitespacesAndNewlines)
-        return MergedTranscriptSegment(
+        return NormalizedTranscriptSegment(
           t0: $0.t0 + offset,
           t1: $0.t1 + offset,
           // 保留旧排序键，身份映射在原去重完成后生成，不改变同起止时间的行顺序。
@@ -3153,208 +3363,7 @@ extension PostMeetingPipeline {
           gender: $0.gender
         )
       }
-    }.sorted {
-      if $0.t0 != $1.t0 {
-        return $0.t0 < $1.t0
-      }
-      if $0.t1 != $1.t1 {
-        return $0.t1 < $1.t1
-      }
-      return $0.speaker < $1.speaker
     }
-    // 不戴耳机时麦克风把对方语音一起录了进去，权威转写会整篇双份并把对方的话记成「我」。
-    let deduplicated = EchoDeduplicator.removeEcho(
-      from: combined,
-      isMicrophone: { $0.source == .me },
-      start: { $0.t0 },
-      end: { $0.t1 },
-      text: { $0.text }
-    )
-    if deduplicated.droppedCount > 0 {
-      EchoDeduplicator.logger.info(
-        "权威转写去掉 \(deduplicated.droppedCount, privacy: .public) 条麦克风回声片段"
-      )
-    }
-    let folded = foldSpeakerTails(deduplicated.segments)
-    // 编号只在本次结果内有效。为首次出现完全并列的簇加确定性排序，避免异步任务
-    // 完成顺序改变标签；这份排序只分配标签，实际输出仍用上面原有的保留行顺序。
-    let labelOrder = folded.sorted {
-      if $0.t0 != $1.t0 { return $0.t0 < $1.t0 }
-      if $0.t1 != $1.t1 { return $0.t1 < $1.t1 }
-      if $0.speaker != $1.speaker { return $0.speaker < $1.speaker }
-      return ($0.speakerCluster?.orderingKey ?? []).lexicographicallyPrecedes(
-        $1.speakerCluster?.orderingKey ?? [])
-    }
-    var labels: [SpeakerCluster: String] = [:]
-    for segment in labelOrder {
-      if let cluster = segment.speakerCluster, labels[cluster] == nil {
-        labels[cluster] = "发言人 \(labels.count + 1)"
-      }
-    }
-    return folded.map { segment in
-      var result = segment
-      if let cluster = segment.speakerCluster, let label = labels[cluster] {
-        result.speaker = label
-      }
-      return result
-    }
-  }
-
-  /// B4:火山分群常在一个声道的主说话人旁边拆出只有「嗯」「对」「好的」的尾巴簇,
-  /// 三个人的会精转回来显示五六个人。Shaobo 本机最近 15 场会议里,多出来的标签几乎
-  /// 都是这种尾巴(总字数个位数到几十、平均每句不到 6 个字),10-07 那场他手动排除的
-  /// 正好是两个尾巴。这里把尾巴并进**同一请求同一声道**里时间最近的成形说话人:
-  /// - 尾巴:实义字 ≤ 20,或 ≤ 80 且平均每句 ≤ 6 字(只说一句完整话的人不算);
-  /// - 只在声道里有成形的人(某簇 ≥ 200 字)且尾巴不到该声道字数一成时才并,
-  ///   小会或只有几句话的录音保持供应商原样;
-  /// - 不跨声道:麦克风的尾巴不会并进远端,反之亦然;正文、时间一字不动。
-  /// 并错的代价是一两个语气词挂到邻座名下,远小于凭空多出一个要认名的人。
-  ///
-  /// 应声簇:通话越长,一个人的「嗯」「对」「是啊」越多,会越过尾巴的 80 字和一成上限。
-  /// 2026-10-16 一场 22 分钟的两人外放通话,我方 90 句应声(219 字,平均每句 2.4 字,
-  /// 77% 的句子是纯附和,声纹与我方主簇同一人)占麦克风一路 11.4%,精转出第三位发言人。
-  /// 至少 20 句、平均每句 ≤ 6 字、且至少三分之二的句子只是附和词(`Backchannel`)的簇,
-  /// 不受这两条上限限制;它字数再多也不算成形说话人,声道里得有别人才并。只看字数不够:
-  /// Shaobo 本机最近 48 场会里有几簇平均每句 4.5–5.8 字、每句 1–2 秒,可能是说话简短的
-  /// 真人;正常说话的人纯附和句只占一到两成。过半也不够:一场 6 人会议的麦克风一路有一簇
-  /// 纯附和句 52%,分不清是不是同屋的另一位;能认定是应声的簇在 77%–85%。
-  fileprivate static func foldSpeakerTails(
-    _ segments: [MergedTranscriptSegment]
-  ) -> [MergedTranscriptSegment] {
-    var characters: [SpeakerCluster: Int] = [:]
-    var lines: [SpeakerCluster: Int] = [:]
-    var backchannelLines: [SpeakerCluster: Int] = [:]
-    var channelCharacters: [SpeakerChannel: Int] = [:]
-    for segment in segments {
-      guard let cluster = segment.speakerCluster else { continue }
-      let count = meaningfulCharacterCount(segment.text)
-      characters[cluster, default: 0] += count
-      lines[cluster, default: 0] += 1
-      if Backchannel.consistsOfTokens(segment.text) {
-        backchannelLines[cluster, default: 0] += 1
-      }
-      channelCharacters[cluster.channel, default: 0] += count
-    }
-    let interjections = Set(
-      characters.compactMap { cluster, count -> SpeakerCluster? in
-        let lineCount = lines[cluster] ?? 1
-        guard
-          lineCount >= interjectionMinimumLines,
-          count <= tailMaximumCharactersPerLine * lineCount,
-          (backchannelLines[cluster] ?? 0) * 3 >= lineCount * 2
-        else { return nil }
-        return cluster
-      })
-    let anchoredChannels = Set(
-      characters.filter {
-        $0.value >= tailAnchorMinimumCharacters && !interjections.contains($0.key)
-      }.keys.map(\.channel))
-    let tails = Set(
-      characters.compactMap { cluster, count -> SpeakerCluster? in
-        let lineCount = lines[cluster] ?? 1
-        let fragmentary =
-          count <= tailMaximumCharacters
-          || (count <= tailMaximumShortCharacters
-            && count <= tailMaximumCharactersPerLine * lineCount)
-        guard
-          anchoredChannels.contains(cluster.channel),
-          interjections.contains(cluster)
-            || (fragmentary && count * 10 <= channelCharacters[cluster.channel] ?? 0)
-        else { return nil }
-        return cluster
-      })
-    guard !tails.isEmpty else { return segments }
-    var anchors: [SpeakerChannel: [(midpoint: TimeInterval, cluster: SpeakerCluster)]] = [:]
-    for segment in segments {
-      guard let cluster = segment.speakerCluster, !tails.contains(cluster) else { continue }
-      anchors[cluster.channel, default: []].append(
-        (midpoint: (segment.t0 + segment.t1) / 2, cluster: cluster))
-    }
-    return segments.map { segment in
-      guard
-        let cluster = segment.speakerCluster, tails.contains(cluster),
-        let candidates = anchors[cluster.channel]
-      else { return segment }
-      let midpoint = (segment.t0 + segment.t1) / 2
-      // min(by:) 取第一个最小值:等距时归前一个人,结果不随字典顺序变。
-      guard
-        let nearest = candidates.min(by: {
-          abs($0.midpoint - midpoint) < abs($1.midpoint - midpoint)
-        })
-      else { return segment }
-      var result = segment
-      result.speakerCluster = nearest.cluster
-      return result
-    }
-  }
-
-  private static let tailMaximumCharacters = 20
-  private static let tailMaximumShortCharacters = 80
-  private static let tailMaximumCharactersPerLine = 6
-  private static let tailAnchorMinimumCharacters = 200
-  private static let interjectionMinimumLines = 20
-
-  /// 字母与数字(含汉字)计数,标点和空白不算。
-  fileprivate static func meaningfulCharacterCount(_ text: String) -> Int {
-    text.unicodeScalars.reduce(into: 0) { count, scalar in
-      if CharacterSet.alphanumerics.contains(scalar) { count += 1 }
-    }
-  }
-
-  /// 只统计去回声后的权威段落；否则麦克风回声会把远端说话人误报成「混合来源」。
-  fileprivate static func speakerChannelStats(
-    _ segments: [MergedTranscriptSegment]
-  ) -> [String: SpeakerChannelStats] {
-    var result: [String: SpeakerChannelStats] = [:]
-    for segment in segments {
-      let duration = segment.t1 - segment.t0
-      guard duration.isFinite, duration > 0 else { continue }
-      let current =
-        result[segment.speaker]
-        ?? SpeakerChannelStats(
-          microphoneDurationSeconds: 0,
-          systemAudioDurationSeconds: 0
-        )
-      result[segment.speaker] = SpeakerChannelStats(
-        microphoneDurationSeconds: current.microphoneDurationSeconds
-          + (segment.source == .me ? duration : 0),
-        systemAudioDurationSeconds: current.systemAudioDurationSeconds
-          + (segment.source == .others ? duration : 0)
-      )
-    }
-    return result
-  }
-
-  /// 只收去回声后的句级观测，键与 transcript.md 使用同一个规范化标签。
-  /// volume 取整瘦身；无有效 volume/gender 的段不入 meeting.json。
-  fileprivate static func speakerAcousticObservations(
-    _ segments: [MergedTranscriptSegment]
-  ) -> [String: [SpeakerAcousticObservation]] {
-    var result: [String: [SpeakerAcousticObservation]] = [:]
-    for segment in segments {
-      // Int(exactly:) 同时挡掉 NaN/Inf 与超出 Int 表示范围的野值;
-      // 手写 `<= Double(Int.max)` 会在恰好 2^63 处放行并触发转换 trap。
-      let roundedVolume = segment.volumeDB.flatMap { Int(exactly: $0.rounded()) }
-      guard roundedVolume != nil || segment.gender != nil else { continue }
-      result[segment.speaker, default: []].append(
-        SpeakerAcousticObservation(
-          t0: segment.t0,
-          t1: segment.t1,
-          source: segment.source,
-          volumeDB: roundedVolume,
-          gender: segment.gender
-        )
-      )
-    }
-    return result
-  }
-
-  fileprivate static func transcriptContent(
-    _ segments: [MergedTranscriptSegment]
-  ) -> String {
-    segments.map {
-      "[\(elapsedLabel($0.t0))] \($0.speaker)：\($0.text)"
-    }.joined(separator: "\n") + (segments.isEmpty ? "" : "\n")
   }
 
   fileprivate static func write(_ content: String, to url: URL) throws {
@@ -3387,16 +3396,6 @@ extension PostMeetingPipeline {
     return lhs.source.rawValue < rhs.source.rawValue
   }
 
-  fileprivate static func elapsedLabel(_ seconds: TimeInterval) -> String {
-    let total = max(0, Int(seconds.rounded(.down)))
-    return String(
-      format: "%02d:%02d:%02d",
-      total / 3_600,
-      (total % 3_600) / 60,
-      total % 60
-    )
-  }
-
   fileprivate static func wallClockLabel(
     for elapsed: TimeInterval,
     paths: MeetingPaths,
@@ -3412,6 +3411,41 @@ extension PostMeetingPipeline {
 }
 
 // MARK: - Formal minutes
+
+/// 替你记事项被纪要改了事项、责任人或时限时追加的复核记录前缀(写进 `minutes.json`)。
+/// 正文来自会中速记时写「纪要复核：」(M23,2026-12-10 定稿);判重两种都认,旧记录照读。
+enum ActionReviewTrace {
+  static let refinedTranscript = "精转复核："
+  static let minutesReview = "纪要复核："
+  static let prefixes = [refinedTranscript, minutesReview]
+  private static let modelPrefixes = prefixes.flatMap { [$0, String($0.dropLast()) + ":"] }
+
+  static func detail(in text: String) -> String? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let prefix = modelPrefixes.first(where: trimmed.hasPrefix) else { return nil }
+    return String(trimmed.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// 汇总用分号分隔变动项；字段引号里的分号属于原值或新值。
+  static func changes(in detail: String) -> [String] {
+    var changes: [String] = []
+    var start = detail.startIndex
+    var quoteDepth = 0
+    for index in detail.indices {
+      switch detail[index] {
+      case "「", "『": quoteDepth += 1
+      case "」", "』": quoteDepth = max(0, quoteDepth - 1)
+      case "；", ";":
+        guard quoteDepth == 0 else { continue }
+        changes.append(String(detail[start..<index]))
+        start = detail.index(after: index)
+      default: break
+      }
+    }
+    changes.append(String(detail[start...]))
+    return changes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+  }
+}
 
 /// 顺带提取(#4+#7)的归一化上下文。提取内容是不可信输入:名册词面过滤与说话人
 /// 标签校验都必须在这里(代码侧)再做一遍,不信 prompt。
@@ -3956,7 +3990,8 @@ extension PostMeetingPipeline {
   fileprivate static func parseMinutes(
     _ text: String,
     frozenActionItems: [SummaryActionItem] = [],
-    extraction: MinutesExtractionContext = MinutesExtractionContext()
+    extraction: MinutesExtractionContext = MinutesExtractionContext(),
+    reviewPrefix: String = ActionReviewTrace.refinedTranscript
   ) -> MeetingMinutesDocument? {
     guard
       let start = text.firstIndex(of: "{"),
@@ -3971,7 +4006,8 @@ extension PostMeetingPipeline {
     return normalizedMinutes(
       wire,
       frozenActionItems: frozenActionItems,
-      extraction: extraction
+      extraction: extraction,
+      reviewPrefix: reviewPrefix
     )
   }
 
@@ -4114,7 +4150,8 @@ extension PostMeetingPipeline {
   fileprivate static func normalizedMinutes(
     _ wire: MinutesResponseWire,
     frozenActionItems: [SummaryActionItem] = [],
-    extraction: MinutesExtractionContext = MinutesExtractionContext()
+    extraction: MinutesExtractionContext = MinutesExtractionContext(),
+    reviewPrefix: String = ActionReviewTrace.refinedTranscript
   ) -> MeetingMinutesDocument {
     MeetingMinutesDocument(
       version: 2,
@@ -4142,6 +4179,7 @@ extension PostMeetingPipeline {
         )
       },
       actionItems: reconcileActions(
+        reviewPrefix: reviewPrefix,
         frozen: frozenActionItems,
         final: wire.actionItems.map {
           NormalizedActionCandidate(
@@ -4329,7 +4367,8 @@ extension PostMeetingPipeline {
   }
 
   fileprivate static func normalizedAction(
-    _ action: SummaryActionItem
+    _ action: SummaryActionItem,
+    preserveUpdates: Bool = false
   ) -> SummaryActionItem {
     SummaryActionItem(
       id: action.id,
@@ -4340,7 +4379,7 @@ extension PostMeetingPipeline {
       kind: action.kind,
       ownership: action.ownership,
       recordedAt: normalizedAnchor(action.recordedAt),
-      updates: action.updates.compactMap { update in
+      updates: preserveUpdates ? action.updates : action.updates.compactMap { update in
         let text = sanitize(update.text)
         guard !text.isEmpty else { return nil }
         return SummaryActionUpdate(
@@ -4423,10 +4462,12 @@ extension PostMeetingPipeline {
   }
 
   private static func reconcileActions(
+    reviewPrefix: String,
     frozen: [SummaryActionItem],
     final: [NormalizedActionCandidate]
   ) -> [SummaryActionItem] {
-    let normalizedFrozen = frozen.map(normalizedAction)
+    let isLiveReview = reviewPrefix == ActionReviewTrace.minutesReview
+    let normalizedFrozen = frozen.map { normalizedAction($0, preserveUpdates: isLiveReview) }
     var matchedFrozenIDs = Set<UUID>()
 
     return final.map { candidate in
@@ -4453,52 +4494,76 @@ extension PostMeetingPipeline {
         }
       }
 
-      guard let match else {
+      if let match {
+        matchedFrozenIDs.insert(match.id)
+      } else if !isLiveReview {
         return candidate.action
       }
-      matchedFrozenIDs.insert(match.id)
-      return reconciledAction(frozen: match, final: candidate.action)
+      return reconciledAction(frozen: match, final: candidate.action, reviewPrefix: reviewPrefix)
+    }
+  }
+
+  private struct ActionChange {
+    enum Field: String {
+      case text = "事项"
+      case owner = "责任人"
+      case deadline = "时限"
+      case status = "状态"
+
+      static func reviewField(label: String) -> Self? {
+        switch label {
+        case "事项": return .text
+        case "责任人", "负责人": return .owner
+        case "时限", "期限", "截止", "截止日期", "截止时间": return .deadline
+        case "状态": return .status
+        default: return nil
+        }
+      }
+    }
+
+    let field: Field
+    let detail: String
+
+    init?(_ field: Field, from oldValue: String?, to newValue: String?) {
+      guard oldValue != newValue else { return nil }
+      self.field = field
+      detail = "\(field.rawValue)「\(oldValue ?? "无")」→「\(newValue ?? "无")」"
     }
   }
 
   private static func reconciledAction(
-    frozen: SummaryActionItem,
-    final: SummaryActionItem
+    frozen: SummaryActionItem?,
+    final: SummaryActionItem,
+    reviewPrefix: String
   ) -> SummaryActionItem {
-    var changedLabels: [String] = []
-    var changeDescriptions: [String] = []
+    let changes = frozen.map { frozen in
+      [
+        ActionChange(.text, from: frozen.text, to: final.text),
+        ActionChange(.owner, from: frozen.owner, to: final.owner),
+        ActionChange(.deadline, from: frozen.deadline, to: final.deadline),
+      ].compactMap { $0 }
+    } ?? []
 
-    func recordChange(label: String, from oldValue: String?, to newValue: String?) {
-      guard oldValue != newValue else { return }
-      changedLabels.append(label)
-      changeDescriptions.append(
-        "\(label)「\(oldValue ?? "无")」→「\(newValue ?? "无")」"
-      )
-    }
-
-    recordChange(label: "事项", from: frozen.text, to: final.text)
-    recordChange(label: "责任人", from: frozen.owner, to: final.owner)
-    recordChange(label: "时限", from: frozen.deadline, to: final.deadline)
-
-    var updates = final.updates
-    if !changeDescriptions.isEmpty {
-      let hasReviewTrace = updates.contains { update in
+    let updates: [SummaryActionUpdate]
+    if reviewPrefix == ActionReviewTrace.minutesReview {
+      updates = mergeLiveActionUpdates(
+        history: frozen?.updates ?? [], candidates: final.updates, changes: changes, anchor: final.recordedAt)
+    } else {
+      let hasReviewTrace = final.updates.contains { update in
         let text = sanitize(update.text)
-        return text.hasPrefix("精转复核：")
-          && changedLabels.allSatisfy(text.contains)
+        return ActionReviewTrace.prefixes.contains(where: text.hasPrefix)
+          && changes.allSatisfy { text.contains($0.field.rawValue) }
       }
-      if !hasReviewTrace {
-        updates.append(
-          SummaryActionUpdate(
-            text: "精转复核：\(changeDescriptions.joined(separator: "；"))",
-            anchor: final.recordedAt
-          )
-        )
+      if changes.isEmpty || hasReviewTrace {
+        updates = final.updates
+      } else {
+        let detail = changes.map(\.detail).joined(separator: "；")
+        updates = final.updates + [SummaryActionUpdate(text: "\(reviewPrefix)\(detail)", anchor: final.recordedAt)]
       }
     }
 
     return SummaryActionItem(
-      id: frozen.id,
+      id: frozen?.id ?? final.id,
       text: final.text,
       owner: final.owner,
       deadline: final.deadline,
@@ -4507,13 +4572,181 @@ extension PostMeetingPipeline {
       ownership: final.ownership,
       recordedAt: final.recordedAt,
       updates: updates,
-      evidence: changeDescriptions.isEmpty ? final.evidence : .corrected,
-      origin: frozen.origin
+      evidence: changes.isEmpty ? final.evidence : .corrected,
+      origin: frozen?.origin ?? final.origin
     )
+  }
+
+  private struct ReviewTransition: Hashable {
+    let field: ActionChange.Field
+    let fromValue: String
+    let toValue: String
+
+    var key: String { "\(field.rawValue)「\(fromValue)」→「\(toValue)」" }
+
+    private static let pattern = try! NSRegularExpression(
+      pattern: #"(?:^|[；;。.!?！？])\s*([^\s「」『』：:；;。.!?！？]+)\s*(?:[:：]\s*)?(?:「([^「」]*)」|『([^『』]*)』)\s*→\s*(?:「([^「」]*)」|『([^『』]*)』)"#)
+
+    static func matches(in text: String) -> [(transition: Self, range: NSRange)] {
+      pattern.matches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text)).compactMap { match in
+        func value(at index: Int) -> String? {
+          Range(match.range(at: index), in: text).map { String(text[$0]) }
+        }
+        guard let label = value(at: 1), let field = ActionChange.Field.reviewField(label: label),
+          let fromValue = value(at: 2) ?? value(at: 3), let toValue = value(at: 4) ?? value(at: 5)
+        else { return nil }
+        return (Self(field: field, fromValue: fromValue, toValue: toValue), match.range)
+      }
+    }
+  }
+
+  private struct ModelReviewChange {
+    let key: String
+    let detail: String
+    let source: SummaryActionUpdate
+    let isStandalone: Bool
+
+    func hasBetterAnchor(than existing: Self, preferLatest: Bool) -> Bool {
+      guard let seconds = source.anchor?.seconds else { return false }
+      guard let existingSeconds = existing.source.anchor?.seconds else { return true }
+      return isStandalone == existing.isStandalone ? preferLatest && seconds > existingSeconds : isStandalone
+    }
+  }
+
+  private static func mergeLiveActionUpdates(
+    history: [SummaryActionUpdate],
+    candidates: [SummaryActionUpdate],
+    changes: [ActionChange],
+    anchor: TranscriptAnchor?
+  ) -> [SummaryActionUpdate] {
+    // 冻结记录原样保留，同时索引复核变动的内容、锚点和原 ID。
+    var historyKeys = Set<String>()
+    var historyReviewAnchors: [String: Set<TimeInterval>] = [:]
+    var priorReviewsByID: [UUID: [SummaryActionUpdate]] = [:]
+    var priorTransitionsByID: [UUID: Set<ReviewTransition>] = [:]
+    var latestHistoryTransitionByField: [ActionChange.Field: (transition: ReviewTransition, seconds: TimeInterval)] = [:]
+    for update in history {
+      guard let detail = ActionReviewTrace.detail(in: update.text) else {
+        historyKeys.insert(normalizedActionUpdateText(update.text))
+        continue
+      }
+      let transitions = ReviewTransition.matches(in: normalizedActionUpdateText(detail)).map(\.transition)
+      let keys = ([detail] + ActionReviewTrace.changes(in: detail)).map(normalizedActionReviewText)
+        + transitions.map(\.key)
+      historyKeys.formUnion(keys)
+      priorReviewsByID[update.id, default: []].append(update)
+      priorTransitionsByID[update.id, default: []].formUnion(transitions)
+      if let seconds = update.anchor?.seconds {
+        for key in keys { historyReviewAnchors[key, default: []].insert(seconds) }
+        for transition in transitions where seconds >= (latestHistoryTransitionByField[transition.field]?.seconds ?? -.infinity) {
+          latestHistoryTransitionByField[transition.field] = (transition, seconds)
+        }
+      }
+    }
+    let changeKeys = Set(changes.map { normalizedActionReviewText($0.detail) })
+    let ownerChange = changes.first { $0.field == .owner }
+    let ownerKey = ownerChange.map { normalizedActionReviewText($0.detail) }
+    var additions: [SummaryActionUpdate] = []
+    var modelChanges: [ModelReviewChange] = []
+    var modelIndices: [String: Int] = [:]
+    for update in candidates {
+      guard let detail = ActionReviewTrace.detail(in: update.text) else {
+        guard !historyKeys.contains(normalizedActionUpdateText(update.text)) else { continue }
+        additions.append(update)
+        continue
+      }
+      let priorReviews = priorReviewsByID[update.id] ?? []
+      let repeatsFrozenSummary = historyKeys.contains(normalizedActionReviewText(detail))
+      let hasNewAnchor = update.anchor != nil
+        && !priorReviews.contains { $0.anchor?.seconds == update.anchor?.seconds }
+      let parts = ActionReviewTrace.changes(in: detail)
+      let isStandalone = Set(ReviewTransition.matches(in: normalizedActionUpdateText(detail)).map { $0.transition.field }).count == 1
+      for part in parts {
+        let key = normalizedActionReviewText(part)
+        guard !key.isEmpty else { continue }
+        let transitions = Set(ReviewTransition.matches(in: normalizedActionUpdateText(part)).map(\.transition))
+        if let seconds = update.anchor?.seconds {
+          let matchesFrozenAnchor = historyReviewAnchors[key]?.contains(seconds) == true
+            || (!transitions.isEmpty && transitions.allSatisfy { historyReviewAnchors[$0.key]?.contains(seconds) == true })
+          if matchesFrozenAnchor { continue }
+        }
+        let repeatedTransitions = transitions.filter { historyKeys.contains($0.key) }
+        let isCurrentOccurrence = repeatedTransitions.isEmpty
+          ? hasNewAnchor && changeKeys.contains(key)
+          : repeatedTransitions.allSatisfy { transition in
+            guard let seconds = update.anchor?.seconds, let latest = latestHistoryTransitionByField[transition.field]
+            else { return false }
+            return seconds > latest.seconds && transition != latest.transition
+          }
+        if !isCurrentOccurrence {
+          if !priorReviews.isEmpty {
+            let priorTransitions = priorTransitionsByID[update.id] ?? []
+            guard !transitions.isSubset(of: priorTransitions) else { continue }
+          }
+          guard !repeatsFrozenSummary, !historyKeys.contains(key), repeatedTransitions.isEmpty else { continue }
+        }
+        let change = ModelReviewChange(key: key, detail: part, source: update, isStandalone: isStandalone)
+        if let index = modelIndices[key] {
+          if change.hasBetterAnchor(than: modelChanges[index], preferLatest: key == ownerKey) {
+            modelChanges[index] = change
+          }
+        } else {
+          modelIndices[key] = modelChanges.count
+          modelChanges.append(change)
+        }
+      }
+    }
+
+    let prefix = ActionReviewTrace.minutesReview
+    for change in modelChanges where change.key != ownerKey {
+      additions.append(SummaryActionUpdate(
+        id: change.source.id, text: "\(prefix)\(change.detail)",
+        anchor: change.source.anchor ?? (changeKeys.contains(change.key) ? anchor : nil)))
+    }
+    for change in changes where change.field != .owner && modelIndices[normalizedActionReviewText(change.detail)] == nil {
+      additions.append(SummaryActionUpdate(text: "\(prefix)\(change.detail)", anchor: anchor))
+    }
+    if let ownerChange, let ownerKey {
+      let echoed = modelIndices[ownerKey].map { modelChanges[$0].source }
+      additions.append(SummaryActionUpdate(
+        id: echoed?.id ?? UUID(), text: "\(prefix)\(ownerChange.detail)", anchor: echoed?.anchor ?? anchor))
+    }
+    return assignUniqueUpdateIDs(history + additions)
+  }
+
+  private static func assignUniqueUpdateIDs(_ updates: [SummaryActionUpdate]) -> [SummaryActionUpdate] {
+    var reserved = Set(updates.map(\.id))
+    var seen = Set<UUID>()
+    return updates.map { update in
+      if seen.insert(update.id).inserted { return update }
+      var id = UUID()
+      while !reserved.insert(id).inserted { id = UUID() }
+      return SummaryActionUpdate(id: id, text: update.text, anchor: update.anchor)
+    }
   }
 
   private static func normalizedActionText(_ value: String) -> String {
     sanitize(value).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+  }
+
+  private static func normalizedActionUpdateText(_ value: String) -> String {
+    var text = normalizedActionText(value)
+    let sentencePunctuation = ".,!?;:。．，、！？；：…"
+    while let last = text.last, last.isWhitespace || sentencePunctuation.contains(last) {
+      text.removeLast()
+    }
+    return text
+  }
+
+  private static func normalizedActionReviewText(_ detail: String) -> String {
+    // 结构化复核只整理字段标签与箭头旁的空格，保留引号内字段值的空格。
+    let text = normalizedActionUpdateText(detail)
+    if let match = ReviewTransition.matches(in: text).first, match.range.length == text.utf16.count {
+      return match.transition.key
+    }
+    return text.replacingOccurrences(
+      of: #"^([^「」]+?) ?「([^「」]*)」 ?→ ?「([^「」]*)」$"#,
+      with: "$1「$2」→「$3」", options: .regularExpression)
   }
 
   fileprivate static func normalizedAnchor(

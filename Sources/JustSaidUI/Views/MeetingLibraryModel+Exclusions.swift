@@ -571,13 +571,21 @@ extension MeetingLibraryModel {
       return "这场会议已定稿，中文版纪要不会再被自动生成覆盖；当前目录里没有中文版正文。"
     }
     if item.status == .failed {
-      return "这场会议的会后处理没跑完，所以还没有中文版纪要。检查设置里的模型与对象存储配置后可以重新精转。"
+      return failedMinutesHint(for: item)
     }
     let hasTranscript = artifacts(for: item).transcript != nil
     if hasTranscript {
-      return "权威转写已就绪。可先改发言人名字，再点「生成纪要」(只花纪要模型费用，不重新精转)。"
+      return minutesBlockedReason(for: item) ?? "转写已就绪。可先确认发言人，再生成纪要。"
     }
-    return "中文版纪要还没生成。结束会议后会先出一版速记纪要；精转完成后可点「生成纪要」。"
+    return "有转写后即可生成纪要。"
+  }
+
+  /// M17b、M17c:会后处理失败时按剩余工作分四种说法,中英文同一套。
+  private func failedMinutesHint(for item: MeetingLibraryItem) -> String {
+    guard item.hasAuthoritativeTranscript else { return "有转写后即可生成纪要。" }
+    if item.hasPublishedCurrentCloudRun { return "转写已更新，可以生成纪要。" }
+    if let blocked = minutesBlockedReason(for: item) { return blocked }
+    return "可用原转写生成纪要。"
   }
 
   /// 当前应铺到纪要页签上的生成中缓冲区(单一事实源):
@@ -667,11 +675,12 @@ extension MeetingLibraryModel {
   ///
   /// 「在不在跑」统一问协调者:分裂成三个本地字典时,同一个 model 实例内就能一边
   /// 流式写纪要一边启动全量重精转,remount 一次更是直接把守卫清空。
-  func canGenerateMinutes(for item: MeetingLibraryItem) -> Bool {
+  package func canGenerateMinutes(for item: MeetingLibraryItem) -> Bool {
     guard postMeetingTasks.hasPipelineResolver else { return false }
     guard !item.finalized else { return false }
     guard item.status != .recording && item.status != .processing else { return false }
     guard !postMeetingTasks.isRunning(directory: item.paths.directory) else { return false }
+    guard !item.hasUnfinishedCloudTranscription else { return false }
     return artifacts(for: item).transcript != nil
   }
 
@@ -719,7 +728,7 @@ extension MeetingLibraryModel {
       return "英文版纪要上次未生成，请查看上方处理建议。单独重试英文版不会重新精转。"
     }
     return item.status == .failed
-      ? "这场会议的会后处理没跑完，所以还没有英文版纪要。重新精转会把中英两版一起再生成一次。"
+      ? failedMinutesHint(for: item)
       : "英文版纪要还没生成。它由完整版纪要阶段独立从转写产出，不是中文版的译文。"
   }
 
@@ -788,7 +797,8 @@ extension MeetingLibraryModel {
       return .inProgress
     }
     if case .failed = stage {
-      return .failed
+      // M27 与「本轮新稿已发布、只差纪要」:转写这一步仍算完成,不投「转写失败」。
+      return failureKeepsUsableTranscript(item) ? .completed : .failed
     }
     return item.hasAuthoritativeTranscript ? .completed : .notStarted
   }
@@ -809,12 +819,6 @@ extension MeetingLibraryModel {
       return .failed
     }
     return item.hasFormalMinutes ? .completed : .notStarted
-  }
-
-  func canRetryPostMeeting(for item: MeetingLibraryItem) -> Bool {
-    item.canRetryPostMeeting && postMeetingTasks.hasPipelineResolver
-      && !postMeetingTasks.isRunning(directory: item.paths.directory)
-      && !postMeetingTasks.isCleaningRemoteAudio(directory: item.paths.directory)
   }
 
   /// 会议页「现在重试」:再删一次这场会议没删掉的云端临时录音,只发删除请求。
@@ -847,13 +851,6 @@ extension MeetingLibraryModel {
     postMeetingTasks.hasRemoteCleanupResolver
       && !postMeetingTasks.isRunning(directory: item.paths.directory)
       && !postMeetingTasks.isCleaningRemoteAudio(directory: item.paths.directory)
-  }
-
-  /// 全量重新精转。清诊断、重建输入、跑管线、终态写盘与成功广播全在协调者里,
-  /// 关窗或 remount 都不影响它跑完。
-  func retryPostMeeting(for item: MeetingLibraryItem) {
-    guard canRetryPostMeeting(for: item) else { return }
-    postMeetingTasks.startRetranscription(at: item.paths)
   }
 
   func artifacts(for item: MeetingLibraryItem) -> MeetingArtifacts {

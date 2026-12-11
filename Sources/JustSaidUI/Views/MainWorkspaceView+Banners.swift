@@ -30,7 +30,7 @@ extension MainWorkspaceView {
       hasPostMeetingProcess: summaryFeed.postMeetingStage != .none,
       postMeetingStage: isShowingPostMeetingDetail ? .none : summaryFeed.postMeetingStage,
       hasLanguageMismatch: languageMismatch != nil,
-      isShowingLowRecognition: isShowingLowRecognition,
+      isShowingLowRecognition: showsLowRecognition,
       systemScopeNotice: workspaceSystemScopeNotice,
       liveEngineNotice: recordingSession.liveEngineNotice,
       sleepPausedAt: appCoordinator.pausePrompt.flatMap { $0.cause == .sleep ? $0.sleptAt : nil },
@@ -292,10 +292,16 @@ extension MainWorkspaceView {
     }
   }
 
+  /// 低产出横幅此刻是否显示,横幅和提示仲裁都读它。只在手动选中/英时显示(Shaobo 2026-12-10
+  /// item 64):这里再按本场语言挡一次,`.auto` 绝不落进「本场语言选的是中文 / 本场改用英语」。
+  var showsLowRecognition: Bool {
+    lowRecognition.isShowing && languageForThisMeeting != .auto
+  }
+
   /// 低产出提示:错配横幅的盲区补丁(音译污染场景)。错配横幅优先,两者不叠加。
   @ViewBuilder
   private var lowRecognitionBanner: some View {
-    if recordingSession.phase == .recording, isShowingLowRecognition, languageMismatch == nil {
+    if recordingSession.phase == .recording, showsLowRecognition, languageMismatch == nil {
       LowRecognitionBanner(
         selected: languageForThisMeeting,
         switchesThisMeeting: recordingSession.canSwitchLanguageLive,
@@ -304,8 +310,7 @@ extension MainWorkspaceView {
             languageForThisMeeting == .english ? .chinese : .english)
         },
         onIgnore: {
-          isShowingLowRecognition = false
-          isLowRecognitionDismissed = true
+          lowRecognition.dismiss()
         }
       )
     }

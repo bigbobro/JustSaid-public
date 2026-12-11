@@ -158,7 +158,7 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
       case .transcriptionNotConfigured: return .configuration
       case .batchFailed(let detail): return volcengine(code: volcengineCode(in: detail))
       case .pollingTimedOut: return .transcriptionTimedOut
-      case .finalized, .minutesGenerationFailed: return .unknown
+      case .finalized, .unfinishedCloudTranscription, .minutesGenerationFailed: return .unknown
       }
     }
     if let storage = error as? StorageProviderError {

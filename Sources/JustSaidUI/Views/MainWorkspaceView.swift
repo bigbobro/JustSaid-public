@@ -47,8 +47,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   /// 语言错配提示(P2-b):速记检测语言与所选不符时置为检测语言,首中即定格,
   /// 不随后续片段反复横跳;换场清零。
   @State var languageMismatch: MeetingLanguage?
-  @State var isShowingLowRecognition = false
-  @State var isLowRecognitionDismissed = false
+  @State var lowRecognition = LowRecognitionNoticeState()
   /// 「本场忽略」或已切换后,本场不再提示;换场清零。
   @State var isLanguageMismatchDismissed = false
 
@@ -195,8 +194,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     guard recordingSession.switchLanguage(to: newLanguage) else { return }
     languageMismatch = nil
     isLanguageMismatchDismissed = true
-    isShowingLowRecognition = false
-    isLowRecognitionDismissed = true
+    lowRecognition.dismiss()
   }
 
   /// 横幅上的切换:引擎支持就本场切;不支持只写下一场的偏好(旧行为),文案在横幅里照实说。
@@ -207,8 +205,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       language = newLanguage
       languageMismatch = nil
       isLanguageMismatchDismissed = true
-      isShowingLowRecognition = false
-      isLowRecognitionDismissed = true
+      lowRecognition.dismiss()
     }
   }
 
@@ -349,6 +346,16 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       }
     )
     .environment(\.openStorageSettings) { appCoordinator.showSettings(section: .providers) }
+    // 单场转写动作的投影读当前默认方式与云端就绪(票 07);「重新检查」只读就绪缓存外的非交互查询。
+    .environment(
+      \.postMeetingTranscriptionSettings,
+      PostMeetingTranscriptionSettings(
+        mode: providerSettings.postMeetingTranscriptionMode,
+        cloud: providerSettings.cloudTranscriptionReadiness)
+    )
+    .environment(\.recheckCloudTranscription) { [providerSettings] in
+      providerSettings.refreshCloudTranscriptionReadiness()
+    }
     .background(
       WindowAccessor { window in
         // 会中呈现宿主在 AppCoordinator 上,登记窗口时一并更新前后台观察。
@@ -367,8 +374,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       scrollRequest = nil
       languageMismatch = nil
       isLanguageMismatchDismissed = false
-      isShowingLowRecognition = false
-      isLowRecognitionDismissed = false
+      lowRecognition = LowRecognitionNoticeState()
       // 换场清零暂停记账(Core 起/停会时已把 isMicrophonePaused 归位,
       // 这里清的是呈现层的时长起点)。
       microphonePausedAt = nil
@@ -392,8 +398,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       if recordingSession.phase == .recording,
         !isLanguageMismatchDismissed,
         languageMismatch == nil,
-        // R4:Auto 下没有选择可错配,错配横幅只对中/英手动选择生效;
-        // 低产出检测不看语言,Auto 下照常保留。看本场开录语言,不看已复位的偏好。
+        // R4:Auto 下没有选择可错配,错配横幅只对中/英手动选择生效(低产出同样,见
+        // `LowRecognitionNoticeState`)。看本场开录语言,不看已复位的偏好。
         languageForThisMeeting != .auto,
         let detected = LanguageMismatchBanner.detectMismatch(
           selected: languageForThisMeeting,
@@ -402,13 +408,13 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       {
         languageMismatch = detected
       }
-      if recordingSession.phase == .recording,
-        !isLowRecognitionDismissed,
-        !isShowingLowRecognition,
-        languageMismatch == nil,
-        LanguageMismatchBanner.detectLowOutput(segments: segments)
-      {
-        isShowingLowRecognition = true
+      // 不锁存:每次重算,出字够了自动收起(Shaobo 2026-12-10 item 64)。
+      if recordingSession.phase == .recording {
+        lowRecognition.update(
+          selected: languageForThisMeeting,
+          segments: segments,
+          hasLanguageMismatch: languageMismatch != nil
+        )
       }
     }
     .onChange(of: recordingSession.phase) { _, phase in
