@@ -10,11 +10,23 @@ public enum DiagnosticSeverity: String, Codable, Sendable {
   case fault
 }
 
+/// 联网决策的诊断投影，固定枚举与数字，不承载搜索词、网址或回包正文。
+public struct DiagnosticWebSearch: Codable, Equatable, Sendable {
+  public enum Outcome: String, Codable, Sendable {
+    case searched, notSearched, unknown, unsupported, rejected, timedOut, off, failed
+  }
+
+  public let attached: Bool
+  public let calls: Int?
+  public let outcome: Outcome
+}
+
 /// 统一诊断事件的固定字段白名单。
 ///
 /// 这里刻意不用 `[String: Any]`：Codable 的自由字典很容易把 prompt、响应正文或
 /// provider body 顺手带进诊断包。新增字段必须先在这个类型里立契约。
 public struct DiagnosticEventFields: Codable, Equatable, Sendable {
+  public var webSearch: DiagnosticWebSearch?
   public var family: String?
   public var operation: String?
   public var role: String?
@@ -87,11 +99,13 @@ public struct DiagnosticEventFields: Codable, Equatable, Sendable {
   /// 因此不做 token 消毒后放行,只认这几个已知字段名(10-06 PR #179 评审 F3)。
   /// 前五个是 Responses API 的字段;其余是 OpenAI 兼容 Chat Completions 实际会发送的字段
   /// (2026-10-19 事故补:那次整场 400 若带 `param` 就能当场定位,此前这条链路没有白名单)。
+  /// 最后一行是会中问答据以识别渠道明确拒绝联网的工具字段。
   public static let knownErrorParams: Set<String> = [
     "reasoning.summary", "reasoning.effort", "text.format", "input", "instructions", "model",
     "reasoning_effort", "enable_thinking", "thinking", "thinking.type", "thinking_budget",
     "response_format", "stream_options", "max_tokens", "max_completion_tokens",
     "temperature", "top_p", "stream", "messages",
+    "tools", "enable_search", "search_options", "web_search", "web_search_options",
   ]
 
   public init(
@@ -816,6 +830,8 @@ public enum DiagnosticSanitizer {
       case .outputLimitReached: return "incomplete"
       }
     }
+    // 联网的一问续满上限仍没答完。
+    if error is LLMWebSearchTurnLimitReached { return "incomplete" }
     if (error as NSError).domain == NSURLErrorDomain { return "network" }
     return "unknown"
   }

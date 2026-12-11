@@ -51,7 +51,7 @@ struct TodoEditorView: View {
           assigneeSuggestions: model.assigneeSuggestions(), clients: model.tagDirectory.clients,
           projects: model.tagDirectory.projects(for: model.editor?.client ?? ""),
           onSelectClient: model.selectEditorClient, onSelectProject: model.selectEditorProject,
-          now: model.now, focusTitle: true
+          referenceTime: { model.now }, focusTitle: true
         )
         .padding(Tokens.V1.Space.md)
       }
@@ -140,7 +140,7 @@ struct TodoEditorView: View {
 
   private var deadline: some View {
     TodoDeadlinePicker(
-      due: due, now: model.now,
+      due: due, referenceTime: { model.now },
       timeZoneIdentifier: model.editor?.timeZoneIdentifier ?? SystemTimeZone.current.identifier,
       identifier: "todos.editor.due", focusRequested: model.editorFocus == .due,
       focusRequest: model.editorFocusRequest, compact: !model.isCreating)

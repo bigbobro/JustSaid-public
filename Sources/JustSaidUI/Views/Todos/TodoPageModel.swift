@@ -117,7 +117,11 @@ public final class TodoPageModel: ObservableObject {
   private var directoryObservation: AnyCancellable?
   public let store: TodoStore
   public var usesDisk: Bool
-  public var now: Date
+  private var clock: () -> Date
+  public var now: Date {
+    get { clock() }
+    set { clock = { newValue } }
+  }
   @Published public private(set) var phase: TodoPagePhase
   @Published public private(set) var snapshot: TodoSnapshot? {
     didSet { tagDirectory.replaceTodos(snapshot?.state.todos ?? []) }
@@ -196,11 +200,17 @@ public final class TodoPageModel: ObservableObject {
   @Published public private(set) var deletedMeetingIDs: Set<UUID>
   @Published public var actionError: String?
 
-  public init(store: TodoStore, now: Date = .now, preferences: UserDefaults = .standard) {
+  public convenience init(store: TodoStore, now: Date, preferences: UserDefaults = .standard) {
+    self.init(store: store, clock: { now }, preferences: preferences)
+  }
+
+  public init(
+    store: TodoStore, clock: @escaping () -> Date = { .now }, preferences: UserDefaults = .standard
+  ) {
     self.preferences = preferences
     inspectorPinned = preferences.bool(forKey: Self.inspectorPinnedKey)
     self.store = store
-    self.now = now
+    self.clock = clock
     usesDisk = true
     phase = .loading
     scope = .open

@@ -3,12 +3,37 @@ import Foundation
 public struct MeetingQAAnswer: Equatable, Sendable {
   /// 去掉来源行之后的正文。
   public let body: String
-  /// 校验通过的来源,按出现顺序去重。
+  /// 校验通过的来源,按出现顺序去重。网页来源只放编号 1 到 3(胶囊最多 3 颗)。
   public let sources: [MeetingQASource]
+  /// 按编号排的全部网页引用,编号是下标加 1;不带插入点。`qa.jsonl` 的 `web.citations` 照这个写。
+  public let webCitations: [LLMWebCitation]
+  /// 正文角标,按位置排;同一处同号只有一个。
+  public let citationMarks: [MeetingQACitationMark]
 
-  public init(body: String, sources: [MeetingQASource]) {
+  public init(
+    body: String, sources: [MeetingQASource], webCitations: [LLMWebCitation] = [],
+    citationMarks: [MeetingQACitationMark] = []
+  ) {
     self.body = body
     self.sources = sources
+    self.webCitations = webCitations
+    self.citationMarks = citationMarks
+  }
+
+  /// 网页引用的编号(胶囊和角标同号);不在编号里返回 nil。
+  public func number(of citation: LLMWebCitation) -> Int? {
+    webCitations.firstIndex { $0.url == citation.url }.map { $0 + 1 }
+  }
+}
+
+/// 正文里的一个角标:插在 `body` 第 `offset` 个 Unicode 标量(码位)之前,画编号 `number`。
+public struct MeetingQACitationMark: Hashable, Sendable {
+  public let offset: Int
+  public let number: Int
+
+  public init(offset: Int, number: Int) {
+    self.offset = offset
+    self.number = number
   }
 }
 
@@ -28,27 +53,59 @@ public enum MeetingQAAnswerParser {
   /// 本场时间允许落在转写范围外的余量:转写行时间取整到秒,模型也可能指向句尾。
   static let timeTolerance: TimeInterval = 2
 
-  public static func parse(_ text: String, context: MeetingQAContext) -> MeetingQAAnswer {
+  public static func parse(
+    _ text: String, context: MeetingQAContext,
+    allowsWebSearch: Bool = false, webCitations: [LLMWebCitation] = [],
+    allowsUnverifiedWebSource: Bool = true
+  ) -> MeetingQAAnswer {
     var lines = text.components(separatedBy: "\n")
     while let last = lines.last, last.trimmingCharacters(in: .whitespaces).isEmpty {
       lines.removeLast()
     }
-    guard let last = lines.last, let tokens = sourceTokens(in: last) else {
-      return MeetingQAAnswer(body: trimmed(lines.joined(separator: "\n")), sources: [])
+    var tokens: [String] = []
+    // 来源行开头在原文里的码位;插入点落在它后面(来源行里或更后)当作没有位置。
+    var sourceLineStart: Int?
+    if let last = lines.last, let markers = sourceTokens(in: last) {
+      tokens = markers
+      lines.removeLast()
+      sourceLineStart = lines.isEmpty ? 0 : length(lines.joined(separator: "\n")) + 1
     }
-    lines.removeLast()
+    let rawBody = lines.joined(separator: "\n")
+    let cleaned = clean(rawBody, allowsWebSearch: allowsWebSearch)
+    let limit = sourceLineStart ?? length(text)
+    let numbered = allowsWebSearch
+      ? number(webCitations) { point in
+        guard point >= 0, point <= limit else { return nil }
+        return cleaned.map(min(point, length(rawBody)))
+      }
+      : []
+    let marked = allowsWebSearch && allowsUnverifiedWebSource && tokens.contains("网上")
+    let web = webSources(numbered.map(\.citation), marked: marked)
     var sources: [MeetingQASource] = []
     for token in tokens {
+      if token == "网上" {
+        for source in web where !sources.contains(source) { sources.append(source) }
+        continue
+      }
       guard let source = resolve(token, context: context), !sources.contains(source) else {
         continue
       }
       sources.append(source)
     }
-    return MeetingQAAnswer(body: trimmed(lines.joined(separator: "\n")), sources: sources)
+    for source in web where !sources.contains(source) { sources.append(source) }
+    var marks: [MeetingQACitationMark] = []
+    for (index, entry) in numbered.enumerated() {
+      for offset in entry.offsets { marks.append(.init(offset: offset, number: index + 1)) }
+    }
+    marks.sort { ($0.offset, $0.number) < ($1.offset, $1.number) }
+    return MeetingQAAnswer(
+      body: cleaned.text, sources: sources, webCitations: numbered.map(\.citation),
+      citationMarks: marks)
   }
 
   /// 写作过程中可以显示的正文:末尾那行若是(或可能正要写成)来源行,先不显示。
-  public static func streamingBody(_ partial: String) -> String {
+  /// 挂了工具时,末尾写到一半的角标(`[1`、`ref_`、`【2`)也先不显示。
+  public static func streamingBody(_ partial: String, allowsWebSearch: Bool = false) -> String {
     var lines = partial.components(separatedBy: "\n")
     if let last = lines.last {
       let line = last.trimmingCharacters(in: .whitespaces)
@@ -56,7 +113,14 @@ public enum MeetingQAAnswerParser {
         lines.removeLast()
       }
     }
-    return trimmed(lines.joined(separator: "\n"))
+    var text = lines.joined(separator: "\n")
+    if allowsWebSearch, let tail = partialCitation.firstMatch(
+      in: text, range: NSRange(text.startIndex..., in: text)),
+      let range = Range(tail.range, in: text)
+    {
+      text.removeSubrange(range)
+    }
+    return clean(text, allowsWebSearch: allowsWebSearch).text
   }
 
   /// 最后一行是来源行时返回其中的标记原文(可能为空);不是来源行返回 nil。
@@ -73,7 +137,7 @@ public enum MeetingQAAnswerParser {
       case "[", "【":
         current = ""
       case "]", "】":
-        if let token = current { tokens.append(token) }
+        if let token = current { tokens.append(token.trimmingCharacters(in: .whitespaces)) }
         current = nil
       default:
         current?.append(character)
@@ -108,7 +172,105 @@ public enum MeetingQAAnswerParser {
     return nil
   }
 
-  private static func trimmed(_ text: String) -> String {
-    text.trimmingCharacters(in: .whitespacesAndNewlines)
+  private static func webSources(_ numbered: [LLMWebCitation], marked: Bool) -> [MeetingQASource] {
+    numbered.isEmpty ? (marked ? [.web(nil)] : []) : numbered.prefix(3).map { .web($0) }
+  }
+
+  /// 网页引用按网址去重(只认 HTTP(S)),按第一个插入点在正文里的先后编号;没有插入点的排在后面,
+  /// 按接口顺序。`map` 把原文插入点换到正文上,换不了的(越界、在来源行里)返回 nil。
+  private static func number(
+    _ citations: [LLMWebCitation], map: (Int) -> Int?
+  ) -> [(citation: LLMWebCitation, offsets: [Int])] {
+    var merged: [(citation: LLMWebCitation, offsets: [Int])] = []
+    for citation in citations {
+      guard let scheme = citation.url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+        let host = citation.url.host(), !host.isEmpty
+      else { continue }
+      let offsets = citation.insertionPoints.compactMap(map)
+      if let index = merged.firstIndex(where: { $0.citation.url == citation.url }) {
+        for offset in offsets where !merged[index].offsets.contains(offset) {
+          merged[index].offsets.append(offset)
+        }
+        continue
+      }
+      let bare = LLMWebCitation(title: citation.title, url: citation.url, siteName: citation.siteName)
+      var unique: [Int] = []
+      for offset in offsets where !unique.contains(offset) { unique.append(offset) }
+      merged.append((bare, unique))
+    }
+    return merged.enumerated()
+      .sorted { left, right in
+        let l = left.element.offsets.min() ?? .max
+        let r = right.element.offsets.min() ?? .max
+        return l != r ? l < r : left.offset < right.offset
+      }
+      .map { ($0.element.citation, $0.element.offsets.sorted()) }
+  }
+
+  // 引用序号从 1 起，保留年份和紧贴 ASCII 标识符的下标。
+  // ref_ 可紧跟汉字或版本号，不能从 ASCII 标识符中间截掉。
+  // 智谱的 `[来源：ref_n]` 整个去掉，不留「[来源：]」。
+  private static let inlineCitation: NSRegularExpression = {
+    let indices = #"[1-9][0-9]{0,2}(?:\h*[,，]\h*[1-9][0-9]{0,2})*"#
+    let refs = #"ref_[0-9]+(?:\h*[,，]\h*ref_[0-9]+)*"#
+    let marker = #"\[(?:来源[：:]\h*)?\#(refs)\]|【(?:来源[：:]\h*)?\#(refs)】|(?<![A-Za-z_])ref_[0-9]+(?![A-Za-z0-9_])|(?<![A-Za-z0-9_\]])(?:\[\#(indices)\])+|【\#(indices)】"#
+    return try! NSRegularExpression(
+      pattern: #"\h*(?:\#(marker))(?:\h+(?=[，。；：、！？,.!?:;]))?"#)
+  }()
+
+  /// 流式末尾写到一半的角标(`[`、`【2`、`[来源：re`、`ref_` 以及汉字后面单独的 `r`、`re`)。
+  /// 只在挂了工具时用;写完的由 `inlineCitation` 去掉,写到一半的这里先藏起来,下一段到了再判断。
+  private static let partialCitation: NSRegularExpression = {
+    let ref = #"r(?:e(?:f(?:_[0-9]*)?)?)?"#
+    let refs = #"\#(ref)(?:\h*[,，]\h*(?:\#(ref))?)*"#
+    let source = #"来(?:源(?:[：:]\h*)?)?"#
+    let bracket = #"[\[【](?:\#(source))?(?:\#(refs))?"#
+    let numbers = #"[\[【][0-9]{1,3}(?:\h*[,，]\h*[0-9]{0,3})*"#
+    return try! NSRegularExpression(
+      pattern: #"\h*(?:\#(bracket)|\#(numbers)|(?<![A-Za-z_])\#(ref))\z"#)
+  }()
+
+  static func length(_ text: String) -> Int { text.unicodeScalars.count }
+
+  /// 去掉残留角标(挂了工具时)和首尾空白,同时给出原文插入点到结果的换算。
+  private static func clean(_ text: String, allowsWebSearch: Bool) -> CleanedBody {
+    var removed: [Range<Int>] = []
+    var body = text
+    if allowsWebSearch {
+      let matches = inlineCitation.matches(in: text, range: NSRange(text.startIndex..., in: text))
+      for match in matches {
+        guard let range = Range(match.range, in: text), !range.isEmpty else { continue }
+        let start = text.unicodeScalars.distance(from: text.startIndex, to: range.lowerBound)
+        removed.append(start..<(start + text.unicodeScalars[range].count))
+      }
+      body = inlineCitation.stringByReplacingMatches(
+        in: text, range: NSRange(text.startIndex..., in: text), withTemplate: "")
+    }
+    let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+    let leading = body.unicodeScalars.prefix {
+      CharacterSet.whitespacesAndNewlines.contains($0)
+    }.count
+    return CleanedBody(text: trimmed, removed: removed, leading: leading, length: length(trimmed))
+  }
+
+  private struct CleanedBody {
+    let text: String
+    let removed: [Range<Int>]
+    let leading: Int
+    let length: Int
+
+    /// 去掉的标记之后的点往前挪;落在标记中间的挪到标记开头;再跟着首尾空白移。
+    func map(_ point: Int) -> Int {
+      var shift = 0
+      for range in removed {
+        if range.upperBound <= point {
+          shift += range.count
+        } else {
+          if range.lowerBound < point { shift += point - range.lowerBound }
+          break
+        }
+      }
+      return min(max(point - shift - leading, 0), length)
+    }
   }
 }

@@ -292,9 +292,11 @@ public struct ProviderSettingsView: View {
             VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
               recoveryContextNotice(for: .meetingQA)
               ChannelRoleCard(
-                lane: .meetingQA, registry: registry, settingsStore: settingsStore,
+                role: .liveSummaryLLM, lane: .meetingQA, registry: registry, settingsStore: settingsStore,
                 secretDigest: secretDigest
-              )
+              ) {
+                MeetingQAWebSearchSettingsRow()
+              }
             }
             .id(LLMLane.meetingQA)
           }

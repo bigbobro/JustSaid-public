@@ -47,6 +47,8 @@ public struct ChatGPTResponsesLLMClient: LLMClient {
   }
 
   public var streamsProgress: Bool { true }
+  // 票 04 真实计划用量验收通过后开放。
+  public var supportsWebSearch: Bool { false }
 
   /// 降一档:取低于当前、不低于 medium、且目录声明支持的最高一档(max→xhigh→high→medium)。
   /// medium 及以下、或目录档位未知时不降。
@@ -110,7 +112,8 @@ public struct ChatGPTResponsesLLMClient: LLMClient {
         reasoningSummaryEvents: timeline?.reasoningSummaryEvents,
         outputDeltaEvents: timeline?.outputDeltaEvents, keepaliveLines: timeline?.keepaliveLines,
         maxGapMs: timeline?.maxGapMs, lastByteAgoMs: timeline?.lastByteAgoMs,
-        lastEventType: timeline?.lastEventType, providerErrorParam: param,
+        lastEventType: timeline?.lastEventType,
+        providerErrorParam: param.map { OpenAIResponses.namesWebSearchTool($0) ? "tools" : $0 },
         safeErrorSummary: error.map(DiagnosticSanitizer.summary(for:)))
     }
     var includeSummary =
@@ -138,18 +141,17 @@ public struct ChatGPTResponsesLLMClient: LLMClient {
     while true {
       let timeline = ResponsesStreamTimeline(startedAt: startedAt)
       do {
-        let urlRequest = try makeRequest(request, token: token, includeSummary: includeSummary)
-        let transport = self.transport
-        let accumulated = try await LLMStreamLiveness.run(
-          firstFrameTimeout: firstFrameTimeout,
-          progressTimeout: options.progressTimeout,
-          open: { try await Self.openStream(urlRequest, transport: transport) },
-          consume: { stream, hooks in
-            try await Self.consume(
-              stream, hooks: hooks, onStreamProgress: options.onStreamProgress,
-              timeline: timeline)
-          })
-        let response = try Self.response(from: accumulated, configuration: configuration)
+        let urlRequest = try OpenAIResponses.makeRequest(
+          request, endpoint: ChatGPTPlanContract.responsesURL, model: configuration.model,
+          bearer: token, reasoningEffort: wire, includeSummary: includeSummary,
+          idleTimeout: idleTimeout)
+        let response = try await OpenAIResponses.complete(
+          urlRequest, transport: transport, firstFrameTimeout: firstFrameTimeout,
+          progressTimeout: options.progressTimeout, onStreamProgress: options.onStreamProgress,
+          timeline: timeline, allowsWebSearch: request.allowsWebSearch,
+          reasoningExecution: LLMReasoningExecution(
+            requestedLevel: configuration.requestedReasoningEffort,
+            effectiveLevel: configuration.reasoningEffort, offStyle: nil, offIgnored: false))
         if probingSummary { ReasoningSummaryRejections.shared.insert(configuration.model) }
         diagnosticsLedger.append(
           event: "modelCall.finish", source: "ChatGPTResponsesLLMClient", correlationID: callID,
@@ -158,6 +160,7 @@ public struct ChatGPTResponsesLLMClient: LLMClient {
             timeline: timeline.snapshot(), charged: "completed", summary: includeSummary))
         return response
       } catch {
+        let error = ChatGPTResponsesErrorMapper.map(error)
         let service = error as? ChatGPTPlanServiceError
         // 10-06 评审 F1:流一旦打开,服务端可能已经开始推理(还没正文也不能证明没开始),
         // 重发就是暗中重放、绕过管线的失败痕与失败账。只认开流前的非 2xx。
@@ -240,206 +243,6 @@ public struct ChatGPTResponsesLLMClient: LLMClient {
     param == "reasoning.summary" || param.hasPrefix("reasoning.summary.")
       || param.hasPrefix("reasoning.summary[")
   }
-
-  private func makeRequest(_ request: LLMRequest, token: String, includeSummary: Bool) throws
-    -> URLRequest
-  {
-    var urlRequest = URLRequest(
-      url: ChatGPTPlanContract.responsesURL,
-      cachePolicy: .reloadIgnoringLocalAndRemoteCacheData,
-      timeoutInterval: idleTimeout)
-    urlRequest.httpMethod = "POST"
-    urlRequest.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    urlRequest.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-    // JSON mode validates input messages, not instructions, for an explicit JSON request.
-    let input =
-      request.expectsJSON
-      ? "Respond with JSON matching the requested structure.\n\n" + request.userPrompt
-      : request.userPrompt
-    var reasoning: [String: Any] = [
-      "effort": ChatGPTModelCatalogParser.wire(configuration.reasoningEffort)
-    ]
-    if includeSummary { reasoning["summary"] = "auto" }
-    var body: [String: Any] = [
-      "model": configuration.model,
-      // 每次请求自带所需上下文;system 角色消息会被拒,系统提示放 instructions。
-      "input": [["role": "user", "content": input]],
-      "store": false,
-      "stream": true,
-      "reasoning": reasoning,
-    ]
-    let instructions = request.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !instructions.isEmpty { body["instructions"] = request.systemPrompt }
-    if request.expectsJSON { body["text"] = ["format": ["type": "json_object"]] }
-    urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
-    return urlRequest
-  }
-
-  /// 开流;非 2xx 读有界错误体并映射成带状态、机器码与请求 ID 的错误(不保留正文)。
-  private static func openStream(_ request: URLRequest, transport: any HTTPTransport) async throws
-    -> AsyncThrowingStream<String, Error>
-  {
-    let (stream, response) = try await transport.lines(for: request)
-    guard (200..<300).contains(response.statusCode) else {
-      var body = ""
-      for try await line in stream {
-        body += line + "\n"
-        if body.utf8.count >= 16_384 { break }
-      }
-      throw ChatGPTResponsesErrorMapper.serviceError(
-        status: response.statusCode, body: Data(body.utf8), requestID: response.requestID)
-    }
-    return stream
-  }
-
-  struct Accumulated: Sendable {
-    var content = ""
-    var refusal = ""
-    var hasReasoningSummary = false
-    var completed = false
-    var inputTokens: Int?
-    var outputTokens: Int?
-    var cachedTokens: Int?
-    var reasoningTokens: Int?
-  }
-
-  static func response(from accumulated: Accumulated, configuration: LLMClientConfiguration)
-    throws -> LLMResponse
-  {
-    let text = accumulated.content.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard accumulated.refusal.isEmpty else { throw ChatGPTPlanServiceError(kind: .refused) }
-    guard !text.isEmpty else {
-      throw LLMClientError.emptyResponse
-    }
-    let cacheMiss: Int? =
-      if let input = accumulated.inputTokens, let cached = accumulated.cachedTokens,
-        input >= cached
-      { input - cached } else { nil }
-    return LLMResponse(
-      text: text,
-      inputTokens: accumulated.inputTokens,
-      outputTokens: accumulated.outputTokens,
-      cacheHitTokens: accumulated.cachedTokens,
-      cacheMissTokens: cacheMiss,
-      reasoningTokens: accumulated.reasoningTokens,
-      reasoningExecution: LLMReasoningExecution(
-        requestedLevel: configuration.requestedReasoningEffort,
-        effectiveLevel: configuration.reasoningEffort, offStyle: nil, offIgnored: false))
-  }
-
-  /// 按 SSE 规范切事件(空行为界,同一事件多行 data 拼接),按负载里的 `type` 处理。
-  /// 每行与每个事件同步记进 `timeline`,失败路径因此也有完整的时间线。
-  static func consume(
-    _ stream: AsyncThrowingStream<String, Error>,
-    hooks: LLMStreamLiveness.Hooks,
-    onStreamProgress: (@Sendable (LLMStreamProgress) throws -> Void)?,
-    timeline: ResponsesStreamTimeline
-  ) async throws -> Accumulated {
-    var accumulated = Accumulated()
-    var dataLines: [String] = []
-    var sawFrame = false
-    var emitter = LLMStreamProgressEmitter(onStreamProgress: onStreamProgress)
-    timeline.opened()
-
-    func flush() throws {
-      defer { dataLines.removeAll(keepingCapacity: true) }
-      guard !dataLines.isEmpty, !accumulated.completed else { return }
-      if !sawFrame {
-        sawFrame = true
-        timeline.firstFrame()
-        hooks.onFirstFrame()
-      }
-      let payload = dataLines.joined(separator: "\n")
-      guard let data = payload.data(using: .utf8),
-        let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-        let type = event["type"] as? String
-      else { throw LLMClientError.malformedResponse }
-      timeline.event(type)
-      switch type {
-      case "response.output_text.delta":
-        let delta = event["delta"] as? String ?? ""
-        guard !delta.isEmpty else { return }
-        timeline.outputDelta()
-        try hooks.onDecodedProgress()
-        accumulated.content += delta
-        emitter.emit(content: accumulated.content, thinking: accumulated.hasReasoningSummary)
-      case "response.reasoning_summary_text.delta":
-        let delta = event["delta"] as? String ?? ""
-        guard !delta.isEmpty else { return }
-        timeline.reasoningDelta()
-        try hooks.onDecodedProgress()
-        accumulated.hasReasoningSummary = true
-        emitter.emit(content: accumulated.content, thinking: true)
-      case "response.refusal.delta":
-        let delta = event["delta"] as? String ?? ""
-        guard !delta.isEmpty else { return }
-        try hooks.onDecodedProgress()
-        accumulated.refusal += delta
-      case "response.completed":
-        let response = event["response"] as? [String: Any]
-        let usage = response?["usage"] as? [String: Any]
-        accumulated.inputTokens = (usage?["input_tokens"] as? NSNumber)?.intValue
-        accumulated.outputTokens = (usage?["output_tokens"] as? NSNumber)?.intValue
-        accumulated.cachedTokens =
-          ((usage?["input_tokens_details"] as? [String: Any])?["cached_tokens"] as? NSNumber)?
-          .intValue
-        accumulated.reasoningTokens =
-          ((usage?["output_tokens_details"] as? [String: Any])?["reasoning_tokens"]
-          as? NSNumber)?.intValue
-        accumulated.completed = true
-        emitter.emit(content: accumulated.content, thinking: false, force: true)
-      case "response.failed":
-        let error = (event["response"] as? [String: Any])?["error"] as? [String: Any]
-        throw ChatGPTResponsesErrorMapper.streamError(
-          code: error?["code"] as? String, param: error?["param"] as? String,
-          fallback: .responseFailed)
-      case "response.incomplete":
-        let details =
-          (event["response"] as? [String: Any])?["incomplete_details"] as? [String: Any]
-        throw ChatGPTPlanServiceError(
-          kind: .responseIncomplete,
-          code: (details?["reason"] as? String).map {
-            DiagnosticSanitizer.token($0, fallback: "unknown")
-          })
-      case "error":
-        let nested = event["error"] as? [String: Any]
-        throw ChatGPTResponsesErrorMapper.streamError(
-          code: (event["code"] as? String) ?? (nested?["code"] as? String),
-          param: (event["param"] as? String) ?? (nested?["param"] as? String),
-          fallback: .responseFailed)
-      default:
-        // created / in_progress / output_item.* / content_part.* / *.done 等不携带新正文。
-        break
-      }
-    }
-
-    var isFirstLine = true
-    for try await rawLine in stream {
-      timeline.line(bytes: rawLine.utf8.count + 1, isComment: rawLine.hasPrefix(":"))
-      var line = rawLine
-      if isFirstLine {
-        isFirstLine = false
-        if line.hasPrefix("\u{FEFF}") { line.removeFirst() }
-      }
-      if line.isEmpty {
-        try flush()
-        if accumulated.completed { return accumulated }
-        continue
-      }
-      guard line.hasPrefix("data:") else { continue }
-      var value = String(line.dropFirst("data:".count))
-      if value.hasPrefix(" ") { value.removeFirst() }
-      dataLines.append(value)
-    }
-    try flush()
-    guard accumulated.completed else {
-      // 消费方被取消时异步序列会安静结束;那是取消,不是可重试的截断。
-      try Task.checkCancellation()
-      throw LLMClientError.streamTruncated
-    }
-    return accumulated
-  }
 }
 
 /// 写作/思考进度的发出侧节流(时间间隔与字符增量取先到者);回调抛错一律吞掉。
@@ -502,33 +305,32 @@ enum ChatGPTResponsesErrorMapper {
     }
   }
 
-  static func streamError(
-    code: String?, param: String?, fallback: ChatGPTPlanServiceError.Kind
-  ) -> ChatGPTPlanServiceError {
-    let safeCode = code.map { DiagnosticSanitizer.token($0, fallback: "unknown") }
-    return ChatGPTPlanServiceError(
-      kind: safeCode.flatMap(kind(forCode:)) ?? fallback, code: safeCode,
-      param: param.map { DiagnosticSanitizer.token($0, fallback: "unknown") })
+  static func map(_ error: Error) -> Error {
+    if let http = error as? OpenAIResponsesHTTPFailure { return serviceError(http) }
+    guard let stream = error as? OpenAIResponsesStreamFailure else { return error }
+    switch stream.kind {
+    case .failed:
+      return ChatGPTPlanServiceError(
+        kind: stream.code.flatMap(kind(forCode:)) ?? .responseFailed,
+        code: stream.code, param: stream.param)
+    case .incomplete:
+      return ChatGPTPlanServiceError(kind: .responseIncomplete, code: stream.code)
+    case .refused:
+      return ChatGPTPlanServiceError(kind: .refused)
+    }
   }
 
   static func serviceError(status: Int, body: Data, requestID: String?) -> ChatGPTPlanServiceError {
-    var code: String?
-    var param: String?
-    if body.count <= 16_384,
-      let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
-    {
-      let nested = object["error"] as? [String: Any]
-      code = (nested?["code"] as? String) ?? (object["code"] as? String)
-      param = (nested?["param"] as? String) ?? (object["param"] as? String)
-    }
-    let safeCode = code.map { DiagnosticSanitizer.token($0, fallback: "unknown") }
+    serviceError(OpenAIResponsesHTTPFailure(status: status, body: body, requestID: requestID))
+  }
+
+  private static func serviceError(_ error: OpenAIResponsesHTTPFailure) -> ChatGPTPlanServiceError {
     let kind: ChatGPTPlanServiceError.Kind =
-      safeCode.flatMap(kind(forCode:))
-      ?? ([401, 403, 503].contains(status) ? .admissionRejected : .other)
+      error.code.flatMap(kind(forCode:))
+      ?? ([401, 403, 503].contains(error.status) ? .admissionRejected : .other)
     return ChatGPTPlanServiceError(
-      kind: kind, httpStatus: status, code: safeCode,
-      param: param.map { DiagnosticSanitizer.token($0, fallback: "unknown") },
-      requestID: requestID)
+      kind: kind, httpStatus: error.status, code: error.code, param: error.param,
+      requestID: error.requestID)
   }
 }
 

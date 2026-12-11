@@ -131,6 +131,10 @@ struct HistoryPaneView: View {
       .accessibilityLabel("五种标注词汇图例")
   }
 
+  private var timeRangeUsesHours: Bool {
+    TopicTimeRangeDisplay.usesHours(topics.map(\.timeRangeLabel))
+  }
+
   private var timeline: some View {
     VStack(alignment: .leading, spacing: 0) {
       ForEach(Array(topics.enumerated()), id: \.element.id) { index, topic in
@@ -139,6 +143,7 @@ struct HistoryPaneView: View {
           accent: Tokens.Color.chapterAccent(index),
           isHighlighted: highlightedTopicID == topic.id,
           fontSize: textScale.size(Tokens.FontSize.body),
+          timeRangeUsesHours: timeRangeUsesHours,
           // P3 层级:「最新」= topics 末张(一个布尔,不动数据);旧卡退成 calm。
           tier: index == topics.count - 1 ? .focus : .calm,
           openSourceBulletID: $openSourceBulletID,
@@ -243,6 +248,9 @@ struct SummaryTopicCardView: View {
   let accent: Color
   let isHighlighted: Bool
   let fontSize: CGFloat
+  /// 这场会的卡是否写小时(`TopicTimeRangeDisplay.usesHours`),由调用方按整场话题算好传入,
+  /// 同一场会所有卡一种写法。
+  let timeRangeUsesHours: Bool
   /// 话题卡层级(P3,用户拍板原型 08-驾驶舱卡片层级-v1):驾驶舱时间线由调用方
   /// 按「末张 focus、旧卡 calm」传入;会议库留痕页保持 .standard,视觉零变化。
   var tier: Tokens.CardTier = .standard
@@ -270,7 +278,7 @@ struct SummaryTopicCardView: View {
       if isFlat { flatBlock } else { boxedCard }
     }
     .accessibilityElement(children: .contain)
-    .accessibilityLabel("话题：\(topic.title)，\(topic.timeRangeLabel)")
+    .accessibilityLabel("话题：\(topic.title)，\(displayedTimeRange)")
     .runtimeAccessibilityIdentifier(tier.accessibilityID)
   }
 
@@ -332,6 +340,10 @@ struct SummaryTopicCardView: View {
     .padding(.bottom, chromeless ? .zero : Tokens.Spacing.xsm)
   }
 
+  private var displayedTimeRange: String {
+    TopicTimeRangeDisplay.label(topic.timeRangeLabel, usesHours: timeRangeUsesHours)
+  }
+
   private var titleRow: some View {
     HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xsm) {
       if !isFlat {
@@ -342,7 +354,7 @@ struct SummaryTopicCardView: View {
       Text(topic.title)
         .font(.system(size: fontSize, weight: isFlat ? .semibold : .bold))
         .foregroundStyle(titleColor)
-      Text(topic.timeRangeLabel)
+      Text(displayedTimeRange)
         .font(.system(size: Tokens.FontSize.caption, design: .monospaced))
         .foregroundStyle(Tokens.Color.ink3)
       if topic.hasVisualization {

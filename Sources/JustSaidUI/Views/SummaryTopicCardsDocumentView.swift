@@ -15,7 +15,8 @@ struct SummaryTopicCardsDocumentView: View {
   @State private var openSourceBulletID: UUID?
 
   private var cardsStack: some View {
-    LazyVStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+    let usesHours = TopicTimeRangeDisplay.usesHours(topics.map(\.timeRangeLabel))
+    return LazyVStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       ForEach(topics) { topic in
         // 外框与「这场会」的块同款:细边 + paper-2 + 大圆角,标题在块内。
         // 用 background(_:in:) + strokeBorder 而不是 background + clipShape——后者会把
@@ -29,6 +30,7 @@ struct SummaryTopicCardsDocumentView: View {
           accent: Tokens.V1.Color.ink4,
           isHighlighted: false,
           fontSize: textScale.size(Tokens.FontSize.body),
+          timeRangeUsesHours: usesHours,
           openSourceBulletID: $openSourceBulletID,
           onSaveSourceAsNote: nil,
           onJumpToTranscript: onJumpToTranscript,

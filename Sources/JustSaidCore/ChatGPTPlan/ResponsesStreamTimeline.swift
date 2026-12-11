@@ -14,7 +14,9 @@ final class ResponsesStreamTimeline: Sendable {
     "response.reasoning_summary_part.added", "response.reasoning_summary_part.done",
     "response.reasoning_summary_text.delta", "response.reasoning_summary_text.done",
     "response.content_part.added", "response.content_part.done",
-    "response.output_text.delta", "response.output_text.done",
+    "response.output_text.delta", "response.output_text.done", "response.output_text.annotation.added",
+    "response.web_search_call.in_progress", "response.web_search_call.searching",
+    "response.web_search_call.completed",
     "response.refusal.delta", "response.refusal.done",
     "response.completed", "response.failed", "response.incomplete", "error",
     // Anthropic Messages(10-08)。

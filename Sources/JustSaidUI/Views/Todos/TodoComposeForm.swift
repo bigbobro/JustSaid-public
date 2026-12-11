@@ -48,7 +48,7 @@ struct TodoComposeForm<SourceAccessory: View, Followup: View, Trailing: View>: V
   var projects: [String]
   var onSelectClient: (String) -> Void
   var onSelectProject: (String) -> Void
-  var now: Date
+  var referenceTime: () -> Date
   var dueHint: String?
   var dueBasis: TodoDeadlineBasis?
   var focusTitle = false
@@ -79,7 +79,7 @@ struct TodoComposeForm<SourceAccessory: View, Followup: View, Trailing: View>: V
             }
             TodoComposeField("截止") {
               TodoDeadlinePicker(
-                due: $due, now: now, timeZoneIdentifier: draft.timeZoneIdentifier,
+                due: $due, referenceTime: referenceTime, timeZoneIdentifier: draft.timeZoneIdentifier,
                 identifier: identifiers.due, basis: dueBasis)
               if let dueHint {
                 Text(dueHint)
@@ -158,12 +158,13 @@ where SourceAccessory == EmptyView, Followup == EmptyView, Trailing == EmptyView
     draft: Binding<TodoEditorDraft>, due: Binding<TodoDue>, identifiers: TodoComposeIdentifiers,
     assigneeSuggestions: [String], clients: [String], projects: [String],
     onSelectClient: @escaping (String) -> Void, onSelectProject: @escaping (String) -> Void,
-    now: Date, focusTitle: Bool
+    referenceTime: @escaping () -> Date, focusTitle: Bool
   ) {
     self.init(
       draft: draft, due: due, source: nil, onJump: nil, identifiers: identifiers,
       assigneeSuggestions: assigneeSuggestions, clients: clients, projects: projects,
-      onSelectClient: onSelectClient, onSelectProject: onSelectProject, now: now, dueHint: nil,
+      onSelectClient: onSelectClient, onSelectProject: onSelectProject,
+      referenceTime: referenceTime, dueHint: nil,
       dueBasis: nil, focusTitle: focusTitle, spokenAssignee: nil, onAssigneeChosen: {},
       sourceAccessory: { EmptyView() },
       followup: { EmptyView() }, trailing: { EmptyView() })

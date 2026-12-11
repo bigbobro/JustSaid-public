@@ -42,6 +42,12 @@ public struct TodoPageView: View {
       .frame(width: geometry.size.width, height: geometry.size.height)
     }
     .background(Tokens.V1.Color.paper)
+    .background {
+      // 各待办按自己的时区到期。可见时在整分钟检查，跨日才刷新分组和相对日期。
+      TimelineView(.everyMinute) { _ in
+        Color.clear.onChange(of: calendarDays) { _, _ in model.objectWillChange.send() }
+      }
+    }
     .background(alignment: .topLeading) { marker("todos.live.scope.\(model.scope.rawValue)") }
     .background(alignment: .topTrailing) { marker("todos.live.layout.\(model.layout.rawValue)") }
     .background(alignment: .bottomLeading) {
@@ -63,6 +69,16 @@ public struct TodoPageView: View {
       }
     }
     .runtimeAccessibilityIdentifier("todos.page")
+  }
+
+  private var calendarDays: [TimeZone: Date] {
+    let zones = Set(model.activeItems.map(TodoClock.zone)).union([SystemTimeZone.current])
+    let now = model.now
+    return Dictionary(uniqueKeysWithValues: zones.map { zone in
+      var calendar = Calendar(identifier: .gregorian)
+      calendar.timeZone = zone
+      return (zone, calendar.startOfDay(for: now))
+    })
   }
 
   private func marker(_ identifier: String) -> some View {

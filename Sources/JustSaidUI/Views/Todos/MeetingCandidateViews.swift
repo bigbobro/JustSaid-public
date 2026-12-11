@@ -574,7 +574,7 @@ struct MeetingCandidateEditorRail: View {
       projects: model.tagDirectory.projects(for: line.draft.client),
       onSelectClient: { model.selectCleanClient($0, lineID: line.id) },
       onSelectProject: { model.selectCleanProject($0, lineID: line.id) },
-      now: model.candidateContext?.startedAt ?? model.now,
+      referenceTime: { model.candidateContext?.startedAt ?? model.now },
       dueHint: dueHint(line),
       dueBasis: basis,
       focusTitle: focusTitle,

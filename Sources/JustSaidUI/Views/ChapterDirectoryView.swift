@@ -47,8 +47,11 @@ public struct ChapterDirectoryView: View {
 
   @ViewBuilder
   private var topicRows: some View {
+    // 与话题卡同一种写法(TopicTimeRangeDisplay):整场会一种,满一小时才写小时。
+    let usesHours = TopicTimeRangeDisplay.usesHours(topics.map(\.timeRangeLabel))
     LazyVStack(alignment: .leading, spacing: 0) {
       ForEach(Array(topics.enumerated()), id: \.element.id) { index, topic in
+        let rangeLabel = TopicTimeRangeDisplay.label(topic.timeRangeLabel, usesHours: usesHours)
         Button {
           onSelectTopic(topic.id)
         } label: {
@@ -56,7 +59,7 @@ public struct ChapterDirectoryView: View {
             row(
               color: Tokens.Color.chapterAccent(index),
               title: topic.title,
-              rangeLabel: topic.timeRangeLabel,
+              rangeLabel: rangeLabel,
               hasVisualization: topic.hasVisualization,
               isAccent: false
             )
@@ -67,7 +70,7 @@ public struct ChapterDirectoryView: View {
         }
         .buttonStyle(.plain)
         .hoverRowBackground()
-        .accessibilityLabel("\(topic.title)，\(topic.timeRangeLabel)")
+        .accessibilityLabel("\(topic.title)，\(rangeLabel)")
         .runtimeAccessibilityIdentifier("chapter.row-\(index)")
       }
 

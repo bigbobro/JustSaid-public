@@ -7,6 +7,7 @@ import SwiftUI
 private struct RuntimeAccessibilityMarker: NSViewRepresentable {
   let identifier: String
   var hitCount: Int? = nil
+  var label: String? = nil
 
   func makeNSView(context: Context) -> NSView {
     let view = NSView()
@@ -22,6 +23,7 @@ private struct RuntimeAccessibilityMarker: NSViewRepresentable {
     view.identifier = NSUserInterfaceItemIdentifier(identifier)
     view.setAccessibilityElement(false)
     if let hitCount { view.setAccessibilityValue(hitCount) }
+    if let label { view.setAccessibilityLabel(label) }
   }
 }
 
@@ -62,7 +64,7 @@ private let runtimeAccessibilityProbesEnabled: Bool = {
 extension View {
   @ViewBuilder
   func runtimeAccessibilityIdentifier(
-    _ identifier: String, tracksHitRegion: Bool = false
+    _ identifier: String, tracksHitRegion: Bool = false, probeLabel: String? = nil
   ) -> some View {
     if runtimeAccessibilityProbesEnabled {
       if tracksHitRegion {
@@ -71,7 +73,7 @@ extension View {
       } else {
         accessibilityIdentifier(identifier)
           .background(
-            RuntimeAccessibilityMarker(identifier: identifier)
+            RuntimeAccessibilityMarker(identifier: identifier, label: probeLabel)
               .allowsHitTesting(false)
           )
       }

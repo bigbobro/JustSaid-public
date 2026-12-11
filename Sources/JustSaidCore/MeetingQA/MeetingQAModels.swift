@@ -23,6 +23,7 @@ public enum MeetingQASource: Hashable, Sendable {
   case thisMeeting(TimeInterval)
   case pastMeeting(MeetingQAPastMeeting)
   case generalKnowledge
+  case web(LLMWebCitation?)
 
   /// 写进 `qa.jsonl` 的形式,与提示词约定的标记同形。
   public var token: String {
@@ -33,18 +34,22 @@ public enum MeetingQASource: Hashable, Sendable {
       return "会议 M\(meeting.index)"
     case .generalKnowledge:
       return "通用知识"
+    case .web:
+      return "网上"
     }
   }
 }
 
-/// 一轮已经答完的问答,只用于下一问理解指代。
+/// 一轮已经答完的问答,供下一问理解指代和沿用其中明确从网上查到的内容。
 public struct MeetingQAExchange: Equatable, Sendable {
   public let question: String
   public let answer: String
+  public let hasWebCitations: Bool
 
-  public init(question: String, answer: String) {
+  public init(question: String, answer: String, hasWebCitations: Bool = false) {
     self.question = question
     self.answer = answer
+    self.hasWebCitations = hasWebCitations
   }
 }
 
@@ -123,22 +128,31 @@ public struct MeetingQALogEntry: Codable, Equatable, Sendable {
   public let model: String?
   /// nil = 答完;`CloudUsageRecord.failedOutcome` = 没答完。
   public let outcome: String?
+  public let web: MeetingQAWebLog?
   public let recordedAt: Date
 
   public static func turn(
     askedAt: TimeInterval, question: String, answer: String, sources: [MeetingQASource],
-    model: String, failed: Bool, recordedAt: Date = Date()
+    model: String, failed: Bool, web: MeetingQAWebLog? = nil, recordedAt: Date = Date()
   ) -> Self {
-    Self(
+    var seenWeb = false
+    let tokens = sources.compactMap { source -> String? in
+      if case .web = source {
+        guard !seenWeb else { return nil }
+        seenWeb = true
+      }
+      return source.token
+    }
+    return Self(
       kind: turnKind, askedAt: askedAt, at: nil, question: question, answer: answer,
-      sources: sources.map(\.token), model: model,
-      outcome: failed ? CloudUsageRecord.failedOutcome : nil, recordedAt: recordedAt)
+      sources: tokens, model: model,
+      outcome: failed ? CloudUsageRecord.failedOutcome : nil, web: web, recordedAt: recordedAt)
   }
 
   public static func reset(at: TimeInterval, recordedAt: Date = Date()) -> Self {
     Self(
       kind: resetKind, askedAt: nil, at: at, question: nil, answer: nil, sources: nil, model: nil,
-      outcome: nil, recordedAt: recordedAt)
+      outcome: nil, web: nil, recordedAt: recordedAt)
   }
 }
 

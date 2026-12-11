@@ -17,11 +17,11 @@ enum LLMStreamLiveness {
   ///   - progressTimeout: 无解码进展期限;nil 不设(健康流只受字节空闲超时约束)。
   ///   - open: 开流(含握手与响应头,计入首帧/进展预算)。
   ///   - consume: 消费到协议定义的完整结束;未完整结束必须抛错。
-  static func run<Result: Sendable>(
+  static func run<Input: Sendable, Result: Sendable>(
     firstFrameTimeout: TimeInterval?,
     progressTimeout: TimeInterval?,
-    open: @escaping @Sendable () async throws -> AsyncThrowingStream<String, Error>,
-    consume: @escaping @Sendable (AsyncThrowingStream<String, Error>, Hooks) async throws -> Result
+    open: @escaping @Sendable () async throws -> Input,
+    consume: @escaping @Sendable (Input, Hooks) async throws -> Result
   ) async throws -> Result {
     guard let progressTimeout else {
       return try await guardedByFirstFrame(
@@ -84,10 +84,10 @@ enum LLMStreamLiveness {
   /// 看门狗只睡一觉:醒来时首帧已到就自行退场(此后是否被砍由空闲超时说了算——长内容
   /// **不得**因为总时长超过首帧阈值被砍);首帧未到才抛错,连带取消开流任务。
   /// `firstFrameTimeout == nil` 时完全不起任务组。
-  private static func guardedByFirstFrame<Result: Sendable>(
+  private static func guardedByFirstFrame<Input: Sendable, Result: Sendable>(
     firstFrameTimeout: TimeInterval?,
-    open: @escaping @Sendable () async throws -> AsyncThrowingStream<String, Error>,
-    consume: @escaping @Sendable (AsyncThrowingStream<String, Error>, Hooks) async throws -> Result
+    open: @escaping @Sendable () async throws -> Input,
+    consume: @escaping @Sendable (Input, Hooks) async throws -> Result
   ) async throws -> Result {
     let noProgress: @Sendable () throws -> Void = {}
     guard let firstFrameTimeout else {

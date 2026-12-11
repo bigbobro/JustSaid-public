@@ -4,7 +4,7 @@ import SwiftUI
 /// Shared day-only control. Pending values never acquire a selected date by opening the popover.
 struct TodoDeadlinePicker: View {
   @Binding var due: TodoDue
-  let now: Date
+  let referenceTime: () -> Date
   let timeZoneIdentifier: String
   var identifier: String
   var focusRequested = false
@@ -35,7 +35,7 @@ struct TodoDeadlinePicker: View {
     }
     .popover(isPresented: $isPresented, arrowEdge: .bottom) {
       TodoDeadlineCalendar(
-        due: $due, now: now, timeZoneIdentifier: timeZoneIdentifier, identifier: identifier,
+        due: $due, referenceTime: referenceTime, timeZoneIdentifier: timeZoneIdentifier, identifier: identifier,
         basis: basis)
     }
   }
@@ -51,7 +51,7 @@ struct TodoDeadlineBasis {
 
 struct TodoDeadlineCalendar: View {
   @Binding var due: TodoDue
-  let now: Date
+  let referenceTime: () -> Date
   let timeZoneIdentifier: String
   var identifier: String
   var showsShortcuts = true
@@ -81,7 +81,7 @@ struct TodoDeadlineCalendar: View {
     if case .date(let day) = due, let date = TodoCalendar.start(of: day.day, timeZone: zone) {
       return date
     }
-    return now
+    return referenceTime()
   }
   private var month: Date {
     let parts = calendar.dateComponents([.year, .month], from: reference)
@@ -104,7 +104,7 @@ struct TodoDeadlineCalendar: View {
         HStack(spacing: Tokens.V1.Space.s2xs) {
           shortcut("今天", kind: "today", offset: 0)
           shortcut("明天", kind: "tomorrow", offset: 1)
-          Button("下周") { choose(TodoDeadlineShortcuts.nextWeek(now: now, zone: zone)) }
+          Button("下周") { choose(TodoDeadlineShortcuts.nextWeek(now: referenceTime(), zone: zone)) }
             .buttonStyle(.v1Quiet)
             .runtimeAccessibilityIdentifier("\(identifier).next-week")
           Button("无期限") {
@@ -231,7 +231,9 @@ struct TodoDeadlineCalendar: View {
   }
 
   private func shortcut(_ title: String, kind: String, offset: Int) -> some View {
-    Button(title) { choose(TodoDeadlineShortcuts.day(now: now, zone: zone, offset: offset)) }
+    Button(title) {
+      choose(TodoDeadlineShortcuts.day(now: referenceTime(), zone: zone, offset: offset))
+    }
       .buttonStyle(.v1Quiet)
       .runtimeAccessibilityIdentifier("\(identifier).\(kind)")
   }

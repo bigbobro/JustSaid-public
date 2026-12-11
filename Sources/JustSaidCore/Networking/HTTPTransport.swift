@@ -138,7 +138,13 @@ public struct URLSessionHTTPTransport: HTTPTransport {
   public func lines(
     for request: URLRequest
   ) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
-    let (bytes, response) = try await session.bytes(for: request)
+    try await lines(for: request, delegate: nil)
+  }
+
+  func lines(
+    for request: URLRequest, delegate: (any URLSessionTaskDelegate)?
+  ) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
+    let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
     guard let httpResponse = response as? HTTPURLResponse else {
       throw HTTPTransportError.nonHTTPResponse
     }
@@ -166,6 +172,29 @@ public struct URLSessionHTTPTransport: HTTPTransport {
       }
     }
     return (stream, httpResponse)
+  }
+}
+
+/// Keep both the bearer and the request body inside the configured origin across redirects.
+final class SameOriginRedirect: NSObject, URLSessionTaskDelegate {
+  private let origin: URL
+
+  init(origin: URL) { self.origin = origin }
+
+  static func allows(_ url: URL, within origin: URL) -> Bool {
+    guard let scheme = origin.scheme?.lowercased(), let host = origin.host()?.lowercased(),
+      scheme == url.scheme?.lowercased(), host == url.host()?.lowercased()
+    else { return false }
+    let defaultPort = scheme == "https" ? 443 : 80
+    return (origin.port ?? defaultPort) == (url.port ?? defaultPort)
+  }
+
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+    newRequest request: URLRequest
+  ) async -> URLRequest? {
+    guard let url = request.url, Self.allows(url, within: origin) else { return nil }
+    return request
   }
 }
 

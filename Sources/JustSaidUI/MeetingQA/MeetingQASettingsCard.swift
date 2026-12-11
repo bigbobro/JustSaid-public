@@ -20,3 +20,20 @@ struct MeetingQASettingsCard: View {
     .runtimeAccessibilityIdentifier("settings.meeting-qa.card")
   }
 }
+
+/// 「模型与服务」中会中问答卡的一行。
+struct MeetingQAWebSearchSettingsRow: View {
+  @AppStorage(MeetingQASettings.webSearchDefaultsKey) private var enabled = true
+
+  var body: some View {
+    let title = "允许联网搜索"
+    let detail = "问题里说「搜一下」「查一下」时才联网。"
+    SettingsFormRow(title, labelDetail: detail) {
+      Toggle(title, isOn: $enabled)
+        .toggleStyle(.v1Switch)
+        .labelsHidden()
+        .runtimeAccessibilityIdentifier("settings.meeting-qa.web-search")
+    }
+    .runtimeAccessibilityIdentifier("settings.meeting-qa.web-search.row", probeLabel: "\(title)\n\(detail)")
+  }
+}

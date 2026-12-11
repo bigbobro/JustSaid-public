@@ -15,6 +15,7 @@ struct MeetingQATurn: Identifiable, Equatable {
   /// 提问时的会议计时(秒)。
   let askedAt: TimeInterval
   var state: State
+  var webSearch: MeetingQAWebSearch = .ordinary
 }
 
 /// 线程里的一项:一问,或「新问题」分隔线。
@@ -59,6 +60,8 @@ final class MeetingQAController: ObservableObject {
   private var task: Task<Void, Never>?
   /// 读写会议目录用的 store。验证程序指向临时会议库,生产不改。
   var store = MeetingStore()
+  var diagnostics = DiagnosticEventLedger.shared
+  var webFirstBodyTimeout = MeetingQAService.webFirstBodyTimeout
 
   init(meetingDirectory: URL?) {
     self.meetingDirectory = meetingDirectory
@@ -102,6 +105,7 @@ final class MeetingQAController: ObservableObject {
       return
     }
     turn.state = .answering(partial: "")
+    turn.webSearch = .ordinary
     items[index] = .turn(turn)
     run(turn: turn, snapshot: snapshot, settings: settings)
   }
@@ -139,7 +143,8 @@ final class MeetingQAController: ObservableObject {
     let input = MeetingQAQuestion(
       question: turn.question, askedAt: turn.askedAt, history: session.recentHistory,
       segments: snapshot.segments, topics: snapshot.topics,
-      meetingPaths: (snapshot.meetingDirectory ?? meetingDirectory).map(MeetingPaths.init(directory:)))
+      meetingPaths: (snapshot.meetingDirectory ?? meetingDirectory).map(MeetingPaths.init(directory:)),
+      allowsWebSearch: MeetingQASettings.allowsWebSearch())
     let client: any LLMClient
     do {
       // 每一问解析一次当时的选择,问到一半改设置不影响这一问。
@@ -151,12 +156,23 @@ final class MeetingQAController: ObservableObject {
       return
     }
     let store = store
+    let diagnostics = diagnostics
+    let webFirstBodyTimeout = webFirstBodyTimeout
     let turnID = turn.id
+    updateWebSearch(
+      turnID: turnID,
+      policy: MeetingQAWebSearch(
+        question: input.question, enabled: input.allowsWebSearch, client: client))
     // 一问最长几分钟;期间控制器由这个任务持有,答完即释放。
     task = Task {
       do {
-        let answer = try await MeetingQAService.ask(input, client: client, store: store) {
-          partial in
+        let answer = try await MeetingQAService.ask(
+          input, client: client, store: store, diagnostics: diagnostics,
+          webFirstBodyTimeout: webFirstBodyTimeout,
+          onFallback: { reason in
+            await self.updateWebSearch(turnID: turnID, policy: .fallback(reason))
+          }
+        ) { partial in
           Task { @MainActor in self.updatePartial(turnID: turnID, partial: partial) }
         }
         finish(turnID: turnID, question: input.question, answer: answer)
@@ -166,6 +182,12 @@ final class MeetingQAController: ObservableObject {
           context: LLMFailureContext(feature: .meetingQA, configuration: client.configuration))
       }
     }
+  }
+
+  private func updateWebSearch(turnID: UUID, policy: MeetingQAWebSearch) {
+    guard let index = position(of: turnID), case .turn(var turn) = items[index] else { return }
+    turn.webSearch = policy
+    items[index] = .turn(turn)
   }
 
   private func updatePartial(turnID: UUID, partial: String) {
@@ -182,7 +204,9 @@ final class MeetingQAController: ObservableObject {
     guard let index = position(of: turnID), case .turn(var turn) = items[index] else { return }
     turn.state = .answered(answer)
     items[index] = .turn(turn)
-    session.record(MeetingQAExchange(question: question, answer: answer.body))
+    session.record(
+      MeetingQAExchange(
+        question: question, answer: answer.body, hasWebCitations: !answer.webCitations.isEmpty))
     task = nil
   }
 

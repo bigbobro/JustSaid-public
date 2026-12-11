@@ -36,6 +36,8 @@ public struct CloudUsageRecord: Codable, Equatable, Identifiable, Sendable {
   public let cacheHitTokens: Int?
   public let cacheMissTokens: Int?
   public let reasoningTokens: Int?
+  /// nil = 没挂工具或未返回次数；0 = 挂了但模型没搜。
+  public let webSearchCalls: Int?
   public let audioDurationSeconds: Double?
   /// 这次调用的结局(08-20 传输韧性单 R3)。nil = 成功(既有档案语义不变,
   /// 成功路径不写此键);`failedOutcome` = 请求已发出但没有完成——钱可能已花,
@@ -73,7 +75,8 @@ public struct CloudUsageRecord: Codable, Equatable, Identifiable, Sendable {
     outcome: String? = nil,
     purpose: String? = nil,
     lane: String? = nil,
-    billingSource: String? = nil
+    billingSource: String? = nil,
+    webSearchCalls: Int? = nil
   ) {
     self.id = id
     self.role = role
@@ -85,6 +88,7 @@ public struct CloudUsageRecord: Codable, Equatable, Identifiable, Sendable {
     self.cacheHitTokens = cacheHitTokens
     self.cacheMissTokens = cacheMissTokens
     self.reasoningTokens = reasoningTokens
+    self.webSearchCalls = webSearchCalls
     self.audioDurationSeconds = audioDurationSeconds
     self.outcome = outcome
     self.purpose = purpose

@@ -3058,7 +3058,10 @@ extension LiveSummaryFeed {
           }
         }
         var outgoingTitle = title
-        var outgoingTimeRange = TextAssetSanitizer.sanitize(block.timeRange)
+        var outgoingTimeRange = canonicalTimeRange(
+          TextAssetSanitizer.sanitize(block.timeRange),
+          sourceIndexes: block.sourceRefs.flatMap(\.segmentIndexes),
+          segments: segments)
         if isAppend, let existingTopic {
           outgoingBullets = mergeBullets(existing: existingTopic.bullets, incoming: outgoingBullets)
           outgoingTitle = existingTopic.title
@@ -3270,6 +3273,37 @@ extension LiveSummaryFeed {
     else { return existing }
     if let oldUpper = timeRangeUpperBound(existing), newUpper <= oldUpper { return existing }
     return "\(start)–\(end)"
+  }
+
+  /// 模型写的话题时间段落盘前归一成「HH:MM:SS–HH:MM:SS」(walkthrough-1.9-fixes 票 03)。
+  /// 两端都是时:分:秒才照用。两段式不猜:schema 曾写「HH:MM–HH:MM」,模型照写成
+  /// 「00:01–00:02」(时:分,一场 7 分钟的会里大半张卡是「00:00–00:00」),而解析一侧
+  /// (`TranscriptAnchor`)一直把两段式当分:秒读,同一个串两种读法。认不出时改用本块
+  /// sourceRefs 指向的原话起止;没有 sourceRefs 用本轮输入的起止;都没有才原样保留。
+  fileprivate static func canonicalTimeRange(
+    _ raw: String,
+    sourceIndexes: [Int],
+    segments: [TranscriptSegment]
+  ) -> String {
+    let parts =
+      raw
+      .components(separatedBy: CharacterSet(charactersIn: "–—-~至"))
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }
+    if parts.count == 2,
+      parts.allSatisfy({ $0.split(separator: ":", omittingEmptySubsequences: false).count == 3 }),
+      let start = TranscriptAnchor(timecode: parts[0]).seconds,
+      let end = TranscriptAnchor(timecode: parts[1]).seconds,
+      start <= end
+    {
+      return "\(elapsedLabel(start))–\(elapsedLabel(end))"
+    }
+    let referenced = sourceIndexes.compactMap { segments[safe: $0] }
+    let basis = referenced.isEmpty ? segments : referenced
+    guard let start = basis.map(\.t0).min(), let end = basis.map(\.t1).max() else {
+      return raw
+    }
+    return "\(elapsedLabel(start))–\(elapsedLabel(end))"
   }
 
   /// "HH:MM–HH:MM" 的上界秒数。分隔符按实测容错(en/em dash、连字符、波浪号、「至」),

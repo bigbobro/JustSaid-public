@@ -186,7 +186,7 @@ struct MeetingQAPaneView: View {
   private var emptyState: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       Spacer(minLength: 0)
-      Text("只根据这场会、同项目之前的会和通用知识回答。")
+      Text("只根据这场会、同项目之前的会和通用知识回答。说「搜一下」才联网。")
         .font(Tokens.V1.Text.body.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
         .fixedSize(horizontal: false, vertical: true)
@@ -270,20 +270,59 @@ struct MeetingQAPaneView: View {
 
   @ViewBuilder
   private func answer(_ turn: MeetingQATurn) -> some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      if let notice = webFallbackNotice(turn) {
+        Text(notice)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
+          .runtimeAccessibilityIdentifier(
+            "dashboard.meeting-qa.web.notice.\(turn.id)", probeLabel: notice)
+      }
+      answerContent(turn)
+    }
+  }
+
+  private func webFallbackNotice(_ turn: MeetingQATurn) -> String? {
+    if case .failed = turn.state { return nil }
+    switch turn.webSearch {
+    case .fallback(.unsupported): return "这个模型不能联网，下面按已有知识回答。"
+    case .fallback(.rejected): return "模型服务没开联网，下面按已有知识回答。"
+    case .fallback(.timedOut): return "联网太久没结果，下面按已有知识回答。"
+    case .fallback(.off): return "联网已关，下面按已有知识回答。"
+    default: return nil
+    }
+  }
+
+  @ViewBuilder
+  private func answerContent(_ turn: MeetingQATurn) -> some View {
     switch turn.state {
     case .answering(let partial):
       // 流式写出时末尾一枚墨青块形光标(与纪要生成中的光标同一写法)。
-      (Text(partial) + Text("▌").foregroundStyle(Tokens.V1.Color.accent))
+      let waitingForWeb = partial.isEmpty && turn.webSearch == .attached
+      let text = waitingForWeb ? "正在联网查…" : partial
+      (Text(text) + Text("▌").foregroundStyle(Tokens.V1.Color.accent))
         .font(Tokens.V1.Text.body.font)
-        .foregroundStyle(partial.hasPrefix("会里没提到") ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
+        .foregroundStyle(waitingForWeb || partial.hasPrefix("会里没提到")
+          ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityLabel(partial.isEmpty ? "正在回答" : partial)
+        .accessibilityLabel(text.isEmpty ? "正在回答" : text)
+        .runtimeAccessibilityIdentifier(
+          "dashboard.meeting-qa.answering.\(turn.id)", probeLabel: text)
     case .answered(let answer):
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        answerText(answer.body.isEmpty ? "（模型没有给出正文）" : answer.body)
+        if answer.citationMarks.isEmpty || answer.body.isEmpty {
+          answerText(answer.body.isEmpty ? "（模型没有给出正文）" : answer.body)
+        } else {
+          // 整段写完才画角标；流式写出时走上面的 `.answering`，不带角标。
+          MeetingQACitedText(
+            answer: answer, dimmed: answer.body.hasPrefix("会里没提到"),
+            identifier: "dashboard.meeting-qa.answer.\(turn.id)")
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
         if !answer.sources.isEmpty {
-          sourceChips(answer.sources)
+          sourceChips(answer.sources, answer: answer, turnID: turn.id)
         }
       }
     case .failed(let advice, let message):
@@ -319,17 +358,23 @@ struct MeetingQAPaneView: View {
       .frame(maxWidth: .infinity, alignment: .leading)
   }
 
-  private func sourceChips(_ sources: [MeetingQASource]) -> some View {
+  private func sourceChips(
+    _ sources: [MeetingQASource], answer: MeetingQAAnswer, turnID: UUID
+  ) -> some View {
     // 胶囊不折行;放不下时整行换到下一行由 ViewThatFits 退成竖排。
     ViewThatFits(in: .horizontal) {
-      HStack(spacing: Tokens.V1.Space.s2xs) { chips(sources) }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) { chips(sources) }
+      HStack(spacing: Tokens.V1.Space.s2xs) { chips(sources, answer: answer, turnID: turnID) }
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        chips(sources, answer: answer, turnID: turnID)
+      }
     }
   }
 
   @ViewBuilder
-  private func chips(_ sources: [MeetingQASource]) -> some View {
-    ForEach(sources, id: \.self) { source in
+  private func chips(_ sources: [MeetingQASource], answer: MeetingQAAnswer, turnID: UUID)
+    -> some View
+  {
+    ForEach(Array(sources.enumerated()), id: \.element) { index, source in
       switch source {
       case .thisMeeting(let seconds):
         Button {
@@ -360,7 +405,38 @@ struct MeetingQAPaneView: View {
           .modifier(
             MeetingQAChip(background: Tokens.V1.Color.warnSoft, foreground: Tokens.V1.Color.warn))
           .help("这一条不是会上说的")
+      case .web(let citation):
+        webChip(
+          citation, number: citation.flatMap(answer.number(of:)),
+          identifier: "dashboard.meeting-qa.web.source.\(turnID).\(index)")
       }
+    }
+  }
+
+  @ViewBuilder
+  private func webChip(_ citation: LLMWebCitation?, number: Int?, identifier: String) -> some View {
+    let style = MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2)
+    let siteName = citation?.siteName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let domain = citation?.url.host(percentEncoded: false).map { host in
+      host.lowercased().hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+    let label = siteName.flatMap { $0.isEmpty ? nil : $0 } ?? domain ?? "网上"
+    if let citation {
+      // 站点名前是编号，和正文角标同号（prd §3.9 W2）。
+      let spoken = number.map { "\($0) \(label)" } ?? label
+      Link(destination: citation.url) {
+        HStack(spacing: Tokens.V1.Space.s2xs) {
+          if let number { Text("\(number)").fontWeight(.semibold) }
+          Text(label)
+        }
+        .modifier(style)
+      }
+      .buttonStyle(.plain)
+      .help(citation.title)
+      .accessibilityLabel(spoken)
+      .runtimeAccessibilityIdentifier(identifier, probeLabel: spoken)
+    } else {
+      Text(label).modifier(style).runtimeAccessibilityIdentifier(identifier, probeLabel: label)
     }
   }
 

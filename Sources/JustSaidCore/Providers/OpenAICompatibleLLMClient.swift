@@ -59,16 +59,42 @@ public struct LLMRequest: Equatable, Sendable {
   public let systemPrompt: String
   public let userPrompt: String
   public let expectsJSON: Bool
+  public let allowsWebSearch: Bool
 
   public init(
     systemPrompt: String,
     userPrompt: String,
-    expectsJSON: Bool = false
+    expectsJSON: Bool = false,
+    allowsWebSearch: Bool = false
   ) {
     self.systemPrompt = systemPrompt
     self.userPrompt = userPrompt
     self.expectsJSON = expectsJSON
+    self.allowsWebSearch = allowsWebSearch
   }
+}
+
+public struct LLMWebCitation: Equatable, Hashable, Sendable {
+  public let title: String
+  public let url: URL
+  public let siteName: String?
+  /// 这条引用在 `LLMResponse.text` 里的插入点，按 Unicode 标量（码位）计；可以多处，也可以没有。
+  /// 各家接口的位置形状由 `LLMWebCitationCollector` 换算到这里（prd §3.4「正文行内角标」）。
+  public var insertionPoints: [Int]
+
+  public init(title: String, url: URL, siteName: String? = nil, insertionPoints: [Int] = []) {
+    self.title = title
+    self.url = url
+    self.siteName = siteName
+    self.insertionPoints = insertionPoints
+  }
+}
+
+/// 联网的一问在服务端循环里续满上限仍没答完(Anthropic `pause_turn`)。
+/// 会中问答在正文出来前按超时降级;已有正文时按普通失败显示,沿用问答超时那句文案。
+public struct LLMWebSearchTurnLimitReached: LocalizedError, Equatable, Sendable {
+  public init() {}
+  public var errorDescription: String? { MeetingQAServiceError.timedOut.errorDescription }
 }
 
 public struct LLMResponse: Equatable, Sendable {
@@ -79,6 +105,13 @@ public struct LLMResponse: Equatable, Sendable {
   public let cacheMissTokens: Int?
   public let reasoningTokens: Int?
   public let reasoningExecution: LLMReasoningExecution?
+  public let webCitations: [LLMWebCitation]
+  public let webSearchCalls: Int?
+  public let webSearchQueries: [String]?
+  public let webPageActions: Int?
+  public let webOpenedURLs: [URL]?
+  // Responses reports its own tool activity, so a model-written marker alone is insufficient.
+  var allowsUnverifiedWebSource = true
 
   public init(
     text: String,
@@ -87,7 +120,12 @@ public struct LLMResponse: Equatable, Sendable {
     cacheHitTokens: Int? = nil,
     cacheMissTokens: Int? = nil,
     reasoningTokens: Int? = nil,
-    reasoningExecution: LLMReasoningExecution? = nil
+    reasoningExecution: LLMReasoningExecution? = nil,
+    webCitations: [LLMWebCitation] = [],
+    webSearchCalls: Int? = nil,
+    webSearchQueries: [String]? = nil,
+    webPageActions: Int? = nil,
+    webOpenedURLs: [URL]? = nil
   ) {
     self.text = text
     self.inputTokens = inputTokens
@@ -96,6 +134,11 @@ public struct LLMResponse: Equatable, Sendable {
     self.cacheMissTokens = cacheMissTokens
     self.reasoningTokens = reasoningTokens
     self.reasoningExecution = reasoningExecution
+    self.webCitations = webCitations
+    self.webSearchCalls = webSearchCalls
+    self.webSearchQueries = webSearchQueries
+    self.webPageActions = webPageActions
+    self.webOpenedURLs = webOpenedURLs
   }
 }
 
@@ -195,6 +238,8 @@ public protocol LLMClient: Sendable {
   /// true:本客户端流式解码,自行执行 `progressTimeout` 并经 `onStreamProgress` 报增量。
   /// false(默认):调用方为它套整轮时限,完成后自行补报一次写作进度。
   var streamsProgress: Bool { get }
+  /// 渠道能否在这一问附带搜索工具。适配器须显式声明支持才会收到联网请求。
+  var supportsWebSearch: Bool { get }
   /// 设置页辅助能力:返回服务商可用模型列表。不支持或失败时返回 nil,
   /// 调用方必须降级为手填,不得因此阻断配置保存。
   func availableModels() async -> [String]?
@@ -210,6 +255,7 @@ extension LLMClient {
   }
 
   public var streamsProgress: Bool { false }
+  public var supportsWebSearch: Bool { false }
 
   public func availableModels() async -> [String]? { nil }
 
@@ -217,6 +263,8 @@ extension LLMClient {
 }
 
 public struct OpenAICompatibleLLMClient: LLMClient {
+  public let supportsWebSearch: Bool
+
   /// 会中总结的**首帧超时**。30 秒已被 2026-08-10 事故实证打穿(中转站排队/冷启动常落在
   /// 30–45 秒带,整轮 100% 失败并在网关记 `client_gone`);上界受快通道最坏检出预算约束,
   /// 见 `Verification/SummaryEngine/main.swift` 的预算不变量。
@@ -248,11 +296,31 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     firstFrameTimeout: TimeInterval? = nil,
     diagnosticsLedger: DiagnosticEventLedger = .shared
   ) {
+    self.init(
+      configuration: configuration,
+      transport: transport,
+      idleTimeout: idleTimeout,
+      firstFrameTimeout: firstFrameTimeout,
+      diagnosticsLedger: diagnosticsLedger,
+      deepSeekWebSearchEnabled: false)
+  }
+
+  /// 生产默认在真实验收通过后开启。离线验收用合成流显式启用同一条链路。
+  package init(
+    configuration: LLMClientConfiguration,
+    transport: any HTTPTransport,
+    idleTimeout: TimeInterval = 30,
+    firstFrameTimeout: TimeInterval? = nil,
+    diagnosticsLedger: DiagnosticEventLedger,
+    deepSeekWebSearchEnabled: Bool
+  ) {
     self.configuration = configuration
     self.transport = transport
     self.idleTimeout = idleTimeout
     self.firstFrameTimeout = firstFrameTimeout
     self.diagnosticsLedger = diagnosticsLedger
+    self.supportsWebSearch = configuration.providerID == "deepseek" && deepSeekWebSearchEnabled
+      || configuration.providerID == "custom-openai-compatible"
   }
 
   public func complete(_ request: LLMRequest) async throws -> LLMResponse {
@@ -297,6 +365,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     let retryGroup = context?.retryGroup
     let callID = UUID().uuidString.lowercased()
     let startedAt = Date()
+    let attachesWebSearch = supportsWebSearch && request.allowsWebSearch
     let allowsFallback = configuration.providerID == "custom-openai-compatible"
     var knowledge =
       allowsFallback
@@ -309,9 +378,14 @@ public struct OpenAICompatibleLLMClient: LLMClient {
           level: configuration.reasoningEffort,
           offStyle: knowledge.ignoredOffStyle ?? .enableThinking)
       : ReasoningAttempt(
-        level: configuration.reasoningEffort,
+        level: attachesWebSearch ? .off : configuration.reasoningEffort,
         offStyle: configuration.providerID == "deepseek" ? .thinkingDisabled : .enableThinking)
+    let usesResponses = allowsFallback && request.allowsWebSearch
+    let responsesEndpoint = usesResponses ? Self.responsesURL(from: configuration.baseURL) : nil
+    let timeline = responsesEndpoint.map { _ in ResponsesStreamTimeline(startedAt: startedAt) }
+    let endpointFingerprint = Self.endpointFingerprint(responsesEndpoint ?? configuration.baseURL)
     var wireReasoning: String {
+      if usesResponses { return Self.wireReasoningEffort(execution.level) ?? "off" }
       if execution.level == .off, execution.offStyle == .reasoningNone { return "none" }
       return Self.wireReasoningEffort(execution.level) ?? "off"
     }
@@ -328,11 +402,11 @@ public struct OpenAICompatibleLLMClient: LLMClient {
         meetingHash: meetingHash,
         providerID: configuration.providerID,
         model: configuration.model,
-        endpointFingerprint: Self.endpointFingerprint(configuration.baseURL),
+        endpointFingerprint: endpointFingerprint,
         requestedReasoning: configuration.requestedReasoningEffort.rawValue,
         effectiveReasoning: execution.level.rawValue,
         wireReasoning: wireReasoning,
-        reasoningOffStyle: execution.level == .off ? execution.offStyle.rawValue : nil,
+        reasoningOffStyle: !usesResponses && execution.level == .off ? execution.offStyle.rawValue : nil,
         stream: true,
         expectsJSON: request.expectsJSON,
         timeoutProfile:
@@ -344,61 +418,69 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     )
     do {
       let instrumented: InstrumentedResult
-      var isFinalFallback = false
-      while true {
-        try Task.checkCancellation()
-        do {
-          instrumented = try await completeInstrumented(
-            request,
-            execution: execution,
-            progressTimeout: progressTimeout,
-            onStreamProgress: onStreamProgress,
-            startedAt: startedAt
-          )
-          break
-        } catch {
-          if isFinalFallback || Task.isCancelled || error is CancellationError { throw error }
-          // 上一写法被静默忽略但拿到过 200：探索新写法的任何失败都不能让调用比改动前更差。
-          // 探索对象包括新的关闭写法，以及所有关法耗尽后改发的 low。
-          if allowsFallback, configuration.reasoningEffort == .off,
-            let ignored = knowledge.ignoredOffStyle,
-            execution.level == .off
-              ? execution.offStyle != ignored
-                && !knowledge.confirmedOffStyles.contains(execution.offStyle)
-              : execution.level == .low
-                && knowledge.confirmedLevels[.off]?.contains(.low) != true
-          {
-            knowledge.recordExplorationFailure(
-              execution, clientSide: Self.isClientSideFailure(error))
+      if let responsesEndpoint, let timeline {
+        instrumented = try await completeResponses(
+          request, endpoint: responsesEndpoint, level: execution.level, timeline: timeline,
+          progressTimeout: progressTimeout, onStreamProgress: onStreamProgress)
+      } else {
+        var isFinalFallback = false
+        while true {
+          try Task.checkCancellation()
+          do {
+            instrumented = try await completeInstrumented(
+              request,
+              execution: execution,
+              attachesWebSearch: attachesWebSearch,
+              progressTimeout: progressTimeout,
+              onStreamProgress: onStreamProgress,
+              startedAt: startedAt
+            )
+            break
+          } catch {
+            if isFinalFallback || Task.isCancelled || error is CancellationError { throw error }
+            // 上一写法被静默忽略但拿到过 200：探索新写法的任何失败都不能让调用比改动前更差。
+            // 探索对象包括新的关闭写法，以及所有关法耗尽后改发的 low。
+            if allowsFallback, configuration.reasoningEffort == .off,
+              let ignored = knowledge.ignoredOffStyle,
+              execution.level == .off
+                ? execution.offStyle != ignored
+                  && !knowledge.confirmedOffStyles.contains(execution.offStyle)
+                : execution.level == .low
+                  && knowledge.confirmedLevels[.off]?.contains(.low) != true
+            {
+              knowledge.recordExplorationFailure(
+                execution, clientSide: Self.isClientSideFailure(error))
+              if let reasoningFallback { knowledge = await reasoningFallback.merge(knowledge) }
+              execution = ReasoningAttempt(level: .off, offStyle: ignored)
+              isFinalFallback = true
+              continue
+            }
+            guard allowsFallback, Self.isReasoningRejection(error, attempt: execution) else {
+              throw error
+            }
+            knowledge.reject(execution)
             if let reasoningFallback { knowledge = await reasoningFallback.merge(knowledge) }
-            execution = ReasoningAttempt(level: .off, offStyle: ignored)
-            isFinalFallback = true
-            continue
+            guard let next = knowledge.resolve(configuration.reasoningEffort), next != execution
+            else { throw error }
+            execution = next
           }
-          guard allowsFallback, Self.isReasoningRejection(error, attempt: execution) else {
-            throw error
+        }
+        if allowsFallback {
+          if instrumented.response.reasoningExecution?.offIgnored == true {
+            knowledge.reject(execution)
+            knowledge.observedIgnoredOff = true
+            knowledge.recordSuccess(execution)
+            if execution.level == .off { knowledge.ignoredOffStyle = execution.offStyle }
+          } else {
+            knowledge.recordSuccess(execution)
+            knowledge.confirmedLevels[configuration.reasoningEffort, default: []].insert(
+              execution.level)
+            if execution.level == .off { knowledge.confirmedOffStyles.insert(execution.offStyle) }
           }
-          knowledge.reject(execution)
-          if let reasoningFallback { knowledge = await reasoningFallback.merge(knowledge) }
-          guard let next = knowledge.resolve(configuration.reasoningEffort), next != execution
-          else { throw error }
-          execution = next
+          if let reasoningFallback { _ = await reasoningFallback.merge(knowledge) }
         }
       }
-      if allowsFallback {
-        if instrumented.response.reasoningExecution?.offIgnored == true {
-          knowledge.reject(execution)
-          knowledge.observedIgnoredOff = true
-          knowledge.recordSuccess(execution)
-          if execution.level == .off { knowledge.ignoredOffStyle = execution.offStyle }
-        } else {
-          knowledge.recordSuccess(execution)
-          knowledge.confirmedLevels[configuration.reasoningEffort, default: []].insert(
-            execution.level)
-          if execution.level == .off { knowledge.confirmedOffStyles.insert(execution.offStyle) }
-        }
-        if let reasoningFallback { _ = await reasoningFallback.merge(knowledge) }
-      }
+      let metrics = timeline?.snapshot()
       diagnosticsLedger.append(
         event: "modelCall.finish",
         source: "OpenAICompatibleLLMClient",
@@ -412,12 +494,12 @@ public struct OpenAICompatibleLLMClient: LLMClient {
           meetingHash: meetingHash,
           providerID: configuration.providerID,
           model: configuration.model,
-          endpointFingerprint: Self.endpointFingerprint(configuration.baseURL),
+          endpointFingerprint: endpointFingerprint,
           requestedReasoning: configuration.requestedReasoningEffort.rawValue,
           effectiveReasoning: instrumented.response.reasoningExecution?.effectiveLevel?.rawValue
             ?? "unknown",
           wireReasoning: wireReasoning,
-          reasoningOffStyle: execution.level == .off ? execution.offStyle.rawValue : nil,
+          reasoningOffStyle: !usesResponses && execution.level == .off ? execution.offStyle.rawValue : nil,
           stream: true,
           expectsJSON: request.expectsJSON,
           attempt: attempt,
@@ -434,12 +516,24 @@ public struct OpenAICompatibleLLMClient: LLMClient {
           latencyMs: Int(Date().timeIntervalSince(startedAt) * 1_000),
           firstFrameMs: instrumented.firstFrameMs,
           responseBytes: instrumented.responseBytes,
-          charged: "completed"
+          charged: "completed",
+          firstReasoningMs: metrics?.firstReasoningMs, firstOutputMs: metrics?.firstOutputMs,
+          reasoningSummaryEvents: metrics?.reasoningSummaryEvents,
+          outputDeltaEvents: metrics?.outputDeltaEvents, keepaliveLines: metrics?.keepaliveLines,
+          maxGapMs: metrics?.maxGapMs, lastByteAgoMs: metrics?.lastByteAgoMs,
+          lastEventType: metrics?.lastEventType
         )
       )
       return instrumented.response
     } catch {
-      let status = (error as? HTTPTransportError)?.statusCode
+      let responsesRejection = error as? CustomResponsesWebSearchRejection
+      let streamFailure = error as? OpenAIResponsesStreamFailure
+      let diagnosticError: Error =
+        (responsesRejection?.failure as Error?)
+        ?? streamFailure.map { LLMClientError.streamFailed($0.kind.rawValue) as Error }
+        ?? error
+      let status = (diagnosticError as? HTTPTransportError)?.statusCode
+      let metrics = timeline?.snapshot()
       diagnosticsLedger.append(
         event: "modelCall.finish",
         severity: .error,
@@ -454,36 +548,111 @@ public struct OpenAICompatibleLLMClient: LLMClient {
           meetingHash: meetingHash,
           providerID: configuration.providerID,
           model: configuration.model,
-          endpointFingerprint: Self.endpointFingerprint(configuration.baseURL),
+          endpointFingerprint: endpointFingerprint,
           requestedReasoning: configuration.requestedReasoningEffort.rawValue,
           effectiveReasoning: execution.level.rawValue,
           wireReasoning: wireReasoning,
-          reasoningOffStyle: execution.level == .off ? execution.offStyle.rawValue : nil,
+          reasoningOffStyle: !usesResponses && execution.level == .off ? execution.offStyle.rawValue : nil,
           stream: true,
           expectsJSON: request.expectsJSON,
           attempt: attempt,
           retryGroup: retryGroup,
-          stage: Self.diagnosticStage(for: error),
+          stage: Self.diagnosticStage(for: diagnosticError),
           outcome: error is CancellationError ? "cancelled" : "failure",
-          category: DiagnosticSanitizer.category(for: error),
+          category: DiagnosticSanitizer.category(for: diagnosticError),
           httpStatus: status,
-          providerErrorCode: (error as? HTTPTransportError)?.providerErrorCode,
+          providerErrorCode: streamFailure?.code ?? (diagnosticError as? HTTPTransportError)?.providerErrorCode,
           latencyMs: Int(Date().timeIntervalSince(startedAt) * 1_000),
-          parseShape: Self.diagnosticParseShape(for: error),
+          firstFrameMs: metrics?.firstFrameMs, responseBytes: metrics?.responseBytes,
+          parseShape: Self.diagnosticParseShape(for: diagnosticError),
           charged: error is CancellationError ? "unknown" : "possiblySent",
+          firstReasoningMs: metrics?.firstReasoningMs, firstOutputMs: metrics?.firstOutputMs,
+          reasoningSummaryEvents: metrics?.reasoningSummaryEvents,
+          outputDeltaEvents: metrics?.outputDeltaEvents, keepaliveLines: metrics?.keepaliveLines,
+          maxGapMs: metrics?.maxGapMs, lastByteAgoMs: metrics?.lastByteAgoMs,
+          lastEventType: metrics?.lastEventType,
           // 服务端点名被拒的参数名(白名单内)。没有它，整场 400 只能在诊断包里留下
           // 一个笼统的 `invalid_request`，根因无法回读(2026-10-19 事故)。
-          providerErrorParam: (error as? HTTPTransportError)?.providerErrorParam,
-          safeErrorSummary: DiagnosticSanitizer.summary(for: error)
+          providerErrorParam: streamFailure?.param.map {
+            OpenAIResponses.namesWebSearchTool($0) ? "tools" : $0
+          } ?? (diagnosticError as? HTTPTransportError)?.providerErrorParam,
+          safeErrorSummary: DiagnosticSanitizer.summary(for: diagnosticError)
         )
       )
-      throw error
+      throw streamFailure == nil ? error : diagnosticError
+    }
+  }
+
+  private func completeResponses(
+    _ request: LLMRequest, endpoint: URL, level: ReasoningEffortLevel,
+    timeline: ResponsesStreamTimeline, progressTimeout: TimeInterval?,
+    onStreamProgress: (@Sendable (LLMStreamProgress) throws -> Void)?
+  ) async throws -> InstrumentedResult {
+    guard LLMEndpointPolicy.openAICompatible.allows(endpoint),
+      SameOriginRedirect.allows(endpoint, within: configuration.baseURL)
+    else { throw LLMClientError.insecureEndpoint }
+    let urlRequest = try OpenAIResponses.makeRequest(
+      request, endpoint: endpoint, model: configuration.model, bearer: configuration.apiKey,
+      reasoningEffort: Self.wireReasoningEffort(level), idleTimeout: idleTimeout)
+    do {
+      let response = try await OpenAIResponses.complete(
+        urlRequest, transport: transport, firstFrameTimeout: firstFrameTimeout,
+        progressTimeout: progressTimeout, onStreamProgress: onStreamProgress,
+        timeline: timeline, allowsWebSearch: request.allowsWebSearch,
+        reasoningExecution: LLMReasoningExecution(
+          requestedLevel: configuration.requestedReasoningEffort,
+          effectiveLevel: level, offStyle: nil, offIgnored: false),
+        gatewayOrigin: configuration.baseURL)
+      let metrics = timeline.snapshot()
+      return InstrumentedResult(
+        response: response, firstFrameMs: metrics.firstFrameMs, responseBytes: metrics.responseBytes)
+    } catch let failure as OpenAIResponsesHTTPFailure {
+      if Self.isResponsesWebSearchRejection(failure) {
+        throw CustomResponsesWebSearchRejection(failure: failure.transportError)
+      }
+      throw failure.transportError
+    }
+  }
+
+  private static let dottedToolPath = try! NSRegularExpression(
+    pattern: #"\Atools\.[0-9]+(?:\.[A-Za-z0-9_-]+)*\z"#)
+
+  private static let responsesNonCapabilityErrors: Set<String> = [
+    "authentication_error", "invalid_api_key", "invalid_authentication", "invalid_token",
+    "unauthorized", "insufficient_quota", "quota_exceeded", "billing_error",
+    "insufficient_balance", "balance_not_enough", "rate_limit_error", "rate_limit_exceeded",
+    "too_many_requests",
+  ]
+
+  private static func isResponsesWebSearchRejection(_ error: OpenAIResponsesHTTPFailure) -> Bool {
+    // A gateway can wrap an authentication or quota failure in a nonstandard HTTP status.
+    if [error.type, error.code].compactMap({ $0 }).contains(where: responsesNonCapabilityErrors.contains) {
+      return false
+    }
+    switch error.status {
+    case 200, 404, 405:
+      return true
+    case 400, 403, 422:
+      let parameterCodes = ["invalid_value", "unsupported_value", "unknown_parameter", "unsupported_parameter"]
+      guard error.type == nil || error.type == "invalid_request_error",
+        error.code == nil || parameterCodes.contains(error.code ?? "")
+      else { return false }
+      if let param = error.rawParameter,
+        OpenAIResponses.namesWebSearchTool(param)
+          || dottedToolPath.firstMatch(in: param, range: NSRange(param.startIndex..., in: param)) != nil
+      {
+        return true
+      }
+      return error.status == 422 && error.validationLocationFields.contains("tools")
+    default:
+      return false
     }
   }
 
   private func completeInstrumented(
     _ request: LLMRequest,
     execution: ReasoningAttempt,
+    attachesWebSearch: Bool,
     progressTimeout: TimeInterval?,
     onStreamProgress: (@Sendable (LLMStreamProgress) throws -> Void)?,
     startedAt: Date
@@ -527,12 +696,14 @@ public struct OpenAICompatibleLLMClient: LLMClient {
         enableThinking: off && execution.offStyle == .enableThinking ? false : nil,
         thinking: off && execution.offStyle == .thinkingDisabled
           ? ThinkingMode(type: "disabled") : nil,
-        reasoningEffort: wireReasoning
+        reasoningEffort: wireReasoning,
+        tools: attachesWebSearch ? [ChatCompletionTool(type: "deepseek_web_search")] : nil
       )
     )
 
     let accumulated = try await streamGuardedByLiveness(
       urlRequest,
+      readsDeepSeekWebSearch: attachesWebSearch,
       progressTimeout: progressTimeout,
       onStreamProgress: onStreamProgress,
       startedAt: startedAt
@@ -559,7 +730,11 @@ public struct OpenAICompatibleLLMClient: LLMClient {
           effectiveLevel: off && accumulated.observedReasoning ? nil : execution.level,
           offStyle: off ? execution.offStyle : nil,
           offIgnored: off && accumulated.observedReasoning
-        )
+        ),
+        webCitations: accumulated.deepSeekWeb?.citations.finish(text: accumulated.content).citations
+          ?? [],
+        webSearchCalls: accumulated.deepSeekWebSearchCalls,
+        webSearchQueries: accumulated.deepSeekWeb?.queries
       ),
       firstFrameMs: accumulated.firstFrameMs,
       responseBytes: accumulated.responseBytes
@@ -577,6 +752,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
   /// 期限与终态语义在 `LLMStreamLiveness`,各协议适配器共用。
   private func streamGuardedByLiveness(
     _ urlRequest: URLRequest,
+    readsDeepSeekWebSearch: Bool,
     progressTimeout: TimeInterval?,
     onStreamProgress: (@Sendable (LLMStreamProgress) throws -> Void)?,
     startedAt: Date
@@ -589,6 +765,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
       consume: { stream, hooks in
         try await Self.consumeSSE(
           stream,
+          readsDeepSeekWebSearch: readsDeepSeekWebSearch,
           onFirstFrame: hooks.onFirstFrame,
           onDecodedProgress: hooks.onDecodedProgress,
           onStreamProgress: onStreamProgress,
@@ -609,6 +786,8 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     var cacheHitTokens: Int?
     var cacheMissTokens: Int?
     var reasoningTokens: Int?
+    var deepSeekWeb: DeepSeekWebChunk.Delta?
+    var deepSeekWebSearchCalls: Int?
     var firstFrameMs: Int?
     var responseBytes = 0
   }
@@ -626,6 +805,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
   /// - 上游抛错 -> 原样上抛。
   private static func consumeSSE(
     _ stream: AsyncThrowingStream<String, Error>,
+    readsDeepSeekWebSearch: Bool,
     onFirstFrame: (@Sendable () -> Void)? = nil,
     onDecodedProgress: (@Sendable () throws -> Void)? = nil,
     onStreamProgress: (@Sendable (LLMStreamProgress) throws -> Void)? = nil,
@@ -733,6 +913,19 @@ public struct OpenAICompatibleLLMClient: LLMClient {
         }
         if delta.content != nil || delta.reasoningContent != nil {
           emitProgressIfNeeded()
+        }
+      }
+      if readsDeepSeekWebSearch,
+        let web = try? JSONDecoder().decode(DeepSeekWebChunk.self, from: data)
+      {
+        // server_tool_event 在 choice 上，可伴随空 delta。只在实际正文到达时报告写作；
+        // 引用和工具调用在收尾 delta，用量也随收尾块返回。
+        if let delta = web.choices?.first?.delta, delta.annotations != nil || delta.steps != nil {
+          accumulated.deepSeekWeb = delta
+        }
+        if let usage = web.usage {
+          // DeepSeek 在所有工具计数为零时省略 server_tool_use。缺整块 usage 仍为 nil。
+          accumulated.deepSeekWebSearchCalls = usage.serverToolUse == nil ? 0 : usage.serverToolUse?.toolSearch
         }
       }
       if let usage = chunk.usage {
@@ -979,6 +1172,13 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     return baseURL.appendingPathComponent("chat/completions")
   }
 
+  private static func responsesURL(from baseURL: URL) -> URL {
+    let trimmedPath = baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+    let root = trimmedPath.hasSuffix("chat/completions")
+      ? baseURL.deletingLastPathComponent().deletingLastPathComponent() : baseURL
+    return root.appendingPathComponent("responses")
+  }
+
   private static func modelsURL(from baseURL: URL) -> URL? {
     let trimmedPath = baseURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
     if trimmedPath.hasSuffix("chat/completions") {
@@ -992,6 +1192,11 @@ public struct OpenAICompatibleLLMClient: LLMClient {
   }
 }
 
+/// Emitted only by the custom Responses adapter before any answer text.
+struct CustomResponsesWebSearchRejection: Error {
+  let failure: HTTPTransportError
+}
+
 private struct ChatCompletionRequest: Encodable {
   let model: String
   let messages: [Message]
@@ -1001,6 +1206,7 @@ private struct ChatCompletionRequest: Encodable {
   let enableThinking: Bool?
   let thinking: ThinkingMode?
   let reasoningEffort: String?
+  let tools: [ChatCompletionTool]?
 
   enum CodingKeys: String, CodingKey {
     case model
@@ -1011,6 +1217,152 @@ private struct ChatCompletionRequest: Encodable {
     case enableThinking = "enable_thinking"
     case thinking
     case reasoningEffort = "reasoning_effort"
+    case tools
+  }
+}
+
+private struct ChatCompletionTool: Encodable {
+  let type: String
+}
+
+/// 只在已挂 DeepSeek 搜索时解码的 Chat Completions 扩展。
+private struct DeepSeekWebChunk: Decodable {
+  struct Choice: Decodable {
+    let delta: Delta?
+  }
+
+  struct Delta: Decodable {
+    struct Annotation: Decodable {
+      struct Citation: Decodable {
+        let url: String
+        let title: String?
+        /// 相对 `message.content`,按 Unicode 码位计(DeepSeek 文档,查阅 2026-12-11)。
+        let endIndex: Int?
+
+        enum CodingKeys: String, CodingKey {
+          case url, title
+          case endIndex = "end_index"
+        }
+
+        init(from decoder: any Decoder) throws {
+          let values = try decoder.container(keyedBy: CodingKeys.self)
+          url = try values.decode(String.self, forKey: .url)
+          title = try? values.decode(String.self, forKey: .title)
+          endIndex = try? values.decode(Int.self, forKey: .endIndex)
+        }
+      }
+      let type: String?
+      let urlCitation: Citation?
+
+      enum CodingKeys: String, CodingKey {
+        case type
+        case urlCitation = "url_citation"
+      }
+
+      init(from decoder: any Decoder) throws {
+        let values = try? decoder.container(keyedBy: CodingKeys.self)
+        type = try? values?.decode(String.self, forKey: .type)
+        urlCitation = try? values?.decode(Citation.self, forKey: .urlCitation)
+      }
+    }
+
+    struct Step: Decodable {
+      struct Call: Decodable {
+        struct Action: Decodable {
+          let type: String
+          let queries: [String]?
+        }
+        struct Source: Decodable {
+          let url: String
+          let siteName: String?
+
+          enum CodingKeys: String, CodingKey {
+            case url
+            case siteName = "site_name"
+          }
+        }
+        let type: String?
+        let action: Action?
+        let sources: [Source]?
+      }
+      let calls: [Call]?
+    }
+
+    let annotations: [Annotation]?
+    let steps: [Step]?
+
+    enum CodingKeys: String, CodingKey {
+      case annotations
+      case steps = "server_tool_calls"
+    }
+
+    init(from decoder: any Decoder) throws {
+      let values = try decoder.container(keyedBy: CodingKeys.self)
+      annotations = try? values.decode([Annotation].self, forKey: .annotations)
+      steps = try? values.decode([Step].self, forKey: .steps)
+    }
+
+    private var searchCalls: [Step.Call] {
+      (steps ?? []).flatMap { $0.calls ?? [] }.filter {
+        $0.type == "deepseek_web_search" && $0.action?.type == "search"
+      }
+    }
+
+    /// 引用和插入点(`end_index`,相对未去首尾空白的 `message.content`),交给票 10 的入口换算。
+    var citations: LLMWebCitationCollector {
+      let siteNames = Dictionary(
+        searchCalls.flatMap { $0.sources ?? [] }.compactMap { source in
+          source.siteName.map { (source.url, $0) }
+        }, uniquingKeysWith: { first, _ in first })
+      var collector = LLMWebCitationCollector()
+      for annotation in annotations ?? [] {
+        guard annotation.type == "url_citation", let citation = annotation.urlCitation,
+          let url = URL(string: citation.url)
+        else { continue }
+        // Chat Completions 不知道标题时把网址写进 title(DeepSeek Web Tools 文档,查阅 2026-12-11),
+        // 按没有标题交给入口,悬停和朗读名才会写域名(W2c)。
+        let title = citation.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+          == citation.url.trimmingCharacters(in: .whitespacesAndNewlines) ? nil : citation.title
+        collector.addURLCitation(
+          url: url, title: title, siteName: siteNames[citation.url],
+          endIndex: citation.endIndex)
+      }
+      return collector
+    }
+
+    var queries: [String]? {
+      let queries = searchCalls.flatMap { $0.action?.queries ?? [] }
+      return queries.isEmpty ? nil : queries
+    }
+  }
+
+  struct Usage: Decodable {
+    struct ServerToolUse: Decodable {
+      let toolSearch: Int?
+
+      enum CodingKeys: String, CodingKey {
+        case toolSearch = "tool_search"
+      }
+    }
+
+    let serverToolUse: ServerToolUse?
+
+    enum CodingKeys: String, CodingKey {
+      case serverToolUse = "server_tool_use"
+    }
+  }
+
+  let choices: [Choice]?
+  let usage: Usage?
+
+  enum CodingKeys: String, CodingKey {
+    case choices, usage
+  }
+
+  init(from decoder: any Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    choices = try? values.decode([Choice].self, forKey: .choices)
+    usage = try? values.decode(Usage.self, forKey: .usage)
   }
 }
 

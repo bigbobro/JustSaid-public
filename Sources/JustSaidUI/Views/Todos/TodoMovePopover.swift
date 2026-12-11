@@ -143,10 +143,10 @@ struct TodoMovePopover: View {
     if move.target == .importantUrgent || move.target == .urgentNotImportant {
       HStack(spacing: Tokens.V1.Space.xs) {
         dayChoice(
-          "今天", day: TodoDeadlineShortcuts.day(now: model.now, zone: zone, offset: 0),
+          "今天", day: { TodoDeadlineShortcuts.day(now: model.now, zone: zone, offset: 0) },
           identifier: "today", move: move)
         dayChoice(
-          "明天", day: TodoDeadlineShortcuts.day(now: model.now, zone: zone, offset: 1),
+          "明天", day: { TodoDeadlineShortcuts.day(now: model.now, zone: zone, offset: 1) },
           identifier: "tomorrow", move: move)
         calendarChoice(move)
       }
@@ -154,10 +154,10 @@ struct TodoMovePopover: View {
       VStack(spacing: Tokens.V1.Space.xs) {
         HStack(spacing: Tokens.V1.Space.xs) {
           dayChoice(
-            "后天", day: TodoDeadlineShortcuts.day(now: model.now, zone: zone, offset: 2),
+            "后天", day: { TodoDeadlineShortcuts.day(now: model.now, zone: zone, offset: 2) },
             identifier: "day-after-tomorrow", move: move, includesDate: true)
           dayChoice(
-            "下周一", day: TodoDeadlineShortcuts.nextWeek(now: model.now, zone: zone),
+            "下周一", day: { TodoDeadlineShortcuts.nextWeek(now: model.now, zone: zone) },
             identifier: "next-monday", move: move, includesDate: true)
         }
         HStack(spacing: Tokens.V1.Space.xs) {
@@ -170,20 +170,22 @@ struct TodoMovePopover: View {
   }
 
   private func dayChoice(
-    _ title: String, day: String?, identifier: String, move: TodoQuadrantMove,
+    _ title: String, day readDay: @escaping () -> String?, identifier: String, move: TodoQuadrantMove,
     includesDate: Bool = false
   ) -> some View {
-    let due = day.map {
-      TodoDue.date(TodoDay(day: $0, timeZoneIdentifier: move.timeZoneIdentifier))
+    let day = readDay()
+    let rejection = day.flatMap {
+      model.moveDueRejection(.date(TodoDay(day: $0, timeZoneIdentifier: move.timeZoneIdentifier)))
     }
-    let rejection = due.flatMap(model.moveDueRejection)
     return choice(
       includesDate ? "\(title) \(day.map(TodoText.monthDay) ?? "")" : title,
       selected: move.dueMode == .date && day == move.day
     ) {
-      if let due { choose(due) }
+      if let day = readDay() {
+        choose(.date(TodoDay(day: day, timeZoneIdentifier: move.timeZoneIdentifier)))
+      }
     }
-    .disabled(due == nil || rejection != nil)
+    .disabled(day == nil || rejection != nil)
     .help(rejection ?? day ?? "日期不可用")
     .runtimeAccessibilityIdentifier("todos.move.\(identifier)")
   }
@@ -199,7 +201,7 @@ struct TodoMovePopover: View {
               choose($0)
               showsCalendar = false
             }),
-          now: model.now, timeZoneIdentifier: move.timeZoneIdentifier,
+          referenceTime: { model.now }, timeZoneIdentifier: move.timeZoneIdentifier,
           identifier: "todos.move.date", showsShortcuts: false, showsPending: false,
           dateRejection: { model.moveDueRejection(.date($0)) })
       }

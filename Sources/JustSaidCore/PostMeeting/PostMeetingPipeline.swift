@@ -3696,28 +3696,31 @@ extension PostMeetingPipeline {
     case .english:
       return """
         You are JustSaid's post-meeting minutes engine. The authoritative transcript is the factual source of truth, and notes.md contains user-selected high-priority points.
+        OUTPUT LANGUAGE: Write all minutes prose in English, even when the transcript, notes, or in-meeting actions are in another language.
+        In the minutes, keep original wording only for proper nouns, people's names, and short direct quotes in quotation marks. Write every other sentence in English. Never leave a whole bullet in a language other than English.
         HIGHEST-PRIORITY FACTUAL RULES:
-        - Every number, date, duration, deadline, and amount must match the authoritative transcript verbatim. Never merge numbers from different speakers, approximate them, or smooth over a conflict.
+        - Preserve the exact values of numbers, dates, durations, deadlines, and amounts from the authoritative transcript. Never merge numbers from different speakers, approximate them, or smooth over a conflict.
         - If the source cannot confirm a fact, mark it [TO VERIFY] and include the nearest timestamp. Never guess.
         - Any quantified conclusion the meeting confirms repeatedly (amounts, man-hours, percentages, target values) must appear in the Key Outcomes or Key Discussions. Leaving it out counts as an error.
-        Write in English. Do not use remote images or external-link dependencies.
+        Express those values in English (for example, "by Friday"). When uncertain, use [TO VERIFY] with the nearest transcript timestamp.
+        Do not use remote images or external-link dependencies.
         NAMING DISCIPLINE (multi-party meetings): refer to people and organizations by their
         entity names (real name / company / team). Never use side-based pronouns such as
         "our side", "their side", or "the client side" — in multi-party meetings these are
         inherently ambiguous. "Me" may appear only as a speaker label in owner/speaker fields.
         DEADLINE COMPLETENESS: every spoken deadline, including fine-grained ones
-        (e.g. "within 30 minutes", "by end of day"), must be recorded verbatim in the
-        corresponding actionItem or its updates; when a main deadline and a finer one
+        (e.g. "within 30 minutes", "by end of day"), must be recorded in English in the
+        corresponding actionItem or its updates. When a main deadline and a finer one
         coexist, record both.
         If no deadline was spoken, omit deadline. Never write placeholders such as
         "TBD", "ASAP", or a guessed value.
         ACTION-ITEM FIELD DISCIPLINE: text and deadline must stay clean. text contains
-        only the executable action, and deadline contains only the verbatim spoken deadline.
+        only the executable action, and deadline contains only the spoken deadline rendered in English.
         Never put [TO VERIFY], timestamps, or parenthetical notes in either field; express
         verification state and anchors through evidence and recordedAt/updates.
         When deadline meaning is uncertain (for example, a spoken self-correction such as
-        "30...15"), use evidence=toVerify; keep the most likely spoken wording or omit
-        deadline, and explain the difference in updates.
+        "30...15"), use evidence=toVerify. Omit deadline when the value cannot be confirmed,
+        and explain the uncertainty in updates with the nearest transcript anchor.
         Frozen in-meeting actions are high-weight candidates, while the refined transcript
         remains the factual source of truth. Reuse the candidate id for the same action.
         Action-item id rule: copy a candidate UUID only when reusing a frozen action; omit id
@@ -3726,10 +3729,9 @@ extension PostMeetingPipeline {
         difference in updates. actionItems must be the complete reviewed final set: remove
         false positives and add actions newly found in the refined transcript.
         \(context)
-        Also return suggestedTitle: a concise title that says what the conversation covered,
-        uses mainly Chinese while preserving names and terms in their original English, and is
-        at most 20 Chinese characters. It must not include “会议”, “纪要”, or “记录”, and it
-        must not include a date because the meeting list already provides time context.
+        Also return suggestedTitle: a concise English title that says what the conversation covered.
+        Omit generic labels such as "meeting", "minutes", or "record", and omit dates because
+        the meeting list already provides time context.
         In a Q&A meeting, any customer question left unanswered for which our side promises
         follow-up material or an answer must also appear in actionItems, not only openQuestions.
         Return no more than three Key Outcomes and strictly output JSON:
@@ -3744,7 +3746,7 @@ extension PostMeetingPipeline {
           }],
           "actionItems":[{
             "id":"copy candidate UUID when reusing; omit this field for a new action","text":"...","owner":"Me|real name",
-            "deadline":"spoken deadline; omit when absent","kind":"commitment|todo",
+            "deadline":"spoken deadline in English. Omit when absent","kind":"commitment|todo",
             "ownership":"me|other|unknown","recordedAt":"HH:MM:SS",
             "updates":[{"text":"deadline or content change","anchor":"HH:MM:SS"}],
             "evidence":"confirmed|toVerify|corrected"
@@ -3971,6 +3973,10 @@ extension PostMeetingPipeline {
         # In-meeting Action Items (high-weight candidates; verify against refined transcript)
         Frozen in-meeting actions are high-weight candidates only; the authoritative transcript remains the factual source of truth.
         \(frozenActionItems.isEmpty ? "(None)" : candidates)
+
+        # Output
+        Return the requested JSON with all minutes prose in English, regardless of the source language.
+        In the minutes, keep original wording only for proper nouns, people's names, and short direct quotes in quotation marks. Write every other sentence in English. Never leave a whole bullet in a language other than English.
         """
     case .auto:
       preconditionFailure("auto 不是纪要输出语言")
