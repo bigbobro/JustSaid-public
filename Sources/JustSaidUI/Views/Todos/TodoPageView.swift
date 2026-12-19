@@ -60,7 +60,9 @@ public struct TodoPageView: View {
     .onDisappear { model.pageDidDisappear() }
     .onChange(of: model.visibleItems.map(\.id)) { _, _ in model.dismissHiddenPopover() }
     .onExitCommand {
-      if model.popoverID != nil {
+      if model.trashConfirmation != nil {
+        model.trashConfirmation = nil
+      } else if model.popoverID != nil {
         model.closePopover()
       } else if model.isSearching {
         model.clearSearch()
@@ -97,7 +99,9 @@ public struct TodoPageView: View {
         } label: {
           Label("新增待办", systemImage: "plus")
         }
-        .buttonStyle(.v1Primary).disabled(!model.canMutate)
+        // 新增表单打开时降成描边，一屏只留表单里那颗主按钮（ui-polish C-11）。
+        .buttonStyle(model.isCreating ? V1ButtonStyle.v1Outline : .v1Primary)
+        .disabled(!model.canMutate)
         .runtimeAccessibilityIdentifier(model.canMutate ? "todos.add" : "todos.add.disabled")
       }
     }
@@ -127,39 +131,30 @@ public struct TodoPageView: View {
     .runtimeAccessibilityIdentifier("todos.search")
   }
 
-  private var hasInspector: Bool {
-    model.inspectorVisible && (model.editor != nil || model.selectedID.flatMap(model.item) != nil)
-  }
-
   private func workspace(width: CGFloat) -> some View {
-    let docked = model.inspectorIsDocked(contentWidth: width)
     let sidebarVisible = model.sidebarIsVisible(contentWidth: width)
     return HStack(spacing: 0) {
       if sidebarVisible { TodoSidebarView(model: model) }
-      ZStack(alignment: .trailing) {
-        HStack(spacing: 0) {
-          VStack(spacing: 0) {
-            middleHeader(sidebarVisible: sidebarVisible, width: width)
-            if let actionError = model.actionError {
-              NoticeShell(level: .warn, systemImage: "exclamationmark.triangle", text: actionError)
-              {
-                Button("关闭") { model.actionError = nil }.buttonStyle(.v1Quiet)
-              }
-              .padding(Tokens.V1.Space.sm)
-              .runtimeAccessibilityIdentifier("todos.action-error")
+      // 列表和四象限的详情都推开中间栏，不浮出盖住内容（ui-polish C-09）。
+      HStack(spacing: 0) {
+        VStack(spacing: 0) {
+          middleHeader(sidebarVisible: sidebarVisible, width: width)
+          if let actionError = model.actionError {
+            NoticeShell(level: .warn, systemImage: "exclamationmark.triangle", text: actionError)
+            {
+              Button("关闭") { model.actionError = nil }.buttonStyle(.v1Quiet)
             }
-            browse
-              .padding(
-                .trailing,
-                model.popoverID == nil ? 0 : Tokens.V1.Size.todoPopoverWidth + Tokens.V1.Space.lg)
+            .padding(Tokens.V1.Space.sm)
+            .runtimeAccessibilityIdentifier("todos.action-error")
           }
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          if hasInspector && docked {
-            inspector.runtimeAccessibilityIdentifier("todos.inspector.docked")
-          }
+          browse
+            .padding(
+              .trailing,
+              model.popoverID == nil ? 0 : Tokens.V1.Size.todoPopoverWidth + Tokens.V1.Space.lg)
         }
-        if hasInspector && !docked {
-          inspector.runtimeAccessibilityIdentifier("todos.inspector.overlay")
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        if model.inspectorShown {
+          inspector.runtimeAccessibilityIdentifier("todos.inspector.docked")
         }
       }
     }
@@ -234,9 +229,7 @@ public struct TodoPageView: View {
   private var inspector: some View {
     VStack(spacing: 0) {
       if model.editor != nil {
-        TodoEditorView(
-          model: model, onOpenSource: onOpenSource,
-          usesInspectorPin: model.displayedLayout == .matrix)
+        TodoEditorView(model: model, onOpenSource: onOpenSource)
       } else if let id = model.selectedID {
         TodoDetailView(model: model, itemID: id, onOpenSource: onOpenSource)
       }
@@ -253,7 +246,7 @@ public struct TodoPageView: View {
   @ViewBuilder private var browse: some View {
     switch model.phase {
     case .loading:
-      centered(TodoText.loading, detail: nil, action: nil, identifier: "todos.state.loading")
+      loadingState
     case .failed(let error): failureContent(error)
     case .ready:
       if model.isShowingRecycleBin {
@@ -268,51 +261,53 @@ public struct TodoPageView: View {
     }
   }
 
+  /// 空态都用设计系统的主区档，不放字形（README「空态」，ui-polish E-09）。搜索无结果不放
+  /// 「清除搜索」：顶栏搜索框里已经有同一个 ✕。
   @ViewBuilder private func empty(_ kind: TodoEmptyKind) -> some View {
     switch kind {
     case .noneYet:
-      centered(
+      emptyState(
         TodoText.emptyTitle, detail: TodoText.emptyDetail,
         action: (TodoText.emptyAction, onOpenLibrary), identifier: "todos.state.none")
     case .noOpen:
-      centered(
+      emptyState(
         TodoText.noOpenTitle, detail: TodoText.noOpenDetail,
         action: (TodoText.noOpenAction, { model.showCompleted() }),
         identifier: "todos.state.no-open")
     case .noMatch:
-      centered(
+      emptyState(
         TodoText.noMatchTitle, detail: TodoText.noMatchDetail,
-        action: (
-          model.isSearching ? "清除搜索" : "查看全部客户",
-          {
-            if model.isSearching { model.clearSearch() } else { model.chooseClient(nil) }
-          }
-        ), identifier: "todos.state.no-match")
+        action: model.isSearching ? nil : ("查看全部客户", { model.chooseClient(nil) }),
+        identifier: "todos.state.no-match")
     case .noItemsInScope:
-      centered(
+      emptyState(
         model.scope == .today ? "今天没有要做的事" : "这里还没有待办",
         detail: model.scope == .today ? "逾期和钉住的事也会出现在这里" : nil,
         action: ("查看全部未完成", { model.chooseScope(.open) }), identifier: "todos.state.scope-empty")
     }
   }
 
-  private func centered(
+  private func emptyState(
     _ title: String, detail: String?, action: (String, () -> Void)?, identifier: String
   ) -> some View {
+    V1EmptyState(
+      title: title, message: detail,
+      action: action.map {
+        V1EmptyState.Action($0.0, accessibilityIdentifier: "\(identifier).action", perform: $0.1)
+      }
+    )
+    .padding(Tokens.V1.Space.lg)
+    .runtimeAccessibilityIdentifier(identifier)
+  }
+
+  private var loadingState: some View {
     VStack(spacing: Tokens.V1.Space.sm) {
       Image(systemName: "checkmark.circle").font(.system(size: Tokens.V1.Size.railIcon))
         .foregroundStyle(Tokens.V1.Color.ink3)
-      Text(title).font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
-      if let detail {
-        Text(detail).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-      }
-      if let action {
-        Button(action.0, action: action.1).buttonStyle(.v1Outline)
-          .runtimeAccessibilityIdentifier("\(identifier).action")
-      }
+      Text(TodoText.loading).font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .runtimeAccessibilityIdentifier(identifier)
+    .runtimeAccessibilityIdentifier("todos.state.loading")
   }
 
   private var failureBanner: some View {
@@ -361,34 +356,19 @@ public struct TodoPageView: View {
     .runtimeAccessibilityIdentifier(undoable ? "todos.undo" : "todos.receipt")
   }
 
+  /// 回收箱的行就是清单行（第二行提醒、内容、出处会名），行尾换成「恢复」（ui-polish C-18）。
   private var removedList: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-        Text("只保留已移除的事项，清空后无法撤销。会议原文和候选记录会保留。")
+        Text("移除的待办留在这里，可以恢复。")
           .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
         if model.removedItems.isEmpty {
           Text("回收箱是空的").font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink3)
         }
-        ForEach(model.removedItems) { item in
-          HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
-            Button {
-              model.showDetail(item.id)
-            } label: {
-              VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-                Text(item.title).font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink)
-                Text(
-                  "\(TodoText.assignee(item.assignee)) · \(TodoText.priorityPhrase(item.priority))"
-                )
-                .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-              }.frame(maxWidth: .infinity, alignment: .leading)
-            }.buttonStyle(.plain)
-            Button("恢复") { model.restore(item.id) }.buttonStyle(.v1Outline)
-              .runtimeAccessibilityIdentifier("todos.restore.\(item.id.uuidString)")
+        VStack(spacing: 0) {
+          ForEach(model.removedItems) { item in
+            TodoRowView(model: model, item: item, onOpenSource: onOpenSource)
           }
-          .padding(Tokens.V1.Space.sm)
-          .background(
-            model.selectedID == item.id ? Tokens.V1.Color.paper2 : .clear,
-            in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
         }
       }.padding(Tokens.V1.Space.lg)
     }.runtimeAccessibilityIdentifier("todos.removed.list")
@@ -404,10 +384,12 @@ public struct TodoPageView: View {
           Text(error).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.warn)
             .runtimeAccessibilityIdentifier("todos.trash.confirm.error")
         }
-        HStack {
-          Button("取消") { model.trashConfirmation = nil }.buttonStyle(.v1Outline)
-            .runtimeAccessibilityIdentifier("todos.trash.confirm.cancel")
+        // 按钮靠右成组，危险动作在最右；Esc 取消（ui-polish C-18）。
+        HStack(spacing: Tokens.V1.Space.sm) {
           Spacer()
+          Button("取消") { model.trashConfirmation = nil }.buttonStyle(.v1Quiet)
+            .keyboardShortcut(.cancelAction)
+            .runtimeAccessibilityIdentifier("todos.trash.confirm.cancel")
           Button("永久删除 \(confirmation.count) 条") { _ = model.emptyRecycleBin() }
             .buttonStyle(.v1DestructiveText).runtimeAccessibilityIdentifier(
               "todos.trash.confirm.delete")
@@ -460,7 +442,9 @@ public struct TodoPageView: View {
   }
 
   private func refreshMeetingIndex() {
-    let directories = meetingStore.listMeetings().map(\.paths.directory)
+    let records = meetingStore.listMeetings()
+    let directories = records.map(\.paths.directory)
+    Task { await model.refreshSpeakerReferences(records: records, store: meetingStore) }
     model.replaceMeetingIndex(directories: directories, deletedMeetingIDs: deletedMeetings.load())
   }
 }

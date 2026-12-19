@@ -18,6 +18,8 @@ public struct CloudUsageRecord: Codable, Equatable, Identifiable, Sendable {
 
   /// `purpose` 的认名提取取值(08-20 naming-first)。同上,固定字符串不做枚举。
   public static let speakerNamingPurpose = "speakerNaming"
+  /// 导入录音首次本机发布后，复用快路模型为默认标题命名。
+  public static let meetingTitlePurpose = "meetingTitle"
 
   /// `purpose` 的会中标记提炼取值(10-01 三路配置):标记借用快总结的渠道与模型,
   /// role 照记 `liveSummaryLLM`,靠本字段与快总结本务区分。
@@ -734,6 +736,33 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   /// 外部导入的录音。true = 导入;nil/false = 本机录制。
   /// Optional,不得用 MeetingStatus 新 case(String 枚举加值会让旧版本整份解码失败)。
   public var importedRecording: Bool?
+  /// 导入标题的来源。未记录来源的旧会议仍按默认标题判断。
+  enum ImportTitleSource: String, Codable, Sendable {
+    case filename, blank, manual, suggested
+
+    // 新版本可能增加来源。仍要能读到这场会议，且不能自动覆盖不明来源的标题。
+    init(from decoder: Decoder) throws {
+      let value = try decoder.singleValueContainer()
+      self = (try? value.decode(String.self)).flatMap(Self.init(rawValue:)) ?? .manual
+    }
+  }
+  var importTitleSource: ImportTitleSource?
+  var acceptsSuggestedTitle: Bool {
+    switch importTitleSource {
+    case .filename, .blank: true
+    case .manual, .suggested: false
+    case nil: title.trimmingCharacters(in: .whitespacesAndNewlines) == "会议"
+    }
+  }
+
+  package var localOfflinePending: LocalOfflinePending? = nil
+  public internal(set) var localOfflineInterruptions: Int? = nil
+  /// 本机导入上次跑完未识别出字。成功发布或换稿时清除，旧文件没有此键。
+  public internal(set) var localOfflineNoWords: Bool? = nil
+  public var localOfflineNeedsManualRetry: Bool {
+    localOfflinePending == nil && (localOfflineInterruptions ?? 0) >= 2
+      && (transcriptSource == nil || transcriptSource?.kind == TranscriptSource.localOffline)
+  }
   /// 导入源真实容器/格式(火山 `audio.format` 透传用)。nil = 按 m4a 处理(本机录制)。
   public var importedAudioFormat: String?
   /// 客户标签(08-17 R-b 数据层):用户手填的自由字符串,同名即同组,不做词表。
@@ -749,6 +778,8 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   /// 本场会中速记实际用的引擎(Pro 模式 PR-08),散会时与终态一起写入。nil = 旧会议、导入录音或没开会中速记;
   /// 旧档案缺字段解码为 nil,无迁移。不放进 `cloudUsage`(那会算进用量与费用)。
   public var liveTranscriber: LiveTranscriberRecord?
+  /// 只有成功写入说话人时间线才有摘要。区间和编号以旁路文件为准。
+  public var speakerDiarization: SpeakerDiarizationSummary?
   /// Publication evidence for the current transcript. Older archives omit this key.
   public var transcriptSource: TranscriptSource? = nil
 
@@ -890,6 +921,12 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     } == true
   }
 
+  var startedFromLocalTranscript: Bool {
+    startedFromLiveTranscript || postMeetingStageHistory?.first.map {
+      $0.stage == "processingStarted" && $0.detail == TranscriptSource.localOffline
+    } == true
+  }
+
   /// 已准入的云端重转，或已进入云端提交前阶段，仍可能需要从母带恢复。
   var hasCloudRunAwaitingFirstRequest: Bool {
     guard status != .recording else { return false }
@@ -917,7 +954,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
       !hasUncertainPostMeetingSubmission,
       postMeetingSubmittedAt == nil,
       let history = postMeetingStageHistory,
-      !startedFromLiveTranscript
+      !startedFromLocalTranscript
     else {
       return false
     }
@@ -959,7 +996,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   }
 
   package var hasRecoverablePostMeetingJobs: Bool {
-    !startedFromLiveTranscript && !finalized && status != .recording && status != .completed
+    !startedFromLocalTranscript && !finalized && status != .recording && status != .completed
       && !postMeetingRecoveryJobs.isEmpty && !hasTerminalFailureForCurrentPostMeetingJobs
   }
 

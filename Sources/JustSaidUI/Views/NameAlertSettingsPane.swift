@@ -27,6 +27,9 @@ struct NameAlertSettingsPane: View {
     SettingsPage {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
         remindGroup
+        displayGroup
+          .disabled(!remindersEnabled)
+          .opacity(remindersEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
         styleGroup
           .disabled(!remindersEnabled)
           .opacity(remindersEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
@@ -42,7 +45,7 @@ struct NameAlertSettingsPane: View {
     SettingsFormGroup(
       "提醒", hint: "录制时，系统声音里叫到你的名字会提醒你。"
     ) {
-      SettingsFormRow("点名提醒", labelDetail: "开关只控制提醒，名字设置会保留。", isFirst: true) {
+      SettingsFormRow("点名提醒", isFirst: true) {
         Toggle(
           "点名提醒",
           isOn: Binding(
@@ -76,9 +79,7 @@ struct NameAlertSettingsPane: View {
   }
 
   private var aliasGroup: some View {
-    SettingsFormGroup(
-      "名字或昵称", hint: "加入别人可能叫你的名字。"
-    ) {
+    SettingsFormGroup("名字或昵称") {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
         if !aliases.isEmpty {
           NameAlertAliasFlow {
@@ -99,9 +100,6 @@ struct NameAlertSettingsPane: View {
             .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             .runtimeAccessibilityIdentifier("settings.name-alerts.alias-add")
         }
-        Text("输入后按回车添加。")
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
       }
       .padding(Tokens.V1.Space.md)
       if !hasValidAliases {
@@ -142,10 +140,9 @@ struct NameAlertSettingsPane: View {
     .runtimeAccessibilityIdentifier("settings.name-alerts.alias.\(index)")
   }
 
-  private var styleGroup: some View {
-    SettingsFormGroup(
-      "显示与方式", hint: "选一种适合你的提醒方式。"
-    ) {
+  /// 「悬浮显示」管的是主窗在后时会中内容的位置,不是提醒方式的一层,单独成组(ui-polish D-15)。
+  private var displayGroup: some View {
+    SettingsFormGroup("悬浮显示") {
       SettingsFormRow("悬浮显示", labelDetail: "主窗在后时，选择内容的显示位置。", isFirst: true) {
         V1SegmentedPicker(
           "悬浮显示",
@@ -162,11 +159,18 @@ struct NameAlertSettingsPane: View {
         .fixedSize()
         .runtimeAccessibilityIdentifier("settings.name-alerts.display-mode")
       }
+    }
+  }
+
+  private var styleGroup: some View {
+    SettingsFormGroup("显示与方式") {
       ViewThatFits(in: .horizontal) {
+        // 强提醒卡多一行投屏提醒,两张卡按高的那张等高。
         HStack(alignment: .top, spacing: Tokens.V1.Space.md) {
           previewCard(.quiet).frame(minWidth: previewMinimumWidth)
           previewCard(.strong).frame(minWidth: previewMinimumWidth)
         }
+        .fixedSize(horizontal: false, vertical: true)
         VStack(spacing: Tokens.V1.Space.md) {
           previewCard(.quiet)
           previewCard(.strong)
@@ -175,7 +179,6 @@ struct NameAlertSettingsPane: View {
       .padding(Tokens.V1.Space.md)
       .runtimeAccessibilityIdentifier("settings.name-alerts.previews")
       .runtimeAccessibilityIdentifier("settings.name-alerts.reminder-style")
-      SettingsFormNote("独立强提醒在投屏时仍可能被共享。")
     }
   }
 
@@ -203,11 +206,19 @@ struct NameAlertSettingsPane: View {
         Text(style == .quiet ? "在现有界面中高亮提醒。" : "屏幕顶部显示一颗提醒胶囊。")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
+        // 投屏提醒说的是这一张卡,挪进卡里描述下一行,warn 色、不画底(ui-polish D-15)。
+        if style == .strong {
+          Text("独立强提醒在投屏时仍可能被共享。")
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.warn)
+            .fixedSize(horizontal: false, vertical: true)
+            .runtimeAccessibilityIdentifier("settings.name-alerts.screen-share-warning")
+        }
         previewScene(style)
           .padding(.top, Tokens.V1.Space.sm)
       }
       .padding(Tokens.V1.Space.md)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
       .contentShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
     }
     .buttonStyle(NameAlertPreviewButtonStyle(isSelected: isCurrent))

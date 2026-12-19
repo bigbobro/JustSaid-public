@@ -64,6 +64,7 @@ public struct SettingsFormGroup<Content: View, Accessory: View>: View {
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .runtimeAccessibilityIdentifier("settings.group.\(title).card")
+    .modifier(SettingsContentsEntry(title: title))
   }
   private var titleLabel: some View {
     Text(title).font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
@@ -225,20 +226,28 @@ public struct SettingsFormRow<Label: View, Content: View>: View {
 }
 
 /// 定宽档的标签:一行标题,底下可以再挂一行小字(如「按全长计费」)。
+/// `tag` 是标题后面的类型小标签(如「实验」),画法同「这场会」的类型标签(ui-polish D-07)。
 public struct SettingsFormRowLabel: View {
   let label: String
   var detail: String?
+  var tag: String?
 
-  public init(label: String, detail: String? = nil) {
+  public init(label: String, detail: String? = nil, tag: String? = nil) {
     self.label = label
     self.detail = detail
+    self.tag = tag
   }
 
   public var body: some View {
     VStack(alignment: .leading, spacing: .zero) {
-      Text(label)
-        .font(Tokens.V1.Text.body.font)
-        .foregroundStyle(Tokens.V1.Color.ink2)
+      HStack(alignment: .center, spacing: Tokens.V1.Space.xs) {
+        Text(label)
+          .font(Tokens.V1.Text.body.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+        if let tag, !tag.isEmpty {
+          RecapTypeTag(label: tag)
+        }
+      }
       // 行副标签用 meta 12/400。原来是 micro 11/600——副标签比主标签(13/400)还粗,是反的。
       if let detail, !detail.isEmpty {
         Text(detail)
@@ -253,6 +262,7 @@ extension SettingsFormRow where Label == SettingsFormRowLabel {
   public init(
     _ label: String,
     labelDetail: String? = nil,
+    tag: String? = nil,
     value: String? = nil,
     isFirst: Bool = false,
     labelWidth: LabelWidth = .standard,
@@ -262,7 +272,7 @@ extension SettingsFormRow where Label == SettingsFormRowLabel {
       labelWidth: labelWidth,
       value: value,
       isFirst: isFirst,
-      label: { SettingsFormRowLabel(label: label, detail: labelDetail) },
+      label: { SettingsFormRowLabel(label: label, detail: labelDetail, tag: tag) },
       content: content)
   }
 }
@@ -298,17 +308,25 @@ public struct SettingsKeyBadge: View {
 
 /// 表单里整行宽的一句话。**只用于有后果的提示**——
 /// 「选到中高推理档会缺轮」是后果,「渠道在这里统一维护」是解释,后者不上画面。
-public struct SettingsFormNote: View {
+///
+/// 警示一律走这一种画法(ui-polish D-09):行下一条,警示字形加原因,右端最多一颗描边动作
+/// (缺项「去配置」、凭证「重新检查」、模型需要修复「修复」、下载失败「重试」)。
+public struct SettingsFormNote<Action: View>: View {
   public enum Tone { case meta, warn }
 
   let text: String
   var tone: Tone = .meta
   var isFirst: Bool = false
+  @ViewBuilder var action: () -> Action
 
-  public init(_ text: String, tone: Tone = .meta, isFirst: Bool = false) {
+  public init(
+    _ text: String, tone: Tone = .meta, isFirst: Bool = false,
+    @ViewBuilder action: @escaping () -> Action
+  ) {
     self.text = text
     self.tone = tone
     self.isFirst = isFirst
+    self.action = action
   }
 
   public var body: some View {
@@ -323,6 +341,7 @@ public struct SettingsFormNote: View {
         .foregroundStyle(tone == .warn ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: .zero)
+      action()
     }
     .padding(.horizontal, Tokens.V1.Space.sm)
     .padding(.vertical, Tokens.V1.Space.xs)
@@ -337,25 +356,68 @@ public struct SettingsFormNote: View {
   }
 }
 
-/// 设置页浮层的外壳:页名一条、内容、底下一个「完成」。
+extension SettingsFormNote where Action == EmptyView {
+  public init(_ text: String, tone: Tone = .meta, isFirst: Bool = false) {
+    self.init(text, tone: tone, isFirst: isFirst) { EmptyView() }
+  }
+}
+
+/// 设置里下载进度那一条细线:知道总量画确定进度,`accent` 填色;不知道画不定进度;不显示百分比
+/// (同首页「正在准备本机模型」,ui-polish D-16)。系统线性进度条在窗口不在前台时会褪成灰色,
+/// 所以确定进度自己画。
+struct SettingsProgressBar: View {
+  let fraction: Double?
+
+  var body: some View {
+    if let fraction {
+      GeometryReader { geometry in
+        ZStack(alignment: .leading) {
+          Capsule().fill(Tokens.V1.Color.paper3)
+          Capsule().fill(Tokens.V1.Color.accent)
+            .frame(width: geometry.size.width * min(1, max(0, fraction)))
+        }
+      }
+      .frame(height: Tokens.V1.Space.s2xs)
+      .accessibilityElement()
+      .accessibilityValue("\(Int((min(1, max(0, fraction)) * 100).rounded()))%")
+    } else {
+      ProgressView()
+        .progressViewStyle(.linear)
+        .controlSize(.small)
+        .tint(Tokens.V1.Color.accent)
+    }
+  }
+}
+
+/// 设置页浮层的外壳:页名一条、内容、底栏右端的按钮(默认一个「完成」)。
 /// 凭证、模型清单这类**配置一次就不再看**的东西放进来,
 /// 主表单上只留一行「现在是什么 + 去配置」——表单是给你改主意用的,不是给你填表用的。
-public struct SettingsSheetShell<Content: View>: View {
+/// 要先填完再一起保存的浮层(渠道编辑,ui-polish D-13)传自己的底栏按钮,外壳只管位置。
+public struct SettingsSheetShell<Content: View, Footer: View>: View {
   let title: String
   var subtitle: String?
-  let onDone: () -> Void
+  /// 按内容收短：不留 `settings-sheet-min-h` 的底，滚动区按实测内容高度、
+  /// 封顶 `settings-sheet-max-h`，超出才滚。默认关，其他浮层不变。
+  var fitsContent = false
   @ViewBuilder var content: () -> Content
+  @ViewBuilder var footer: () -> Footer
+  @State private var contentHeight: CGFloat = 0
 
   public init(
     _ title: String,
     subtitle: String? = nil,
-    onDone: @escaping () -> Void,
-    @ViewBuilder content: @escaping () -> Content
+    @ViewBuilder content: @escaping () -> Content,
+    @ViewBuilder footer: @escaping () -> Footer
   ) {
     self.title = title
     self.subtitle = subtitle
-    self.onDone = onDone
     self.content = content
+    self.footer = footer
+  }
+
+  /// 顶栏与底栏各占一条 `bar-h`，余下给滚动区。
+  private var maxScrollHeight: CGFloat {
+    Tokens.V1.Size.settingsSheetMaxHeight - 2 * Tokens.V1.Size.barHeight
   }
 
   public var body: some View {
@@ -384,13 +446,15 @@ public struct SettingsSheetShell<Content: View>: View {
         }
         .padding(Tokens.V1.Space.md)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+          if fitsContent { contentHeight = height }
+        }
       }
+      .frame(height: fitsContent ? min(max(contentHeight, 1), maxScrollHeight) : nil)
 
-      HStack {
+      HStack(spacing: Tokens.V1.Space.xs) {
         Spacer()
-        Button("完成", action: onDone)
-          .buttonStyle(.v1Primary)
-          .keyboardShortcut(.defaultAction)
+        footer()
       }
       .padding(.horizontal, Tokens.V1.Space.md)
       .padding(.vertical, Tokens.V1.Space.sm)
@@ -399,16 +463,216 @@ public struct SettingsSheetShell<Content: View>: View {
           .frame(height: Tokens.V1.Size.controlRuleWidth)
       }
     }
-    .frame(minWidth: Tokens.V1.Size.settingsForm, minHeight: Tokens.V1.Size.settingsSheetMinHeight)
+    .frame(
+      minWidth: Tokens.V1.Size.settingsForm,
+      minHeight: fitsContent ? nil : Tokens.V1.Size.settingsSheetMinHeight)
     .background(Tokens.V1.Color.paper)
   }
 }
 
+extension SettingsSheetShell {
+  public init(
+    _ title: String,
+    subtitle: String? = nil,
+    fitsContent: Bool = false,
+    onDone: @escaping () -> Void,
+    @ViewBuilder content: @escaping () -> Content
+  ) where Footer == SettingsSheetDoneButton {
+    self.init(title, subtitle: subtitle, content: content) {
+      SettingsSheetDoneButton(action: onDone)
+    }
+    self.fitsContent = fitsContent
+  }
+}
+
+public struct SettingsSheetDoneButton: View {
+  let action: () -> Void
+
+  public var body: some View {
+    Button("完成", action: action)
+      .buttonStyle(.v1Primary)
+      .keyboardShortcut(.defaultAction)
+  }
+}
+
 /// 前三页共用居中单列，词典双区使用全部可用宽度。
+///
+/// 组目录（ui-polish D-06）：正文始终居中；居中后左边留白放得下目录栏加 `space-xl` 间隔时，
+/// 目录贴页面左缘。目录出现、消失都不挪正文，分段切换用同一个 `inset` 和正文左沿对齐。
 enum SettingsPageGeometry {
+  static let contentsGap = Tokens.V1.Space.xl
+
   static func inset(for width: CGFloat, fullWidth: Bool = false) -> CGFloat {
     fullWidth
       ? Tokens.V1.Space.xl : max(Tokens.V1.Space.md, (width - Tokens.V1.Size.settingsContent) / 2)
+  }
+
+  static func showsContents(for width: CGFloat) -> Bool {
+    inset(for: width) >= Tokens.V1.Size.meetingTocWidth + contentsGap
+  }
+}
+
+// MARK: - 组目录（ui-polish D-06）
+
+/// 页面直属的组把自己的位置报给跟踪器；组里套的组不报。
+private struct SettingsContentsTrackerKey: EnvironmentKey {
+  static let defaultValue: SettingsContentsTracker? = nil
+}
+
+extension EnvironmentValues {
+  fileprivate var settingsContents: SettingsContentsTracker? {
+    get { self[SettingsContentsTrackerKey.self] }
+    set { self[SettingsContentsTrackerKey.self] = newValue }
+  }
+}
+
+/// 页内组标题的先后顺序，按视图树顺序拼起来；组的出没（如会中问答）跟着变。
+private struct SettingsContentsTitlesKey: PreferenceKey {
+  static let defaultValue: [String] = []
+  static func reduce(value: inout [String], nextValue: () -> [String]) {
+    value += nextValue()
+  }
+}
+
+/// 滚动锚点：和别处的 `.id` 分开，免得目录跳到同名的别的东西上。
+private struct SettingsContentsAnchor: Hashable {
+  let title: String
+}
+
+private struct SettingsContentsEntry: ViewModifier {
+  let title: String
+  @Environment(\.settingsContents) private var tracker
+
+  func body(content: Content) -> some View {
+    if let tracker {
+      content
+        .environment(\.settingsContents, nil)
+        .id(SettingsContentsAnchor(title: title))
+        .preference(key: SettingsContentsTitlesKey.self, value: [title])
+        .onGeometryChange(for: CGFloat.self) {
+          $0.frame(in: .named(SettingsPageScroll.coordinateSpace)).minY
+        } action: { minY in
+          tracker.report(title, top: minY)
+        }
+    } else {
+      content
+    }
+  }
+}
+
+private enum SettingsPageScroll {
+  static let coordinateSpace = "settings-page-scroll"
+}
+
+/// 当前组的认定（同「这场会」目录的做法）：组顶边已到视口顶部附近的最后一组，滚到底时是最后一组。
+///
+/// 只有 `titles`、`focused` 被观察，逐帧写入的几何不触发重算；当前组真变了才发布。
+/// 不持有页面或回调，页面卸载时跟着释放。
+@MainActor @Observable
+private final class SettingsContentsTracker {
+  private(set) var titles: [String] = []
+  private(set) var focused: String?
+
+  @ObservationIgnored private var tops: [String: CGFloat] = [:]
+  @ObservationIgnored private var isAtBottom = false
+  @ObservationIgnored private var offset: CGFloat = .zero
+  /// 点目录跳转后保持点中的那一项（末组滚不到顶也算选中）。
+  @ObservationIgnored private var holdsSelection = false
+  /// 跳转停稳后的位置；之后不管是人手还是页内别的跳转（如「去配置」）挪开了，就放开点中项。
+  @ObservationIgnored private var heldOffset: CGFloat?
+  /// 连点两次目录时，前一次的兜底计时不替后一次记停点。
+  @ObservationIgnored private var jump = 0
+
+  func setTitles(_ value: [String]) {
+    var seen = Set<String>()
+    let unique = value.filter { seen.insert($0).inserted }
+    if unique != titles { titles = unique }
+    refresh()
+  }
+
+  func report(_ title: String, top: CGFloat) {
+    tops[title] = top
+    refresh()
+  }
+
+  func setAtBottom(_ value: Bool) {
+    isAtBottom = value
+    refresh()
+  }
+
+  func setOffset(_ value: CGFloat) {
+    offset = value
+    if holdsSelection, let heldOffset, abs(value - heldOffset) > 1 { release() }
+  }
+
+  func select(_ title: String) -> Int {
+    holdsSelection = true
+    heldOffset = nil
+    jump += 1
+    if focused != title { focused = title }
+    return jump
+  }
+
+  /// 跳转的滚动停下了：记住停在哪里。`jump` 给了就只认这一次跳转。
+  func settle(jump id: Int? = nil) {
+    if let id, id != jump { return }
+    if holdsSelection, heldOffset == nil { heldOffset = offset }
+  }
+
+  func release() {
+    holdsSelection = false
+    heldOffset = nil
+    refresh()
+  }
+
+  private func refresh() {
+    guard !holdsSelection, let first = titles.first else { return }
+    var current = first
+    for title in titles {
+      if let top = tops[title], top <= Tokens.V1.Space.xl { current = title }
+    }
+    if isAtBottom, let last = titles.last { current = last }
+    if current != focused { focused = current }
+  }
+}
+
+/// 目录栏：一组一项，目录项就是组标题。当前组 `paper-3` 底 `accent` 字，其余 `ink-2`。
+private struct SettingsContentsSidebar: View {
+  let titles: [String]
+  let focused: String?
+  let onSelect: (String) -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      ForEach(titles, id: \.self) { title in
+        item(title)
+      }
+    }
+    .padding(.horizontal, Tokens.V1.Space.xs)
+    .frame(width: Tokens.V1.Size.meetingTocWidth, alignment: .topLeading)
+    .runtimeAccessibilityIdentifier("settings.toc")
+  }
+
+  private func item(_ title: String) -> some View {
+    let selected = focused == title
+    return Button { onSelect(title) } label: {
+      Text(title)
+        .font(Tokens.V1.Text.body.font)
+        .foregroundStyle(selected ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
+        .lineLimit(2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Tokens.V1.Space.xs)
+        .padding(.vertical, Tokens.V1.Space.s2xs)
+        .background(
+          selected ? Tokens.V1.Color.paper3 : .clear,
+          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .hoverRowBackground(cornerRadius: Tokens.V1.Radius.sm)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    // 未选中给空标签，不留上一次的「selected」。
+    .runtimeAccessibilityIdentifier("settings.toc.\(title)", probeLabel: selected ? "selected" : "")
   }
 }
 
@@ -419,30 +683,81 @@ struct SettingsPage<Content: View>: View {
   var fullWidth = false
   @ViewBuilder var content: () -> Content
 
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var tracker = SettingsContentsTracker()
+
   var body: some View {
     GeometryReader { geometry in
-      ScrollView {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
-          content()
-          SettingsBuildFooter()
+      let width = geometry.size.width
+      let titles = tracker.titles
+      let inset = SettingsPageGeometry.inset(for: width, fullWidth: fullWidth)
+      let sidebar =
+        !fullWidth && !titles.isEmpty && SettingsPageGeometry.showsContents(for: width)
+        ? Tokens.V1.Size.meetingTocWidth : .zero
+      ScrollViewReader { proxy in
+        HStack(alignment: .top, spacing: .zero) {
+          if sidebar > .zero {
+            SettingsContentsSidebar(titles: titles, focused: tracker.focused ?? titles.first) {
+              jump(to: $0, proxy: proxy)
+            }
+          }
+          ScrollView {
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+              content()
+              SettingsBuildFooter()
+            }
+            .frame(width: max(.zero, width - inset * 2), alignment: .leading)
+            .runtimeAccessibilityIdentifier("settings.form-column")
+            .padding(.leading, inset - sidebar)
+            .padding(.bottom, Tokens.V1.Space.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .coordinateSpace(.named(SettingsPageScroll.coordinateSpace))
+          .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
+            tracker.setOffset(y)
+          }
+          .onScrollGeometryChange(for: Bool.self) { geometry in
+            // 内容不满一屏时谈不上「滚到底」，不拿它把当前组推到最后一组。
+            geometry.contentSize.height > geometry.containerSize.height + 2
+              && geometry.contentOffset.y + geometry.containerSize.height
+                >= geometry.contentSize.height - 2
+          } action: { _, atBottom in
+            tracker.setAtBottom(atBottom)
+          }
+          .onScrollPhaseChange { _, phase in
+            switch phase {
+            case .interacting, .tracking, .decelerating: tracker.release()
+            case .idle: tracker.settle()
+            case .animating: break
+            @unknown default: break
+            }
+          }
         }
-        .frame(
-          width: max(
-            .zero,
-            geometry.size.width - SettingsPageGeometry.inset(
-              for: geometry.size.width, fullWidth: fullWidth) * 2),
-          alignment: .leading
-        )
-        .runtimeAccessibilityIdentifier("settings.form-column")
-        .padding(
-          .horizontal, SettingsPageGeometry.inset(for: geometry.size.width, fullWidth: fullWidth)
-        )
-        .padding(.bottom, Tokens.V1.Space.md)
       }
     }
     .environment(\.settingsCardLayout, true)
+    .environment(\.settingsContents, fullWidth ? nil : tracker)
+    .onPreferenceChange(SettingsContentsTitlesKey.self) { value in
+      if !fullWidth { tracker.setTitles(value) }
+    }
     .background(Tokens.V1.Color.paper)
     .tint(Tokens.V1.Color.accent)
+  }
+
+  private func jump(to title: String, proxy: ScrollViewProxy) {
+    let id = tracker.select(title)
+    if reduceMotion {
+      proxy.scrollTo(SettingsContentsAnchor(title: title), anchor: .top)
+    } else {
+      withAnimation(.easeOut(duration: Tokens.V1.Motion.base)) {
+        proxy.scrollTo(SettingsContentsAnchor(title: title), anchor: .top)
+      }
+    }
+    // 没有动画阶段可等（减弱动效、或本来就在那里）时，排版落定后同样记下停点。
+    Task { @MainActor in
+      try? await Task.sleep(for: .seconds(Tokens.V1.Motion.base + 0.1))
+      tracker.settle(jump: id)
+    }
   }
 }
 

@@ -12,7 +12,7 @@ struct TodoDetailView: View {
       if let item = model.item(itemID) {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
           HStack(alignment: .top) {
-            Text(item.title).font(Tokens.V1.Text.title.font)
+            Text(model.displayTitle(item)).font(Tokens.V1.Text.title.font)
               .fixedSize(horizontal: false, vertical: true)
               .frame(maxWidth: .infinity, alignment: .leading)
             Button {
@@ -23,7 +23,7 @@ struct TodoDetailView: View {
             .buttonStyle(.v1Icon).accessibilityLabel("关闭")
             .runtimeAccessibilityIdentifier("todos.inspector.close")
           }
-          fact("原负责人", TodoText.assignee(item.assignee))
+          fact("原负责人", model.displayAssignee(item))
           fact("优先级", TodoText.priority(item.priority))
           fact("客户 / 项目", TodoText.clientProject(item) ?? "未填写")
           fact("原截止日期", TodoText.duePhrase(item.due, now: model.now, item: item))
@@ -90,14 +90,14 @@ struct TodoSourceSection: View {
         }
       }
       if let text = source.evidence?.nilIfBlank ?? source.candidateText?.nilIfBlank {
-        Text("“\(text)”").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink2)
+        Text("“\(model.sourceText(text, source: source))”").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink2)
           .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
       }
       if let owner = source.ownerText?.nilIfBlank {
-        Text("原负责人：\(owner)").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+        Text("原负责人：\(model.sourceText(owner, source: source))").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
       }
       if let deadline = source.deadlineText?.nilIfBlank {
-        Text("原截止：\(deadline)").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+        Text("原截止：\(model.sourceText(deadline, source: source))").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
       }
       if let started = source.meetingStartedAt {
         Text(ChineseDateText.dayAndTime(started, now: model.now))

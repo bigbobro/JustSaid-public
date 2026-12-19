@@ -101,30 +101,92 @@ extension MeetingTagKind {
   }
 }
 
-/// Meeting tags use the same searchable directory and visible affordance as todo forms.
+/// 会议页头元信息行里的客户、项目（ui-polish B-08）。没填时是安静文字按钮「+ 客户」「+ 项目」，
+/// 填了是值加下拉箭头、宽度随内容（最宽 `panel-w`）；点开仍是待办表单那张可搜索的组合框弹层。
+/// 原来空和已填都画成约 310 宽的组合框，比会名还显眼，把元信息行撑成一整排表单。
 struct EditableTagChip: View {
   let kind: MeetingTagKind
   let value: String?
   var client = ""
   @ObservedObject var directory = ClientProjectDirectory()
   let onCommit: (String) -> Void
+  @State private var presented = false
 
   var body: some View {
-    V1ComboBox(
-      label: kind.displayLabel, value: value ?? "",
-      suggestions: kind == .client ? directory.clients : directory.projects(for: client),
-      size: .compact, identifier: kind.chipIdentifier, onSelect: onCommit
-    )
-    .frame(maxWidth: Tokens.V1.Size.panelWidth)
+    let current = value ?? ""
+    Button {
+      presented = true
+    } label: {
+      HStack(spacing: Tokens.V1.Space.s3xs) {
+        if current.isEmpty {
+          Text("+ \(kind.displayLabel)")
+            .foregroundStyle(Tokens.V1.Color.ink3)
+        } else {
+          Text(current)
+            .foregroundStyle(Tokens.V1.Color.ink2)
+            .truncationMode(.tail)
+          Image(systemName: "chevron.down")
+            .imageScale(.small)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+            .accessibilityHidden(true)
+        }
+      }
+    }
+    .buttonStyle(V1ButtonStyle.v1Quiet.height(Tokens.V1.Size.controlSm).labelFont(Tokens.V1.Text.meta.font))
+    .modifier(HugWidth(maxWidth: Tokens.V1.Size.panelWidth))
+    .help(current.isEmpty ? "" : current)
+    .accessibilityLabel("\(kind.displayLabel)：\(current.isEmpty ? "选择或新建" : current)")
+    .runtimeAccessibilityIdentifier(kind.chipIdentifier)
+    .runtimeAccessibilityIdentifier("\(kind.chipIdentifier).control.combo")
+    .popover(isPresented: $presented, arrowEdge: .bottom) {
+      V1ComboOptions(
+        label: kind.displayLabel, value: current,
+        suggestions: kind == .client ? directory.clients : directory.projects(for: client),
+        identifier: kind.chipIdentifier
+      ) {
+        onCommit($0)
+        presented = false
+      }
+    }
   }
 }
 
-// MARK: - 单段更正的「新名字…」
+/// 按内容宽、最宽 `maxWidth`,超出时让里面的字自己省略。`.frame(maxWidth:)` 在一行里
+/// 会和行尾的 `Spacer` 一起分剩余宽度,两枚标签被撑开到各 232 宽、隔得很远。
+private struct HugWidth: ViewModifier {
+  let maxWidth: CGFloat
 
-/// 右键选了「新名字…」之后就地弹出的一格输入。回车提交、Esc 或点「取消」放弃。
+  func body(content: Content) -> some View {
+    HugWidthLayout(maxWidth: maxWidth) { content }
+  }
+}
+
+private struct HugWidthLayout: Layout {
+  let maxWidth: CGFloat
+
+  private func width(_ proposal: ProposedViewSize, _ subview: LayoutSubview) -> CGFloat {
+    min(subview.sizeThatFits(.unspecified).width, maxWidth, proposal.width ?? .infinity)
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    guard let subview = subviews.first else { return .zero }
+    let width = width(proposal, subview)
+    return CGSize(
+      width: width, height: subview.sizeThatFits(ProposedViewSize(width: width, height: proposal.height)).height)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    subviews.first?.place(
+      at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
+  }
+}
+
+// MARK: - 单段更正的「新昵称…」
+
+/// 右键选了「新昵称…」之后就地弹出的一格输入。回车提交、Esc 或点「取消」放弃。
 ///
 /// 名单里没有的人(会中途进来、或 ASR 从头到尾就没分出他)只能靠这一格补进来;
-/// 提交后这个名字会自动出现在其他段落的右键候选里——它已经是这场会的说话人之一了。
+/// 自由输入只属于本段，不添加到编号菜单。
 struct NewSpeakerNameField: View {
   let line: TranscriptSpeechLine
   let onCommit: (String) -> Void
@@ -138,7 +200,7 @@ struct NewSpeakerNameField: View {
       Text("[\(line.timestamp)] 这段的说话人是")
         .font(.system(size: Tokens.FontSize.ui))
         .foregroundStyle(Tokens.Color.ink3)
-      TextField("真名", text: $draft)
+      TextField("昵称", text: $draft)
         .textFieldStyle(.plain)
         .font(.system(size: Tokens.FontSize.uiEmphasis))
         .frame(width: 110)
@@ -155,7 +217,7 @@ struct NewSpeakerNameField: View {
           RoundedRectangle(cornerRadius: Tokens.Radius.control)
             .stroke(isFocused ? Tokens.Color.ac : Tokens.Color.line, lineWidth: 1)
         )
-        .accessibilityLabel("给这一段填写说话人真名")
+        .accessibilityLabel("给这一段填写说话人昵称")
       Button("确定") { commit() }
         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       Button("取消", action: onCancel)
@@ -331,7 +393,7 @@ struct SpeakerNameField: View {
               .contentShape(Rectangle())
           }
           .buttonStyle(.v1Quiet)
-          .help("选择此人，查看发言并核对名字")
+          .help("选择此人，查看发言并核对昵称")
           .runtimeAccessibilityIdentifier("transcript.naming.target.\(label)")
           .accessibilityLabel(
             "核对「\(label)」的发言"
@@ -375,7 +437,7 @@ struct SpeakerNameField: View {
           .help(channelHint.help)
           .runtimeAccessibilityIdentifier(channelHint.probeIdentifier)
       }
-      TextField("填真名", text: $draft)
+      TextField("填昵称", text: $draft)
         .textFieldStyle(.plain)
         .font(Tokens.V1.Text.body.font)
         .frame(maxWidth: .infinity)
@@ -391,7 +453,7 @@ struct SpeakerNameField: View {
         .onChange(of: isFocused) { _, focused in
           if !focused { commitDraft() }
         }
-        .accessibilityLabel("给\(label)填写真名")
+        .accessibilityLabel("给\(label)填写昵称")
         .runtimeAccessibilityIdentifier("transcript.naming.field.\(label)")
     }
     .padding(.horizontal, Tokens.V1.Space.xs)
@@ -434,7 +496,7 @@ struct SpeakerNameField: View {
     onDraftChange(nil)
   }
 
-  /// 右键菜单里按显示名说人话(填过真名就用真名),桶口径与单击高亮一致。
+  /// 右键菜单里按显示名说人话(填过昵称就用昵称),桶口径与单击高亮一致。
   private var displayName: String {
     name.isEmpty ? label : name
   }

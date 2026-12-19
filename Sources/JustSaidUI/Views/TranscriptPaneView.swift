@@ -1,9 +1,23 @@
 import JustSaidCore
 import SwiftUI
 
+private struct LiveTranscriptListeningKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+extension EnvironmentValues {
+  /// 会中正在收音（会话活跃且没有整场暂停）。还没有转写时只在这时写「还没识别到说话」，
+  /// 没在录不出字（ui-polish A-12）。默认 false：不知道在不在录时不说在听。
+  var liveTranscriptListening: Bool {
+    get { self[LiveTranscriptListeningKey.self] }
+    set { self[LiveTranscriptListeningKey.self] = newValue }
+  }
+}
+
 /// 一份正文用于 quick/pinned；窗口只决定尺寸，不复制跳转消费者。
 public struct TranscriptPaneView: View {
   private let segments: [TranscriptSegment]
+  private let speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel]
   @Binding var presentation: LiveTranscriptPresentationState
   private let excludedRanges: [ExcludedRange]
   /// 本场睡眠暂停;闭合的那几条在接缝处画一条分隔行(只在界面里,实时转写文件不动)。
@@ -12,12 +26,14 @@ public struct TranscriptPaneView: View {
   private let onRemoveExclusion: ((UUID) -> Void)?
 
   @Environment(\.textScale) private var textScale
+  @Environment(\.liveTranscriptListening) private var isListening
   @State private var position = ScrollPosition(idType: LiveTranscriptRowID.self)
   @State private var visibleRows: [LiveTranscriptRowID] = []
   @State private var isUserScrolling = false
 
   public init(
     segments: [TranscriptSegment],
+    speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:],
     presentation: Binding<LiveTranscriptPresentationState>,
     excludedRanges: [ExcludedRange] = [],
     sleepPauses: [SleepPause] = [],
@@ -25,6 +41,7 @@ public struct TranscriptPaneView: View {
     onRemoveExclusion: ((UUID) -> Void)? = nil
   ) {
     self.segments = segments
+    self.speakerLabels = speakerLabels
     _presentation = presentation
     self.excludedRanges = excludedRanges
     self.sleepPauses = sleepPauses
@@ -36,13 +53,30 @@ public struct TranscriptPaneView: View {
     let id: LiveTranscriptRowID
     let index: Int
     let segment: TranscriptSegment
+    /// 同一个人连说几句只在第一句标名（ui-polish A-14）：同一路、同一个编号算同一个人，
+    /// 接缝分隔行之后重新标。
+    let startsSpeakerRun: Bool
   }
 
   private var rowIDs: [LiveTranscriptRowID] { LiveTranscriptRowID.rows(for: segments) }
-  private var rows: [Row] {
-    zip(rowIDs, segments).enumerated().map {
-      Row(id: $0.element.0, index: $0.offset, segment: $0.element.1)
+
+  /// 一次走完全部段：行身份只算一遍，连说开头只和前一行比，整体 O(n)。原先每画一行都重算
+  /// 全部行身份，长会（几千段）时每行要十来毫秒（#501 评审）。
+  private func rows(seamsBefore: [Int: [String]]) -> [Row] {
+    var result: [Row] = []
+    result.reserveCapacity(segments.count)
+    for (index, (id, segment)) in zip(rowIDs, segments).enumerated() {
+      var startsRun = true
+      if let previous = result.last, seamsBefore[index] == nil {
+        let label = speakerLabels[id]
+        let previousLabel = speakerLabels[previous.id]
+        startsRun = previous.segment.source != segment.source
+          || previousLabel?.number != label?.number
+          || previousLabel?.isProvisional != label?.isProvisional
+      }
+      result.append(Row(id: id, index: index, segment: segment, startsSpeakerRun: startsRun))
     }
+    return result
   }
 
   private enum SeamItem {
@@ -98,22 +132,28 @@ public struct TranscriptPaneView: View {
       }
       Divider()
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: Tokens.Spacing.sm) {
+        LazyVStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
           if segments.isEmpty {
-            Text("会议开始后，本地识别结果可能晚几秒显示在这里。")
-              .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-              .foregroundStyle(Tokens.Color.ink3)
-              .runtimeAccessibilityIdentifier("transcript.live.empty")
+            // 录制中还没有转写时只说一句；没在录不出字（ui-polish A-12）。
+            if isListening {
+              Text("还没识别到说话")
+                .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
+                .foregroundStyle(Tokens.V1.Color.ink3)
+                .runtimeAccessibilityIdentifier("transcript.live.empty")
+            }
           } else {
             let seams = seamPlacement
-            ForEach(rows) { row in
-              VStack(alignment: .leading, spacing: Tokens.Spacing.sm) {
+            ForEach(rows(seamsBefore: seams.before)) { row in
+              let startsRun = row.startsSpeakerRun
+              VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
                 ForEach(Array((seams.before[row.index] ?? []).enumerated()), id: \.offset) {
                   SleepPauseSeamDivider(text: $0.element)
                 }
                 TranscriptRow(
                   segment: row.segment,
-                  fontSize: textScale.size(Tokens.FontSize.bodyMinimum),
+                  speakerLabel: speakerLabels[row.id],
+                  showsSpeaker: startsRun,
+                  fontSize: textScale.size(Tokens.V1.Text.body.size),
                   isHighlighted: presentation.highlightedRow == row.id,
                   excludedRangeID: ExclusionUI.coveringRange(
                     at: row.segment.t0, in: excludedRanges)?.id,
@@ -124,6 +164,8 @@ public struct TranscriptPaneView: View {
                   Color.clear.runtimeAccessibilityIdentifier("transcript.live.row.\(row.index)")
                 }
               }
+              // 换人时多空一档，同一个人连说的几句靠得近（块间大于块内）。
+              .padding(.top, startsRun && row.index > 0 ? Tokens.V1.Space.xs : 0)
               .id(row.id)
             }
             ForEach(Array(seams.trailing.enumerated()), id: \.offset) {
@@ -132,7 +174,7 @@ public struct TranscriptPaneView: View {
           }
         }
         .scrollTargetLayout()
-        .padding(Tokens.Spacing.md)
+        .padding(Tokens.V1.Space.md)
       }
       .scrollPosition($position)
       .onScrollTargetVisibilityChange(idType: LiveTranscriptRowID.self, threshold: 0.01) {
@@ -221,8 +263,56 @@ public struct TranscriptPaneView: View {
   }
 }
 
+extension TranscriptSegment {
+  /// 会中行的说话人：「我」、有编号的「发言人 N」，其余「对方」。
+  fileprivate func liveSpeakerName(_ label: LiveSpeakerLabel?) -> String {
+    guard source == .others else { return "我" }
+    return label.map { "发言人 \($0.number)" } ?? "对方"
+  }
+
+  /// 暂定编号和灰字同色，其余沿用这一路的颜色。
+  fileprivate func liveSpeakerColor(_ label: LiveSpeakerLabel?) -> Color {
+    if source == .me { return Tokens.Color.me }
+    return label?.isProvisional == true ? Tokens.Color.ink3 : Tokens.Color.others
+  }
+}
+
 private struct TranscriptRow: View {
+  @Environment(\.voiceprintSession) private var voiceprint
+  @State private var editing = false
+  /// 昵称没存上：填昵称弹层开着时写在输入框下面，弹层不关、输入保留；从「不是某某」来的
+  /// 写在这一行正文下面。不再弹只有一颗「好」的系统框（ui-polish D-22）。
+  @State private var saveFailed = false
+  @State private var isSaving = false
+
+  private func save(_ nickname: String?) {
+    guard let voiceprint, let number else { return }
+    saveFailed = false
+    isSaving = true
+    Task {
+      do {
+        try await voiceprint.correctLiveVoiceprint(number: number, nickname: nickname)
+        editing = false
+      } catch {
+        saveFailed = true
+      }
+      isSaving = false
+    }
+  }
+
+  @State private var draft = ""
+  private var number: Int? {
+    guard segment.source == .others, speakerLabel?.isProvisional == false,
+      excludedRangeID == nil else { return nil }
+    return speakerLabel?.number
+  }
+  private var displayName: String {
+    number.flatMap { voiceprint?.liveVoiceprintNames[$0] } ?? segment.liveSpeakerName(speakerLabel)
+  }
   let segment: TranscriptSegment
+  let speakerLabel: LiveSpeakerLabel?
+  /// 同一个人连说的后几句不再标名，只留时间（ui-polish A-14）。
+  var showsSpeaker = true
   let fontSize: CGFloat
   let isHighlighted: Bool
   /// 覆盖本段 t0 的排除区间 id;nil = 没被排除。
@@ -237,53 +327,124 @@ private struct TranscriptRow: View {
   var body: some View {
     // 两个回调都没有时连空菜单都不挂——空 contextMenu 会把文本选中态的
     // 系统菜单也吃掉。
-    if excludedRangeID != nil || onMarkChatFrom != nil {
+    if excludedRangeID != nil || onMarkChatFrom != nil || (voiceprint != nil && number != nil) {
       content.contextMenu { exclusionMenu }
+        .popover(isPresented: $editing, arrowEdge: .bottom) { nicknameEditor }
     } else {
       content
     }
   }
 
+  /// 填昵称：挂在这一行上的小弹层。保存失败时不关，输入保留，框下一行写原因。
+  private var nicknameEditor: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      Text("填昵称")
+        .font(Tokens.V1.Text.strong.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
+      TextField(
+        "昵称", text: $draft, prompt: Text("昵称").foregroundColor(Tokens.V1.Color.ink3)
+      )
+      .textFieldStyle(.plain)
+      .font(Tokens.V1.Text.body.font)
+      .foregroundStyle(Tokens.V1.Color.ink)
+      .padding(.horizontal, Tokens.V1.Space.sm)
+      .frame(minHeight: Tokens.V1.Size.control)
+      .modifier(V1FormSurface())
+      .onSubmit { save(draft) }
+      .runtimeAccessibilityIdentifier("transcript.live.nickname.input")
+      if saveFailed {
+        saveFailedNote
+      }
+      HStack(spacing: Tokens.V1.Space.xs) {
+        Spacer(minLength: 0)
+        Button("取消", role: .cancel) { editing = false }
+          .buttonStyle(.v1Quiet)
+          .keyboardShortcut(.cancelAction)
+        Button("保存") { save(draft) }
+          .buttonStyle(.v1Primary)
+          .keyboardShortcut(.defaultAction)
+          .disabled(isSaving)
+          .runtimeAccessibilityIdentifier("transcript.live.nickname.save")
+      }
+    }
+    .padding(Tokens.V1.Space.md)
+    .frame(width: Tokens.V1.Size.panelWidth)
+    .onDisappear { saveFailed = false }
+  }
+
+  private var saveFailedNote: some View {
+    Text("昵称未保存，请重试。")
+      .font(Tokens.V1.Text.meta.font)
+      .foregroundStyle(Tokens.V1.Color.warn)
+      .runtimeAccessibilityIdentifier("transcript.live.nickname.failed")
+  }
+
+  /// 左边窄列放发言人和时间，同一行；正文在右边，最宽 `reading-measure`（ui-polish A-14）。
   private var content: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xs) {
-        HStack(spacing: Tokens.Spacing.xxs) {
-          Circle().fill(speakerColor).frame(width: 5, height: 5)
-          Text(segment.source == .me ? "我" : "对方")
-            .font(.system(size: Tokens.FontSize.secondary, weight: .bold))
-            .foregroundStyle(speakerColor)
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        if showsSpeaker {
+          HStack(spacing: Tokens.V1.Space.s2xs) {
+            Circle().fill(speakerColor).frame(width: 5, height: 5)
+            Text(displayName)
+              .font(Tokens.V1.Text.strong.font)
+              .foregroundStyle(segment.liveSpeakerColor(speakerLabel))
+              .lineLimit(1)
+              .truncationMode(.tail)
+              .help(displayName)
+          }
         }
+        Spacer(minLength: 0)
         Text(ElapsedTime.shortLabel(segment.t0))
-          .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(Tokens.V1.Text.timecode.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize()
           .runtimeAccessibilityIdentifier("transcript.live.chrome.timestamp")
+      }
+      .frame(width: Tokens.V1.Size.liveTranscriptLabelWidth)
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        Text(segment.text)
+          .font(.system(size: fontSize))
+          // 未定稿的那一句只降一档灰，不用斜体：中文没有斜体，系统是把字硬推斜的（README「字体」）。
+          .foregroundStyle(segment.isFinal ? Tokens.Color.inkBody : Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
+          .textSelection(.enabled)
+          .runtimeAccessibilityIdentifier("transcript.live.body")
         if excludedRangeID != nil {
           ExcludedMarker()
             .runtimeAccessibilityIdentifier("transcript.live.excluded")
         }
+        if saveFailed && !editing {
+          saveFailedNote
+        }
       }
-      Text(segment.text)
-        .font(.system(size: fontSize))
-        // 未定稿的那一句只降一档灰，不用斜体：中文没有斜体，系统是把字硬推斜的（README「字体」）。
-        .foregroundStyle(segment.isFinal ? Tokens.Color.inkBody : Tokens.Color.ink3)
-        .textSelection(.enabled)
-        .runtimeAccessibilityIdentifier("transcript.live.body")
+      .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+      Spacer(minLength: 0)
     }
     .background(
-      isHighlighted
-        ? RoundedRectangle(cornerRadius: Tokens.Radius.chipLarge).fill(Tokens.Color.acSoft)
-        : RoundedRectangle(cornerRadius: Tokens.Radius.chipLarge).fill(Color.clear)
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+        .fill(isHighlighted ? Tokens.V1.Color.accentSoft : Color.clear)
     )
     // 排除态只用不透明度,不占色相——与发言人高亮(并行任务)不冲突。
     .opacity(excludedRangeID != nil ? 0.45 : 1)
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
-      "\(segment.source == .me ? "我" : "对方")，\(ElapsedTime.shortLabel(segment.t0))：\(segment.text)"
+      "\(displayName)，\(ElapsedTime.shortLabel(segment.t0))：\(segment.text)"
     )
   }
 
   @ViewBuilder
   private var exclusionMenu: some View {
+    if let voiceprint, let number {
+      Button("填昵称") {
+        draft = voiceprint.liveVoiceprintNames[number] ?? ""
+        saveFailed = false
+        editing = true
+      }
+      if let name = voiceprint.liveVoiceprintNames[number], voiceprint.canRejectVoiceprint(number) {
+        Button("不是\(name)") { save(nil) }
+      }
+    }
     if let excludedRangeID, let onRemoveExclusion {
       Button("撤销排除") {
         onRemoveExclusion(excludedRangeID)
@@ -319,8 +480,10 @@ struct SleepPauseSeamDivider: View {
 
 /// 标题、留白和装饰箭头属于同一颗 toggle；固定按钮是它的相邻控件。
 private struct TranscriptToggleButton: View {
+  @Environment(\.liveTranscriptListening) private var isListening
   @Binding var presentation: LiveTranscriptPresentationState
   var preview: TranscriptSegment?
+  var previewLabel: LiveSpeakerLabel?
 
   var body: some View {
     Button {
@@ -337,18 +500,19 @@ private struct TranscriptToggleButton: View {
               .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
               .foregroundStyle(Tokens.Color.ink3)
               .fixedSize()
-            Text(preview.source == .me ? "我" : "对方")
+            Text(preview.liveSpeakerName(previewLabel))
               .font(.system(size: Tokens.FontSize.caption, weight: .bold))
-              .foregroundStyle(preview.source == .me ? Tokens.Color.me : Tokens.Color.others)
+              .foregroundStyle(preview.liveSpeakerColor(previewLabel))
               .fixedSize()
             Text(preview.text)
               .font(.system(size: Tokens.FontSize.uiEmphasis))
               .foregroundStyle(Tokens.Color.ink2)
               .lineLimit(1)
-          } else {
-            Text("会议开始后，最新一行原文会出现在这里")
-              .font(.system(size: Tokens.FontSize.uiEmphasis))
-              .foregroundStyle(Tokens.Color.ink3)
+          } else if isListening {
+            // 与展开态同一句；没在录不出字（ui-polish A-12）。
+            Text("还没识别到说话")
+              .font(Tokens.V1.Text.meta.font)
+              .foregroundStyle(Tokens.V1.Color.ink3)
               .lineLimit(1)
           }
         }
@@ -374,10 +538,15 @@ private struct TranscriptToggleButton: View {
 
 struct TranscriptStripView: View {
   let segments: [TranscriptSegment]
+  var speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:]
   @Binding var presentation: LiveTranscriptPresentationState
 
   var body: some View {
-    TranscriptToggleButton(presentation: $presentation, preview: segments.last)
+    TranscriptToggleButton(
+      presentation: $presentation, preview: segments.last,
+      // 不开分离时表是空的，不用为最后一行算行身份。
+      previewLabel: speakerLabels.isEmpty
+        ? nil : LiveTranscriptRowID.rows(for: segments).last.flatMap { speakerLabels[$0] })
       .background(Tokens.Color.card)
       .runtimeAccessibilityIdentifier("cockpit.transcript-strip")
   }

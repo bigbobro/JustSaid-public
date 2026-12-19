@@ -100,7 +100,7 @@ public struct ChatExclusionBanner: View {
       NoticeShell(
         level: .warn,
         systemImage: "bubble.left.and.bubble.right.fill",
-        text: "闲聊中：从 \(TranscriptAnchor(seconds: openRangeStart).timecode) 起的内容不进纪要"
+        text: "闲聊中：从 \(MeetingClock.label(seconds: openRangeStart)) 起的内容不进纪要"
       ) {
         Button("结束闲聊", action: onClose)
           .buttonStyle(.textAction)

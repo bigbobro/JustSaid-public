@@ -4,7 +4,6 @@ import SwiftUI
 struct TodoEditorView: View {
   @ObservedObject var model: TodoPageModel
   var onOpenSource: (URL, TimeInterval?) -> Void = { _, _ in }
-  var usesInspectorPin = false
   @FocusState private var focused: Field?
   private enum Field: Hashable { case title, client, project, note }
 
@@ -72,10 +71,8 @@ struct TodoEditorView: View {
   private var editing: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          titleHeader
-          origin
-        }
+        // 来源只在最后的原话卡里说，标题下不再写「来源：」（ui-polish C-07）。
+        titleHeader
         TodoComposeGroup("执行与归属") {
           VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
             property("负责人") { assignee }
@@ -143,7 +140,7 @@ struct TodoEditorView: View {
       due: due, referenceTime: { model.now },
       timeZoneIdentifier: model.editor?.timeZoneIdentifier ?? SystemTimeZone.current.identifier,
       identifier: "todos.editor.due", focusRequested: model.editorFocus == .due,
-      focusRequest: model.editorFocusRequest, compact: !model.isCreating)
+      focusRequest: model.editorFocusRequest, compact: !model.isCreating, namesPending: true)
   }
 
   private var titleHeader: some View {
@@ -168,18 +165,8 @@ struct TodoEditorView: View {
         .help("点击编辑事项标题")
         .accessibilityLabel("事项标题")
         .runtimeAccessibilityIdentifier("todos.editor.title")
-      if usesInspectorPin {
-        Button {
-          model.inspectorPinned.toggle()
-        } label: {
-          Image(systemName: model.inspectorPinned ? "pin.fill" : "pin")
-            .foregroundStyle(model.inspectorPinned ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3)
-        }
-        .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
-        .help(model.inspectorPinned ? "取消常驻详情栏" : "钉住详情栏")
-        .accessibilityLabel(model.inspectorPinned ? "取消常驻详情栏" : "钉住详情栏")
-        .runtimeAccessibilityIdentifier("todos.inspector.pin")
-      } else if let item = model.editor?.itemID.flatMap(model.item), item.status == .open {
+      // 图钉在两种布局里都只表示钉住待办（ui-polish C-06）。
+      if let item = model.editor?.itemID.flatMap(model.item), item.status == .open {
         Button {
           model.togglePin(item.id)
         } label: {
@@ -203,32 +190,11 @@ struct TodoEditorView: View {
     .runtimeAccessibilityIdentifier("todos.editor.header")
   }
 
-  private var origin: some View {
-    Group {
-      if let source = model.editor?.itemID.flatMap(model.item)?.sources.first {
-        switch model.location(of: source) {
-        case .present, .ambiguous:
-          Button("来源：" + (source.meetingTitle?.nilIfBlank ?? "来源会议")) {
-            model.openSource(source, navigate: onOpenSource)
-          }
-          .buttonStyle(.plain).foregroundStyle(Tokens.V1.Color.accent)
-        case .deleted, .unavailable:
-          Text("来源：" + (source.meetingTitle?.nilIfBlank ?? "来源会议")).foregroundStyle(
-            Tokens.V1.Color.ink3)
-        }
-      } else {
-        Text("来源：手工新增").foregroundStyle(Tokens.V1.Color.ink3)
-      }
-    }
-    .font(Tokens.V1.Text.meta.font)
-    .runtimeAccessibilityIdentifier("todos.editor.origin")
-  }
-
   private var assignee: some View {
     TodoAssigneeComboBox(
       draft: draft, suggestions: model.assigneeSuggestions(), size: size,
       identifier: "todos.editor.assignee", focusRequested: model.editorFocus == .assignee,
-      focusRequest: model.editorFocusRequest, onCommit: model.saveExistingEditor)
+      focusRequest: model.editorFocusRequest, warnsPending: true, onCommit: model.saveExistingEditor)
   }
 
   @ViewBuilder
@@ -272,12 +238,13 @@ struct TodoEditorView: View {
     }
   }
 
-  private func property<Content: View>(_ label: String, @ViewBuilder content: () -> Content)
-    -> some View
-  {
+  /// 缺值只说一次：负责人、截止框里的「待确认」「截止待确认」本身用警示色（ui-polish C-08 第二轮）。
+  private func property<Content: View>(
+    _ label: String, @ViewBuilder content: () -> Content
+  ) -> some View {
     HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
       Text(label).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-        .frame(width: Tokens.V1.Size.libraryColProject, height: size.height, alignment: .leading)
+        .frame(width: Tokens.V1.Size.todoPropertyLabelWidth, height: size.height, alignment: .leading)
       content().frame(maxWidth: .infinity, minHeight: size.height, alignment: .leading)
     }.runtimeAccessibilityIdentifier("todos.editor.property.\(label)")
   }

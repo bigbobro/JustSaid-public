@@ -7,16 +7,13 @@ public struct TodoDragPreview: View {
   public let now: Date
   public var query: String
   public var width: CGFloat
-  public var selected: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  public init(item: TodoItem, now: Date, query: String = "", width: CGFloat, selected: Bool = false)
-  {
+  public init(item: TodoItem, now: Date, query: String = "", width: CGFloat) {
     self.item = item
     self.now = now
     self.query = query
     self.width = width
-    self.selected = selected
   }
 
   public var body: some View {
@@ -45,9 +42,11 @@ public struct TodoDragPreview: View {
     .padding(.vertical, Tokens.V1.Space.sm)
     .padding(.horizontal, Tokens.V1.Space.xs)
     .frame(width: width, alignment: .leading)
-    .background(
-      selected ? Tokens.V1.Color.paper2 : Tokens.V1.Color.paper,
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+    // 深色下纸面和拖影同色、阴影看不出，靠 raised 底加一圈细线看出浮起（ui-polish C-14）。
+    .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+    .overlay(
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+        .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
     )
     .tokenShadow(Tokens.V1.Shadow.popNear)
     .tokenShadow(Tokens.V1.Shadow.popFar)
@@ -57,38 +56,10 @@ public struct TodoDragPreview: View {
   }
 
   private var metadata: some View {
-    let due = TodoText.due(of: item, now: now)
-    return TodoMetadataFlow {
-      TodoHighlightedText(
-        text: item.assignee == .pending ? "负责人待确认" : TodoText.assignee(item.assignee),
-        query: query
-      )
-      .foregroundStyle(item.assignee == .pending ? Tokens.V1.Color.warn : Tokens.V1.Color.ink2)
-      Text(due.secondary.map { "\(due.primary) · \($0)" } ?? due.primary)
-        .fontWeight(due.emphasized ? Tokens.V1.Text.strong.weight : Tokens.V1.Text.body.weight)
-        .foregroundStyle(
-          due.emphasized
-            ? Tokens.V1.Color.ink
-            : (item.due == .pending ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3))
-      Text(TodoText.priorityPhrase(item.priority))
-        .fontWeight(
-          item.priority == .high ? Tokens.V1.Text.strong.weight : Tokens.V1.Text.body.weight
-        )
-        .foregroundStyle(item.priority == .high ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3)
-      if let project = TodoText.clientProject(item) {
-        Text(project).foregroundStyle(Tokens.V1.Color.ink3)
-      }
-      if let source = item.sources.first {
-        Text(
-          source.anchor?.nilIfBlank.map(TodoClock.sourceTime)
-            ?? source.meetingTitle?.nilIfBlank ?? "来源会议"
-        )
-        .foregroundStyle(Tokens.V1.Color.accent)
-      } else {
-        Text(TodoText.manualSource).foregroundStyle(Tokens.V1.Color.ink3)
-      }
-    }
-    .font(Tokens.V1.Text.meta.font)
+    TodoRowMetadata(
+      item: item, now: now, assignee: TodoText.assignee(item.assignee), query: query,
+      source: TodoRowSource.displayed(of: item, query: query)
+    ) { $0.foregroundStyle(Tokens.V1.Color.accent) }
   }
 }
 
@@ -96,7 +67,6 @@ struct TodoNativeDragSource: ViewModifier {
   @ObservedObject var model: TodoPageModel
   let item: TodoItem
   let width: CGFloat
-  var selected = false
 
   @ViewBuilder
   func body(content: Content) -> some View {
@@ -121,13 +91,20 @@ struct TodoNativeDragSource: ViewModifier {
     }
   }
 
+  private var previewItem: TodoItem {
+    var copy = item
+    copy.title = model.displayTitle(item)
+    if case .named = item.assignee { copy.assignee = .named(model.displayAssignee(item)) }
+    return copy
+  }
+
   private func source(_ content: Content) -> some View {
     content.onDrag {
       _ = model.recordDragSource(item.id)
       return NSItemProvider(object: item.id.uuidString as NSString)
     } preview: {
       TodoDragPreview(
-        item: item, now: model.now, query: model.query, width: width, selected: selected)
+        item: previewItem, now: model.now, query: model.query, width: width)
     }
   }
 }

@@ -37,8 +37,9 @@ public enum TranscriptDisplayRow: Equatable, Sendable {
 /// 说话人命名的**纯呈现层**改写(F2 + N2)。
 ///
 /// 权威转写 `transcript.md` 落盘内容永不改写——它由母带重生成,是证据。真名只在
-/// 会议库详情页的转写呈现(以及由它复制出去的全文、重新生成纪要时喂给模型的那一份)里
-/// 生效,映射存在 `meeting.json.speakerNames` / `speakerOverrides`。
+/// 会议库详情页的转写呈现(以及由它复制出去的全文)里生效,映射存在
+/// `meeting.json.speakerNames` / `speakerOverrides`。发给模型的那一份不套真名
+/// (local-voiceprint-naming 票 01,见 `modelOverrideLabels`)。
 ///
 /// 两条路必须分开、不可互相喂食:
 /// - **抽标签**永远读原始转写。若从改过名的文本里再抽一次,`发言人 2` 会变成 `张三`,
@@ -58,12 +59,10 @@ public enum TranscriptSpeakerNaming {
     "\(timestamp)#\(index)"
   }
 
-  /// 转写里出现过的说话人标签,按首次出现顺序去重;不含「我」。
-  ///
-  /// 标签由会后管线生成，非空供应商 ID 使用中性的「发言人 N」。
-  /// 旧会议的「其他人(原始标签)」与缺编号回退「其他人」同样值得命名,
-  /// 所以判据是「不是我」,而不是「以发言人开头」。
-  public static func speakerLabels(in transcript: String) -> [String] {
+  /// 可整体改名的原始标签，按首次出现顺序去重。
+  public static func speakerLabels(
+    in transcript: String, source: VerifiedTranscriptSource = .uncertain
+  ) -> [String] {
     var seen: Set<String> = []
     var ordered: [String] = []
     for line in transcript.components(separatedBy: "\n") {
@@ -72,7 +71,81 @@ public enum TranscriptSpeakerNaming {
       guard speaker != selfSpeakerLabel, seen.insert(speaker).inserted else { continue }
       ordered.append(speaker)
     }
-    return ordered
+    return nameableLabels(ordered, source: source)
+  }
+
+  /// 有编号的速记稿里，「其他人」是没能归属的散句。云端稿与旧稿仍允许整体命名。
+  package static func nameableLabels(_ labels: [String], source: VerifiedTranscriptSource) -> [String] {
+    guard source.isLocal,
+      labels.contains(where: { $0.wholeMatch(of: /发言人 [1-9][0-9]*/) != nil })
+    else { return labels }
+    return labels.filter { $0 != "其他人" }
+  }
+
+  /// 不带任何自由文字的会内编号:「我」「其他人」「发言人 N」。「其他人（…）」括号里是服务商给的文字,不算。
+  public static func isBareSpeakerLabel(_ value: String) -> Bool {
+    value == selfSpeakerLabel || value == "其他人" || speakerNumber(value) != nil
+  }
+
+  private static func speakerNumber(_ value: String) -> Int? {
+    value.wholeMatch(of: /发言人 ([1-9][0-9]*)/).flatMap { Int($0.1) }
+  }
+
+  /// 发给模型的单段更正(local-voiceprint-naming 票 01):值从称呼换成会内编号,返回「覆盖键 → 编号」。
+  /// - 值与这份转写里实际出现的某个原始标签完全相同的,原样用那个标签。
+  /// - 其余一律给这一段自己的匿名编号「发言人 N」:N 从本场原始标签的最大编号往后、按行序逐段递增,
+  ///   跳过已有编号;更正里手填的数字不参与,免得发出去的编号透露手填内容,也不会因此溢出。
+  ///   只看格式不算数(「我」「发言人 9」「其他人（…）」这本场没有的,照样匿名);同名不代表同一人,
+  ///   所以不按称呼字符串合并不同段,也不把称呼对回某个编号的全局改名。
+  /// 只由转写和更正决定,同样的输入总得到同样的编号;不写盘,`transcript.md` 的原始标签与行键不动。
+  public static func modelOverrideLabels(
+    in transcript: String,
+    overrides: [String: String]
+  ) -> [String: String] {
+    modelOverrideLabels(in: transcript, overrides: overrides, corrections: [:])
+  }
+
+  static func modelOverrideLabels(
+    in transcript: String, overrides: [String: String],
+    corrections: [String: LocalSpeakerNames.Correction]
+  ) -> [String: String] {
+    guard !overrides.isEmpty || !corrections.isEmpty else { return [:] }
+    let lines = rows(in: transcript).compactMap { row -> TranscriptSpeechLine? in
+      if case .speech(let line) = row { return line }
+      return nil
+    }
+    let labels = Set(lines.map(\.originalSpeaker))
+    func trimmed(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let taken = Set(labels.compactMap(speakerNumber))
+    var candidate = taken.max() ?? 0
+    func nextNumber() -> Int {
+      repeat {
+        // 原始标签已到 Int.max 时从 1 找空号,不加溢出。
+        candidate = candidate == Int.max ? 1 : candidate + 1
+      } while taken.contains(candidate)
+      return candidate
+    }
+    var result: [String: String] = [:]
+    for line in lines {
+      let value: String
+      switch corrections[line.overrideKey] {
+      case .cleared: continue
+      case .label(let target): value = target
+      case .text, .profile:
+        // A typed label lookalike is still free text. A profile ID is local only.
+        result[line.overrideKey] = "发言人 \(nextNumber())"
+        continue
+      case nil:
+        guard let raw = overrides[line.overrideKey], !trimmed(raw).isEmpty else { continue }
+        value = raw
+      }
+      if labels.contains(value) {
+        result[line.overrideKey] = value
+      } else {
+        result[line.overrideKey] = "发言人 \(nextNumber())"
+      }
+    }
+    return result
   }
 
   /// 结算后的逐行结构:详情页渲染、筛选与配色都从这里取,不再各自去拆字符串。

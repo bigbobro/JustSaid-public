@@ -3,30 +3,52 @@ import JustSaidCore
 import SwiftUI
 
 /// The recording title owns its edit session; recording and persistence stay in RecordingSession.
+///
+/// 平时是一行纯文字(顶栏左边是会名,README「页面骨架」),悬停出描边、点进去就地编辑,
+/// 编辑中描边换焦点色。原来常驻一个描边框,看着像一只待填的输入框(ui-polish A-15)。
 struct CurrentMeetingTitleField: View {
   @ObservedObject var session: RecordingSession
   @Binding var title: String
   @FocusState private var isFocused: Bool
+  @State private var isHovering = false
 
   var body: some View {
-    TextField("会议名称", text: $title)
-      .textFieldStyle(.plain)
-      .font(.system(size: Tokens.FontSize.body, weight: .semibold))
-      .foregroundStyle(Tokens.Color.ink)
-      .frame(width: 180)
-      .padding(.horizontal, Tokens.Spacing.xs)
-      .padding(.vertical, Tokens.Spacing.hairline)
-      .background(Tokens.Color.pane, in: RoundedRectangle(cornerRadius: Tokens.Radius.chipLarge))
-      .overlay(
-        RoundedRectangle(cornerRadius: Tokens.Radius.chipLarge)
-          .stroke(isFocused ? Tokens.Color.ac : Tokens.Color.line, lineWidth: 1)
-      )
-      .focused($isFocused)
-      .onSubmit {
-        isFocused = false
-        commit()
+    let shape = RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+    // 宽度跟着会名走、最宽 520 后省略(README「页面骨架」顶栏会名):底下这行纯文字定宽、
+    // 平时也由它来画(编辑框不会在尾部画省略号)。真正的编辑框叠在上面,平时字是透明的
+    // (整体透明会连点击一起丢),点进去才显出字来;空标题时占位字由编辑框自己画。
+    Text(title.isEmpty ? "会议名称" : title)
+      .font(Tokens.V1.Text.barTitle.font)
+      .foregroundStyle(Tokens.V1.Color.ink)
+      .lineLimit(1)
+      .truncationMode(.tail)
+      .frame(maxWidth: Tokens.V1.Size.meetingTitleMaxWidth, alignment: .leading)
+      .opacity(isFocused || title.isEmpty ? 0 : 1)
+      .accessibilityHidden(true)
+      .overlay(alignment: .leading) {
+        TextField("会议名称", text: $title)
+          .textFieldStyle(.plain)
+          .font(Tokens.V1.Text.barTitle.font)
+          .foregroundStyle(isFocused ? Tokens.V1.Color.ink : .clear)
+          .focused($isFocused)
+          .onSubmit {
+            isFocused = false
+            commit()
+          }
+          .background(TitleEditingBoundary(isEditing: isFocused, onEndEditing: commit))
+          .accessibilityLabel("当前会议名称，可编辑")
+          .runtimeAccessibilityIdentifier("cockpit.meeting-title")
       }
-      .background(TitleEditingBoundary(isEditing: isFocused, onEndEditing: commit))
+      .padding(.horizontal, Tokens.V1.Space.xs)
+      .frame(height: Tokens.V1.Size.control)
+      .background(isFocused ? Tokens.V1.Color.raised : .clear, in: shape)
+      .overlay(
+        shape.strokeBorder(
+          isFocused ? Tokens.V1.Color.focus : (isHovering ? Tokens.V1.Color.controlRule : .clear),
+          lineWidth: Tokens.V1.Size.controlRuleWidth)
+      )
+      .contentShape(shape)
+      .onHover { isHovering = $0 }
       .onChange(of: isFocused) { _, focused in
         if !focused { commit() }
       }
@@ -34,8 +56,6 @@ struct CurrentMeetingTitleField: View {
         if let current, !isFocused { title = current }
       }
       .onAppear { title = session.currentTitle ?? title }
-      .accessibilityLabel("当前会议名称，可编辑")
-      .runtimeAccessibilityIdentifier("cockpit.meeting-title")
   }
 
   private func commit() {

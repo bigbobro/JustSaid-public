@@ -6,20 +6,51 @@ import SwiftUI
 // 2026-08-20 批3 拆分:自 MeetingLibraryModel.swift 按 MARK 边界机械迁出,零行为变更;
 // 存储属性依 Swift 约束全部留在主文件(恰好锁死零行为)。
 extension MeetingLibraryModel {
+  func recognizedSpeakers(_ label: String, for item: MeetingLibraryItem) -> [RecognizedSpeaker] {
+    guard let snapshot = artifactCache[item.id]?.transcript else { return [] }
+    return (snapshot.recognizedSpeakers[label] ?? []).filter { match in
+      if let key = match.line {
+        return snapshot.metadata.speakerNames?[label] == nil && snapshot.metadata.speakerOverrides?[key] == match.name
+      }
+      return snapshot.metadata.speakerNames?[label] == match.name
+    }
+  }
+
+  func rejectVoiceprint(_ match: RecognizedSpeaker, for item: MeetingLibraryItem) {
+    do {
+      let fingerprint = try requireTranscriptEditContext(for: item)
+      try meetingStore.rejectVoiceprint(at: item.paths, meetingID: item.meetingID, fingerprint: fingerprint,
+        label: match.label, line: match.line, profileID: match.profileID)
+      let fresh = try meetingStore.readNamedTranscript(at: item.paths)
+      guard fresh.metadata.id == item.meetingID, fresh.transcriptFingerprint == fingerprint,
+        !fresh.localNamesUnavailable else { throw MeetingStoreError.transcriptChanged }
+      artifactCache[item.id]?.transcript = fresh
+      invalidateTranscriptPresentation(forMeetingID: item.id)
+      artifactLoadRevision &+= 1
+      if speakerHighlight == match.name { speakerHighlight = match.label }
+      if speakerFilters.remove(match.name) != nil { speakerFilters.insert(match.label) }
+      alignSpeakerHighlight(of: detailItem(for: item), jump: false)
+      speakerNameError = nil
+    } catch {
+      speakerNameError = "未能改回编号，请重新核对。"
+    }
+  }
+
   // MARK: - 认名预填(08-17 #7;规则升级 08-20 naming-first R2)
 
-  /// 转写页认名横幅的行集。数据源(08-20 起):`speaker-suggestions.json`(指纹匹配)
+  /// 转写页认名横幅的行集。同指纹本机库、旧 `speaker-suggestions.json` 依次
   /// 优先,否则回落 minutes.json——结算在 `MeetingArtifacts.speakerNamingSuggestions`,
   /// 老会议行为不变。规则结算委托给下面的纯函数,本方法只负责取数。
   func namingSuggestionRows(for item: MeetingLibraryItem) -> [SpeakerNamingSuggestionRow] {
     let suggestions = artifacts(for: item).speakerNamingSuggestions
     guard !suggestions.isEmpty else { return [] }
+    let metadata = artifactCache[item.id]?.transcript.metadata
     return Self.namingSuggestionRows(
       suggestions: suggestions,
-      speakerNames: artifactCache[item.id]?.transcript.metadata.speakerNames ?? [:],
-      dismissedSuggestions: artifactCache[item.id]?.transcript.metadata.dismissedSpeakerSuggestions
-        ?? [],
-      rosterForms: rosterForms(neededFor: suggestions)
+      speakerNames: metadata?.speakerNames ?? [:],
+      dismissedSuggestions: metadata?.dismissedSpeakerSuggestions ?? [],
+      rosterForms: rosterForms(neededFor: suggestions),
+      excludedSpeakers: item.transcriptSource == .localOffline ? metadata?.excludedSpeakers ?? [] : []
     )
   }
 
@@ -51,7 +82,8 @@ extension MeetingLibraryModel {
     suggestions: [SpeakerNameSuggestion],
     speakerNames: [String: String],
     dismissedSuggestions: [String],
-    rosterForms: [String]
+    rosterForms: [String],
+    excludedSpeakers: [String] = []
   ) -> [SpeakerNamingSuggestionRow] {
     let dismissed = Set(dismissedSuggestions)
     let roster = Set(rosterForms)
@@ -59,8 +91,9 @@ extension MeetingLibraryModel {
     var byLabel: [String: [SpeakerNameSuggestion]] = [:]
     for suggestion in suggestions {
       guard
-        isPrefillGradeEvidence(suggestion, in: suggestions, roster: roster),
+        suggestion.isStrong(in: suggestions, roster: roster),
         (speakerNames[suggestion.label] ?? "").isEmpty,
+        !excludedSpeakers.contains(suggestion.label),
         !dismissed.contains("\(suggestion.label)|\(suggestion.name)")
       else {
         continue
@@ -79,35 +112,6 @@ extension MeetingLibraryModel {
         return .conflict(label: label, evidences: evidences)
       }
       return .prefill(first)
-    }
-  }
-
-  /// 互称对锚点窗口(design 拍板 ≤60s;今日样本 00:00:10/00:00:11)。
-  nonisolated private static let mutualAddressWindow: TimeInterval = 60
-
-  /// 一条建议是否够格参与预填/冲突结算(强证据判定)。
-  nonisolated private static func isPrefillGradeEvidence(
-    _ suggestion: SpeakerNameSuggestion,
-    in allSuggestions: [SpeakerNameSuggestion],
-    roster: Set<String>
-  ) -> Bool {
-    switch suggestion.level {
-    case .selfIntro:
-      return true
-    case .thirdParty:
-      return false
-    case .addressed:
-      if roster.contains(suggestion.name) {
-        return true
-      }
-      guard let seconds = suggestion.anchor?.seconds else { return false }
-      return allSuggestions.contains { other in
-        other.level == .addressed
-          && other.label != suggestion.label
-          && other.name != suggestion.name
-          && other.anchor?.seconds.map { abs($0 - seconds) <= mutualAddressWindow }
-            == true
-      }
     }
   }
 
@@ -265,5 +269,144 @@ extension MeetingLibraryModel {
     } catch {
       speakerNameError = "这次拒绝没能保存：\(error.localizedDescription)"
     }
+  }
+}
+
+extension MeetingLibraryModel {
+  /// 点击时再核一次：还是这场会、这份正文、这个编号，这个编号没有未提交的编辑。
+  /// 手填、本人绑定、单段更正由 Core 在锁内判定；只有自动署名不挡（票 06 表第 8a 行）。
+  private func adoptionContext(_ label: String, of item: MeetingLibraryItem) throws -> String {
+    guard speakerReviewDrafts[label] == nil else { throw MeetingStoreError.transcriptChanged }
+    let fingerprint = try requireTranscriptEditContext(for: item)
+    guard selectedID == item.id, speakerLabels(for: item).contains(label)
+    else { throw MeetingStoreError.transcriptChanged }
+    return fingerprint
+  }
+
+  private func displayName(_ label: String, of item: MeetingLibraryItem) -> String {
+    detailItem(for: item).speakerNames[label].flatMap { $0.isEmpty ? nil : $0 } ?? label
+  }
+
+  /// 提交返回时是否还在同一会议、同一正文上。旧动作的结果只在这时影响界面（第 22 行）。
+  private func stillShowing(_ item: MeetingLibraryItem, fingerprint: String) -> Bool {
+    selectedID == item.id && artifactCache[item.id]?.transcript.transcriptFingerprint == fingerprint
+  }
+
+  /// 本机试用：采纳声音参考，等同用户给本场当前正文的这个原始编号明确命名。
+  /// 正式包只认查询时冻结的上下文；没有就不写（第 20 行）。`allowsUncontexted` 只在
+  /// DEBUG 显式注入比对结果时为 true，按编号层规则复核（第 21 行）。
+  func adoptVoiceprintReference(
+    _ profileID: UUID, generation: Int, label: String, of item: MeetingLibraryItem,
+    store: VoiceprintStore, context: AcquaintanceEnrollment?, allowsUncontexted: Bool = false
+  ) async -> Bool {
+    let fingerprint: String
+    let before: String
+    do {
+      fingerprint = try adoptionContext(label, of: item)
+      before = displayName(label, of: item)
+    } catch {
+      speakerNameError = "没能采纳：内容已变化，请重新查看声音参考。"
+      return false
+    }
+    let meetings = meetingStore
+    var written = false
+    do {
+      if let context {
+        _ = try await context.adopt(profileID, generation: generation, meetings: meetings, store: store)
+      } else {
+        #if DEBUG
+          guard allowsUncontexted else { throw VoiceprintStore.Error.stale }
+          let meetingID = item.meetingID
+          let paths = item.paths
+          _ = try await store.adoptReference(profileID, generation: generation) { profile in
+            try meetings.adoptVoiceprintProfile(profile, label: label, meetingID: meetingID,
+              fingerprint: fingerprint, paths: paths)
+          }
+        #else
+          throw VoiceprintStore.Error.stale
+        #endif
+      }
+      written = true
+    } catch {
+      written = false
+    }
+    await finishAdoption(written, label: label, of: item, fingerprint: fingerprint, from: before,
+      failure: "没能采纳：内容已变化，请重新查看声音参考。")
+    return written
+  }
+
+  /// 本机试用的文字建议采纳：与手填同一字段。是否仍可采由 Core 在写锁内按当前保存的数据、
+  /// 原来源优先级与回落重取建议，再用界面同一个 `namingSuggestionRows` 规则判定（第 12、13 行）；
+  /// 不看界面缓存。锁内另挡手改、单段更正、本人绑定与编号消失。
+  func adoptNamingSuggestionChecked(_ suggestion: SpeakerNameSuggestion, of item: MeetingLibraryItem) {
+    let failure = "没能采纳：内容已变化，请重新核对。"
+    guard let fingerprint = try? adoptionContext(suggestion.label, of: item) else {
+      speakerNameError = failure
+      return
+    }
+    let before = displayName(suggestion.label, of: item)
+    let roster = allRosterForms()
+    let written = (try? meetingStore.adoptNamingSuggestion(
+      suggestion.name, label: suggestion.label, meetingID: item.meetingID,
+      fingerprint: fingerprint, paths: item.paths
+    ) { suggestions, speakerNames, dismissed, excluded in
+      Self.namingSuggestionRows(
+        suggestions: suggestions, speakerNames: speakerNames, dismissedSuggestions: dismissed,
+        rosterForms: roster, excludedSpeakers: excluded
+      ).contains { row in
+        if case .prefill(let candidate) = row {
+          return candidate.label == suggestion.label && candidate.name == suggestion.name
+        }
+        return false
+      }
+    }) != nil
+    Task {
+      await finishAdoption(written, label: suggestion.label, of: item, fingerprint: fingerprint,
+        from: before, failure: failure)
+    }
+  }
+
+  /// 名册与界面候选规则同一份；为重判时可能出现的称呼级建议准备，不依赖界面缓存里的建议。
+  private func allRosterForms() -> [String] {
+    if let cachedRosterForms { return cachedRosterForms }
+    let forms = ((try? dictionaryStore.loadEntries()) ?? []).flatMap(\.allSpokenForms)
+    cachedRosterForms = forms
+    return forms
+  }
+
+  /// 提交返回后：成功才回读刷新 A 原稿的缓存，失败只提示。界面提示、高亮只在仍是同一会议、
+  /// 同一正文时动；切到别处时只更新 A 自己同稿的缓存，切回 A 读到最新署名，换稿不套旧值。
+  /// 不清新草稿、不覆盖或清掉新会的提示；回读失败不等于没写（第 22、23 行）。
+  private func finishAdoption(
+    _ written: Bool, label: String, of item: MeetingLibraryItem, fingerprint: String,
+    from before: String, failure: String
+  ) async {
+    #if DEBUG
+      await verificationAfterNamingWrite?()
+    #endif
+    let showing = stillShowing(item, fingerprint: fingerprint)
+    guard written else {
+      if showing { speakerNameError = failure }
+      return
+    }
+    // 只动 A 原稿的缓存：缓存已是别的正文（换稿）就不碰，等它按新稿自己加载。
+    guard artifactCache[item.id]?.transcript.transcriptFingerprint == fingerprint,
+      let index = meetings.firstIndex(where: { $0.id == item.id }),
+      let fresh = try? meetingStore.readNamedTranscript(at: item.paths),
+      fresh.metadata.id == item.meetingID, fresh.transcriptFingerprint == fingerprint,
+      !fresh.localNamesUnavailable
+    else { return }
+    artifactCache[item.id]?.transcript = fresh
+    meetings[index].speakerNames = fresh.metadata.speakerNames ?? [:]
+    meetings[index].speakerOverrides = fresh.metadata.speakerOverrides ?? [:]
+    invalidateTranscriptPresentation(forMeetingID: item.id)
+    // 切走时不触发当前页重载，B 的草稿、高亮、提示都不动。
+    guard showing else { return }
+    artifactLoadRevision &+= 1
+    let after = fresh.metadata.speakerNames?[label].flatMap { $0.isEmpty ? nil : $0 } ?? label
+    if speakerHighlight == before { speakerHighlight = after }
+    if speakerFilters.remove(before) != nil { speakerFilters.insert(after) }
+    alignSpeakerHighlight(of: detailItem(for: item), jump: false)
+    speakerNameError = nil
   }
 }

@@ -1,65 +1,11 @@
 import JustSaidCore
 import SwiftUI
 
-// MARK: - 名字区(C)
+// MARK: - 名字区
 
-/// 点名名字区:差异色块里放「有人叫你」与名字,「知道了」在色块外独立一列。
-/// 按钮闭包捕获渲染时的事件 id,点击时不会确认后来到达的新事件。
-struct NameAlertNameRow: View {
-  let event: NameAlertEvent
-  let onAcknowledge: (NameAlertEvent.ID) -> Void
-
-  var body: some View {
-    let eventID = event.id
-    HStack(spacing: Tokens.Spacing.sm) {
-      HStack(spacing: Tokens.Spacing.xs) {
-        Image(systemName: "bell.fill")
-          .font(.system(size: Tokens.FontSize.caption, weight: .semibold))
-          .foregroundStyle(Tokens.Color.ac)
-          .accessibilityHidden(true)
-        Text("有人叫你")
-          .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-          .foregroundStyle(Tokens.Color.acDeep)
-          .fixedSize()
-        Text(event.aliasText)
-          .font(.system(size: Tokens.FontSize.headingSmall, weight: .bold))
-          .foregroundStyle(Tokens.Color.ink)
-          .lineLimit(1)
-          .truncationMode(.tail)
-          .help(event.aliasText)
-          .runtimeAccessibilityIdentifier("name-alert.name")
-        Spacer(minLength: 0)
-      }
-      .padding(.horizontal, Tokens.Spacing.sm)
-      .padding(.vertical, Tokens.Spacing.xs)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Tokens.Color.acSoft, in: RoundedRectangle(cornerRadius: Tokens.Radius.control))
-      .overlay(
-        RoundedRectangle(cornerRadius: Tokens.Radius.control)
-          .stroke(Tokens.Color.acLine, lineWidth: 1)
-      )
-      .accessibilityElement(children: .combine)
-      .accessibilityLabel("有人叫你：\(event.aliasText)")
-
-      Button {
-        onAcknowledge(eventID)
-      } label: {
-        Text("知道了")
-          .font(.system(size: Tokens.FontSize.uiEmphasis, weight: .bold))
-          .foregroundStyle(Tokens.Color.acDeep)
-      }
-      .buttonStyle(.compactPillAccent)
-      .fixedSize()
-      .accessibilityLabel("知道了，确认这次点名")
-      .runtimeAccessibilityIdentifier("name-alert.acknowledge")
-    }
-    .fixedSize(horizontal: false, vertical: true)
-  }
-}
-
-// MARK: - 悬浮内容卡名字区
-
-/// 确认闭包按值捕获当前事件,不会误确认后来到达的点名。
+/// 悬浮内容卡、舞台、会议库共用这一个名字区:`color-call` 名字,圆形勾确认,悬停提示「知道了」。
+/// 「被点名」全应用只用 `color-call` 一种颜色(ui-polish A-09;原先主窗另有一套
+/// 绿底名字条加文字确认)。确认闭包按值捕获当前事件,不会误确认后来到达的点名。
 struct NameAlertNameZone: View {
   let event: NameAlertEvent
   let onAcknowledge: (NameAlertEvent.ID) -> Void
@@ -142,8 +88,7 @@ private struct AcknowledgeButtonStyle: ButtonStyle {
 /// 卡片只在有未确认点名时存在,确认后由面板淡出。
 /// 独立强提醒:桌面上那颗**胶囊**。
 ///
-/// 设计系统 `.pill`(`styles.css`,画面见 `screens/overlays-desk.html` 与
-/// `screens/settings-name-alert.html`):40 高、pill 圆角、handle 深色底、
+/// 设计系统 `.pill`(`styles.css`,规则见 README「浮层与把手」):40 高、pill 圆角、handle 深色底、
 /// handle-ink 文字、handle-accent 图标,一道竖线之后是一颗圆的「知道了」。
 ///
 /// 2026-09-21 改回胶囊。此前是一张 408 宽的大卡片(42 的铃铛块 + 两行名字区 + 亮边),
@@ -567,28 +512,30 @@ public struct NameAlertInlineAlert: View {
 
   public var body: some View {
     if let event = session.pendingEvent {
-      NameAlertNameRow(event: event) { session.acknowledge(eventID: $0) }
+      NameAlertNameZone(event: event) { session.acknowledge(eventID: $0) }
         .runtimeAccessibilityIdentifier("name-alert.inline")
     }
   }
 }
 
-/// 驾驶舱「此刻舞台」上的点名接续:整个舞台轮廓高亮,名字区贴在舞台右下,不压标题与新鲜度。
+/// 驾驶舱「此刻舞台」上的点名接续:名字区是一块 `color-call-soft` 小块,贴在舞台右下,
+/// 不压标题与新鲜度。舞台不再描外框(ui-polish A-09)。
 struct NameAlertStageOverlay: View {
   @ObservedObject var session: NameAlertSession
 
   var body: some View {
     if let event = session.pendingEvent {
-      ZStack(alignment: .bottomTrailing) {
-        Rectangle()
-          .stroke(Tokens.Color.ac, lineWidth: 2)
-          .allowsHitTesting(false)
-        NameAlertNameRow(event: event) { session.acknowledge(eventID: $0) }
-          .frame(maxWidth: Tokens.Layout.compactOverlayWidth)
-          .padding(.horizontal, Tokens.Spacing.xxl)
-          .padding(.vertical, Tokens.Spacing.smd)
-      }
-      .runtimeAccessibilityIdentifier("cockpit.name-alert")
+      NameAlertNameZone(event: event) { session.acknowledge(eventID: $0) }
+        .padding(.horizontal, Tokens.V1.Space.sm)
+        .padding(.vertical, Tokens.V1.Space.xs)
+        .background(
+          Tokens.V1.Color.callSoft, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+        )
+        .frame(maxWidth: Tokens.V1.Size.overlayWidth)
+        .padding(.horizontal, Tokens.V1.Space.lg)
+        .padding(.vertical, Tokens.V1.Space.xs)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+        .runtimeAccessibilityIdentifier("cockpit.name-alert")
     }
   }
 }
@@ -600,12 +547,12 @@ struct NameAlertLibraryStrip: View {
   var body: some View {
     if let event = session.pendingEvent {
       VStack(spacing: 0) {
-        NameAlertNameRow(event: event) { session.acknowledge(eventID: $0) }
-          .padding(.horizontal, Tokens.Spacing.lg)
-          .padding(.vertical, Tokens.Spacing.xs)
-        Rectangle().fill(Tokens.Color.acLine).frame(height: 1)
+        NameAlertNameZone(event: event) { session.acknowledge(eventID: $0) }
+          .padding(.horizontal, Tokens.V1.Space.lg)
+          .padding(.vertical, Tokens.V1.Space.xs)
+        Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
       }
-      .background(Tokens.Color.card)
+      .background(Tokens.V1.Color.callSoft)
       .runtimeAccessibilityIdentifier("library.name-alert")
     }
   }
@@ -792,10 +739,10 @@ private struct NameAlertToolbarMenuContent: View {
 extension NameAlertToolbarMenuContent {
   fileprivate var railLabel: some View {
     VStack(spacing: Tokens.V1.Space.s2xs) {
-      Image(systemName: symbol)
+      Image(systemName: railSymbol)
         .font(.system(size: Tokens.V1.Size.railIcon, weight: .regular))
         .accessibilityHidden(true)
-      Text("点名")
+      Text(railCaption)
         .font(Tokens.V1.Text.micro.font)
         .lineLimit(1)
     }
@@ -821,14 +768,22 @@ extension NameAlertToolbarMenuContent {
     .onHover { isHovering = $0 }
   }
 
-  /// 「提醒中」是绿灯(正在替你听),「需要设置名字」是警示黄。
-  /// 已暂停不点灯——没有状态就什么都不显示。
+  /// 格下短字。开关开着却没有名字时直接写「未设名字」(就是悬停提示的意思),不再靠一颗
+  /// 没人看得懂的黄点(ui-polish A-16);开关关着时照常写「点名」。
+  fileprivate var railCaption: String {
+    status == .needsAliases && preferences.preferences.remindersEnabled ? "未设名字" : "点名"
+  }
+
+  /// 缺名字时字形不带角标点(`bell.badge` 的那颗点同样没人看得懂):开关开着画普通铃铛,
+  /// 由短字说「未设名字」;开关关着画成已暂停那一态(ui-polish A-16)。
+  fileprivate var railSymbol: String {
+    guard status == .needsAliases else { return symbol }
+    return preferences.preferences.remindersEnabled ? "bell" : "bell.slash"
+  }
+
+  /// 只有「提醒中」点灯(正在替你听)。缺名字由格下短字说;开关关着、已暂停都不点灯。
   fileprivate var railStatusDot: Color? {
-    switch status {
-    case .active: return Tokens.V1.Color.accent
-    case .needsAliases: return Tokens.V1.Color.warn
-    case .paused, .idleReady, .meetingPaused: return nil
-    }
+    status == .active ? Tokens.V1.Color.accent : nil
   }
 
   fileprivate var railForeground: Color {
@@ -852,129 +807,5 @@ private struct NameAlertMenuChrome: ViewModifier {
     case .rail:
       content.buttonStyle(.plain)
     }
-  }
-}
-
-// MARK: - 设置卡
-
-/// 通用设置里的点名提醒卡:开关、显式名字列表、显示模式、提醒方式与提示音。
-struct NameAlertSettingsCard: View {
-  @ObservedObject var preferences: NameAlertPreferencesStore
-  @State private var draft = ""
-
-  private var aliases: [String] { preferences.preferences.aliases }
-  private var hasValidAliases: Bool { !NameAlertAliasSet(aliases).isEmpty }
-
-  var body: some View {
-    RoleCardShell(title: "点名提醒", subtitle: "录制会议时，系统声音里叫到你的名字或昵称会提醒你") {
-      Toggle(
-        "点名提醒",
-        isOn: Binding(
-          get: { preferences.preferences.remindersEnabled },
-          set: { preferences.setRemindersEnabled($0) }
-        )
-      )
-      .toggleStyle(.v1Switch)
-      .runtimeAccessibilityIdentifier("settings.name-alerts.enabled")
-
-      Text("暂停提醒时不弹出、不发声，录制中仍在本机识别；恢复后不补发已识别的点名，新到达的识别可能来自几秒前的说话。")
-        .font(.system(size: Tokens.FontSize.ui))
-        .foregroundStyle(Tokens.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
-
-      VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
-        Text("名字或昵称")
-          .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink2)
-        HStack(spacing: Tokens.Spacing.sm) {
-          TextField("输入名字或昵称后按回车添加", text: $draft)
-            .textFieldStyle(.plain)
-            .padding(.horizontal, Tokens.Spacing.sm)
-            .padding(.vertical, Tokens.Spacing.xs)
-            .insetPanel()
-            .onSubmit(addDraft)
-            .runtimeAccessibilityIdentifier("settings.name-alerts.alias-input")
-          Button("添加", action: addDraft)
-            .buttonStyle(.toolbarPillAccent)
-            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .runtimeAccessibilityIdentifier("settings.name-alerts.alias-add")
-        }
-        ForEach(Array(aliases.enumerated()), id: \.offset) { index, alias in
-          HStack(spacing: Tokens.Spacing.sm) {
-            Text(alias)
-              .font(.system(size: Tokens.FontSize.body))
-              .foregroundStyle(Tokens.Color.ink)
-              .lineLimit(1)
-              .truncationMode(.tail)
-              .help(alias)
-            Spacer(minLength: Tokens.Spacing.sm)
-            Button("删除") {
-              var updated = aliases
-              updated.remove(at: index)
-              preferences.setAliases(updated)
-            }
-            .buttonStyle(.textAction)
-            .runtimeAccessibilityIdentifier("settings.name-alerts.alias-remove.\(index)")
-          }
-          .runtimeAccessibilityIdentifier("settings.name-alerts.alias.\(index)")
-        }
-        if !hasValidAliases {
-          HintText(text: "还没有有效的名字或昵称，添加后才会提醒")
-            .runtimeAccessibilityIdentifier("settings.name-alerts.needs-aliases")
-        }
-      }
-
-      Picker(
-        "悬浮显示",
-        selection: Binding(
-          get: { preferences.preferences.displayMode },
-          set: { preferences.setDisplayMode($0) }
-        )
-      ) {
-        Text("侧边吸附").tag(NameAlertPreferences.DisplayMode.dock)
-        Text("悬浮小窗").tag(NameAlertPreferences.DisplayMode.window)
-        Text("关闭悬浮显示").tag(NameAlertPreferences.DisplayMode.off)
-      }
-      .pickerStyle(.segmented)
-      .runtimeAccessibilityIdentifier("settings.name-alerts.display-mode")
-
-      Picker(
-        "提醒方式",
-        selection: Binding(
-          get: { preferences.preferences.reminderStyle },
-          set: { preferences.setReminderStyle($0) }
-        )
-      ) {
-        Text("静默高亮").tag(NameAlertPreferences.ReminderStyle.quiet)
-        Text("独立强提醒").tag(NameAlertPreferences.ReminderStyle.strong)
-      }
-      .pickerStyle(.segmented)
-      .runtimeAccessibilityIdentifier("settings.name-alerts.reminder-style")
-
-      Toggle(
-        "提示音",
-        isOn: Binding(
-          get: { preferences.preferences.soundEnabled },
-          set: { preferences.setSoundEnabled($0) }
-        )
-      )
-      .toggleStyle(.v1Switch)
-      .runtimeAccessibilityIdentifier("settings.name-alerts.sound")
-
-      Text("名字只保存在本机，识别在本机完成；独立强提醒在投屏时仍可能被共享。")
-        .font(.system(size: Tokens.FontSize.ui))
-        .foregroundStyle(Tokens.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .runtimeAccessibilityIdentifier("settings.name-alerts")
-  }
-
-  private func addDraft() {
-    let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
-    if !aliases.contains(trimmed) {
-      preferences.setAliases(aliases + [trimmed])
-    }
-    draft = ""
   }
 }

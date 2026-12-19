@@ -3,6 +3,7 @@ import Foundation
 import OSLog
 import SherpaOnnx
 import SherpaOnnxC
+import Synchronization
 
 protocol OfflineSpeechRecognizer: Sendable {
   func decode(_ samples: [Float]) async -> String
@@ -156,6 +157,40 @@ final class LocalOfflineTranscriptionRuntime: @unchecked Sendable {
       config: &config,
       buffer_size_in_seconds: construction.bufferSizeInSeconds
     )
+  }
+
+  /// 导入没有采集队列或预览。逐块等处理器消费，时间线不登记采集锚点，直接按样本位置换算。
+  func transcribeFile(
+    _ file: URL, vadModelURL: URL, recognizer: any OfflineSpeechRecognizer,
+    progress: (Double, Double) -> Void
+  ) async throws -> ([TranscriptSegment], Int) {
+    guard let model = SileroVADModelFile(url: vadModelURL) else {
+      throw LocalOfflineTranscription.Failure.engine
+    }
+    let reader = try ImportAudioReader(file: file, primeMethod: .normal)
+    let finals = Mutex<[TranscriptSegment]>([])
+    let processor = LocalOfflineSourceProcessor(
+      source: .others, recognizer: recognizer,
+      makeVoiceActivityDetector: { [maximumSpeechSegmentDuration] _ in
+        LocalOfflineSourceProcessor.makeSileroVAD(
+          model: model, maximumSpeechSegmentDuration: maximumSpeechSegmentDuration,
+          construct: { Self.constructSileroVAD($0) })
+      },
+      maximumSpeechSegmentDuration: maximumSpeechSegmentDuration, stats: LocalOfflineSourceStatsBox(),
+      engineDisplayName: engineDisplayName, loggerCategory: loggerCategory, finalsOnly: true
+    ) { observation in
+      guard let segment = observation.emittedSegment, segment.isFinal,
+        !RecordingSession.isLikelyNoiseHallucination(segment) else { return }
+      finals.withLock { $0.append(segment) }
+    }
+    while let samples = try reader.next() {
+      await processor.processSamples(samples, pendingAudioDuration: 0)
+      progress(reader.seconds, reader.estimatedSeconds)
+    }
+    try Task.checkCancellation()
+    await processor.finish()
+    try Task.checkCancellation()
+    return (finals.withLock { $0 }.sorted(by: LiveTranscriptWriter.areInTimelineOrder), reader.sampleCount)
   }
 
   /// `makeVoiceActivityDetectorFactory` 返回 nil 表示没有 VAD,退回 10 秒定长切片。
@@ -600,6 +635,7 @@ private actor LocalOfflineSourceProcessor {
   private static let idlePreviewSamples = partialSamples
 
   private let maximumSegmentSamples: Int
+  private let finalsOnly: Bool
   private let source: AudioSource
   private let recognizer: any OfflineSpeechRecognizer
   private let stats: LocalOfflineSourceStatsBox
@@ -638,9 +674,11 @@ private actor LocalOfflineSourceProcessor {
     stats: LocalOfflineSourceStatsBox,
     engineDisplayName: String,
     loggerCategory: String,
+    finalsOnly: Bool = false,
     observe: @escaping @Sendable (LiveDecodeObservation) -> Void
   ) {
     maximumSegmentSamples = Int(maximumSpeechSegmentDuration) * Self.sampleRate
+    self.finalsOnly = finalsOnly
     self.source = source
     self.recognizer = recognizer
     self.stats = stats
@@ -731,7 +769,11 @@ private actor LocalOfflineSourceProcessor {
       return
     }
 
-    pendingSamples.append(contentsOf: convertedSamples)
+    await processSamples(convertedSamples, pendingAudioDuration: pendingAudioDuration)
+  }
+
+  func processSamples(_ samples: [Float], pendingAudioDuration: TimeInterval) async {
+    pendingSamples.append(contentsOf: samples)
 
     while pendingSamples.count - pendingOffset >= Self.windowSamples {
       let end = pendingOffset + Self.windowSamples
@@ -801,7 +843,7 @@ private actor LocalOfflineSourceProcessor {
       )
       resetPreview()
     } else if vad.isSpeechDetected() {
-      if previewSamples.count >= nextPartialCount {
+      if !finalsOnly && previewSamples.count >= nextPartialCount {
         if LocalOfflineDecodingPolicy.shouldDecode(
           .partial,
           pendingAudioDuration: pendingAudioDuration
@@ -835,6 +877,7 @@ private actor LocalOfflineSourceProcessor {
     guard let vad else { return }
     var drainIndex = 0
     while !vad.isEmpty() {
+      if finalsOnly && Task.isCancelled { return }
       let segment = vad.frontSegment()
       vad.pop()
       #if DEBUG

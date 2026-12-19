@@ -204,6 +204,7 @@ public struct MeetingMinutesDocument: Codable, Equatable, Sendable {
   public let version: Int
   public let suggestedTitle: String?
   public let topicTrail: [String]
+  public let recapLinks: MeetingRecap.Links?
   public let coreConclusions: [MeetingConclusion]
   public let keyDiscussions: [AnchoredText]
   public let decisions: [MeetingDecision]
@@ -219,6 +220,7 @@ public struct MeetingMinutesDocument: Codable, Equatable, Sendable {
     version: Int = 1,
     suggestedTitle: String? = nil,
     topicTrail: [String] = [],
+    recapLinks: MeetingRecap.Links? = nil,
     coreConclusions: [MeetingConclusion],
     keyDiscussions: [AnchoredText],
     decisions: [MeetingDecision],
@@ -231,6 +233,7 @@ public struct MeetingMinutesDocument: Codable, Equatable, Sendable {
     self.version = version
     self.suggestedTitle = suggestedTitle
     self.topicTrail = topicTrail
+    self.recapLinks = recapLinks?.excludingAmbiguousActions(actionItems)
     self.coreConclusions = coreConclusions
     self.keyDiscussions = keyDiscussions
     self.decisions = decisions
@@ -239,5 +242,109 @@ public struct MeetingMinutesDocument: Codable, Equatable, Sendable {
     self.skeleton = skeleton
     self.unknownProperNouns = unknownProperNouns
     self.speakerSuggestions = speakerSuggestions
+  }
+}
+
+extension MeetingMinutesDocument {
+  public init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(
+      version: try fields.decode(Int.self, forKey: .version),
+      suggestedTitle: try fields.decodeIfPresent(String.self, forKey: .suggestedTitle),
+      topicTrail: try fields.decode([String].self, forKey: .topicTrail),
+      recapLinks: try? fields.decode(MeetingRecap.Links.self, forKey: .recapLinks),
+      coreConclusions: try fields.decode([MeetingConclusion].self, forKey: .coreConclusions),
+      keyDiscussions: try fields.decode([AnchoredText].self, forKey: .keyDiscussions),
+      decisions: try fields.decode([MeetingDecision].self, forKey: .decisions),
+      actionItems: try fields.decode([SummaryActionItem].self, forKey: .actionItems),
+      openQuestions: try fields.decode([MeetingOpenItem].self, forKey: .openQuestions),
+      skeleton: try fields.decodeIfPresent(MeetingSkeleton.self, forKey: .skeleton),
+      unknownProperNouns: try fields.decodeIfPresent([HarvestCandidate].self, forKey: .unknownProperNouns),
+      speakerSuggestions: try fields.decodeIfPresent([SpeakerNameSuggestion].self, forKey: .speakerSuggestions)
+    )
+  }
+
+  // A presentation copy only. Candidate signatures and persistence use the original document.
+  package func renderingSpeakerReferences(_ names: [String: String]) -> Self {
+    func render(_ text: String) -> String {
+      MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: names)
+    }
+    func anchored(_ value: AnchoredText) -> AnchoredText {
+      AnchoredText(
+        text: render(value.text), anchor: value.anchor, evidence: value.evidence,
+        revision: value.revision.map {
+          SummaryRevisionTrace(
+            id: $0.id, originalText: render($0.originalText), reason: $0.reason.map(render), revisedAt: $0.revisedAt)
+        })
+    }
+    func disagreement(_ value: SummaryDisagreement) -> SummaryDisagreement {
+      SummaryDisagreement(
+        id: value.id, status: value.status,
+        positions: value.positions.map {
+          .init(id: $0.id, speaker: render($0.speaker), text: render($0.text), anchor: $0.anchor)
+        },
+        resolution: value.resolution.map(render), resolvedAt: value.resolvedAt)
+    }
+    return Self(
+      version: version, suggestedTitle: suggestedTitle, topicTrail: topicTrail.map(render),
+      recapLinks: recapLinks,
+      coreConclusions: coreConclusions.map { .init(id: $0.id, kind: $0.kind, content: anchored($0.content)) },
+      keyDiscussions: keyDiscussions.map(anchored),
+      decisions: decisions.map { decision in
+        MeetingDecision(id: decision.id, issue: render(decision.issue), options: decision.options.map {
+          .init(id: $0.id, speaker: render($0.speaker), proposal: render($0.proposal), anchor: $0.anchor)
+        }, rationale: render(decision.rationale), anchor: decision.anchor)
+      },
+      actionItems: actionItems.map { action in
+        SummaryActionItem(id: action.id, text: render(action.text), owner: action.owner.map(render),
+          deadline: action.deadline.map(render), topicTitle: action.topicTitle.map(render),
+          kind: action.kind, ownership: action.ownership, recordedAt: action.recordedAt,
+          updates: action.updates.map { .init(id: $0.id, text: render($0.text), anchor: $0.anchor) },
+          evidence: action.evidence, origin: action.origin)
+      },
+      openQuestions: openQuestions.map {
+        .init(id: $0.id, kind: $0.kind, content: anchored($0.content), disagreement: $0.disagreement.map(disagreement))
+      },
+      skeleton: skeleton.map {
+        MeetingSkeleton(semanticTemplate: $0.semanticTemplate, blocks: $0.blocks,
+          fallbackPoints: $0.fallbackPoints.map(anchored))
+      },
+      unknownProperNouns: unknownProperNouns, speakerSuggestions: speakerSuggestions)
+  }
+}
+
+extension MeetingRecap.Links {
+  fileprivate func excludingAmbiguousActions(_ actions: [SummaryActionItem]) -> Self {
+    let groups = Dictionary(grouping: actions, by: \.id)
+    let ambiguous = groups.filter { _, rows in rows.dropFirst().contains { $0 != rows.first } }
+    guard !ambiguous.isEmpty else { return self }
+    func valid(_ item: MeetingRecap.Item) -> Bool {
+      guard case .action(let id) = item else { return true }
+      return ambiguous[id] == nil
+    }
+    return Self(byTopic: byTopic.mapValues { $0.filter(valid) }, withdrawn: withdrawn.filter(valid))
+  }
+
+  private enum Field: String, CodingKey { case byTopic, withdrawn }
+
+  private struct Entry<Value: Decodable>: Decodable {
+    let value: Value?
+
+    init(from decoder: Decoder) throws {
+      value = try? Value(from: decoder)
+    }
+  }
+
+  public init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: Field.self)
+    typealias Items = [Entry<MeetingRecap.Item>]
+    let topics = try fields.decode([String: Entry<Items>].self, forKey: .byTopic)
+    var byTopic: [Int: [MeetingRecap.Item]] = [:]
+    for (key, topic) in topics {
+      guard let index = Int(key), index >= 0, String(index) == key else { continue }
+      byTopic[index] = topic.value?.compactMap(\.value)
+    }
+    let withdrawn = try? fields.decode(Items.self, forKey: .withdrawn)
+    self.init(byTopic: byTopic, withdrawn: withdrawn?.compactMap(\.value) ?? [])
   }
 }

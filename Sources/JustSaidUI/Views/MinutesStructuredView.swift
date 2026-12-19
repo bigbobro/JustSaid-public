@@ -15,6 +15,7 @@ struct MinutesStructuredView: View {
     minutesMarkdown: String,
     onJumpToTranscript: ((TimeInterval) -> Void)? = nil
   ) {
+    let document = Self.currentSections(document)
     guard
       let chapterMarkdown = Self.chapterMarkdown(in: minutesMarkdown),
       Self.hasEquivalentFiveSections(document: document, markdown: minutesMarkdown)
@@ -136,7 +137,28 @@ struct MinutesStructuredView: View {
   /// 复用这里的判定,不许在别处抄一份五节全等逻辑。
   static func canRender(document: MeetingMinutesDocument, minutesMarkdown: String) -> Bool {
     chapterMarkdown(in: minutesMarkdown) != nil
-      && hasEquivalentFiveSections(document: document, markdown: minutesMarkdown)
+      && hasEquivalentFiveSections(document: currentSections(document), markdown: minutesMarkdown)
+  }
+
+  /// 去掉同版关联里明确撤回的条目，与生成时写 minutes.md 的过滤同一口径
+  /// （`PostMeetingPipeline` 按 `recapLinks.withdrawn` 跳过五类）。撤回只作证据，
+  /// 不进五节；手改正文或错版本照样对不上，守卫不放松。
+  static func currentSections(_ document: MeetingMinutesDocument) -> MeetingMinutesDocument {
+    let withdrawn = Set(document.recapLinks?.withdrawn ?? [])
+    guard !withdrawn.isEmpty else { return document }
+    func current<T>(_ rows: [T], _ reference: (Int) -> MeetingRecap.Item) -> [T] {
+      rows.enumerated().compactMap { withdrawn.contains(reference($0.offset)) ? nil : $0.element }
+    }
+    return MeetingMinutesDocument(
+      version: document.version, suggestedTitle: document.suggestedTitle,
+      topicTrail: document.topicTrail,
+      coreConclusions: current(document.coreConclusions, MeetingRecap.Item.conclusion),
+      keyDiscussions: current(document.keyDiscussions, MeetingRecap.Item.discussion),
+      decisions: current(document.decisions, MeetingRecap.Item.decision),
+      actionItems: document.actionItems.filter { !withdrawn.contains(.action($0.id)) },
+      openQuestions: current(document.openQuestions, MeetingRecap.Item.question),
+      skeleton: document.skeleton, unknownProperNouns: document.unknownProperNouns,
+      speakerSuggestions: document.speakerSuggestions)
   }
 
   /// `章节视图` 是管线追加的最后一个二级标题。拿不准格式时返回 nil，宿主整页回落。
@@ -168,7 +190,7 @@ struct MinutesStructuredView: View {
   }
 
   /// 标题之后、第一个二级标题之前的引言行(`> ` 开头)。
-  private static func preambleMarkdownLines(in markdown: String) -> [String] {
+  static func preambleMarkdownLines(in markdown: String) -> [String] {
     var lines: [String] = []
     for rawLine in markdown.split(separator: "\n", omittingEmptySubsequences: false) {
       let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -313,11 +335,11 @@ private struct MinutesTextRow: View {
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xs) {
       Circle()
         .fill(Tokens.Color.ink4)
         .frame(width: Tokens.Spacing.xxs, height: Tokens.Spacing.xxs)
-        .padding(.top, Tokens.Spacing.xs)
+        .firstLineBullet(fontSize: textScale.size(Tokens.FontSize.body))
       Text(text)
         .font(.system(size: textScale.size(Tokens.FontSize.body)))
         .foregroundStyle(Tokens.Color.ink2)
@@ -328,16 +350,22 @@ private struct MinutesTextRow: View {
   }
 }
 
-private struct MinutesTraceableTextRow: View {
+struct MinutesTraceableTextRow: View {
   let text: String
   let anchor: TranscriptAnchor?
   let evidence: SummaryEvidenceMark?
   let revision: SummaryRevisionTrace?
   let disagreement: SummaryDisagreement?
   let onJumpToTranscript: ((TimeInterval) -> Void)?
+  /// 会议页的结果行前面已有结论类型徽标，不再画圆点，正文加重。
+  var isResult = false
 
   @Environment(\.textScale) private var textScale
-  @State private var isRevisionExpanded = false
+  @State private var localRevisionExpanded = false
+  /// 宿主要记住展开态时(会议页去转写再回来)传进来;不传就只在这一行里记。
+  var revisionExpanded: Binding<Bool>? = nil
+
+  private var isRevisionExpanded: Binding<Bool> { revisionExpanded ?? $localRevisionExpanded }
 
   init(
     text: String,
@@ -345,7 +373,8 @@ private struct MinutesTraceableTextRow: View {
     evidence: SummaryEvidenceMark?,
     revision: SummaryRevisionTrace? = nil,
     disagreement: SummaryDisagreement? = nil,
-    onJumpToTranscript: ((TimeInterval) -> Void)?
+    onJumpToTranscript: ((TimeInterval) -> Void)?,
+    isResult: Bool = false
   ) {
     self.text = text
     self.anchor = anchor
@@ -353,12 +382,15 @@ private struct MinutesTraceableTextRow: View {
     self.revision = revision
     self.disagreement = disagreement
     self.onJumpToTranscript = onJumpToTranscript
+    self.isResult = isResult
   }
 
   init(
     content: AnchoredText,
     disagreement: SummaryDisagreement? = nil,
-    onJumpToTranscript: ((TimeInterval) -> Void)?
+    onJumpToTranscript: ((TimeInterval) -> Void)?,
+    isResult: Bool = false,
+    revisionExpanded: Binding<Bool>? = nil
   ) {
     self.init(
       text: content.text,
@@ -366,21 +398,25 @@ private struct MinutesTraceableTextRow: View {
       evidence: content.evidence,
       revision: content.revision,
       disagreement: disagreement,
-      onJumpToTranscript: onJumpToTranscript
+      onJumpToTranscript: onJumpToTranscript,
+      isResult: isResult
     )
+    self.revisionExpanded = revisionExpanded
   }
 
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
-        Circle()
-          .fill(Tokens.Color.ink4)
-          .frame(width: Tokens.Spacing.xxs, height: Tokens.Spacing.xxs)
-          .padding(.top, Tokens.Spacing.xs)
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xs) {
+        if !isResult {
+          Circle()
+            .fill(Tokens.Color.ink4)
+            .frame(width: Tokens.Spacing.xxs, height: Tokens.Spacing.xxs)
+            .firstLineBullet(fontSize: textScale.size(Tokens.FontSize.body))
+        }
         VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
           Text(text)
-            .font(.system(size: textScale.size(Tokens.FontSize.body)))
-            .foregroundStyle(Tokens.Color.ink2)
+            .font(.system(size: textScale.size(Tokens.FontSize.body), weight: isResult ? .semibold : .regular))
+            .foregroundStyle(isResult ? Tokens.Color.ink : Tokens.Color.ink2)
             .fixedSize(horizontal: false, vertical: true)
           HStack(spacing: Tokens.Spacing.xxs) {
             MinutesEvidenceBadge(
@@ -391,7 +427,7 @@ private struct MinutesTraceableTextRow: View {
             if let revision {
               RevisionDisclosureButton(
                 revision: revision,
-                isExpanded: $isRevisionExpanded
+                isExpanded: isRevisionExpanded
               )
               .runtimeAccessibilityIdentifier("library.minutes.revision-toggle")
             }
@@ -399,12 +435,13 @@ private struct MinutesTraceableTextRow: View {
         }
       }
 
-      if isRevisionExpanded, let revision {
+      if isRevisionExpanded.wrappedValue, let revision {
         RevisionTraceView(
           revision: revision,
           onJumpToTranscript: onJumpToTranscript
         )
         .padding(.leading, Tokens.Spacing.smd)
+        .runtimeAccessibilityIdentifier("library.minutes.revision-trace")
       }
       if let disagreement {
         DisagreementTraceView(

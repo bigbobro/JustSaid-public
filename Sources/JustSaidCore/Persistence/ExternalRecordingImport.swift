@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// 导入外部录音:只落 `system.m4a`、预建骨架、最后写 `meeting.json`。
@@ -13,47 +14,65 @@ public enum ExternalRecordingImport {
     public let fileSizeBytes: Int64
     /// 火山 `audio.format` 用的短码(m4a/mp3/wav/…)。
     public let audioFormat: String
-    /// 本机能不能压:AVFoundation 读得出音频轨(与上传前压缩同一前置条件,只读文件头)。
+    /// 本机转写能否用落盘后的同一读取器解出首块。
     public let hasReadableAudioTrack: Bool
+    public let needsDirectUploadConfirmation: Bool
+    /// 录音大概从什么时候开始(Q4):导入表单拿它当开始时间的默认值。nil 时表单用此刻。
+    public let recordedAt: Date?
 
     public init(
       durationSeconds: TimeInterval?,
       fileSizeBytes: Int64,
       audioFormat: String,
-      hasReadableAudioTrack: Bool
+      hasReadableAudioTrack: Bool,
+      hasCompressibleTrack: Bool? = nil,
+      recordedAt: Date? = nil
     ) {
       self.durationSeconds = durationSeconds
+      self.recordedAt = recordedAt
       self.fileSizeBytes = fileSizeBytes
       self.audioFormat = audioFormat
       self.hasReadableAudioTrack = hasReadableAudioTrack
+      needsDirectUploadConfirmation = fileSizeBytes > ExternalRecordingImport.volumeGateBytes
+        && !(hasCompressibleTrack ?? hasReadableAudioTrack)
     }
+  }
 
-    /// 要不要先确认直传风险:超过体积闸门且本机压不了,才会直接上传原文件。
-    public var needsDirectUploadConfirmation: Bool {
-      fileSizeBytes > ExternalRecordingImport.volumeGateBytes && !hasReadableAudioTrack
-    }
+  /// 导入表单「转写」一行的选择。只管这一次导入，不写回默认方式。
+  public enum Transcription: String, Equatable, Sendable {
+    /// 本机转写:进协调者的本机队列，录音不上传。
+    case localOffline
+    /// 云端精转:落地后照旧 `startRetranscription`。
+    case cloud
   }
 
   public struct Request: Equatable, Sendable {
     public let sourceFileURL: URL
     public let title: String?
+    /// 表单按预填值提交，包括修改后又恢复原文。
+    public let titleIsPrefilled: Bool
     public let startedAt: Date
     public let language: MeetingLanguage
     /// 用户已确认超阈值风险后为 true。
     public let acceptVolumeRisk: Bool
+    public let transcription: Transcription
 
     public init(
       sourceFileURL: URL,
       title: String?,
       startedAt: Date,
       language: MeetingLanguage,
-      acceptVolumeRisk: Bool = false
+      acceptVolumeRisk: Bool = false,
+      transcription: Transcription = .cloud,
+      titleIsPrefilled: Bool = false
     ) {
       self.sourceFileURL = sourceFileURL
       self.title = title
+      self.titleIsPrefilled = titleIsPrefilled
       self.startedAt = startedAt
       self.language = language
       self.acceptVolumeRisk = acceptVolumeRisk
+      self.transcription = transcription
     }
   }
 
@@ -91,13 +110,33 @@ public enum ExternalRecordingImport {
     }
     let duration = await PostMeetingPipeline.probeAudioDuration(at: sourceFileURL)
     let format = resolvedAudioFormat(for: sourceFileURL)
+    // 云端直传风险只取决于压缩器能否读到轨道，不能随本机转写支持的格式改变。
+    let compressible = Int64(size) > volumeGateBytes
+      ? await PostMeetingAudioCompressor.hasCompressibleTrack(at: sourceFileURL) : nil
     return ProbeResult(
       durationSeconds: duration,
       fileSizeBytes: Int64(size),
       audioFormat: format,
-      hasReadableAudioTrack: await PostMeetingAudioCompressor.hasReadableAudioTrack(
-        at: sourceFileURL)
+      hasReadableAudioTrack: ImportAudioReader.canRead(file: sourceFileURL, format: format),
+      hasCompressibleTrack: compressible,
+      recordedAt: await recordingStart(of: sourceFileURL, duration: duration)
     )
+  }
+
+  /// 导入的多半是以前录的会，开始时间默认取录音自己的时间(ui-polish Q4,Shaobo 2026-12-16):
+  /// 先读元数据里的创建时间;没有就用文件修改时间减时长(录完那一刻才停止写文件);
+  /// 读不出时长时只用修改时间;都没有返回 nil。
+  static func recordingStart(of url: URL, duration: TimeInterval?) async -> Date? {
+    if let item = try? await AVURLAsset(url: url).load(.creationDate),
+      let created = try? await item.load(.dateValue)
+    {
+      return created
+    }
+    guard
+      let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+        .contentModificationDate
+    else { return nil }
+    return modified.addingTimeInterval(-(duration ?? 0))
   }
 
   /// 建会并落盘。成功返回会议记录;失败时尽量清掉半截目录。
@@ -115,12 +154,12 @@ public enum ExternalRecordingImport {
     else {
       throw ImportError.emptySource
     }
-    if probe.needsDirectUploadConfirmation, !request.acceptVolumeRisk {
+    // 直传风险只对云端精转成立:选本机不上传，不过这一关(票 03 评审)。
+    if request.transcription == .cloud, probe.needsDirectUploadConfirmation, !request.acceptVolumeRisk {
       throw ImportError.volumeRiskRequiresConfirmation(bytes: probe.fileSizeBytes)
     }
 
     let rawTitle = request.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    // 空标题落「会议」二字,否则 applySuggestedTitleIfNeeded 静默不生效(B5)。
     let title = rawTitle.isEmpty ? "会议" : rawTitle
     let batchDecision = batchLanguage(from: request.language)
     let endedAt: Date? = {
@@ -155,7 +194,7 @@ public enum ExternalRecordingImport {
       }
 
       // 最后写 meeting.json —— 半截拷贝的残目录不会进列表(R9)。
-      let metadata = MeetingMetadata(
+      var metadata = MeetingMetadata(
         title: title,
         startedAt: request.startedAt,
         endedAt: endedAt,
@@ -166,6 +205,7 @@ public enum ExternalRecordingImport {
         importedRecording: true,
         importedAudioFormat: probe.audioFormat
       )
+      metadata.importTitleSource = rawTitle.isEmpty ? .blank : (request.titleIsPrefilled ? .filename : .manual)
       try meetingStore.write(metadata, to: paths)
       return MeetingRecord(paths: paths, metadata: metadata)
     } catch {

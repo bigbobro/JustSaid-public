@@ -97,6 +97,10 @@ public enum TranscriptionAction: String, Equatable, Sendable, CaseIterable {
   case continueCloud = "continue-cloud"
   /// 提交结果不明(M28):先按原编号查。
   case verifyCloudTask = "verify-cloud-task"
+  /// 导入的录音在本机转写(import-local-transcription I9):不上传、不弹确认。
+  case localTranscribe = "local-transcribe"
+  /// 已有本机稿时重跑(I9),确认框 I13。
+  case localRerun = "local-rerun"
 
   /// 主按钮上的名字。
   public var primaryTitle: String {
@@ -104,9 +108,11 @@ public enum TranscriptionAction: String, Equatable, Sendable, CaseIterable {
     case .useLiveTranscript: return "用会中速记"
     case .cloudTranscribe, .cloudUpgrade: return "云端精转"
     case .cloudRerun: return "重新精转"
-    case .continueQuery: return "继续查询"
+    case .continueQuery: return "查看转写进度"
     case .continueCloud: return "继续云端精转"
     case .verifyCloudTask: return "核实云端任务"
+    case .localTranscribe: return "本机转写"
+    case .localRerun: return "重新本机转写"
     }
   }
 
@@ -116,7 +122,8 @@ public enum TranscriptionAction: String, Equatable, Sendable, CaseIterable {
     case .useLiveTranscript: return "用会中速记"
     case .cloudTranscribe, .cloudUpgrade: return "云端精转…"
     case .cloudRerun: return "重新精转…（按全长计费）"
-    case .continueQuery, .continueCloud, .verifyCloudTask: return primaryTitle
+    case .continueQuery, .continueCloud, .verifyCloudTask, .localTranscribe: return primaryTitle
+    case .localRerun: return "重新本机转写…"
     }
   }
 
@@ -125,10 +132,14 @@ public enum TranscriptionAction: String, Equatable, Sendable, CaseIterable {
     switch self {
     case .cloudTranscribe, .cloudUpgrade, .cloudRerun, .continueCloud: return true
     case .useLiveTranscript, .continueQuery, .verifyCloudTask: return false
+    case .localTranscribe, .localRerun: return false
     }
   }
 
-  var isCloud: Bool { self != .useLiveTranscript }
+  /// 导入录音的本机转写两项。
+  public var isLocalOffline: Bool { self == .localTranscribe || self == .localRerun }
+
+  var isCloud: Bool { self != .useLiveTranscript && !isLocalOffline }
 }
 
 /// 置灰原因(M8)。不统称「未配置」。
@@ -202,6 +213,8 @@ public struct TranscriptionActionInputs: Equatable, Sendable {
   public var hasAudio: Bool
   /// 上次是本地路线、没发布就停了(阶段史):按上次路线给「用会中速记」。
   public var lastRunWasLiveTranscript: Bool
+  /// 导入录音的本机路线(import-local-transcription 第 5 节);nil = 不是导入的会议，不出本机动作。
+  public var localOffline: LocalOfflineInputs?
 
   public init(
     mode: PostMeetingTranscriptionMode,
@@ -212,7 +225,8 @@ public struct TranscriptionActionInputs: Equatable, Sendable {
     publishedCurrentRun: Bool,
     finalized: Bool,
     hasAudio: Bool,
-    lastRunWasLiveTranscript: Bool = false
+    lastRunWasLiveTranscript: Bool = false,
+    localOffline: LocalOfflineInputs? = nil
   ) {
     self.mode = mode
     self.liveTranscript = liveTranscript
@@ -223,6 +237,30 @@ public struct TranscriptionActionInputs: Equatable, Sendable {
     self.finalized = finalized
     self.hasAudio = hasAudio
     self.lastRunWasLiveTranscript = lastRunWasLiveTranscript
+    self.localOffline = localOffline
+  }
+}
+
+/// 导入的会议在单场表里多出来的几项事实。都不读盘:轨道探测由会议库后台做。
+public struct LocalOfflineInputs: Equatable, Sendable {
+  public enum Audio: Equatable, Sendable {
+    /// 后台还在读轨道。
+    case checking
+    case readable
+    /// 本机读不了这个文件:不给本机动作。
+    case unreadable
+  }
+
+  public var audio: Audio
+  /// 本机任务排队、等开会结束或在跑:转写这一步只出进度和「取消」。
+  public var inProgress: Bool
+  /// 上次是本机路线、没发布就停了(取消、失败、连续两次没跑完):没有转写时主按钮仍给本机。
+  public var lastRunWasLocal: Bool
+
+  public init(audio: Audio, inProgress: Bool = false, lastRunWasLocal: Bool = false) {
+    self.audio = audio
+    self.inProgress = inProgress
+    self.lastRunWasLocal = lastRunWasLocal
   }
 }
 
@@ -241,21 +279,21 @@ extension MeetingPipelineState {
         block = .finalized
       } else if action.isCloud, let readinessBlock {
         block = readinessBlock
-      } else if action.uploadsRecording, !inputs.hasAudio {
+      } else if action.uploadsRecording || action.isLocalOffline, !inputs.hasAudio {
         block = .audioDeleted
       }
       let confirms: Bool =
         switch action {
-        case .useLiveTranscript, .continueQuery: false
+        case .useLiveTranscript, .continueQuery, .localTranscribe: false
         case .verifyCloudTask: inputs.hasAudio
-        case .cloudTranscribe, .cloudUpgrade, .cloudRerun, .continueCloud: true
+        case .cloudTranscribe, .cloudUpgrade, .cloudRerun, .continueCloud, .localRerun: true
         }
       return TranscriptionActionOption(action: action, block: block, needsBillingConfirmation: confirms)
     }
     let cloudForSource: TranscriptionAction =
       switch inputs.source {
       case .noTranscript: .cloudTranscribe
-      case .liveTranscript: .cloudUpgrade
+      case .liveTranscript, .localOffline: .cloudUpgrade
       case .cloudBatch, .uncertain: .cloudRerun
       }
     // 定稿:不出转写动作,⋯ 里置灰说明「已定稿」。
@@ -272,6 +310,9 @@ extension MeetingPipelineState {
         }
       return TranscriptionActions(primary: option(action), menu: [])
     }
+    if let local = inputs.localOffline {
+      return importedActions(inputs, local: local, cloud: option(cloudForSource), option: option)
+    }
     switch inputs.source {
     case .noTranscript:
       let prefersLive = inputs.mode == .liveTranscript || inputs.lastRunWasLiveTranscript
@@ -286,9 +327,38 @@ extension MeetingPipelineState {
       default:
         return TranscriptionActions(primary: option(.cloudTranscribe), menu: [option(.cloudTranscribe)])
       }
-    case .liveTranscript, .cloudBatch, .uncertain:
+    case .liveTranscript, .localOffline, .cloudBatch, .uncertain:
       // 已有转写:主按钮按纪要一步走;已有云端稿或不确定的正文不给「用会中速记」。
       return TranscriptionActions(primary: nil, menu: [option(cloudForSource)])
+    }
+  }
+
+  /// 导入的会议(import-local-transcription「会议页按钮」表)。定稿与待恢复云端任务已在上面先判。
+  /// 录音已删时本机动作照样出、置灰说「录音已删除」;录音在但本机读不了，不给本机动作。
+  private static func importedActions(
+    _ inputs: TranscriptionActionInputs, local: LocalOfflineInputs, cloud: TranscriptionActionOption,
+    option: (TranscriptionAction) -> TranscriptionActionOption
+  ) -> TranscriptionActions {
+    if local.inProgress { return TranscriptionActions(primary: nil, menu: []) }
+    let localUsable = !inputs.hasAudio || local.audio == .readable
+    switch inputs.source {
+    case .noTranscript:
+      guard localUsable else {
+        // 还在读轨道且默认走本机:先不推主按钮，免得读完前误点成付费动作。
+        if local.audio == .checking, inputs.mode == .liveTranscript || local.lastRunWasLocal {
+          return TranscriptionActions(primary: nil, menu: [cloud])
+        }
+        return TranscriptionActions(primary: cloud, menu: [cloud])
+      }
+      let localOption = option(.localTranscribe)
+      return inputs.mode == .liveTranscript || local.lastRunWasLocal
+        ? TranscriptionActions(primary: localOption, menu: [cloud])
+        : TranscriptionActions(primary: cloud, menu: [localOption])
+    case .localOffline:
+      return TranscriptionActions(
+        primary: nil, menu: localUsable ? [cloud, option(.localRerun)] : [cloud])
+    case .liveTranscript, .cloudBatch, .uncertain:
+      return TranscriptionActions(primary: nil, menu: [cloud])
     }
   }
 }

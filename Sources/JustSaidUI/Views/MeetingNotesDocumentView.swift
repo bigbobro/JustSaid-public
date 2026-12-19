@@ -21,16 +21,10 @@ struct MeetingNotesDocumentView: View {
       ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
           if let seconds = entry.seconds, let timecode = entry.timecode {
-            Button {
+            NoteTimecodeButton(label: shortLabel(timecode)) {
               onJumpToTranscript(seconds)
-            } label: {
-              Text(shortLabel(timecode))
-                .font(Tokens.V1.Text.timecode.font)
-                .foregroundStyle(Tokens.V1.Color.accent)
-                .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .leading)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("回跳转写 \(timecode)")
+            .accessibilityLabel("回跳转写 \(shortLabel(timecode))")
             .help("回跳到这一刻的转写")
           } else {
             // 没有时间戳的笔记也要对齐,否则整列文字会左右错开。
@@ -59,12 +53,14 @@ struct MeetingNotesDocumentView: View {
 
   var body: some View {
     if entries.isEmpty {
+      // 嵌在栏里时与栏头左对齐,不再多缩一格(ui-polish B-25)。
       Text(emptyHint)
         .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-        .foregroundStyle(Tokens.Color.ink3)
+        .foregroundStyle(Tokens.V1.Color.ink3)
         .multilineTextAlignment(embedded ? .leading : .center)
         .frame(maxWidth: .infinity, maxHeight: embedded ? nil : .infinity, alignment: embedded ? .leading : .center)
-        .padding(Tokens.Spacing.lg)
+        .padding(.vertical, embedded ? Tokens.V1.Space.xs : Tokens.V1.Space.lg)
+        .padding(.horizontal, embedded ? 0 : Tokens.V1.Space.lg)
     } else if embedded {
       notesStack
         .runtimeAccessibilityIdentifier("library.anchored-notes")
@@ -78,8 +74,27 @@ struct MeetingNotesDocumentView: View {
   }
 
   private func shortLabel(_ timecode: String) -> String {
-    let parts = timecode.split(separator: ":")
-    guard parts.count == 3, parts.first == "00" else { return timecode }
-    return parts.dropFirst().joined(separator: ":")
+    MeetingClock.label(timecode: timecode)
+  }
+}
+
+/// 补充记录的时间:可点,但不靠颜色说可点(ui-polish B-25)。平时 `type-timecode` ink-3,悬停加下划线。
+private struct NoteTimecodeButton: View {
+  let label: String
+  let action: () -> Void
+  @State private var isHovering = false
+
+  var body: some View {
+    Button(action: action) {
+      Text(label)
+        .font(Tokens.V1.Text.timecode.font)
+        .monospacedDigit()
+        .foregroundStyle(Tokens.V1.Color.ink3)
+        .underline(isHovering)
+        .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { isHovering = $0 }
   }
 }

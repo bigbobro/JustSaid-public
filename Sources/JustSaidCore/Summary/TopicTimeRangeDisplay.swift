@@ -41,7 +41,9 @@ public enum TopicTimeRangeDisplay {
     return start...end
   }
 
-  private static func clock(_ seconds: TimeInterval, usesHours: Bool) -> String {
+  /// 会内时码的唯一写法:`usesHours` 为真写 `h:mm:ss`(小时不补零),否则 `mm:ss`。
+  /// 界面上所有会内时码都经 `MeetingClock` 走到这里(话题时间段、锚点、计时、补充记录、待办出处)。
+  public static func clock(_ seconds: TimeInterval, usesHours: Bool) -> String {
     let total = max(0, Int(seconds.rounded(.down)))
     let hours = total / 3_600
     let minutes = (total % 3_600) / 60

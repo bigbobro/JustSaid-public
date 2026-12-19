@@ -87,31 +87,156 @@ public struct TodoAddResult: Equatable, Sendable {
   }
 }
 
+// 同一路径的活实例共用锁和可信版本；最后一个实例关闭后不推断下一次冷开的历史。
+private final class TodoFileSession {
+  let lock = NSRecursiveLock()
+  let stores = NSHashTable<TodoStore>.weakObjects()
+  var revision = 0
+}
+
 private final class TodoStoreLockRegistry: @unchecked Sendable {
   static let shared = TodoStoreLockRegistry()
 
   // Safety invariant: `locks` is lock-protected by `registryLock`，只在锁内读写；交出去的锁自己负责文件事务。
   private let registryLock = NSLock()
-  private var locks: [String: NSRecursiveLock] = [:]
+  private let locks = NSMapTable<NSString, TodoFileSession>.strongToWeakObjects()
 
-  func lock(for fileURL: URL) -> NSRecursiveLock {
-    let key = fileURL.standardizedFileURL.resolvingSymlinksInPath().path
+  func session(for fileURL: URL) -> TodoFileSession {
+    let key = fileURL.standardizedFileURL.resolvingSymlinksInPath().path as NSString
     registryLock.lock()
     defer { registryLock.unlock() }
-    if let existing = locks[key] { return existing }
-    let created = NSRecursiveLock()
-    locks[key] = created
+    if let existing = locks.object(forKey: key) { return existing }
+    let created = TodoFileSession()
+    locks.setObject(created, forKey: key)
     return created
   }
 }
 
-/// Safety invariant: 磁盘事务与 `readFailure` 都 serialized by 同一路径共用的 `fileLock`
-/// （`TodoStoreLockRegistry` 发放）；其余属性在初始化后不可变。
+/// Safety invariant: 同路径的磁盘事务、读失败、版本下限和撤销证据均由 session.lock 串行保护。
 public final class TodoStore: @unchecked Sendable {
+  /// 仅保存加入会改变的决定字段。旧键可能早于候选存在，两者不能相互推断。
+  public struct PriorDecision: Equatable, Sendable {
+    public let disposition: CandidateDisposition
+    public let decidedAt: Date?
+    public let legacyID: UUID?
+    fileprivate init?(before: TodoState, source: TodoSource) {
+      let ledger = before.ledger(for: source.meetingID)
+      if let id = source.candidateID {
+        guard let record = ledger?.candidates.first(where: { $0.id == id }) else { return nil }
+        disposition = record.disposition
+        decidedAt = record.decidedAt
+      } else {
+        disposition = .pending
+        decidedAt = nil
+      }
+      legacyID = source.legacyKey.flatMap { ledger?.legacyImported[$0] }
+    }
+  }
+
+  public struct Addition: Equatable, Sendable {
+    public let todo: TodoItem
+    public let prior: PriorDecision
+    public let revision: Int
+    fileprivate final class Token: NSObject, Sendable {}
+    fileprivate let token = Token()
+
+    /// 移入回收箱仍有完整来源；清空必须在来源消失前核对与普通保护相同的双向关系。
+    public func verifiesSources(of current: TodoItem, in state: TodoState) -> Bool {
+      guard current.id == todo.id, let original = todo.sources.first, current.sources.contains(original)
+      else { return false }
+      let sources = state.todos.flatMap(\.sources)
+      for item in current.sources {
+        guard sources.filter({ $0.id == item.id }).count == 1 else { return false }
+        if item != original && item.legacyKey != nil { return false }
+        guard let ledger = state.ledger(for: item.meetingID) else { return false }
+        if let id = item.candidateID {
+          guard let record = ledger.candidates.first(where: { $0.id == id }),
+            record.todoIDs.filter({ $0 == todo.id }).count == 1 else { return false }
+          if item == original {
+            guard record.todoIDs == prior.disposition.todoIDs + [todo.id],
+              record.decidedAt == (prior.decidedAt ?? todo.createdAt),
+              prior.disposition.todoIDs.allSatisfy(state.tombstones.contains) else { return false }
+          }
+        } else if item.legacyKey == nil { return false }
+        if let key = item.legacyKey {
+          guard ledger.legacyImported[key] == todo.id,
+            prior.legacyID.map(state.tombstones.contains) ?? true else { return false }
+        }
+      }
+      for (meeting, ledger) in state.meetings {
+        for owner in ledger.candidates where owner.todoIDs.contains(todo.id) {
+          guard current.sources.filter({
+            $0.meetingID.uuidString == meeting && $0.candidateID == owner.id
+          }).count == 1 else { return false }
+        }
+        for (key, id) in ledger.legacyImported where id == todo.id {
+          guard meeting == original.meetingID.uuidString, key == original.legacyKey else { return false }
+        }
+      }
+      return true
+    }
+  }
+
+  /// 只留目标身份和决定，不保留标题、来源正文或可能含正文的旧键。
+  public final class Retirement: Sendable {
+    private struct Owner: Hashable {
+      let meeting: String
+      let candidate: UUID
+      let ids: [UUID]
+      let decidedAt: Date?
+    }
+
+    private struct Links: Equatable {
+      var owners: Set<Owner> = []
+      var keys: [String: Set<String>] = [:]
+
+      init(_ id: UUID, in state: TodoState) {
+        for (meeting, ledger) in state.meetings {
+          for record in ledger.candidates where record.todoIDs.contains(id) {
+            owners.insert(Owner(meeting: meeting, candidate: record.id,
+              ids: record.todoIDs, decidedAt: record.decidedAt))
+          }
+          for (key, linked) in ledger.legacyImported where linked == id {
+            keys[meeting, default: []].insert(MinutesFingerprint.hex(of: Data(key.utf8)))
+          }
+        }
+      }
+    }
+
+    public let revision: Int
+    private let id: UUID
+    private let sources: Set<UUID>
+    private let oldTombstones: Set<UUID>
+    private let links: Links
+
+    fileprivate init?(_ addition: Addition, removed: TodoItem, before: TodoState, after: TodoState) {
+      guard before.revision >= addition.revision, after.revision == before.revision + 1,
+        removed.removedAt != nil, !before.tombstones.contains(removed.id),
+        addition.verifiesSources(of: removed, in: before) else { return nil }
+      revision = after.revision
+      id = removed.id
+      sources = Set(removed.sources.map(\.id))
+      oldTombstones = Set(addition.prior.disposition.todoIDs + [addition.prior.legacyID].compactMap { $0 })
+      links = Links(id, in: before)
+      guard matches(after) else { return nil }
+    }
+
+    public func matches(_ state: TodoState) -> Bool {
+      state.revision >= revision && state.tombstones.contains(id)
+        && oldTombstones.isSubset(of: state.tombstones)
+        && !state.todos.contains { item in
+          item.id == id || item.sources.contains { sources.contains($0.id) }
+        } && Links(id, in: state) == links
+    }
+  }
+
   public let fileURL: URL
 
   private let fileManager: FileManager
-  private let fileLock: NSRecursiveLock
+  private let session: TodoFileSession
+  private var additions: [UUID: Addition] = [:]
+  private let retirements = NSMapTable<Addition.Token, Retirement>.weakToStrongObjects()
+  private var protectedIDs: Set<UUID> = []
   private var readFailure: TodoStoreError?
 
   public init(
@@ -120,7 +245,39 @@ public final class TodoStore: @unchecked Sendable {
   ) {
     self.fileURL = fileURL
     self.fileManager = fileManager
-    self.fileLock = TodoStoreLockRegistry.shared.lock(for: fileURL)
+    self.session = TodoStoreLockRegistry.shared.session(for: fileURL)
+    synchronized { session.stores.add(self) }
+  }
+
+  public var minimumRevision: Int { synchronized { session.revision } }
+
+  public func addition(for id: UUID) -> Addition? { synchronized { additions[id] } }
+
+  public func retirement(for addition: Addition) -> Retirement? {
+    synchronized { retirements.object(forKey: addition.token) }
+  }
+
+  public func isProtected(_ addition: Addition) -> Bool {
+    synchronized { protectedIDs.contains(addition.todo.id) }
+  }
+
+  private func observe(_ state: TodoState) {
+    guard state.revision >= session.revision else { return }
+    session.revision = state.revision
+    let tracking = session.stores.allObjects.filter { !$0.additions.isEmpty }
+    guard !tracking.isEmpty else { return }
+    let current = Dictionary(state.todos.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    for store in tracking {
+      for (id, addition) in store.additions {
+        if state.tombstones.contains(id) {
+          store.additions[id] = nil
+          store.protectedIDs.remove(id)
+        } else if let item = current[id], item != addition.todo {
+          // 一次已观察的编辑就足以作废，不能靠同秒改回重新取得删除权。
+          store.protectedIDs.insert(id)
+        }
+      }
+    }
   }
 
   public static func defaultFileURL(fileManager: FileManager = .default) -> URL {
@@ -164,7 +321,7 @@ public final class TodoStore: @unchecked Sendable {
         )
       }
       var todoIDs: [UUID] = []
-      let snapshot = try commitAssumingLock(expectedRevision: expectedRevision) { state in
+      let snapshot = try commitAssumingLock(expectedRevision: expectedRevision, captureAdditions: true) { state in
         for draft in drafts {
           todoIDs.append(try Self.apply(draft, to: &state, now: now))
         }
@@ -177,7 +334,7 @@ public final class TodoStore: @unchecked Sendable {
   public func readd(_ draft: TodoDraft, expectedRevision: Int, now: Date) throws -> TodoAddResult {
     try synchronized {
       var todoID: UUID?
-      let snapshot = try commitAssumingLock(expectedRevision: expectedRevision) { state in
+      let snapshot = try commitAssumingLock(expectedRevision: expectedRevision, captureAdditions: true) { state in
         let ids = Self.referencedTodoIDs(state, draft)
         guard !ids.isEmpty, ids.allSatisfy({ state.tombstones.contains($0) }) else {
           throw TodoStoreError.invalid("只有已永久删除的待办可以重新加入")
@@ -196,7 +353,7 @@ public final class TodoStore: @unchecked Sendable {
         throw TodoStoreError.conflict(current: current)
       }
       guard current.state.todos.contains(where: { $0.removedAt != nil }) else { return current }
-      return try commitAssumingLock(expectedRevision: expectedRevision) { state in
+      return try commitAssumingLock(expectedRevision: expectedRevision, clearingTrash: true) { state in
         let removed = state.todos.filter { $0.removedAt != nil }.map(\.id)
         state.tombstones.formUnion(removed)
         state.todos.removeAll { $0.removedAt != nil }
@@ -293,54 +450,44 @@ public final class TodoStore: @unchecked Sendable {
     }
   }
 
-  public func undoAdd(
-    meetingID: UUID,
-    candidateID: UUID,
-    expectedRevision: Int
-  ) throws -> TodoSnapshot {
+  public func undoAdd(_ addition: Addition, expectedRevision: Int) throws -> TodoSnapshot {
     try synchronized {
-      let current = try loadAssumingLock()
-      guard current.state.revision == expectedRevision else {
-        throw TodoStoreError.conflict(current: current)
-      }
-      guard
-        let record = current.state.ledger(for: meetingID)?.candidates.first(where: {
-          $0.id == candidateID
-        })
-      else {
-        throw TodoStoreError.missingCandidate(candidateID)
-      }
-      let deletedIDs = record.todoIDs.filter { current.state.tombstones.contains($0) }
-      let ids = record.todoIDs.filter { !current.state.tombstones.contains($0) }
-      guard !ids.isEmpty else { throw TodoStoreError.invalid("这条候选还没有加入待办") }
-      for id in ids {
-        guard let todo = current.state.todos.first(where: { $0.id == id }) else {
-          throw TodoStoreError.missingTodo(id)
-        }
-        let onlyThisSource =
-          todo.sources.count == 1
-          && todo.sources[0].candidateID == candidateID
-          && todo.sources[0].meetingID == meetingID
-        guard onlyThisSource && Self.untouchedSinceAdd(todo) else {
-          throw TodoStoreError.needsConfirmation("这条待办已经改过或还有别的来源，不会连带回滚")
-        }
-      }
-      return try commitAssumingLock(expectedRevision: expectedRevision) { state in
-        let keys = state.todos.filter { ids.contains($0.id) }.flatMap(\.sources).compactMap(
-          \.legacyKey)
-        state.todos.removeAll { ids.contains($0.id) }
-        try Self.updateRecord(meetingID: meetingID, candidateID: candidateID, in: &state) {
-          record in
-          record.disposition = deletedIDs.isEmpty ? .pending : .added(todoIDs: deletedIDs)
-          if deletedIDs.isEmpty { record.decidedAt = nil }
-        }
-        if var ledger = state.ledger(for: meetingID) {
-          for key in keys {
-            ledger.legacyImported[key] = deletedIDs.last
+      let todo = addition.todo
+      let prior = addition.prior
+      let protected = TodoStoreError.needsConfirmation("这条待办已经改过或还有别的来源，不会连带回滚")
+      let saved = try commitAssumingLock(expectedRevision: expectedRevision) { state in
+        guard additions[todo.id] == addition, !protectedIDs.contains(todo.id),
+          state.revision >= addition.revision, state.todos.contains(todo), Self.untouchedSinceAdd(todo),
+          todo.sources.count == 1, let source = todo.sources.first,
+          state.todos.flatMap(\.sources).filter({ $0.id == source.id }).count == 1,
+          var ledger = state.ledger(for: source.meetingID),
+          prior.legacyID.map(state.tombstones.contains) ?? true else { throw protected }
+        for (meeting, linked) in state.meetings {
+          for owner in linked.candidates where owner.todoIDs.contains(todo.id) {
+            guard meeting == source.meetingID.uuidString, owner.id == source.candidateID else { throw protected }
           }
-          state.setLedger(ledger, for: meetingID)
+          for (key, id) in linked.legacyImported where id == todo.id {
+            guard meeting == source.meetingID.uuidString, key == source.legacyKey else { throw protected }
+          }
         }
+        if let candidateID = source.candidateID {
+          let deletedIDs = prior.disposition.todoIDs
+          guard let index = ledger.candidates.firstIndex(where: { $0.id == candidateID }),
+            deletedIDs.allSatisfy(state.tombstones.contains),
+            ledger.candidates[index].todoIDs == deletedIDs + [todo.id],
+            ledger.candidates[index].decidedAt == (prior.decidedAt ?? todo.createdAt) else { throw protected }
+          ledger.candidates[index].disposition = prior.disposition
+          ledger.candidates[index].decidedAt = prior.decidedAt
+        }
+        if let key = source.legacyKey {
+          guard ledger.legacyImported[key] == todo.id else { throw protected }
+          ledger.legacyImported[key] = prior.legacyID
+        }
+        state.todos.removeAll { $0.id == todo.id }
+        state.setLedger(ledger, for: source.meetingID)
       }
+      additions[todo.id] = nil
+      return saved
     }
   }
 
@@ -546,6 +693,9 @@ public final class TodoStore: @unchecked Sendable {
     do {
       var state = try decode(data)
       if state.schemaVersion == 1 {
+        guard state.revision >= session.revision else {
+          throw TodoStoreError.conflict(current: TodoSnapshot(state: state, fileURL: fileURL))
+        }
         state.schemaVersion = TodoSchema.current
         let encoded = try Self.encode(state)
         // 不覆盖备份，且必须在原子替换之前保全原字节；失败时不进入可写状态。
@@ -558,6 +708,7 @@ public final class TodoStore: @unchecked Sendable {
           throw TodoStoreError.unreadable(url: fileURL, reason: "待办升级未完成，原文件已保留；请检查备份和写入权限后重新读取")
         }
       }
+      observe(state)
       return TodoSnapshot(state: state, fileURL: fileURL)
     } catch let error as TodoStoreError {
       readFailure = error
@@ -567,10 +718,12 @@ public final class TodoStore: @unchecked Sendable {
 
   private func commitAssumingLock(
     expectedRevision: Int,
+    captureAdditions: Bool = false,
+    clearingTrash: Bool = false,
     _ change: (inout TodoState) throws -> Void
   ) throws -> TodoSnapshot {
     let current = try loadAssumingLock()
-    guard current.state.revision == expectedRevision else {
+    guard current.state.revision == expectedRevision, expectedRevision >= session.revision else {
       throw TodoStoreError.conflict(current: current)
     }
     var next = current.state
@@ -582,6 +735,27 @@ public final class TodoStore: @unchecked Sendable {
     // 读回刚编码的字节再返回，这样调用方拿到的快照和磁盘一致（日期会被 ISO8601 收到整秒）。
     let persisted = try decode(encoded)
     try write(encoded)
+    // observe 会释放所有同库实例的新增原文。只有本次成功清空能在此之前签发凭据。
+    if clearingTrash {
+      for store in session.stores.allObjects where !store.additions.isEmpty {
+        for removed in current.state.todos where removed.removedAt != nil {
+          guard let addition = store.additions[removed.id],
+            let proof = Retirement(addition, removed: removed, before: current.state, after: persisted)
+          else { continue }
+          store.retirements.setObject(proof, forKey: addition.token)
+        }
+      }
+    }
+    observe(persisted)
+    if captureAdditions {
+      // add / readd 只在末尾追加；幂等返回没有新行。证据取同笔写前决定和编码回读后的值。
+      for todo in persisted.todos.dropFirst(current.state.todos.count) {
+        guard todo.sources.count == 1, let source = todo.sources.first,
+          source.candidateID != nil || source.legacyKey != nil,
+          let prior = PriorDecision(before: current.state, source: source) else { continue }
+        additions[todo.id] = Addition(todo: todo, prior: prior, revision: persisted.revision)
+      }
+    }
     return TodoSnapshot(state: persisted, fileURL: fileURL)
   }
 
@@ -679,8 +853,8 @@ public final class TodoStore: @unchecked Sendable {
   }
 
   private func synchronized<T>(_ work: () throws -> T) rethrows -> T {
-    fileLock.lock()
-    defer { fileLock.unlock() }
+    session.lock.lock()
+    defer { session.lock.unlock() }
     return try work()
   }
 

@@ -13,11 +13,21 @@ public struct MeetingQAContext: Sendable {
   public let pastMeetings: [MeetingQAPastMeeting]
   /// 转写超过上限,开头被截去。
   public let transcriptTruncated: Bool
+  /// 本场转写部分实际带上的速记段,按时间顺序;出站署名结构检查按它算每段应发的编号(票 01 S7)。
+  public let transcriptSegments: [TranscriptSegment]
+  /// 与 `transcriptSegments` 一一对应:每个实际保留段的说话人字段在 `transcriptSection` 里的区间。
+  public let transcriptSpeakerRanges: [Range<String.Index>]
+
+  var renderedTranscript: OutboundSpeakerCheck.RenderedTranscript {
+    OutboundSpeakerCheck.RenderedTranscript(
+      text: transcriptSection, speakerRanges: transcriptSpeakerRanges)
+  }
 
   public init(
     transcriptSection: String, topicsSection: String, pastMeetingsSection: String,
     transcriptRange: ClosedRange<TimeInterval>?, pastMeetings: [MeetingQAPastMeeting],
-    transcriptTruncated: Bool
+    transcriptTruncated: Bool, transcriptSegments: [TranscriptSegment] = [],
+    transcriptSpeakerRanges: [Range<String.Index>] = []
   ) {
     self.transcriptSection = transcriptSection
     self.topicsSection = topicsSection
@@ -25,6 +35,8 @@ public struct MeetingQAContext: Sendable {
     self.transcriptRange = transcriptRange
     self.pastMeetings = pastMeetings
     self.transcriptTruncated = transcriptTruncated
+    self.transcriptSegments = transcriptSegments
+    self.transcriptSpeakerRanges = transcriptSpeakerRanges
   }
 }
 
@@ -42,6 +54,13 @@ public enum MeetingQAContextBuilder {
     meetingPaths: MeetingPaths?,
     store: MeetingStore
   ) -> MeetingQAContext {
+    build(segments: segments, topics: topics, meetingPaths: meetingPaths, store: store, speakers: .init())
+  }
+
+  static func build(
+    segments: [TranscriptSegment], topics: [SummaryTopic], meetingPaths: MeetingPaths?,
+    store: MeetingStore, speakers: LivePromptSpeakers
+  ) -> MeetingQAContext {
     let metadata = meetingPaths.flatMap { try? store.read(from: $0) }
     let exclusion = metadata.map(ExclusionPolicy.init(metadata:)) ?? .none
     let lines =
@@ -49,40 +68,49 @@ public enum MeetingQAContextBuilder {
       .filter { $0.isFinal && !exclusion.isExcluded(time: $0.t0) }
       .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
       .sorted { $0.t0 < $1.t0 }
-    let transcript = transcriptSection(lines, sleepPauses: metadata?.sleepPauses)
+    let transcript = transcriptSection(lines, speakers: speakers, sleepPauses: metadata?.sleepPauses)
     let past = metadata.map { pastMeetings(for: $0, store: store) } ?? ([], "")
     return MeetingQAContext(
-      transcriptSection: transcript.text,
+      transcriptSection: transcript.rendered.text,
       topicsSection: topicsSection(topics),
       pastMeetingsSection: past.1,
       transcriptRange: transcript.range,
       pastMeetings: past.0,
-      transcriptTruncated: transcript.truncated
+      transcriptTruncated: transcript.truncated,
+      transcriptSegments: transcript.segments,
+      transcriptSpeakerRanges: transcript.rendered.speakerRanges
     )
   }
 
   private static func transcriptSection(
-    _ segments: [TranscriptSegment], sleepPauses: [SleepPause]? = nil
+    _ segments: [TranscriptSegment], speakers: LivePromptSpeakers, sleepPauses: [SleepPause]? = nil
   )
-    -> (text: String, range: ClosedRange<TimeInterval>?, truncated: Bool)
+    -> (
+      rendered: OutboundSpeakerCheck.RenderedTranscript,
+      range: ClosedRange<TimeInterval>?,
+      truncated: Bool,
+      segments: [TranscriptSegment]
+    )
   {
     guard !segments.isEmpty else {
-      return ("【本场转写】\n（还没有转写内容）", nil, false)
+      return (.init(text: "【本场转写】\n（还没有转写内容）"), nil, false, [])
     }
     // 从最新往前取,直到上限;保留的是最近的部分。
-    var kept: [(TranscriptSegment, String)] = []
+    var kept: [(segment: TranscriptSegment, line: OutboundSpeakerCheck.RenderedTranscript.Line)] = []
     var total = 0
     for segment in segments.reversed() {
-      let speaker = segment.source == .me ? "我" : "其他人"
-      let line = "[\(MeetingQATimeLabel.format(segment.t0))] \(speaker)：\(segment.text)"
-      if total + line.count > transcriptCharacterLimit, !kept.isEmpty { break }
-      kept.append((segment, line))
-      total += line.count + 1
+      let speaker = speakers.speaker(for: segment)
+      let prefix = "[\(MeetingQATimeLabel.format(segment.t0))] "
+      let suffix = "：\(segment.text)"
+      let lineCount = prefix.count + speaker.count + suffix.count
+      if total + lineCount > transcriptCharacterLimit, !kept.isEmpty { break }
+      kept.append((segment, .speech(prefix: prefix, speaker: speaker, suffix: suffix)))
+      total += lineCount + 1
     }
     kept.reverse()
     let truncated = kept.count < segments.count
-    let first = kept.first!.0
-    let last = kept.last!.0
+    let first = kept.first!.segment
+    let last = kept.last!.segment
     var header = "【本场转写】到 \(MeetingQATimeLabel.format(last.t1)) 为止"
     if truncated {
       header += "；会议较长，\(MeetingQATimeLabel.format(first.t0)) 之前的部分没有带上"
@@ -90,13 +118,13 @@ public enum MeetingQAContextBuilder {
     // 继续记录过的睡眠暂停在接缝处插一行,模型不会把睡前睡后的话接成一句;
     // 截掉的开头之前的接缝不带。
     let body = SleepPause.insertingSeams(
-      into: kept.map { (Optional($0.0.t0), $0.1) },
+      into: kept.map { (Optional($0.segment.t0), $0.line) },
       pauses: SleepPause.resumed(sleepPauses).filter { !truncated || $0.meetingTime > first.t0 },
       time: { $0.0 },
-      seam: { pause in pause.modelSeamLine.map { (nil, $0) } }
+      seam: { pause in pause.modelSeamLine.map { (nil, .plain($0)) } }
     ).map(\.1)
-    let text = ([header] + body).joined(separator: "\n")
-    return (text, first.t0...max(first.t0, last.t1), truncated)
+    let rendered = OutboundSpeakerCheck.RenderedTranscript.render([.plain(header)] + body)
+    return (rendered, first.t0...max(first.t0, last.t1), truncated, kept.map(\.segment))
   }
 
   private static func topicsSection(_ topics: [SummaryTopic]) -> String {
@@ -119,6 +147,8 @@ public enum MeetingQAContextBuilder {
   }
 
   /// 同客户且同项目(两者都填了)、开始得比本场早的会议,按开始时间倒序取有纪要的 3 场。
+  /// 只取带「未注入署名」标记的纪要(local-voiceprint-naming 票 01、prd R4):旧纪要可能带着当时映射进去的
+  /// 称呼,看文字分不出来,一律不发;没有「照旧」开关。
   private static func pastMeetings(for metadata: MeetingMetadata, store: MeetingStore)
     -> ([MeetingQAPastMeeting], String)
   {
@@ -135,19 +165,22 @@ public enum MeetingQAContextBuilder {
       let candidate = record.metadata
       guard candidate.id != metadata.id, candidate.startedAt < metadata.startedAt,
         nonEmpty(candidate.client) == client, nonEmpty(candidate.project) == project,
-        let minutes = try? String(contentsOf: record.paths.minutes, encoding: .utf8),
+        let minutes = store.minutesWithheldSpeakerNames(at: record.paths),
         !minutes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       else { continue }
       let meeting = MeetingQAPastMeeting(
         index: meetings.count + 1, meetingID: candidate.id, directory: record.paths.directory,
         title: candidate.title, startedAt: candidate.startedAt)
       meetings.append(meeting)
+      // 会议标题可能是旧版从带映射的纪要回包采纳的,不能证明不含本机昵称:标题行和会议名都不发,
+      // 界面上的标题照旧(local-voiceprint-naming 票 01)。
+      let content = withoutTitleLine(minutes)
       let body =
-        minutes.count > pastMinutesCharacterLimit
-        ? String(minutes.prefix(pastMinutesCharacterLimit)) + "\n（纪要较长，后面的部分没有带上）"
-        : minutes
+        content.count > pastMinutesCharacterLimit
+        ? String(content.prefix(pastMinutesCharacterLimit)) + "\n（纪要较长，后面的部分没有带上）"
+        : content
       blocks.append(
-        "[会议 M\(meeting.index) · \(dateFormatter.string(from: candidate.startedAt)) · \(candidate.title)]\n"
+        "[会议 M\(meeting.index) · \(dateFormatter.string(from: candidate.startedAt))]\n"
           + body.trimmingCharacters(in: .whitespacesAndNewlines))
     }
     guard !meetings.isEmpty else { return ([], "") }
@@ -155,6 +188,13 @@ public enum MeetingQAContextBuilder {
       "【历史会议纪要】同客户「\(client)」、同项目「\(project)」之前的 \(meetings.count) 场，M1 最近；"
       + "和本场说法不一致时以本场为准"
     return (meetings, ([header] + blocks).joined(separator: "\n\n"))
+  }
+
+  /// 生成纪要的第一行是「# 会议标题 · 会议纪要」,去掉它。
+  private static func withoutTitleLine(_ minutes: String) -> String {
+    let trimmed = minutes.drop { $0.isWhitespace || $0.isNewline }
+    guard trimmed.hasPrefix("# ") else { return minutes }
+    return trimmed.firstIndex(of: "\n").map { String(trimmed[$0...]) } ?? ""
   }
 
   private static func nonEmpty(_ value: String?) -> String? {

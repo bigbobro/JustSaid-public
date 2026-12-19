@@ -33,16 +33,9 @@ struct SummaryWidgetContainer<Content: View>: View {
       HStack(spacing: Tokens.Spacing.xs) {
         Text(title)
           .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink2)
-        // 中文短名用设计系统 micro 字阶；原 8.5pt 等宽是给英文代号定的，对中文偏小且等宽无效。
-        Text(kind.badgeText)
-          .font(Tokens.V1.Text.micro.font)
-          .lineLimit(1)
-          .fixedSize()
-          .foregroundStyle(Tokens.Color.ink3)
-          .padding(.horizontal, Tokens.Spacing.xxs)
-          .background(Tokens.Color.card)
-          .overlay(RoundedRectangle(cornerRadius: 3).stroke(Tokens.Color.line, lineWidth: 1))
+          .foregroundStyle(Tokens.V1.Color.ink2)
+        // 部件类型是类型标签,和「这场会」行首那枚同一个组件(ui-polish E-06)。
+        RecapTypeTag(label: kind.badgeText)
       }
       content()
     }
@@ -217,12 +210,13 @@ private struct StepBox: View {
           .frame(width: 180, alignment: .leading)
       }
     }
+    // 前置是前提条件,不是要处理的事:中性浅底,不用警示色(ui-polish A-11)。
     .background(
-      item.isPrerequisite ? Tokens.Color.amber : Tokens.Color.card
+      item.isPrerequisite ? Tokens.V1.Color.paper2 : Tokens.V1.Color.raised
     )
     .overlay(
       RoundedRectangle(cornerRadius: Tokens.Radius.control)
-        .stroke(item.isPrerequisite ? Tokens.Color.amberLine : Tokens.Color.line, lineWidth: 1)
+        .stroke(Tokens.V1.Color.rule, lineWidth: 1)
     )
     .clipShape(RoundedRectangle(cornerRadius: Tokens.Radius.control))
     .accessibilityElement(children: .combine)
@@ -232,22 +226,18 @@ private struct StepBox: View {
 
   private var cardContent: some View {
     VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-      HStack(alignment: .top, spacing: Tokens.Spacing.xxs) {
-        Text(item.title)
-          .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink)
-          .fixedSize(horizontal: false, vertical: true)
-          .layoutPriority(1)
-        EvidenceBadge(mark: item.evidence)
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
+      Text(item.title)
+        .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .semibold))
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
       Text(item.detail)
         .font(.system(size: textScale.size(Tokens.FontSize.caption)))
-        .foregroundStyle(Tokens.Color.ink3)
+        .foregroundStyle(Tokens.V1.Color.ink3)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .runtimeAccessibilityIdentifier("summary.widget.steps.body.\(item.id.uuidString)")
-      TranscriptAnchorButton(anchor: item.anchor, onJump: onJumpToTranscript)
+      EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
     }
     .padding(.horizontal, Tokens.Spacing.xsm)
     .padding(.vertical, Tokens.Spacing.xs)
@@ -374,7 +364,11 @@ struct TimelineWidgetView: View {
   var body: some View {
     SummaryWidgetContainer(title: title, kind: .timeline) {
       if items.count <= Self.singleRowLimit {
-        milestoneTrack
+        // 横排放不下时改纵排,不把节点和说明挤成一字一行(ui-polish A-07)。
+        ViewThatFits(in: .horizontal) {
+          milestoneTrack
+          verticalTrack
+        }
       } else {
         HorizontalOverflowViewport(identifier: "summary.widget.timeline.overflow") {
           milestoneTrack
@@ -383,56 +377,54 @@ struct TimelineWidgetView: View {
     }
   }
 
+  /// 两个节点之间的说明(`relationToNext`)写在后一个节点的日期下面,不占节点之间的窄列。
+  private func relation(before index: Int) -> (text: String, identifier: String)? {
+    guard index > 0, let text = items[index - 1].relationToNext, !text.isEmpty else { return nil }
+    return (text, "summary.widget.timeline.relation.\(items[index - 1].id.uuidString)")
+  }
+
   private var milestoneTrack: some View {
     HStack(alignment: .top, spacing: 0) {
       ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
         if index > 0 {
-          // 关系文字标在脊线段**下方**：标在上方会把脊线压离两侧圆心。
-          TimelineSpineSegment(
-            label: items[index - 1].relationToNext,
-            identifier: "summary.widget.timeline.relation.\(items[index - 1].id.uuidString)"
-          )
+          TimelineSpineSegment()
         }
-        TimelineColumn(item: item, onJumpToTranscript: onJumpToTranscript)
+        TimelineColumn(
+          item: item, relation: relation(before: index), onJumpToTranscript: onJumpToTranscript)
       }
     }
+  }
+
+  private var verticalTrack: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+      ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+        TimelineColumn(
+          item: item, relation: relation(before: index), fillsWidth: true,
+          onJumpToTranscript: onJumpToTranscript)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
-/// 两个条目之间的脊线段。无 `relationToNext` 时只有裸线，与加深前完全一致。
+/// 两个条目之间的脊线段:只有线,说明在后一个节点里。
 private struct TimelineSpineSegment: View {
-  let label: String?
-  let identifier: String
-  @Environment(\.textScale) private var textScale
-
-  private var spine: some View {
+  var body: some View {
     Rectangle()
       .fill(Tokens.Color.acLine)
+      .frame(minWidth: Tokens.V1.Space.md)
       .frame(height: 1.5)
       .padding(.top, Tokens.Spacing.xxs)
-  }
-
-  var body: some View {
-    if let label {
-      VStack(spacing: Tokens.Spacing.hairline) {
-        spine
-        Text(label)
-          .font(.system(size: textScale.size(Tokens.FontSize.glyphSmall)))
-          .foregroundStyle(Tokens.Color.ink3)
-          .frame(maxWidth: 96)
-          .fixedSize(horizontal: false, vertical: true)
-          .help(label)
-          .runtimeAccessibilityIdentifier(identifier)
-      }
-    } else {
-      spine
-    }
   }
 }
 
 /// 单个里程碑列。加深字段全部条件渲染：缺席就是没有这一行，不留空位、不占位符。
 private struct TimelineColumn: View {
   let item: SummaryTimelineItem
+  /// 上一个节点到这一个的说明,写在日期下一行(ui-polish A-07)。
+  var relation: (text: String, identifier: String)? = nil
+  /// 纵排时整行宽,不再钉 180 列宽。
+  var fillsWidth = false
   let onJumpToTranscript: ((TimeInterval) -> Void)?
   @Environment(\.textScale) private var textScale
 
@@ -443,7 +435,9 @@ private struct TimelineColumn: View {
   }
 
   var body: some View {
-    if isDeepened {
+    if fillsWidth {
+      column.frame(maxWidth: .infinity, alignment: .leading)
+    } else if isDeepened {
       column.frame(width: 180, alignment: .leading)
     } else {
       column
@@ -481,6 +475,14 @@ private struct TimelineColumn: View {
         .foregroundStyle(Tokens.Color.ink3)
         .fixedSize(horizontal: false, vertical: true)
         .help(item.timeLabel)
+      if let relation {
+        // 与同列的说明文字同一字号:部件正文还在旧字阶上,按 `type-meta` 12 会比节点标题还大。
+        Text(relation.text)
+          .font(.system(size: textScale.size(Tokens.FontSize.caption)))
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
+          .runtimeAccessibilityIdentifier(relation.identifier)
+      }
       Text(item.title)
         .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .medium))
         .foregroundStyle(Tokens.Color.ink)
@@ -517,13 +519,7 @@ private struct TimelineColumn: View {
             "summary.widget.timeline.detail.\(item.id.uuidString)"
           )
       }
-      HStack(spacing: Tokens.Spacing.xxs) {
-        EvidenceBadge(mark: item.evidence)
-        TranscriptAnchorButton(anchor: item.anchor, onJump: onJumpToTranscript)
-      }
-      // 徽章与锚点 chip 都是小尺寸定长件(合计约 90pt < 180 上限),按内在宽度画。
-      // 不钉这一句时窄列会把「[待核]」拆成两行、把「01:02」拆成五行(走查 P-1)。
-      .fixedSize()
+      EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
     }
     .fixedSize(horizontal: false, vertical: true)
   }
@@ -646,25 +642,24 @@ struct NumbersWidgetView: View {
 
   private func card(_ item: SummaryNumberItem) -> some View {
     VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-      HStack(spacing: Tokens.Spacing.xxs) {
-        Text(item.value)
-          .font(
-            .system(
-              size: textScale.size(Tokens.FontSize.displaySmall), weight: .bold, design: .rounded)
-          )
-          .foregroundStyle(Tokens.Color.ink)
-          .runtimeAccessibilityIdentifier("summary.widget.nums.body.\(item.id.uuidString)")
-        EvidenceBadge(mark: item.evidence)
-      }
+      // 「待核」不跟数字挤一行,放在下面的标记行(ui-polish A-17)。
+      Text(item.value)
+        .font(
+          .system(
+            size: textScale.size(Tokens.FontSize.displaySmall), weight: .bold, design: .rounded)
+        )
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .fixedSize(horizontal: false, vertical: true)
+        .runtimeAccessibilityIdentifier("summary.widget.nums.body.\(item.id.uuidString)")
       Text(item.label)
         .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .semibold))
         .foregroundStyle(Tokens.Color.ink2)
       if let context = item.context, !context.isEmpty {
         Text(context)
           .font(.system(size: textScale.size(Tokens.FontSize.badge)))
-          .foregroundStyle(Tokens.Color.ink3)
+          .foregroundStyle(Tokens.V1.Color.ink3)
       }
-      TranscriptAnchorButton(anchor: item.anchor, onJump: onJumpToTranscript)
+      EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
     }
     // maxHeight 让同一网格行里带 context 的卡与不带的等高:只给 maxWidth 时
     // 20 张卡的网格每行底缘参差约 14pt(走查 P-4,骨架溢出页实拍)。
@@ -698,7 +693,6 @@ struct ChainWidgetView: View {
                   .foregroundStyle(Tokens.Color.ink)
                   .fixedSize(horizontal: false, vertical: true)
                   .layoutPriority(1)
-                EvidenceBadge(mark: item.evidence)
               }
               if let detail = item.detail, !detail.isEmpty {
                 Text(detail)
@@ -709,7 +703,7 @@ struct ChainWidgetView: View {
                     "summary.widget.chain.body.\(item.id.uuidString)"
                   )
               }
-              TranscriptAnchorButton(anchor: item.anchor, onJump: onJumpToTranscript)
+              EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
             }
             .padding(Tokens.Spacing.xsm)
             .frame(width: 180, alignment: .leading)
@@ -1470,7 +1464,6 @@ private struct FlowNodeBoxView: View {
           .layoutPriority(1)
           .help(node.title)
           .runtimeAccessibilityIdentifier("summary.widget.flow.body.\(node.id.uuidString)")
-        EvidenceBadge(mark: node.evidence)
       }
       if let detail = node.detail, !detail.isEmpty {
         Text(detail)
@@ -1479,7 +1472,7 @@ private struct FlowNodeBoxView: View {
           .fixedSize(horizontal: false, vertical: true)
           .help(detail)
       }
-      TranscriptAnchorButton(anchor: node.anchor, onJump: onJumpToTranscript)
+      EvidenceMarkLine(mark: node.evidence, anchor: node.anchor, onJump: onJumpToTranscript)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .fixedSize(horizontal: false, vertical: true)
@@ -1547,45 +1540,74 @@ extension SummaryVisualization {
   }
 }
 
-/// 部件内的核验记号。字形与 accessibility 文案沿用标注词汇表(★⚑✓✎●[待核] 是
-/// spec 立的语义记号,不是「文本字符当图标」),**只统一 chrome**:
-/// 原先是 `Text(…).background(…)` 裸写——没有内边距、没有圆角、没有显式字号,
-/// 底色紧贴字形外框画成一个直角小色块,与同一 app 里 `SummaryMarkerBadge`(胶囊+内边距)
-/// 和 `EvidenceText`(纯文字)完全不是一套(2026-08-21 走查 P-5)。
-/// 几何对齐 `SummaryMarkerBadge`,措辞一字未动。
+/// 部件内的核验记号,和「这场会」同一套标记(ui-polish E-06、A-17):待核是提醒
+/// (`type-meta` `color-warn`,不画底、不带括号),已修正、已确认是状态(`color-ink-3`)。
 private struct EvidenceBadge: View {
   let mark: SummaryEvidenceMark?
 
-  private var appearance: (text: String, label: String, foreground: Color, background: Color)? {
+  var body: some View {
     switch mark {
-    case .toVerify:
-      return ("[待核]", "待核", Tokens.Color.warn, Tokens.Color.amber)
-    case .corrected:
-      return ("✎", "已修正", Tokens.Color.revision, Tokens.Color.revisionSoft)
-    case .confirmed:
-      return ("✓", "已确认", Tokens.Color.resolved, Tokens.Color.resolvedSoft)
-    case nil:
-      return nil
+    case .toVerify: SummaryMarkerBadge(kind: .toVerify)
+    case .corrected: SummaryMarkerBadge(kind: .revision)
+    case .confirmed: SummaryMarkerBadge(kind: .convergence, label: "✓ 已确认")
+    case nil: EmptyView()
     }
   }
+}
+
+/// 部件条目的最后一行:核验记号在前,能跳的时间在后。两样都是定长小件,按内在宽度画,
+/// 窄列里也不把「待核」或「01:02」拆成几行(走查 P-1)。
+private struct EvidenceMarkLine: View {
+  let mark: SummaryEvidenceMark?
+  let anchor: TranscriptAnchor?
+  let onJump: ((TimeInterval) -> Void)?
 
   var body: some View {
-    if let appearance {
-      Text(appearance.text)
-        .font(.system(size: Tokens.FontSize.badge, weight: .semibold))
-        .foregroundStyle(appearance.foreground)
-        .padding(.horizontal, Tokens.Spacing.xxs)
-        .padding(.vertical, Tokens.Spacing.hairline)
-        .background(appearance.background)
-        .clipShape(Capsule())
-        .accessibilityLabel(appearance.label)
+    if mark != nil || TranscriptAnchorButton.canRender(anchor, onJump: onJump) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        EvidenceBadge(mark: mark)
+        TranscriptAnchorButton(anchor: anchor, onJump: onJump)
+      }
+      .fixedSize()
     }
+  }
+}
+
+/// 界面上会内时码的唯一入口:不到一小时 `mm:ss`,到了一小时 `h:mm:ss`(小时不补零),
+/// 写法本身在 `TopicTimeRangeDisplay.clock`。会中整理区和会中记录一场会一种写法(ui-polish A-05):
+/// 整场到了一小时,调用方经 `meetingClockUsesHours` 让不到一小时的时间也写 `0:mm:ss`。
+enum MeetingClock {
+  static func label(seconds: TimeInterval, usesHours: Bool = false) -> String {
+    TopicTimeRangeDisplay.clock(seconds, usesHours: usesHours || seconds >= 3_600)
+  }
+
+  static func label(_ anchor: TranscriptAnchor, usesHours: Bool = false) -> String {
+    guard let seconds = anchor.seconds else { return anchor.timecode }
+    return label(seconds: seconds, usesHours: usesHours)
+  }
+
+  /// 存盘的 `HH:MM:SS` 换成显示写法;认不出的原样显示。
+  static func label(timecode: String, usesHours: Bool = false) -> String {
+    label(TranscriptAnchor(timecode: timecode), usesHours: usesHours)
+  }
+}
+
+private struct MeetingClockUsesHoursKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+extension EnvironmentValues {
+  /// 这场会的计时要不要写小时,由整理区、会中记录按整场话题算好注入。
+  var meetingClockUsesHours: Bool {
+    get { self[MeetingClockUsesHoursKey.self] }
+    set { self[MeetingClockUsesHoursKey.self] = newValue }
   }
 }
 
 struct TranscriptAnchorButton: View {
   let anchor: TranscriptAnchor?
   let onJump: ((TimeInterval) -> Void)?
+  @Environment(\.meetingClockUsesHours) private var usesHours
 
   /// 按钮是否会画出来。调用方要在「按钮」与「文字时间」之间二选一时用它,免得时间两头都没了。
   static func canRender(_ anchor: TranscriptAnchor?, onJump: ((TimeInterval) -> Void)?) -> Bool {
@@ -1597,17 +1619,11 @@ struct TranscriptAnchorButton: View {
       Button {
         onJump(seconds)
       } label: {
-        TranscriptAnchorChip(label: shortLabel(anchor.timecode))
+        TranscriptAnchorChip(label: MeetingClock.label(anchor, usesHours: usesHours))
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("回跳转写 \(anchor.timecode)")
+      .accessibilityLabel("回跳转写 \(MeetingClock.label(anchor, usesHours: usesHours))")
     }
-  }
-
-  private func shortLabel(_ timecode: String) -> String {
-    let parts = timecode.split(separator: ":")
-    guard parts.count == 3, parts.first == "00" else { return timecode }
-    return parts.dropFirst().joined(separator: ":")
   }
 }
 

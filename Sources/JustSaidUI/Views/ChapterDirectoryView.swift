@@ -27,10 +27,8 @@ public struct ChapterDirectoryView: View {
   public var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       if topics.isEmpty {
-        Text("还没有归纳出话题")
-          .font(.system(size: Tokens.FontSize.bodyMinimum))
-          .foregroundStyle(Tokens.Color.ink3)
-          .padding(Tokens.Spacing.md)
+        V1EmptyState(inline: "还没有归纳出话题")
+          .padding(Tokens.V1.Space.md)
       } else if topics.count > 12 {
         ScrollView {
           topicRows
@@ -57,7 +55,6 @@ public struct ChapterDirectoryView: View {
         } label: {
           VStack(alignment: .leading, spacing: .zero) {
             row(
-              color: Tokens.Color.chapterAccent(index),
               title: topic.title,
               rangeLabel: rangeLabel,
               hasVisualization: topic.hasVisualization,
@@ -76,7 +73,6 @@ public struct ChapterDirectoryView: View {
 
       if let nowCoveredLabel {
         row(
-          color: Tokens.Color.ac,
           title: "当前正在聊",
           rangeLabel: nowCoveredLabel,
           hasVisualization: false,
@@ -117,14 +113,16 @@ public struct ChapterDirectoryView: View {
   }
 
   private func row(
-    color: Color,
     title: String,
     rangeLabel: String,
     hasVisualization: Bool,
     isAccent: Bool
   ) -> some View {
     HStack(spacing: Tokens.Spacing.xsm) {
-      Circle().fill(color).frame(width: 7, height: 7)
+      // 章节不按颜色区分:一律 ink-3 描边圆环,当前那一章用强调色(ui-polish E-12)。
+      Circle()
+        .strokeBorder(isAccent ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3, lineWidth: 1.5)
+        .frame(width: 8, height: 8)
       Text(title)
         .font(.system(size: Tokens.FontSize.body, weight: isAccent ? .semibold : .regular))
         .foregroundStyle(isAccent ? Tokens.Color.ac : Tokens.Color.ink)

@@ -171,31 +171,48 @@ public final class Qwen3ASRTranscriberEngine: TranscriberEngine,
 
   public func start(language: MeetingLanguage) async throws {
     languageBox.language = language
-    try runtime.start(vadModelURL: vadModelURL) { [self] in
-      guard let pro else {
-        let modelFiles = try Qwen3ASRModelFiles(directory: modelDirectory)
-        return Qwen3ASRRecognizer(
-          modelFiles: modelFiles,
-          provider: OnnxRuntimeSessionConfig.provider(
-            configFile: onnxRuntimeSessionConfig, engine: "Qwen3-ASR"),
-          languageBox: languageBox,
-          observationBox: observationBox
-        )
-      }
-      // Pro 开:0.6B 照常同步装好(缺文件报错同标准识别),作热备,开录头几秒由它出字;
-      // 1.7B 在下面放进后台加载,装好后接手。
-      let hotSpare: any ProHotSpareDecoding =
-        try pro.hotSpareOverride
-        ?? Qwen3ASRHotSpare(
-          modelDirectory: modelDirectory,
-          provider: OnnxRuntimeSessionConfig.provider(
-            configFile: onnxRuntimeSessionConfig, engine: "Qwen3-ASR"))
-      let composite = makeProRecognizer(pro, hotSpare: hotSpare)
-      proComposite.withLock { $0 = composite }
-      return composite
-    }
+    try runtime.start(vadModelURL: vadModelURL, makeRecognizer: makeRecognizer)
     if let composite = proComposite.withLock({ $0 }) {
       await composite.beginLoading()
+    }
+  }
+
+  private func makeRecognizer() throws -> any OfflineSpeechRecognizer {
+    guard let pro else {
+      let modelFiles = try Qwen3ASRModelFiles(directory: modelDirectory)
+      return Qwen3ASRRecognizer(
+        modelFiles: modelFiles,
+        provider: OnnxRuntimeSessionConfig.provider(
+          configFile: onnxRuntimeSessionConfig, engine: "Qwen3-ASR"),
+        languageBox: languageBox,
+        observationBox: observationBox
+      )
+    }
+    let hotSpare: any ProHotSpareDecoding =
+      try pro.hotSpareOverride
+      ?? Qwen3ASRHotSpare(
+        modelDirectory: modelDirectory,
+        provider: OnnxRuntimeSessionConfig.provider(
+          configFile: onnxRuntimeSessionConfig, engine: "Qwen3-ASR"))
+    let composite = makeProRecognizer(pro, hotSpare: hotSpare)
+    proComposite.withLock { $0 = composite }
+    return composite
+  }
+
+  /// 文件没有实时出字的约束。先等 Pro 接手或确定回退，再逐块交给同一套切句处理器。
+  func transcribeFile(
+    _ file: URL, language: MeetingLanguage, progress: (Double, Double) -> Void
+  ) async throws -> ([TranscriptSegment], Int) {
+    languageBox.language = language
+    let recognizer = try makeRecognizer()
+    let composite = proComposite.withLock { $0 }
+    let abort = await composite?.prepareFile()
+    return try await withTaskCancellationHandler {
+      try Task.checkCancellation()
+      return try await runtime.transcribeFile(
+        file, vadModelURL: vadModelURL, recognizer: recognizer, progress: progress)
+    } onCancel: {
+      abort?()
     }
   }
 

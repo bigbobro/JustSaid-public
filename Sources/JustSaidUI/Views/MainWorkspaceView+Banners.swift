@@ -122,14 +122,23 @@ extension MainWorkspaceView {
         SleepPauseBanner(
           sleptAt: prompt.sleptAt,
           onEnd: { appCoordinator.endPausedMeetingFromPrompt() },
-          onContinue: { appCoordinator.resumePausedMeetingFromPrompt(origin: .banner) })
+          onContinue: appCoordinator.workspaceMode == .cockpit ? nil : {
+            appCoordinator.resumePausedMeetingFromPrompt(origin: .banner)
+          })
       }
     case "recording-paused":
-      RecordingPausedBanner(isResuming: appCoordinator.isRecordingPauseTransitioning) {
+      RecordingPausedBanner(
+        showsContinue: appCoordinator.workspaceMode != .cockpit,
+        isResuming: appCoordinator.isRecordingPauseTransitioning
+      ) {
         appCoordinator.toggleRecordingPause(origin: .banner)
       }
     case "microphone-route":
-      MicrophoneInputRouteBanner(status: recordingSession.microphoneInputStatus)
+      MicrophoneInputRouteBanner(
+        status: recordingSession.microphoneInputStatus,
+        isRecording: recordingSession.phase == .recording,
+        devices: recordingSession.microphoneInputDevices,
+        onSelect: { recordingSession.selectMicrophoneInput($0) })
     case "leg-health":
       legHealthBanner
     case "chat-open":
@@ -175,16 +184,16 @@ extension MainWorkspaceView {
       ) { EmptyView() }
       .runtimeAccessibilityIdentifier("cockpit.system-scope.failed")
     case "pro-standard-needs-repair", "pro-fell-back":
-      // Pro 模式那一句:中性级,没有按钮,不自动收起,散会消失(设计系统 README「提示」)。
-      ProModeNotice(fellBack: id == "pro-fell-back")
+      // Pro 模式那一句:中性级,不自动收起,散会消失(设计系统 README「提示」);
+      // 需要修复那句带「去设置」,已改用标准识别那句没有按钮(ProModeNotice 自己判断)。
+      ProModeNotice(
+        fellBack: id == "pro-fell-back",
+        onOpenSettings: { appCoordinator.showSettings(section: .providers) })
     case "post-meeting":
       postMeetingStatusBanner
     case "engine-issue":
       if let issue = recordingSession.issue {
-        // 前缀跟着 issue 自己的归属走：麦克风静音不该被写成「速记引擎异常」
-        // (2026-10-20 owner 截图:方向被带偏，还以为要查识别设置)。
-        DegradedBanner(text: "\(issue.noticePrefix) · \(issue.message)")
-          .runtimeAccessibilityIdentifier("cockpit.issue.banner")
+        liveIssueBanner(issue)
       }
     default:
       EmptyView()
@@ -242,33 +251,30 @@ extension MainWorkspaceView {
     }
   }
 
-  /// 会中每路只显示一条停摆、已恢复或恢复失败的状态。
+  /// 会中每路只显示一条停摆、已恢复或恢复失败的状态。一路一条警示级提示,和其余警示同一副长相
+  /// (ui-polish A-03:原来自己画了一条直角、整句染色的矮条)。仲裁里仍是「leg-health」一项。
   @ViewBuilder
   private var legHealthBanner: some View {
     if recordingSession.phase == .recording, recordingSession.startedAt != nil {
       let notices = CaptureLeg.allCases.compactMap { recordingSession.legHealthNotice(for: $0) }
       if !notices.isEmpty {
-        VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
           ForEach(notices, id: \.self) { notice in
-            HStack(spacing: Tokens.Spacing.xsm) {
-              Image(systemName: "exclamationmark.triangle.fill")
-              Text(notice)
-              Spacer()
+            NoticeShell(level: .warn, systemImage: "exclamationmark.triangle.fill", text: notice) {
+              EmptyView()
             }
           }
-        }
-        .font(.system(size: Tokens.FontSize.uiEmphasis))
-        .foregroundStyle(Tokens.Color.warn)
-        .padding(.horizontal, Tokens.Spacing.md)
-        .padding(.vertical, Tokens.Spacing.xs)
-        .background(Tokens.Color.amber)
-        .overlay(alignment: .bottom) {
-          Rectangle().fill(Tokens.Color.amberLine).frame(height: 1)
         }
         .accessibilityElement(children: .contain)
         .runtimeAccessibilityIdentifier("cockpit.leg-health")
       }
     }
+  }
+
+  private func liveIssueBanner(_ issue: RecordingSessionIssue) -> some View {
+    LiveIssueBanner(
+      issue: issue, devices: recordingSession.microphoneInputDevices,
+      onSelect: { recordingSession.selectMicrophoneInput($0) })
   }
 
   /// 语言错配提示(P2-b):开录约 30 秒后速记检测语言与所选不符时出现。
@@ -336,8 +342,7 @@ extension MainWorkspaceView {
       .background(Tokens.Color.rec)
       .accessibilityElement(children: .combine)
     } else if recordingSession.phase == .recording, let issue = recordingSession.issue {
-      DegradedBanner(text: "\(issue.noticePrefix) · \(issue.message)")
-        .runtimeAccessibilityIdentifier("cockpit.issue.banner")
+      liveIssueBanner(issue)
     }
   }
 }
@@ -345,67 +350,162 @@ extension MainWorkspaceView {
 /// Visibility belongs to this wrapper, so both cockpit and library render the same route facts.
 public struct MicrophoneInputRouteBanner: View {
   public let status: MicrophoneInputStatus
+  let isRecording: Bool
+  let devices: [MicrophoneInputDevice]
+  let onSelect: ((MicrophoneInputPreference) -> Void)?
 
-  public init(status: MicrophoneInputStatus) { self.status = status }
+  public init(
+    status: MicrophoneInputStatus,
+    isRecording: Bool = false,
+    devices: [MicrophoneInputDevice] = [],
+    onSelect: ((MicrophoneInputPreference) -> Void)? = nil
+  ) {
+    self.status = status
+    self.isRecording = isRecording
+    self.devices = devices
+    self.onSelect = onSelect
+  }
+
+  /// 没找到麦克风时补上出路和影响(ui-polish A-02,Q1 字样)。核对过:设备目录一变就按你的选择
+  /// 重算目标,接上就用回所选那支;录音中另一路照录,所以只有录音中才说「现在只录得到系统声音」。
+  /// 没在录时开录会直接失败,那半句不成立,不说。
+  static func text(for status: MicrophoneInputStatus, isRecording: Bool) -> String? {
+    if case .unready(let reason) = status, reason == RecordingSession.noMicrophoneReason {
+      return "\(reason)。接上后会自动用你选的那支" + (isRecording ? "，现在只录得到系统声音。" : "。")
+    }
+    return status.notice
+  }
 
   public var body: some View {
-    if let notice = status.notice {
-      DegradedBanner(text: notice)
-        .runtimeAccessibilityIdentifier("microphone.input.notice")
+    if let notice = Self.text(for: status, isRecording: isRecording) {
+      NoticeShell(level: .warn, systemImage: "exclamationmark.triangle.fill", text: notice) {
+        if case .unready = status, let onSelect {
+          MicrophoneChangeMenu(devices: devices, onSelect: onSelect)
+        }
+      }
+      .runtimeAccessibilityIdentifier("microphone.input.notice")
     }
   }
 }
 
-/// 主动暂停的舞台下提示条(设计系统「主动暂停」):警示级,「录音已暂停」,右端描边「继续记录」。
-/// 不写钟点、不计时:轨上计时已经停住。继续的那一下按钮不可点、文字不变。
+/// 提示条右端的「更换麦克风…」:和首页设备框同一份菜单(自动跟随系统 + 各台设备)。
+struct MicrophoneChangeMenu: View {
+  let devices: [MicrophoneInputDevice]
+  let onSelect: (MicrophoneInputPreference) -> Void
+
+  var body: some View {
+    Menu("更换麦克风…") {
+      Button("自动跟随系统") { onSelect(.automatic) }
+      ForEach(devices) { device in
+        Button(device.name) { onSelect(.device(uid: device.uid, name: device.name)) }
+      }
+    }
+    .menuStyle(.button)
+    .menuIndicator(.hidden)
+    .buttonStyle(.v1Outline)
+    .fixedSize()
+    .runtimeAccessibilityIdentifier("notice.microphone.change")
+  }
+}
+
+/// 驾驶舱顶栏已有「继续记录」，首页和会议库仍从提示条继续。
 public struct RecordingPausedBanner: View {
+  let showsContinue: Bool
   let isResuming: Bool
   let onContinue: () -> Void
 
-  public init(isResuming: Bool, onContinue: @escaping () -> Void) {
+  public init(showsContinue: Bool, isResuming: Bool, onContinue: @escaping () -> Void) {
+    self.showsContinue = showsContinue
     self.isResuming = isResuming
     self.onContinue = onContinue
   }
 
   public var body: some View {
     NoticeShell(level: .warn, systemImage: "pause.fill", text: "录音已暂停") {
-      Button("继续记录", action: onContinue)
-        .buttonStyle(.v1Outline)
-        .disabled(isResuming)
-        .runtimeAccessibilityIdentifier("cockpit.recording-paused.continue")
+      if showsContinue {
+        Button("继续记录", action: onContinue)
+          .buttonStyle(.v1Outline)
+          .disabled(isResuming)
+          .runtimeAccessibilityIdentifier("cockpit.recording-paused.continue")
+      }
     }
     .runtimeAccessibilityIdentifier("cockpit.recording-paused")
   }
 }
 
-/// 醒来提问的主窗提示条(设计系统「电脑睡眠暂停」):警示级,描边「结束记录」、安静「继续记录」,
-/// 两颗按钮与会议提醒胶囊上的同名按钮做同一件事。10:42 是暂停那一刻的钟点,按显示时区。
+/// 醒来提问的主窗提示条(设计系统「电脑睡眠暂停」):保留「结束会议」(ui-polish Q2,原叫「结束记录」)。
+/// 驾驶舱从顶栏继续，首页与会议库从提示条继续。10:42 是暂停那一刻的钟点,按显示时区。
 public struct SleepPauseBanner: View {
   let sleptAt: Date
   let onEnd: () -> Void
-  let onContinue: () -> Void
+  let onContinue: (() -> Void)?
 
-  public init(sleptAt: Date, onEnd: @escaping () -> Void, onContinue: @escaping () -> Void) {
+  public init(sleptAt: Date, onEnd: @escaping () -> Void, onContinue: (() -> Void)?) {
     self.sleptAt = sleptAt
     self.onEnd = onEnd
     self.onContinue = onContinue
   }
 
   static func text(sleptAt: Date) -> String {
-    "电脑睡眠，录音已在 \(ChineseDateText.time(sleptAt)) 暂停。会开完了就结束记录。"
+    "电脑睡眠，录音已在 \(ChineseDateText.time(sleptAt)) 暂停。会开完了就结束会议。"
   }
 
   public var body: some View {
     NoticeShell(level: .warn, systemImage: "moon.fill", text: Self.text(sleptAt: sleptAt)) {
       HStack(spacing: Tokens.V1.Space.xs) {
-        Button("结束记录", action: onEnd)
+        Button("结束会议", action: onEnd)
           .buttonStyle(.v1Outline)
           .runtimeAccessibilityIdentifier("cockpit.sleep-paused.end")
-        Button("继续记录", action: onContinue)
-          .buttonStyle(.v1Quiet)
-          .runtimeAccessibilityIdentifier("cockpit.sleep-paused.continue")
+        if let onContinue {
+          Button("继续记录", action: onContinue)
+            .buttonStyle(.v1Quiet)
+            .runtimeAccessibilityIdentifier("cockpit.sleep-paused.continue")
+        }
       }
     }
     .runtimeAccessibilityIdentifier("cockpit.sleep-paused")
+  }
+}
+
+/// 会中 issue 的那一条细带:「发生了什么：影响」一句,警示级给出路(ui-polish A-04)。
+/// 对话框(只在录音失败时弹)仍用 issue 自己的完整标题和正文。
+public struct LiveIssueBanner: View {
+  let issue: RecordingSessionIssue
+  let devices: [MicrophoneInputDevice]
+  let onSelect: (MicrophoneInputPreference) -> Void
+
+  public init(
+    issue: RecordingSessionIssue, devices: [MicrophoneInputDevice],
+    onSelect: @escaping (MicrophoneInputPreference) -> Void
+  ) {
+    self.issue = issue
+    self.devices = devices
+    self.onSelect = onSelect
+  }
+
+  public var body: some View {
+    NoticeShell(
+      level: .warn, systemImage: "exclamationmark.triangle.fill", text: Self.text(for: issue)
+    ) {
+      if issue.cause == .capture {
+        MicrophoneChangeMenu(devices: devices, onSelect: onSelect)
+      }
+    }
+    .runtimeAccessibilityIdentifier("cockpit.issue.banner")
+  }
+
+  /// 录制中会出现的 issue 只有三类:速记起不来(本地速记不可用)、麦克风数字静音重建后仍没声音
+  /// (录不到你的声音)、会话账务写盘失败(改名、麦克风暂停区间)。前两类的影响句先核对过实际行为:
+  /// 速记停了录音照常(两路采集不经过速记);但散会后会不会转写取决于会后转写方式,选会中速记时
+  /// 不会自动改走云端(post-meeting-transcription-modes 原则 5),所以「散会后再转写」不写。
+  /// 麦克风那路没声音时系统声音那一路照录(另一路不受影响)。
+  static func text(for issue: RecordingSessionIssue) -> String {
+    switch issue.cause {
+    case .transcriber: return "本地速记停了：录音照常"
+    case .capture: return "录不到你的声音：对方和系统声音照录"
+    case .session:
+      let detail = issue.message.components(separatedBy: "\n").first ?? issue.message
+      return "\(issue.title)：\(trimmedFailureReason(detail))"
+    }
   }
 }

@@ -80,7 +80,7 @@ public struct AppRailView<SessionControls: View>: View {
       .overlay(alignment: .topTrailing) {
         DictionaryHarvestBadge(count: harvestCount)
       }
-      .accessibilityLabel("词典，收割箱 \(harvestCount) 个候选")
+      .accessibilityLabel("词典，新词候选 \(harvestCount) 个")
       .runtimeAccessibilityIdentifier("app.rail.dictionary")
       navigation(
         "设置", symbol: "gearshape", selected: coordinator.workspaceMode == .settings,

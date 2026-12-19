@@ -3,6 +3,7 @@ import Foundation
 /// Evidence written at publication, bound by the store to the exact UTF-8 transcript bytes.
 public struct TranscriptSource: Codable, Equatable, Sendable {
   public static let liveTranscript = "liveTranscript"
+  public static let localOffline = "localOffline"
   public static let cloudBatch = "cloudBatch"
 
   public let kind: String?
@@ -40,7 +41,7 @@ public struct TranscriptSource: Codable, Equatable, Sendable {
       transcriptFingerprint == previous.transcriptFingerprint
     else { return false }
     switch kind {
-    case Self.liveTranscript:
+    case Self.liveTranscript, Self.localOffline:
       return true
     case Self.cloudBatch:
       guard let jobIDs, !jobIDs.isEmpty else { return false }
@@ -55,5 +56,8 @@ public enum VerifiedTranscriptSource: Equatable, Sendable {
   case noTranscript
   case uncertain
   case liveTranscript
+  case localOffline
   case cloudBatch
+
+  public var isLocal: Bool { self == .liveTranscript || self == .localOffline }
 }

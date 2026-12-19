@@ -7,6 +7,7 @@ import SwiftUI
 /// 三列是过程,结论只有一个,所以收敛成这一枚胶囊;细节留给悬停与点开的浮层。
 /// 2026-12-09 起(capture-source-exit 票 04)录音缺口不再进结论:缺口只是历史状态,不用谁去处理,
 /// 由会名旁的标签说明;这枚胶囊只说精转和纪要。
+/// 颜色只给要你处理的状态(ui-polish B-01):「已完成」不画底、不写字,只留一枚 `color-ink-3` 的勾。
 public struct MeetingOutcomePill: View {
   public enum Outcome {
     case processing(String)
@@ -34,16 +35,21 @@ public struct MeetingOutcomePill: View {
       switch self {
       case .processing: return Tokens.V1.Color.accent
       case .attention: return Tokens.V1.Color.warn
-      case .done: return Tokens.V1.Color.ok
+      case .done: return Tokens.V1.Color.ink3
       case .pending: return Tokens.V1.Color.ink3
       }
+    }
+
+    var isDone: Bool {
+      if case .done = self { return true }
+      return false
     }
 
     var background: Color {
       switch self {
       case .processing: return Tokens.V1.Color.accentSoft
       case .attention: return Tokens.V1.Color.warnSoft
-      case .done: return Tokens.V1.Color.okSoft
+      case .done: return .clear
       case .pending: return Tokens.V1.Color.paper3
       }
     }
@@ -68,6 +74,7 @@ public struct MeetingOutcomePill: View {
 
   public var body: some View {
     Label(outcome.label, systemImage: outcome.symbol)
+      .labelStyle(OutcomeLabelStyle(iconOnly: outcome.isDone))
       .font(Tokens.V1.Text.meta.font)
       .lineLimit(1)
       .foregroundStyle(outcome.foreground)
@@ -76,5 +83,18 @@ public struct MeetingOutcomePill: View {
       .background(outcome.background, in: Capsule())
       .accessibilityLabel(outcome.label)
       .runtimeAccessibilityIdentifier("meeting.outcome.\(outcome.label)")
+  }
+}
+
+/// 「已完成」只画勾;其余状态字形加字。
+private struct OutcomeLabelStyle: LabelStyle {
+  let iconOnly: Bool
+
+  func makeBody(configuration: Configuration) -> some View {
+    if iconOnly {
+      configuration.icon
+    } else {
+      Label(configuration)
+    }
   }
 }

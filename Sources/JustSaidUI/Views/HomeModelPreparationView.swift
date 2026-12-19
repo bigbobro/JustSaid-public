@@ -6,16 +6,21 @@ public struct HomeModelPreparationView: View {
   @ObservedObject var manager: LocalModelAssetManager
   let capabilityID: String?
   let onStart: () -> Void
+  /// 不可重试的失败时右端「打开设置」,跳到模型与服务里的本机模型(ui-polish D-18)。
+  let onOpenSettings: (() -> Void)?
 
   private var snapshot: LocalModelCapabilitySnapshot? {
     capabilityID.flatMap { manager.snapshot(forCapabilityID: $0) }
   }
 
-  public init(manager: LocalModelAssetManager, capabilityID: String?, onStart: @escaping () -> Void)
-  {
+  public init(
+    manager: LocalModelAssetManager, capabilityID: String?, onStart: @escaping () -> Void,
+    onOpenSettings: (() -> Void)? = nil
+  ) {
     self.manager = manager
     self.capabilityID = capabilityID
     self.onStart = onStart
+    self.onOpenSettings = onOpenSettings
   }
 
   public var body: some View {
@@ -28,6 +33,16 @@ public struct HomeModelPreparationView: View {
           HStack(spacing: Tokens.V1.Space.s2xs) {
             Text("正在准备本机模型").lineLimit(1)
             Spacer(minLength: 0)
+            // 行尾写已下 / 总量,和设置里的大小同一种写法(ui-polish D-18)。
+            if case .downloading(_, let received, let total) = phase, let total, total > 0 {
+              Text(
+                "\(LocalModelByteDisplay.size(received)) / \(LocalModelByteDisplay.size(total))"
+              )
+              .monospacedDigit()
+              .foregroundStyle(Tokens.V1.Color.ink3)
+              .lineLimit(1)
+              .runtimeAccessibilityIdentifier("home.models.bytes")
+            }
             Button("取消") { manager.cancelActivePreparation() }
               .buttonStyle(.v1Quiet)
               .runtimeAccessibilityIdentifier("home.models.cancel")
@@ -40,7 +55,14 @@ public struct HomeModelPreparationView: View {
               .runtimeAccessibilityIdentifier("home.models.progress")
           }
         case .failed(_, _, let reason, let retryable):
-          Text(reason).foregroundStyle(Tokens.V1.Color.warn).lineLimit(2).help(reason)
+          HStack(spacing: Tokens.V1.Space.xs) {
+            Text(reason).foregroundStyle(Tokens.V1.Color.warn).lineLimit(2).help(reason)
+            if !retryable, let onOpenSettings {
+              Spacer(minLength: 0)
+              Button("打开设置", action: onOpenSettings).buttonStyle(.v1Outline)
+                .runtimeAccessibilityIdentifier("home.models.open-settings")
+            }
+          }
           if retryable {
             Button("重试", action: prepare).buttonStyle(.v1Outline)
               .runtimeAccessibilityIdentifier("home.models.retry")
@@ -63,6 +85,13 @@ public struct HomeModelPreparationView: View {
               Text("正在检查本机模型")
             }
           } else {
+            // 第一次装时先说装的是什么、多大(取清单里的实际下载量,不写死),只需一次(ui-polish D-18)。
+            if !repairNeeded, let bytes = snapshot?.missingDownloadBytes, bytes > 0 {
+              Text("开会前要先下载本机识别模型（\(LocalModelByteDisplay.size(bytes))），只需一次。")
+                .foregroundStyle(Tokens.V1.Color.ink3)
+                .fixedSize(horizontal: false, vertical: true)
+                .runtimeAccessibilityIdentifier("home.models.download-note")
+            }
             Button(repairNeeded ? "重新下载并修复" : "下载并安装", action: prepare)
               .buttonStyle(.v1Outline)
               .runtimeAccessibilityIdentifier("home.models.download")

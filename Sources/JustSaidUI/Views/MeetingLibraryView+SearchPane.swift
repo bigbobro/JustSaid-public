@@ -25,7 +25,8 @@ extension MeetingLibraryView {
           .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
       }
       .buttonStyle(.iconHover)
-      .keyboardShortcut("f", modifiers: [.command, .shift])
+      // 列表在会议页下仍挂载。保留 ⇧⌘F 注册会与完整转写的 ⌘F 争抢焦点。
+      .keyboardShortcut(showsMeetingPage ? nil : KeyboardShortcut("f", modifiers: [.command, .shift]))
       .help("全库搜索(⌘⇧F)：搜全部会议转写里的原话")
       .accessibilityLabel("聚焦全库搜索")
       .runtimeAccessibilityIdentifier("library.search.focus")
@@ -59,6 +60,7 @@ extension MeetingLibraryView {
         .runtimeAccessibilityIdentifier("library.search.clear")
       }
     }
+    .disabled(showsMeetingPage)
     .padding(.horizontal, Tokens.V1.Space.sm)
     .padding(.vertical, Tokens.V1.Space.xs)
     .background(
@@ -96,6 +98,23 @@ extension MeetingLibraryView {
               .padding(Tokens.V1.Space.md)
               .runtimeAccessibilityIdentifier("library.search.empty")
           }
+          if !model.librarySearchResults.isEmpty, shownSearchResultsAreEmpty {
+            // 有命中、但全被左侧筛选、说话人或「只看这场」挡掉(ui-polish B-04, Q1):
+            // 原来这里一片空白，像搜索坏了。
+            HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+              Text("当前筛选下没有命中。")
+                .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
+                .foregroundStyle(Tokens.V1.Color.ink3)
+              Button("清除筛选") {
+                librarySearchSpeakerFilter = nil
+                clearLibraryFilters()
+              }
+              .buttonStyle(.v1Quiet)
+              .runtimeAccessibilityIdentifier("library.search.filtered-out.clear")
+            }
+            .padding(Tokens.V1.Space.md)
+            .runtimeAccessibilityIdentifier("library.search.filtered-out")
+          }
           ForEach(filteredSearchResults, id: \.meetingID) { result in
             librarySearchGroup(result)
           }
@@ -108,6 +127,13 @@ extension MeetingLibraryView {
     let ids = Set(model.queueFilteredMeetings.map(\.id))
     return model.librarySearchResults.filter { ids.contains($0.meetingID)
       && (searchMeetingFilter == nil || searchMeetingFilter == $0.meetingID) }
+  }
+
+  /// 和 `librarySearchGroup` 同一判定：一组也画不出来。
+  private var shownSearchResultsAreEmpty: Bool {
+    !filteredSearchResults.contains { result in
+      !visibleSearchHits(result).isEmpty && model.meetings.contains { $0.id == result.meetingID }
+    }
   }
 
   /// 当前结果里出现过的显示名,按首次出现顺序——与转写页看到的名字同一结算口径。
@@ -180,26 +206,10 @@ extension MeetingLibraryView {
       let item = model.meetings.first(where: { $0.id == result.meetingID })
     {
       VStack(alignment: .leading, spacing: .zero) {
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-          Text(item.title)
-            .font(.system(size: Tokens.V1.Text.label.size, weight: .semibold))
-            .foregroundStyle(Tokens.V1.Color.ink)
-            .lineLimit(1)
-            .truncationMode(.tail)
-            .help(item.title)
-          Spacer(minLength: Tokens.V1.Space.s2xs)
-          Button("只看这场") { searchMeetingFilter = result.meetingID }
-            .buttonStyle(.v1Quiet)
-            .runtimeAccessibilityIdentifier("library.search.only-meeting")
-          Text("\(item.compactStartedLabel) · \(hits.count) 条")
-            .font(.system(size: Tokens.V1.Text.meta.size))
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .fixedSize(horizontal: true, vertical: false)
-        }
-        .padding(.horizontal, Tokens.V1.Space.md)
-        .padding(.top, Tokens.V1.Space.sm)
-        .padding(.bottom, Tokens.V1.Space.s2xs)
-        .runtimeAccessibilityIdentifier("library.search.group")
+        LibrarySearchGroupHeader(
+          title: item.title,
+          meta: "\(ChineseDateText.dayAndTime(item.startedAt)) · \(hits.count) 条",
+          onlyThisMeeting: { searchMeetingFilter = result.meetingID })
         let isExpanded = expandedSearchGroups.contains(result.meetingID)
         let shownHits = isExpanded ? hits : Array(hits.prefix(Self.searchGroupFoldLimit))
         ForEach(shownHits, id: \.lineIndex) { hit in
@@ -230,9 +240,9 @@ extension MeetingLibraryView {
   ) -> some View {
     Button {
       focusedMeetingTitleID = nil
-      focusedPane = .detail
       model.openLibrarySearchHit(meetingID: result.meetingID, hit: hit)
-      if let item = model.selectedItem { openMeetingPage(item, resetTab: false) }
+      guard model.selectedItem?.id == result.meetingID else { return }
+      showSelectedMeetingPage()
     } label: {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
         HStack(spacing: Tokens.V1.Space.xs) {
@@ -286,5 +296,43 @@ extension MeetingLibraryView {
       .foregroundStyle(Tokens.V1.Color.accent)
       .fontWeight(.semibold)
       + Text(trailing)
+  }
+}
+
+/// 搜索结果组的标题行(ui-polish B-05、E-10):会名在左，日期与条数在右;
+/// 「只看这场」平时不显，悬停该组或键盘聚焦到它时才出现在行尾，十组不再铺十颗一样的按钮。
+/// 隐藏时只是透明，仍在原位可被 Tab 聚焦，行尾元信息也不跟着跳。
+private struct LibrarySearchGroupHeader: View {
+  let title: String
+  let meta: String
+  let onlyThisMeeting: () -> Void
+  @State private var hovering = false
+  @FocusState private var buttonFocused: Bool
+
+  var body: some View {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+      Text(title)
+        .font(.system(size: Tokens.V1.Text.label.size, weight: .semibold))
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .lineLimit(1)
+        .truncationMode(.tail)
+        .help(title)
+      Spacer(minLength: Tokens.V1.Space.s2xs)
+      Text(meta)
+        .font(.system(size: Tokens.V1.Text.meta.size))
+        .foregroundStyle(Tokens.V1.Color.ink3)
+        .fixedSize(horizontal: true, vertical: false)
+      Button("只看这场", action: onlyThisMeeting)
+        .buttonStyle(.v1Quiet)
+        .focused($buttonFocused)
+        .opacity(hovering || buttonFocused ? 1 : 0)
+        .runtimeAccessibilityIdentifier("library.search.only-meeting")
+    }
+    .padding(.horizontal, Tokens.V1.Space.md)
+    .padding(.top, Tokens.V1.Space.sm)
+    .padding(.bottom, Tokens.V1.Space.s2xs)
+    .contentShape(Rectangle())
+    .onHover { hovering = $0 }
+    .runtimeAccessibilityIdentifier("library.search.group")
   }
 }

@@ -50,7 +50,6 @@ enum TodoText {
   static let noMatchAction = "清除搜索"
   static let loading = "正在读取待办…"
   static let pinLimit = "最多钉住 3 条，先取消一条再试"
-  static let manualSource = "手工新增"
   static let noMeetingSource = "无会议来源"
   static let unavailable = "来源暂不可用"
   static let deleted = "已删除"
@@ -181,9 +180,7 @@ enum TodoText {
 
 enum TodoClock {
   static func sourceTime(_ timecode: String) -> String {
-    let parts = timecode.split(separator: ":")
-    guard parts.count == 3, parts.first == "00" else { return timecode }
-    return parts.dropFirst().joined(separator: ":")
+    MeetingClock.label(timecode: timecode)
   }
 
   static func zone(of item: TodoItem) -> TimeZone {

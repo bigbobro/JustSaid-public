@@ -20,6 +20,7 @@ struct TodoSidebarView: View {
           ForEach(TodoScope.allCases) { scope in
             navigation(
               scope.title, symbol: symbol(scope), count: model.count(in: scope),
+              warnsCount: scope == .pending || scope == .overdue,
               selected: !model.isSearching && !model.isShowingRecycleBin && model.selectedClient == nil && model.scope == scope
             ) {
               model.chooseScope(scope)
@@ -104,7 +105,7 @@ struct TodoSidebarView: View {
   }
 
   private func navigation(
-    _ title: String, symbol: String?, count: Int, selected: Bool,
+    _ title: String, symbol: String?, count: Int, warnsCount: Bool = false, selected: Bool,
     action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
@@ -112,7 +113,11 @@ struct TodoSidebarView: View {
         if let symbol { Image(systemName: symbol).frame(width: Tokens.V1.Size.railIcon) }
         Text(title).lineLimit(1)
         Spacer(minLength: Tokens.V1.Space.s2xs)
-        Text("\(count)").monospacedDigit().font(Tokens.V1.Text.micro.font)
+        // 计数为 0 不画；待补全、逾期有数时用提醒色（ui-polish C-19）。
+        if count > 0 {
+          Text("\(count)").monospacedDigit().font(Tokens.V1.Text.micro.font)
+            .foregroundStyle(warnsCount ? AnyShapeStyle(Tokens.V1.Color.warn) : AnyShapeStyle(.foreground))
+        }
       }
     }
     .buttonStyle(V1SecondaryPanelRowStyle(selected: selected))

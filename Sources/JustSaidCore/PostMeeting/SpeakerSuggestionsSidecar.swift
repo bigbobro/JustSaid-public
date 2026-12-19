@@ -46,8 +46,8 @@ public struct SpeakerSuggestionsSidecar: Codable, Equatable, Sendable {
   }
 
   public func write(to paths: MeetingPaths) throws {
-    try StructuredArtifactCodec.encode(self)
-      .write(to: paths.speakerSuggestionsSidecar, options: .atomic)
+    let store = MeetingStore(rootDirectory: paths.directory.deletingLastPathComponent())
+    _ = try store.updateLocalNames(at: paths, expected: transcriptFingerprint) { $0.suggestions = self }
   }
 
   /// 本批建议是否仍对应这份转写字节。
@@ -61,9 +61,10 @@ public struct SpeakerSuggestionsSidecar: Codable, Equatable, Sendable {
   /// **两源绝不合并**——合并会产生重复行与来历不明的建议。
   public static func resolvedSuggestions(
     paths: MeetingPaths,
+    local: SpeakerSuggestionsSidecar? = nil,
     structuredMinutesFallback: () -> [SpeakerNameSuggestion]?
   ) -> [SpeakerNameSuggestion] {
-    if let sidecar = load(from: paths),
+    if let sidecar = local ?? load(from: paths),
       let transcriptData = try? Data(contentsOf: paths.transcript),
       sidecar.matches(transcriptData: transcriptData)
     {
@@ -77,12 +78,29 @@ public struct SpeakerSuggestionsSidecar: Codable, Equatable, Sendable {
     return structuredMinutesFallback() ?? []
   }
 
+  /// 可以注入纪要请求的文字认名建议(local-voiceprint-naming 票 01)。与本机显示分开:
+  /// sidecar 来自只看原文和名册的认名请求,照用;回落到 minutes.json 时,只有带「未注入署名」标记且
+  /// 字节一致的才用——票 01 之前生成的纪要见过说话人映射,它的建议名和引文可能就是本机昵称。
+  public static func outboundSuggestions(
+    paths: MeetingPaths, store: MeetingStore, local: SpeakerSuggestionsSidecar? = nil
+  ) -> [SpeakerNameSuggestion] {
+    resolvedSuggestions(paths: paths, local: local) {
+      guard let data = store.withheldSpeakerNamesArtifact(paths.minutesStructured, at: paths) else {
+        return nil
+      }
+      return
+        (try? StructuredArtifactCodec.decode(MeetingMinutesDocument.self, from: data))?
+        .speakerSuggestions
+    }
+  }
+
   /// 便捷入口:回落源由本函数自己解码 minutes.json(调用方手头没有已解码文档时用;
   /// `MeetingArtifacts.read` 已解码过的走上面带 fallback 闭包的重载,避免二次解码)。
   public static func resolvedSuggestions(
-    paths: MeetingPaths
+    paths: MeetingPaths,
+    local: SpeakerSuggestionsSidecar? = nil
   ) -> [SpeakerNameSuggestion] {
-    resolvedSuggestions(paths: paths) {
+    resolvedSuggestions(paths: paths, local: local) {
       guard let data = try? Data(contentsOf: paths.minutesStructured) else {
         return nil
       }
@@ -90,5 +108,23 @@ public struct SpeakerSuggestionsSidecar: Codable, Equatable, Sendable {
         (try? StructuredArtifactCodec.decode(MeetingMinutesDocument.self, from: data))?
         .speakerSuggestions
     }
+  }
+}
+
+extension MeetingStore {
+  /// The caller gets only unconfirmed text-derived clues. Never use the display
+  /// snapshot as model input. An unreadable library cannot verify dismissals.
+  package func pendingTextSuggestions(at paths: MeetingPaths) throws -> [SpeakerNameSuggestion] {
+    try synchronized {
+      pendingTextSuggestions(at: paths, snapshot: try readNamedTranscript(at: paths))
+    }
+  }
+
+  func pendingTextSuggestions(at paths: MeetingPaths, snapshot: MeetingTranscriptSnapshot) -> [SpeakerNameSuggestion] {
+    guard !snapshot.localNamesUnavailable, snapshot.transcript != nil else { return [] }
+    return PostMeetingPipeline.pendingSpeakerSuggestions(
+      resolved: SpeakerSuggestionsSidecar.outboundSuggestions(paths: paths, store: self, local: snapshot.localSuggestions),
+      speakerNames: snapshot.metadata.speakerNames ?? [:],
+      dismissed: snapshot.metadata.dismissedSpeakerSuggestions ?? [])
   }
 }

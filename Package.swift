@@ -44,8 +44,14 @@ let package = Package(
       checksum: "630998cc2105902d34539084c22a427125e70e8f62fa47433cc67ae7e50a3a19"
     ),
     .target(
+      name: "FluidAudio",
+      exclude: ["README.md"],
+      swiftSettings: [.define("Diarizer"), .swiftLanguageMode(.v6)]
+    ),
+    .target(
       name: "JustSaidCore",
       dependencies: [
+        "FluidAudio",
         .product(name: "sherpa-onnx", package: "sherpa-onnx"),
         .target(name: "JustSaidWebRTCApm", condition: .when(platforms: [.macOS])),
         .target(name: "JustSaidTranscribe", condition: .when(platforms: [.macOS])),
@@ -77,6 +83,7 @@ let package = Package(
         "JustSaidUI",
         .product(name: "Sparkle", package: "Sparkle"),
       ],
+      swiftSettings: [.swiftLanguageMode(.v6)],
       linkerSettings: [
         .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
       ]

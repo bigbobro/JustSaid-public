@@ -56,6 +56,7 @@ struct NotesPaneView: View {
       .keyboardShortcut("m", modifiers: [.command, .option])
       .help("把最近约一分钟内容提炼成一条补充记录  ⌥⌘M")
       .runtimeAccessibilityIdentifier("notes.mark")
+      .notesEntryAvailability(controller.availability)
       .accessibilityLabel("标记重点，快捷键 Option Command M")
       .accessibilityHint("把最近约一分钟内容提炼成一条补充记录")
     }
@@ -77,23 +78,21 @@ struct NotesPaneView: View {
     .focused($isInputFocused)
     .modifier(V1FormSurface(focused: isInputFocused))
     .onSubmit(submitDraft)
+    .notesEntryAvailability(controller.availability)
     .padding(.bottom, Tokens.V1.Space.xs)
   }
 
   private var list: some View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 0) {
-        if controller.items.isEmpty {
-          Text("会议中补充的重点会显示在这里")
-            .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .padding(.top, Tokens.V1.Space.s2xs)
-        } else {
+        // 空着时不写说明:栏头「标记重点」和输入框占位已经说了这里记重点(ui-polish A-13)。
+        if !controller.items.isEmpty {
           rowRule
           ForEach(controller.items) { item in
             NoteRow(
               item: item,
               fontSize: textScale.size(Tokens.FontSize.body),
+              availability: controller.availability,
               onJump: { onJumpToTranscript(item.elapsed) },
               onRetry: { controller.retryMark(item.id) }
             )
@@ -122,8 +121,13 @@ struct NotesPaneView: View {
 private struct NoteRow: View {
   let item: NotesController.NoteItem
   let fontSize: CGFloat
+  let availability: NotesController.Availability
   let onJump: () -> Void
   let onRetry: () -> Void
+  /// 整场到了一小时,补充记录的时间和替你记、整理区同一种写法(A-05)。
+  @Environment(\.meetingClockUsesHours) private var usesHours
+
+  private var timeLabel: String { MeetingClock.label(seconds: item.elapsed, usesHours: usesHours) }
 
   var body: some View {
     // 每行「时间 · 正文 · 来源标签」,行间细线由列表画;原来行首那条 2 点竖线退役。
@@ -132,10 +136,10 @@ private struct NoteRow: View {
       case .normal:
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
           Button(action: onJump) {
-            TranscriptAnchorChip(label: ElapsedTime.shortLabel(item.elapsed))
+            TranscriptAnchorChip(label: timeLabel)
           }
           .buttonStyle(.plain)
-          .accessibilityLabel("回跳到补充记录时刻 \(ElapsedTime.shortLabel(item.elapsed))")
+          .accessibilityLabel("回跳到补充记录时刻 \(timeLabel)")
           Text(item.text)
             .font(.system(size: fontSize))
             .foregroundStyle(Tokens.V1.Color.ink)
@@ -168,15 +172,34 @@ private struct NoteRow: View {
 
       case .markFailed:
         Button(action: onRetry) {
-          Text("标记于 \(ElapsedTime.shortLabel(item.elapsed))（提炼失败，可重试）")
+          Text("标记于 \(timeLabel)（提炼失败，可重试）")
             .font(.system(size: Tokens.FontSize.body))
             .foregroundStyle(Tokens.Color.warn)
         }
         .buttonStyle(.textAction)
+        .notesEntryAvailability(availability)
         .runtimeAccessibilityIdentifier("notes.mark-retry")
         .accessibilityHint("点击重试提炼")
       }
     }
     .padding(.vertical, Tokens.V1.Space.xs)
+  }
+}
+
+/// 补充记录入口(输入框、「标记重点」、溯源弹层「存为补充记录」、失败标记的重试)在各状态下的表现,
+/// 只在这一处定,按状态传进来。Shaobo 2026-12-13 定(票 02 规则表):空、准备中、收尾只读都置灰不可用、
+/// 不加文字;要分状态表现(如没有会议时隐藏、收尾时置灰)时只改这里。
+private struct NotesEntryAvailability: ViewModifier {
+  let availability: NotesController.Availability
+
+  func body(content: Content) -> some View {
+    // 现在的表现:不可接收的三种状态(空、准备中、收尾只读)都置灰。
+    content.disabled(availability != .accepting)
+  }
+}
+
+extension View {
+  func notesEntryAvailability(_ availability: NotesController.Availability) -> some View {
+    modifier(NotesEntryAvailability(availability: availability))
   }
 }

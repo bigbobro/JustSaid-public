@@ -2,14 +2,31 @@ import JustSaidCore
 import SwiftUI
 
 /// 设置里与单场转写动作有关的两样:默认方式、云端就绪三态(post-meeting-transcription-modes 票 07)。
-/// 主窗从 `ProviderSettingsStore` 同步;没有注入的宿主(预览、验证)按云端方式、已就绪处理。
+/// 主窗从 `ProviderSettingsStore` 同步;没有注入的宿主(预览、验证)按云端方式、转写已就绪处理，清理重试默认不可用。
 public struct PostMeetingTranscriptionSettings: Equatable, Sendable {
   public var mode: PostMeetingTranscriptionMode
   public var cloud: CloudTranscriptionReadiness
+  public var cleanupStorageAvailable: Bool?
+  public var checkingStorageCredentials = false
+  /// 本机转写要的模型(Qwen 0.6B 与 VAD)已装好;没装好或还在下载时导入表单的「本机」置灰(导入 prd A1)。
+  public var localModelsReady: Bool
 
-  public init(mode: PostMeetingTranscriptionMode = .cloudBatch, cloud: CloudTranscriptionReadiness = .ready) {
+  @MainActor
+  package init(settings: ProviderSettingsStore, localModelsReady: Bool) {
+    self.init(
+      mode: settings.postMeetingTranscriptionMode, cloud: settings.cloudTranscriptionReadiness,
+      cleanupStorageAvailable: settings.cleanupStorageAvailable, localModelsReady: localModelsReady)
+    checkingStorageCredentials = settings.checkingStorageCredentials
+  }
+
+  public init(
+    mode: PostMeetingTranscriptionMode = .cloudBatch, cloud: CloudTranscriptionReadiness = .ready,
+    cleanupStorageAvailable: Bool? = false, localModelsReady: Bool = true
+  ) {
     self.mode = mode
     self.cloud = cloud
+    self.cleanupStorageAvailable = cleanupStorageAvailable
+    self.localModelsReady = localModelsReady
   }
 }
 
@@ -75,6 +92,83 @@ extension MeetingLibraryModel {
     return liveTranscriptUsable[item.id].map { $0 ? .available : .unusable }
   }
 
+  // MARK: 导入录音的本机轨道探测(import-local-transcription 第 1 节)
+
+  /// 导入的会议、录音还在、没定稿、没有待恢复云端任务、没有云端稿或来源不确定的正文。
+  func isLocalOfflineCandidate(_ item: MeetingLibraryItem) -> Bool {
+    item.isImportedRecording && item.hasUsableAudioChannel && !item.finalized
+      && item.status != .recording && item.pendingRecovery == nil
+      && (item.transcriptSource == .noTranscript || item.transcriptSource == .localOffline)
+  }
+
+  /// 读过的不重读(导入的录音落地后不再变);被协调者以「读不了」拒绝时丢掉那一项再读。
+  func scheduleLocalOfflineAudio(generation: UInt) {
+    let candidates = meetings.filter(isLocalOfflineCandidate)
+    let ids = Set(candidates.map(\.id))
+    localOfflineAudio = localOfflineAudio.filter { ids.contains($0.key) }
+    let missing = candidates.filter { localOfflineAudio.index(forKey: $0.id) == nil }
+      .map { ($0.id, $0.paths) }
+    guard !missing.isEmpty else { return }
+    localOfflineAudioTask?.cancel()
+    localOfflineAudioTask = Task { [weak self] in
+      var results: [String: LocalOfflineAudio?] = [:]
+      for (id, paths) in missing {
+        guard !Task.isCancelled else { return }
+        results[id] = .some(await LocalOfflineAudio.probe(at: paths))
+      }
+      guard !Task.isCancelled, let self, self.reloadGeneration == generation else { return }
+      self.localOfflineAudio.merge(results) { $1 }
+      self.localOfflineAudioTask = nil
+    }
+  }
+
+  /// 本机任务此刻的状态(排队、等开会结束、进行中);nil = 没有本机任务。
+  func localOfflineProgress(for item: MeetingLibraryItem) -> LocalOfflineProgress? {
+    if let fixed = localOfflineProgressOverride[item.id] { return fixed }
+    guard let snapshot = postMeetingTasks.snapshot(for: item.paths.directory), snapshot.stage.isRunning
+    else { return nil }
+    return snapshot.localOffline
+  }
+
+  func cancelLocalOffline(for item: MeetingLibraryItem) {
+    postMeetingTasks.cancelLocalOffline(at: item.paths)
+  }
+
+  /// 进度一行的文字(I10–I12)。
+  func localOfflineProgressText(_ progress: LocalOfflineProgress) -> String {
+    switch progress {
+    case .queued: return "排队中"
+    case .waitingForRecording: return "会议结束后开始转写"
+    case .running(let percent): return "本机转写中 · \(percent)%"
+    }
+  }
+
+  /// I15 下面那句原因:本机转写失败时写进的原因(中文，见 `LocalOfflineTranscription.Failure`)。
+  func localOfflineFailureDetail(for item: MeetingLibraryItem) -> String? {
+    guard localOfflineNotice(for: item) == "本机转写没有完成。",
+      let reason = postMeetingFailureReason(for: item), LocalOfflineFailureText.isUserFacing(reason)
+    else { return nil }
+    return reason
+  }
+
+  /// 本机转写没跑完时会议页那一行(I14、I15、A2、A3);nil = 没有要说的。
+  func localOfflineNotice(for item: MeetingLibraryItem) -> String? {
+    guard item.isImportedRecording, localOfflineProgress(for: item) == nil else { return nil }
+    if item.localOfflineNeedsManualRetry { return "上次没转写完。" }
+    if item.lastRunWasLocalOffline, case .failed = postMeetingStage(for: item) {
+      // 重跑失败而原本机稿还在:转写仍算完成，不接失败原因(A3)。
+      return item.hasAuthoritativeTranscript ? "重新转写没有完成，原转写仍可用。" : "本机转写没有完成。"
+    }
+    // A2:读落盘的结算，重启后仍在;下次发布或换稿时 Core 清掉。只在上次运行是本机、
+    // 且此刻没有别的任务时说:转云端后运行中、失败(显示云端自己的原因)、成功都不说。
+    if item.localOfflineNoWords, item.lastRunWasLocalOffline, !postMeetingStage(for: item).isRunning,
+      !postMeetingTasks.isRunning(directory: item.paths.directory)
+    {
+      return "没有识别到说话内容。"
+    }
+    return nil
+  }
+
   // MARK: 单场动作投影
 
   public func transcriptionActionInputs(for item: MeetingLibraryItem) -> TranscriptionActionInputs {
@@ -87,8 +181,22 @@ extension MeetingLibraryModel {
       publishedCurrentRun: item.hasPublishedCurrentCloudRun,
       finalized: item.finalized,
       hasAudio: item.hasUsableAudioChannel,
-      lastRunWasLiveTranscript: item.lastRunWasLiveTranscript
+      lastRunWasLiveTranscript: item.lastRunWasLiveTranscript,
+      localOffline: localOfflineInputs(for: item)
     )
+  }
+
+  private func localOfflineInputs(for item: MeetingLibraryItem) -> LocalOfflineInputs? {
+    guard item.isImportedRecording else { return nil }
+    let audio: LocalOfflineInputs.Audio =
+      switch localOfflineAudio[item.id] {
+      case nil: isLocalOfflineCandidate(item) ? .checking : .unreadable
+      case .some(nil): .unreadable
+      case .some(.some): .readable
+      }
+    return LocalOfflineInputs(
+      audio: audio, inProgress: localOfflineProgress(for: item) != nil,
+      lastRunWasLocal: item.lastRunWasLocalOffline || item.localOfflineNeedsManualRetry)
   }
 
   /// 首页、会议详情头、会议库状态浮层都读这一份。
@@ -103,7 +211,8 @@ extension MeetingLibraryModel {
       !postMeetingTasks.isRunning(directory: item.paths.directory),
       !postMeetingTasks.isCleaningRemoteAudio(directory: item.paths.directory)
     else { return false }
-    return option.action == .useLiveTranscript || postMeetingTasks.hasPipelineResolver
+    return option.action == .useLiveTranscript || option.action.isLocalOffline
+      || postMeetingTasks.hasPipelineResolver
   }
 
   /// 点击:要计费确认的先开确认框,其余直接交协调者。
@@ -131,6 +240,15 @@ extension MeetingLibraryModel {
         return
       }
       if !postMeetingTasks.startRetranscription(at: item.paths) { reload() }
+    case .localTranscribe, .localRerun:
+      // 探测结果交给协调者核对同一份文件;读不了或文件变了就丢掉这一项，刷新时重读。
+      let audio = localOfflineAudio[item.id] ?? nil
+      switch postMeetingTasks.startLocalOffline(at: item.paths, audio: audio) {
+      case .started: return
+      case .rejected(.unreadableAudio): localOfflineAudio[item.id] = nil
+      default: break
+      }
+      reload()
     case .continueQuery, .continueCloud, .verifyCloudTask:
       guard let binding = item.pendingRecovery else {
         reload()
@@ -152,12 +270,13 @@ extension MeetingLibraryModel {
   func isCloudUpgradeFailureWithUsableTranscript(_ item: MeetingLibraryItem) -> Bool {
     guard case .failed = postMeetingStage(for: item) else { return false }
     return item.hasAuthoritativeTranscript && !item.lastRunWasLiveTranscript
-      && !item.hasPublishedCurrentCloudRun
+      && !item.lastRunWasLocalOffline && !item.hasPublishedCurrentCloudRun
   }
 
   /// 失败了但转写这一步仍算完成:原转写可用(M27),或本轮新稿已发布、只差纪要。
   func failureKeepsUsableTranscript(_ item: MeetingLibraryItem) -> Bool {
     guard case .failed = postMeetingStage(for: item), item.hasAuthoritativeTranscript else { return false }
+    // 导入的本机重跑失败:原本机稿没动，仍可用(A3,同 M27)。
     return item.hasPublishedCurrentCloudRun || !item.lastRunWasLiveTranscript
   }
 
@@ -189,7 +308,8 @@ extension MeetingLibraryModel {
     case .cloudRerun: return "重新精转「\(confirmation.item.title)」？"
     case .continueCloud: return "继续云端精转「\(confirmation.item.title)」？"
     case .verifyCloudTask: return "核实云端任务「\(confirmation.item.title)」？"
-    case .useLiveTranscript, .continueQuery: return confirmation.action.primaryTitle
+    case .localRerun: return "重新本机转写？"
+    case .useLiveTranscript, .continueQuery, .localTranscribe: return confirmation.action.primaryTitle
     }
   }
 
@@ -200,7 +320,8 @@ extension MeetingLibraryModel {
     case .cloudRerun: return "重新精转（按全长计费）"
     case .continueCloud: return "继续云端精转"
     case .verifyCloudTask: return "核实云端任务"
-    case .useLiveTranscript, .continueQuery: return action.primaryTitle
+    case .localRerun: return "重新转写"
+    case .useLiveTranscript, .continueQuery, .localTranscribe: return action.primaryTitle
     }
   }
 
@@ -220,7 +341,9 @@ extension MeetingLibraryModel {
       return "会重新上传并提交，按全长计费。"
     case .verifyCloudTask:
       return "先查原任务；查不到会重新上传，按全长计费。"
-    case .useLiveTranscript, .continueQuery:
+    case .localRerun:
+      return "重新转写会替换现有转写，发言人名字要重新确认。"
+    case .useLiveTranscript, .continueQuery, .localTranscribe:
       return ""
     }
   }

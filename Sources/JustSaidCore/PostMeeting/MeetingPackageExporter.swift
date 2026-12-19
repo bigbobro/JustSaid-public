@@ -83,14 +83,29 @@ public struct MeetingPackageExporter {
         at: stagingDirectory,
         withIntermediateDirectories: false
       )
-      try transcript.write(
+      let store = MeetingStore(rootDirectory: paths.directory.deletingLastPathComponent())
+      var references: [String: String] = [:]
+      var output = transcript
+      if let snapshot = try? store.readNamedTranscript(at: paths), let raw = snapshot.transcript {
+        guard snapshot.transcriptFingerprint == MinutesFingerprint.hex(of: transcript) else {
+          throw MeetingStoreError.transcriptChanged
+        }
+        if minutesFreshness?.exportedChinese.notice == nil { references = snapshot.referenceNames }
+        output = Data(TranscriptSpeakerNaming.applyingNames(
+          snapshot.metadata.speakerNames ?? [:], overrides: snapshot.metadata.speakerOverrides ?? [:],
+          to: raw).utf8)
+      }
+      try output.write(
         to: stagingDirectory.appendingPathComponent("transcript.md"),
         options: .withoutOverwriting
       )
       // M25:导出说明逐份写明。中文纪要按导出实际取的那份判,一页纸跟随它所依据的中文产物。
       var exportedMinutes = activeMinutes
+      if let text = String(data: activeMinutes, encoding: .utf8), text.contains("{{") {
+        exportedMinutes = Data(MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: references).utf8)
+      }
       if let notice = minutesFreshness?.exportedChinese.notice {
-        exportedMinutes = Data("> \(notice)\n\n".utf8) + activeMinutes
+        exportedMinutes = Data("> \(notice)\n\n".utf8) + exportedMinutes
       }
       try exportedMinutes.write(
         to: stagingDirectory.appendingPathComponent("minutes.md"),
@@ -107,13 +122,13 @@ public struct MeetingPackageExporter {
         freshnessNotice: minutesFreshness?.onePager.notice,
         document: document
       )
-      try Data(onePager.utf8).write(
+      try Data(MeetingTranscriptSnapshot.renderSpeakerReferences(onePager, names: [:]).utf8).write(
         to: stagingDirectory.appendingPathComponent("onepager.md"),
         options: .withoutOverwriting
       )
       let actions = ActionItemsRenderer.renderMarkdown(
         title: title,
-        document: document,
+        recap: MeetingRecap(document: document), names: references,
         hasStructuredMinutes: hasStructuredMinutes
       )
       try Data(actions.utf8).write(
@@ -315,12 +330,19 @@ public enum OnePagerMarkdownRenderer {
       lines.append("> \(document.topicTrail.joined(separator: " → "))")
     }
 
-    let conclusions = document.coreConclusions.enumerated().sorted { lhs, rhs in
+    let recap = MeetingRecap(document: document)
+    let withdrawn = Set(recap.withdrawn)
+    let decisions = document.decisions.enumerated().compactMap {
+      withdrawn.contains(.decision($0.offset)) ? nil : $0.element
+    }
+    let conclusions = document.coreConclusions.enumerated().filter {
+      !withdrawn.contains(.conclusion($0.offset))
+    }.sorted { lhs, rhs in
       let lhsRank = rank(lhs.element.kind)
       let rhsRank = rank(rhs.element.kind)
       return lhsRank == rhsRank ? lhs.offset < rhs.offset : lhsRank < rhsRank
     }.map(\.element)
-    if !conclusions.isEmpty || !document.decisions.isEmpty {
+    if !conclusions.isEmpty || !decisions.isEmpty {
       lines.append(contentsOf: ["", "## 结论带", ""])
       for conclusion in conclusions {
         lines.append(
@@ -328,9 +350,9 @@ public enum OnePagerMarkdownRenderer {
         )
       }
     }
-    if !document.decisions.isEmpty {
+    if !decisions.isEmpty {
       lines.append(contentsOf: ["", "### 决策对账", ""])
-      for decision in document.decisions {
+      for decision in decisions {
         lines.append("- **\(decision.issue)**\(anchorSuffix(decision.anchor))")
         for option in decision.options {
           lines.append(
@@ -355,7 +377,9 @@ public enum OnePagerMarkdownRenderer {
       let points =
         document.skeleton?.fallbackPoints.isEmpty == false
         ? document.skeleton?.fallbackPoints ?? []
-        : document.keyDiscussions
+        : document.keyDiscussions.enumerated().compactMap {
+          withdrawn.contains(.discussion($0.offset)) ? nil : $0.element
+        }
       if points.isEmpty {
         lines.append("- 没有足够可靠的信息形成会议骨架。")
       } else {
@@ -371,11 +395,7 @@ public enum OnePagerMarkdownRenderer {
       }
     }
 
-    let actions = document.actionItems.enumerated().sorted { lhs, rhs in
-      let lhsRank = lhs.element.ownership == .me ? 0 : 1
-      let rhsRank = rhs.element.ownership == .me ? 0 : 1
-      return lhsRank == rhsRank ? lhs.offset < rhs.offset : lhsRank < rhsRank
-    }.map(\.element)
+    let actions = recap.orderedOutputActions
     if !actions.isEmpty {
       lines.append(contentsOf: ["", "## 替你记", ""])
       for action in actions {
@@ -391,9 +411,12 @@ public enum OnePagerMarkdownRenderer {
       }
     }
 
-    if !document.openQuestions.isEmpty {
+    let questions = document.openQuestions.enumerated().compactMap {
+      withdrawn.contains(.question($0.offset)) ? nil : $0.element
+    }
+    if !questions.isEmpty {
       lines.append(contentsOf: ["", "## 遗留的活", ""])
-      for item in document.openQuestions {
+      for item in questions {
         let prefix = item.kind == .toVerify ? "[待核]" : "⚑"
         lines.append("- \(prefix) \(anchored(item.content))")
       }

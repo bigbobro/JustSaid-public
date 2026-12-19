@@ -142,10 +142,6 @@ public struct DictionarySettingsView: View {
     selectableHarvestItems.filter { selectedHarvestWords.contains($0.id) }
   }
 
-  private var ignorableHarvestItems: [HarvestBoxItem] {
-    model.harvest.actionable + model.harvest.singleMeeting
-  }
-
   private struct BulkAction: Identifiable {
     let accepting: Bool
     let words: [String]
@@ -265,7 +261,7 @@ public struct DictionarySettingsView: View {
     VStack(spacing: .zero) {
       HStack(spacing: Tokens.V1.Space.xs) {
         Text("词典").font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
-        Text("\(model.words.count) 个词，用于精转与纪要。")
+        Text("\(model.words.count) 个词")
           .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
         Spacer(minLength: .zero)
       }
@@ -458,30 +454,25 @@ public struct DictionarySettingsView: View {
   private var harvestSection: some View {
     VStack(spacing: .zero) {
       HStack(spacing: Tokens.V1.Space.xs) {
-        Text("收割箱").font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
-          .runtimeAccessibilityIdentifier("settings.group.收割箱.heading")
+        Text("新词候选").font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
+          .runtimeAccessibilityIdentifier("settings.group.新词候选.heading")
         Text("\(model.actionableHarvestCount) 个候选")
           .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
           .runtimeAccessibilityIdentifier(
             "settings.dictionary.harvest.count.\(model.actionableHarvestCount)")
         Spacer(minLength: .zero)
-        Button("全部忽略") {
-          bulkAction = BulkAction(
-            accepting: false,
-            words: ignorableHarvestItems.flatMap(\.forms),
-            candidateCount: ignorableHarvestItems.count
-          )
+        // 组头的「全部忽略」只作用于组头数着的「值得处理」,确认框的数字和组头一致;
+        // 「只出现过一场」展开后折叠头右端有它自己的一颗(ui-polish D-20)。
+        if !model.harvest.actionable.isEmpty {
+          ignoreAllButton(model.harvest.actionable, identifier: "settings.dictionary.harvest.ignore-all")
+            .buttonStyle(.v1Outline)
         }
-        .buttonStyle(.v1Outline)
-        .disabled(ignorableHarvestItems.isEmpty)
-        .runtimeAccessibilityIdentifier("settings.dictionary.harvest.ignore-all")
       }
       .padding(.horizontal, Tokens.V1.Space.md)
       .frame(height: Tokens.V1.Size.barHeight)
       regionDivider
       if model.harvest.isEmpty {
-        Text("暂无待收割生词")
-          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+        V1EmptyState(inline: "暂无新词候选")
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
           .padding(Tokens.V1.Space.md)
           .runtimeAccessibilityIdentifier("settings.dictionary.harvest.empty")
@@ -507,8 +498,18 @@ public struct DictionarySettingsView: View {
             // 折叠标题和每一行都是 LazyVStack 的直接子项。包进 VStack 后，
             // 展开时 ForEach 会一次建出全部行，几百条已忽略会卡住界面。
             if !model.harvest.singleMeeting.isEmpty {
-              harvestFoldButton(
-                .single, title: "只出现过一场", count: model.harvest.singleMeeting.count)
+              HStack(spacing: Tokens.V1.Space.xs) {
+                harvestFoldButton(
+                  .single, title: "只出现过一场", count: model.harvest.singleMeeting.count)
+                if expandedHarvestFolds.contains(.single) {
+                  ignoreAllButton(
+                    model.harvest.singleMeeting,
+                    identifier: "settings.dictionary.harvest.single.ignore-all"
+                  )
+                  .buttonStyle(.v1Quiet)
+                    .padding(.trailing, Tokens.V1.Space.sm)
+                }
+              }
               if expandedHarvestFolds.contains(.single) {
                 ForEach(model.harvest.singleMeeting) { item in
                   harvestRow(item)
@@ -535,6 +536,19 @@ public struct DictionarySettingsView: View {
     .modifier(DictionaryRegionSurface())
     .runtimeAccessibilityIdentifier("settings.dictionary.harvest.region")
     .help("纪要生成时发现的未入库专名；由你决定并入、立为新主体或忽略。")
+  }
+
+  /// 「全部忽略」只作用于它所在那一段看得见的候选:组头那颗管值得处理,折叠头那颗管只出现过一场。
+  private func ignoreAllButton(_ items: [HarvestBoxItem], identifier: String) -> some View {
+    Button("全部忽略") {
+      bulkAction = BulkAction(
+        accepting: false,
+        words: items.flatMap(\.forms),
+        candidateCount: items.count
+      )
+    }
+    .disabled(items.isEmpty)
+    .runtimeAccessibilityIdentifier(identifier)
   }
 
   private var harvestTools: some View {
@@ -710,7 +724,7 @@ public struct DictionarySettingsView: View {
         .help(item.recent.title)
         .accessibilityLabel("打开「\(item.recent.title)」的完整转写")
         .runtimeAccessibilityIdentifier("settings.dictionary.harvest.recent.\(item.text)")
-        if let timecode = item.recent.anchor?.timecode {
+        if let timecode = item.recent.anchor.map({ MeetingClock.label($0) }) {
           Button {
             openRecent(item)
           } label: {
@@ -784,7 +798,7 @@ public struct DictionarySettingsView: View {
       .font(Tokens.V1.Text.meta.font)
       .foregroundStyle(Tokens.V1.Color.ink3)
       .fixedSize()
-      .help("从收割箱移除「\(adopted)」的全部写法，可在已忽略里恢复")
+      .help("从新词候选移除「\(adopted)」的全部写法，可在已忽略里恢复")
       .accessibilityLabel("忽略「\(adopted)」")
       .runtimeAccessibilityIdentifier("settings.dictionary.harvest.ignore.\(item.text)")
     }
@@ -877,7 +891,7 @@ private struct DictionaryWordCard: View {
   @State private var isHoveringEdit = false
   @State private var isHoveringDelete = false
 
-  /// 卡片主体永远显示本名;称呼只报个数——一张卡片上摊开五种叫法,读的人先看到的是一堆别称。
+  /// 本名在前；称呼跟在后面一行写完，放不下就尾部截断（ui-polish D-19）。完整称呼在编辑入口里。
   private var entry: DictionaryEntry? { DictionaryEntry.parse(word) }
 
   var body: some View {
@@ -889,12 +903,15 @@ private struct DictionaryWordCard: View {
         .truncationMode(.tail)
         .help(entry?.canonical ?? word)
         .onTapGesture(count: 2, perform: onEdit)
-      if let count = entry?.appellations.count, count > 0 {
-        Text("\(count)")
-          .font(Tokens.V1.Text.micro.font)
+      if let appellations = entry?.appellations, !appellations.isEmpty {
+        Text("= \(appellations.joined(separator: "、"))")
+          .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
-          .help("称呼 \(count) 个，双击编辑")
-          .accessibilityLabel("称呼 \(count) 个")
+          .lineLimit(1)
+          .truncationMode(.tail)
+          .layoutPriority(-1)
+          .onTapGesture(count: 2, perform: onEdit)
+          .accessibilityLabel("称呼 \(appellations.joined(separator: "、"))")
       }
       Spacer(minLength: .zero)
       // 用 opacity 而不是 if:悬停按钮始终在布局树里,鼠标移入不会把卡片撑变形。

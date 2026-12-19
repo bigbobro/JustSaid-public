@@ -339,6 +339,8 @@ struct RailButton: View {
 struct MicLevelBar: View {
   let level: Float
   var isPaused = false
+  /// nil 时随容器撑满（设置里的测试电平）；默认保持控制轨的固定宽度。
+  var width: CGFloat? = Tokens.V1.Size.control
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -352,7 +354,7 @@ struct MicLevelBar: View {
           .animation(reduceMotion ? nil : .linear(duration: Tokens.V1.Motion.fast), value: level)
       }
     }
-    .frame(width: Tokens.V1.Size.control, height: Tokens.V1.Space.s2xs)
+    .frame(width: width, height: Tokens.V1.Space.s2xs)
     .accessibilityHidden(true)
   }
 }

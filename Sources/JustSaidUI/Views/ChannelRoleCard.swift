@@ -14,6 +14,9 @@ import SwiftUI
 /// 泛型类型里不能有 static stored property,常量挪到外面。
 enum ChannelRoleCardConstants {
   static let automaticSelection = "automatic-language-routing"
+  /// 「自动」选项名只写引擎,说明挪到行下(ui-polish D-11:原来下拉被截成「自动（Qwen3-ASR，质量…」)。
+  static let automaticLabel = "自动（Qwen3-ASR）"
+  static let automaticDetail = "质量优先，会有数秒延迟"
 }
 
 public struct ChannelRoleCard<Extra: View>: View {
@@ -26,14 +29,14 @@ public struct ChannelRoleCard<Extra: View>: View {
   private let secretDigest: any StoredSecretDigest
   private let connectionTestAction: (() -> Void)?
   private let modelAssetManager: LocalModelAssetManager?
-  /// 开始中、记录中、结束中。只有会中速记组的「Pro 模式」一行用它(记录中不能更改)。
+  /// 开始中、记录中、结束中。只有会中速记组的「Pro 模式」「区分发言人」两行用它(记录中不能更改)。
   private let isRecording: Bool
   /// 挂在本组末尾的额外行。设计稿把「本机模型」并进会中速记、把「对象存储」并进
   /// 会后精转——它们是这个角色要配的东西,不是另一张卡。
   @ViewBuilder private let extraRows: () -> Extra
 
   @State private var lastSavedAt: Date?
-  @State private var probeGeneration = UUID()
+  @State private var probeTask: Task<Void, Never>?
   @State private var connectionState: ConnectionTestState
 
   public init(
@@ -120,13 +123,9 @@ public struct ChannelRoleCard<Extra: View>: View {
 
   private var binding: RoleProviderBinding { settingsStore.binding(for: role) }
 
-  /// 「测试连接」测的是哪一套配置;变了就清掉旧结果。Key 换没换看设置的 `secretRevision`,
-  /// 不在渲染里读钥匙串。
-  private var connectionTestSubject: [String] {
-    [
-      effectiveChannel.id, selection?.model ?? "", binding.selectedASRResourceID,
-      String(settingsStore.secretRevision),
-    ]
+  private var connectionTestSubject: ProviderSettingsStore.ProbeVersion? {
+    let slot = lane.map { ProviderSelectionSlot(lane: $0) } ?? ProviderSelectionSlot(role: role)
+    return settingsStore.probeVersion(channel: effectiveChannel, slot: slot)
   }
 
   private var descriptor: ProviderDescriptor? {
@@ -186,6 +185,15 @@ public struct ChannelRoleCard<Extra: View>: View {
           manager: modelAssetManager, settingsStore: settingsStore, isRecording: isRecording)
       }
 
+      // Pro 下面一行「区分发言人」(local-speaker-diarization 票 06):只对用采集时间的本机引擎画
+      // (「自动」、Qwen3-ASR、SenseVoice),苹果与云端引擎不分人,整行不画,开关记的选择不变。
+      if role == .liveTranscriber, let modelAssetManager,
+        showsSpeakerDiarizationRow(modelAssetManager)
+      {
+        SpeakerDiarizationSettingsRow(
+          manager: modelAssetManager, settingsStore: settingsStore, isRecording: isRecording)
+      }
+
       if isVolcengineASR {
         asrResourceRow
       } else if role != .liveTranscriber || descriptor?.requiresAPIKey == true {
@@ -213,18 +221,16 @@ public struct ChannelRoleCard<Extra: View>: View {
 
       extraRows()
 
-      // 「当前生效」只在它**和你刚选的不一样**时才说话。
+      // 「当前生效」只在它**和你刚选的不一样**时才说话,用警示写明差在哪(ui-polish D-11)。
       //
-      // 本地引擎那一组,下拉里写着「自动(Qwen3-ASR,质量优先,会有数秒延迟)」,
-      // 下面又来一条「当前生效:自动路由 · Qwen3-ASR 质量优先」——同一件事说第三遍。
-      // 它真正该守的是「你改了但还没保存」「保存的和在跑的不是一个」这种落差,
-      // 没有落差就什么都不显示(设计系统:没有状态就什么都不显示)。
+      // 原来每组底部都有一行「当前生效:DeepSeek · deepseek-flash · 密钥 ····ddqe」,
+      // 和正上方三个下拉一字不差。它真正该守的是下拉里看不到的落差:密钥没填、凭证读不出、
+      // 存的模型不在渠道列表里;没有落差就什么都不显示(设计系统:没有状态就什么都不显示)。
       // 选择失效时没有「生效中」的配置,不能拿兜底展示的渠道冒充。
-      if selectionIssue == nil,
-        descriptor.map({ $0.authentication != .none }) == true || lastSavedAt != nil
-      {
+      if selectionIssue == nil, hasEffectiveGap {
         SettingsFormNote(
-          ProviderEffectiveSummary.text(segments: effectiveSegments, savedAt: lastSavedAt))
+          ProviderEffectiveSummary.text(segments: effectiveSegments, savedAt: lastSavedAt),
+          tone: .warn)
       }
 
       // 连接测试的**结果**整行宽:出错时是一段带原因的长文,塞不进控件行。
@@ -238,10 +244,13 @@ public struct ChannelRoleCard<Extra: View>: View {
       }
     }
     .runtimeAccessibilityIdentifier("settings.role-card.\(identifierKey)")
-    .onDisappear { probeGeneration = UUID() }
+    .onDisappear {
+      probeTask?.cancel()
+      connectionState = .idle
+    }
     // 测的对象变了(渠道、模型、模型版本、Key),上一次的结果不再说明现在的配置,清掉(PR #338 评审 S3)。
     .onChange(of: connectionTestSubject) { _, _ in
-      probeGeneration = UUID()
+      probeTask?.cancel()
       connectionState = .idle
     }
   }
@@ -251,16 +260,23 @@ public struct ChannelRoleCard<Extra: View>: View {
   /// ConnectionProbe 的 30 秒外层硬超时本来就为纪要角色的 600s 超时准备)。
   /// 会后精转选豆包时也有「测试连接」(2026-12-08):只发一次查询、不建任务不计费,
   /// 见 `BatchASRConnectionTest`;另有一个「怎么申请」。会中速记(本机引擎)没有测试入口。
+  private var isAutomaticSelection: Bool {
+    channelSelection.wrappedValue == ChannelRoleCardConstants.automaticSelection
+  }
+
   @ViewBuilder
   private var channelRow: some View {
-    SettingsFormRow(role == .liveTranscriber ? "转写引擎" : "渠道", isFirst: true) {
+    SettingsFormRow(
+      role == .liveTranscriber ? "转写引擎" : "渠道",
+      labelDetail: isAutomaticSelection ? ChannelRoleCardConstants.automaticDetail : nil,
+      isFirst: true
+    ) {
       V1Dropdown(
-        value: channelSelection.wrappedValue == ChannelRoleCardConstants.automaticSelection
-          ? "自动（Qwen3-ASR，质量优先，会有数秒延迟）" : channelLabel(effectiveChannel),
+        value: isAutomaticSelection ? ChannelRoleCardConstants.automaticLabel : channelLabel(effectiveChannel),
         identifier: "settings.channel-select.\(identifierKey)"
       ) {
         if role == .liveTranscriber {
-          Button("自动（Qwen3-ASR，质量优先，会有数秒延迟）") {
+          Button(ChannelRoleCardConstants.automaticLabel) {
             channelSelection.wrappedValue = ChannelRoleCardConstants.automaticSelection
           }
         }
@@ -270,10 +286,7 @@ public struct ChannelRoleCard<Extra: View>: View {
         }
       }
       .frame(width: Tokens.V1.Size.settingsModelField)
-      .help(
-        channelSelection.wrappedValue == ChannelRoleCardConstants.automaticSelection
-          ? "自动（Qwen3-ASR，质量优先，会有数秒延迟）" : channelLabel(effectiveChannel)
-      )
+      .help(isAutomaticSelection ? ChannelRoleCardConstants.automaticLabel : channelLabel(effectiveChannel))
 
       if role.isLLMRole || isVolcengineASR {
         Button(connectionState.isRunning ? "测试中…" : "测试连接") {
@@ -392,18 +405,15 @@ public struct ChannelRoleCard<Extra: View>: View {
     }
     let channelName = effectiveChannel.name
     if isVolcengineASR {
-      let usingNewKey = secretDigest.exists(slot: .apiKey, forChannel: effectiveChannel)
+      let key = secretDigest.summary(slot: .apiKey, forChannel: effectiveChannel)
+      let model = binding.selectedASRResourceID == "volc.bigasr.auc" ? "模型 1.0" : "模型 2.0"
+      if key == .loading { return [channelName, model] }
       return [
-        channelName,
-        binding.selectedASRResourceID == "volc.bigasr.auc" ? "模型 1.0" : "模型 2.0",
-        usingNewKey
-          ? ProviderEffectiveSummary.keySegment(
-            label: "密钥",
-            suffix: secretDigest.suffix(slot: .apiKey, forChannel: effectiveChannel)
-          )
-          : (effectiveChannel.appID.isEmpty
-            ? "旧版鉴权未配置"
-            : "旧版 APP ID \(effectiveChannel.appID)"),
+        channelName, model,
+        // 新版 API Key 和旧版 APP ID 都没有时照实写「密钥 未填」,不说「旧版鉴权未配置」(ui-polish D-10)。
+        key == .unconfirmed ? "暂时无法确认凭证" : key.suffix != nil || effectiveChannel.appID.isEmpty
+          ? ProviderEffectiveSummary.keySegment(label: "密钥", suffix: key.suffix)
+          : "旧版 APP ID \(effectiveChannel.appID)",
       ]
     }
     if isChatGPTChannel {
@@ -413,14 +423,35 @@ public struct ChannelRoleCard<Extra: View>: View {
     if descriptor?.requiresAPIKey == false {
       return [channelName, model]
     }
+    let key = secretDigest.summary(slot: .apiKey, forChannel: effectiveChannel)
+    if key == .loading { return [channelName, model] }
     return [
       channelName,
       model,
-      ProviderEffectiveSummary.keySegment(
-        label: "密钥",
-        suffix: secretDigest.suffix(slot: .apiKey, forChannel: effectiveChannel)
-      ),
+      key == .unconfirmed ? "暂时无法确认凭证"
+        : ProviderEffectiveSummary.keySegment(label: "密钥", suffix: key.suffix),
     ]
+  }
+
+  /// 实际生效的和下拉里看得到的不一样:凭证没有或读不出、存的模型不在渠道列表里(ui-polish D-11)。
+  /// 钥匙串还没读完时不算,免得一闪。ChatGPT 渠道的模型状态在模型下拉里已经写着。
+  private var hasEffectiveGap: Bool {
+    if role == .liveTranscriber, binding.usesAutomaticLanguageRouting { return false }
+    if !isChatGPTChannel, !effectiveChannel.availableModels.isEmpty,
+      let model = selection?.model, !model.isEmpty,
+      !effectiveChannel.availableModels.contains(model)
+    {
+      return true
+    }
+    guard isVolcengineASR || descriptor?.requiresAPIKey == true else { return false }
+    let key = secretDigest.summary(slot: .apiKey, forChannel: effectiveChannel)
+    switch key {
+    case .loading: return false
+    case .unconfirmed: return true
+    default:
+      if key.suffix != nil { return false }
+      return !(isVolcengineASR && !effectiveChannel.appID.isEmpty)
+    }
   }
 
   private func showsProModeRow(_ manager: LocalModelAssetManager) -> Bool {
@@ -429,6 +460,15 @@ public struct ChannelRoleCard<Extra: View>: View {
     }
     return binding.usesAutomaticLanguageRouting
       || effectiveChannel.providerID == LocalModelKnownIDs.qwenProvider
+  }
+
+  private func showsSpeakerDiarizationRow(_ manager: LocalModelAssetManager) -> Bool {
+    guard manager.snapshot(forCapabilityID: LocalModelKnownIDs.speakerDiarization) != nil else {
+      return false
+    }
+    return binding.usesAutomaticLanguageRouting
+      || effectiveChannel.providerID == LocalModelKnownIDs.qwenProvider
+      || effectiveChannel.providerID == LocalModelKnownIDs.sensevoiceProvider
   }
 
   private func isChannelDisabled(_ candidate: ProviderChannel) -> Bool {
@@ -523,7 +563,7 @@ public struct ChannelRoleCard<Extra: View>: View {
   private var asrResourceSelection: Binding<String> {
     Binding(
       get: { binding.selectedASRResourceID },
-      set: { newValue in
+      set: { [binding] newValue in
         var updated = binding
         updated.asrResourceID = newValue
         settingsStore.update(updated)
@@ -582,22 +622,21 @@ public struct ChannelRoleCard<Extra: View>: View {
   /// `makeConnectionTestLLMClient` 强制降到「关闭」——纪要角色配置高档时,
   /// 高档思考在 30 秒外层硬超时内可能出不了首句,按原档发就是假超时(08-13 D3)。
   private func runRoleConnectionTest() {
+    guard connectionState != .running else { return }
+    let version = connectionTestSubject
     connectionState = .running
-    let generation = UUID()
-    probeGeneration = generation
     let lane = lane
     let role = role
     let context =
       lane.map { settingsStore.failureContext(feature: .connectionTest, lane: $0) }
       ?? settingsStore.failureContext(feature: .connectionTest, role: role)
-    Task { @MainActor in
-      let result = await ConnectionTestRunner.run(context: context) {
-        if let lane {
-          return try settingsStore.makeConnectionTestLLMClient(for: lane)
-        }
-        return try settingsStore.makeConnectionTestLLMClient(for: role)
+    probeTask = Task { @MainActor in
+      guard !Task.isCancelled, version == connectionTestSubject else { return }
+      let result = await ConnectionTestRunner.runAsync(context: context) {
+        let slot = lane.map { ProviderSelectionSlot(lane: $0) } ?? ProviderSelectionSlot(role: role)
+        return try await settingsStore.roleProbeClient(for: slot)
       }
-      guard probeGeneration == generation, !Task.isCancelled else { return }
+      guard !Task.isCancelled, version == connectionTestSubject else { return }
       connectionState = result
     }
   }
@@ -606,12 +645,13 @@ public struct ChannelRoleCard<Extra: View>: View {
 extension ChannelRoleCard {
   /// 会后精转(豆包)的「测试连接」:探针只查询、不提交,见 `ProviderSettingsStore.testBatchASRConnection`。
   fileprivate func runBatchASRConnectionTest() {
+    guard connectionState != .running else { return }
+    let version = connectionTestSubject
     connectionState = .running
-    let generation = UUID()
-    probeGeneration = generation
-    Task { @MainActor in
+    probeTask = Task { @MainActor in
+      guard !Task.isCancelled, version == connectionTestSubject else { return }
       let result = await BatchASRConnectionTest.run(settingsStore: settingsStore)
-      guard probeGeneration == generation, !Task.isCancelled else { return }
+      guard !Task.isCancelled, version == connectionTestSubject else { return }
       connectionState = result
     }
   }

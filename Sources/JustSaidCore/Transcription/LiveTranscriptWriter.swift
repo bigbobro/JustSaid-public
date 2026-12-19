@@ -20,13 +20,11 @@ public actor LiveTranscriptWriter {
   }
 
   private let fileURL: URL
-  private let encoder: JSONEncoder
+  private let encoder = makeEncoder()
   private var finalSegments: [TranscriptSegment] = []
 
   public init(fileURL: URL) throws {
     self.fileURL = fileURL
-    encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
 
     try FileManager.default.createDirectory(
       at: fileURL.deletingLastPathComponent(),
@@ -80,6 +78,19 @@ public actor LiveTranscriptWriter {
   }
 
   private func writeAllSegments() throws {
+    try Self.writeFinals(finalSegments, to: fileURL, encoder: encoder)
+  }
+
+  private static func makeEncoder() -> JSONEncoder {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    return encoder
+  }
+
+  /// 已按时间排好的终稿。文件转写在收尾时只写一次。
+  static func writeFinals(
+    _ finalSegments: [TranscriptSegment], to fileURL: URL, encoder: JSONEncoder = makeEncoder()
+  ) throws {
     var data = Data()
     for segment in finalSegments {
       let record = Record(
@@ -94,7 +105,7 @@ public actor LiveTranscriptWriter {
     try data.write(to: fileURL, options: .atomic)
   }
 
-  private static func areInTimelineOrder(
+  static func areInTimelineOrder(
     _ lhs: TranscriptSegment,
     _ rhs: TranscriptSegment
   ) -> Bool {

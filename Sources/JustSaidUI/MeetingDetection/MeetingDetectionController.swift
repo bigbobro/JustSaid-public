@@ -73,7 +73,7 @@ public final class MeetingDetectionController: ObservableObject {
   /// 已通知监视器「记录中」。`recording → stopping → completed` 要在终态才通知停止，不能只看上一相位。
   private var monitorKnowsRecording = false
   private var stopInfo: MeetingCallInfo?
-  /// 回退通知自动收起的时间。信息级、不需要操作，主窗横幅仍留着；10 秒够扫一眼读完一句话，
+  /// 回退通知与改录失败通知自动收起的时间。不需要操作，主窗横幅仍留着；10 秒够扫一眼读完一句话，
   /// 又不会像结束提醒那样一直挂在屏幕上。验证可注入更短的值。
   private let scopeFallbackDuration: TimeInterval
   private var scopeNotice: SystemAudioScopeNotice?
@@ -168,11 +168,13 @@ public final class MeetingDetectionController: ObservableObject {
     scopeNoticeHandled = false
     scopeFallbackTimer?.cancel()
     scopeFallbackTimer = nil
-    if notice == .fellBackToGlobal {
+    // 改录失败同样自动收起(ui-polish A-21):主窗那条警示「系统声音可能没有录上」照留着
+    // (有采集恢复提示时由它说同一路的状态),胶囊不必等用户来点。
+    if let notice, notice.dismissesItself {
       let seconds = scopeFallbackDuration
       scopeFallbackTimer = Task { @MainActor [weak self] in
         try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-        guard !Task.isCancelled, let self, self.scopeNotice == .fellBackToGlobal else { return }
+        guard !Task.isCancelled, let self, self.scopeNotice == notice else { return }
         self.scopeNoticeHandled = true
         self.refresh()
       }
@@ -377,4 +379,14 @@ public final class MeetingDetectionController: ObservableObject {
   }
 
   public static func canExclude(_ app: AppIdentity) -> Bool { !app.key.contains("#") }
+}
+
+extension SystemAudioScopeNotice {
+  /// 已经发生、用户改不了的两种:胶囊到时自己收起。
+  fileprivate var dismissesItself: Bool {
+    switch self {
+    case .fellBackToGlobal, .rebuildFailed: return true
+    case .silentTap, .sourceIdle: return false
+    }
+  }
 }

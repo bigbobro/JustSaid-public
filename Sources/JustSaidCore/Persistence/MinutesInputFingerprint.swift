@@ -4,6 +4,9 @@ import Foundation
 struct MinutesInputFingerprint: Codable, Equatable, Sendable {
   let transcript: String
   let artifact: String
+  /// 「未注入署名」标记(local-voiceprint-naming 票 01):这份产物生成时请求里只有会内编号,没有用户填的称呼。
+  /// 只是标记,不含名字。票 01 之前生成的产物没有这个键,解码为 nil;会中问答只引用带标记且字节对得上的纪要。
+  var speakerNamesWithheld: Bool? = nil
 }
 
 public enum MinutesInputFreshness: Equatable, Sendable {

@@ -83,6 +83,10 @@ struct SpeakerNamingSuggestionBanner: View {
   let onJump: (TimeInterval) -> Void
   /// 把建议配上锚点处的真实原话与真实说话人。见 `MeetingLibraryModel.namingEvidence`。
   var resolve: (([SpeakerNameSuggestion]) -> [MeetingLibraryModel.NamingEvidence])? = nil
+  /// 与声音参考同组时标出来源；默认不画。
+  var source: String? = nil
+  /// 昵称框有未提交草稿时「采纳」置灰，标识加 `.disabled`。默认不变。
+  var adoptDisabled = false
 
   var body: some View {
     if !rows.isEmpty {
@@ -103,20 +107,30 @@ struct SpeakerNamingSuggestionBanner: View {
   private func prefillRow(_ suggestion: SpeakerNameSuggestion) -> some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       // 问句本身要看得全。栏只有 300 宽,长名字必须能折行,不能截成「发言人 2 →…」。
-      Text("\(suggestion.label) → \(suggestion.name)？")
-        .font(Tokens.V1.Text.label.font)
-        .foregroundStyle(Tokens.V1.Color.ink)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        Text("\(suggestion.label) → \(suggestion.name)？")
+          .font(Tokens.V1.Text.label.font)
+          .foregroundStyle(Tokens.V1.Color.ink)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        if let source {
+          Text(source)
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+            .fixedSize()
+        }
+      }
       evidenceChip(suggestion)
       HStack(spacing: Tokens.V1.Space.xs) {
         Button("采纳") {
           onAdopt(suggestion)
         }
         .buttonStyle(.v1Outline)
+        .disabled(adoptDisabled)
         .help("把「\(suggestion.label)」命名为「\(suggestion.name)」(与手动改名同一通道)")
         .accessibilityLabel("采纳建议：\(suggestion.label) 是 \(suggestion.name)")
-        .runtimeAccessibilityIdentifier("library.transcript.naming-suggestion.adopt")
+        .runtimeAccessibilityIdentifier(
+          "library.transcript.naming-suggestion.adopt" + (adoptDisabled ? ".disabled" : ""))
         Button("不是") {
           onDismiss(suggestion)
         }
@@ -195,7 +209,7 @@ struct SpeakerNamingSuggestionBanner: View {
             .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
           Spacer(minLength: .zero)
-          if let timecode = suggestion.anchor?.timecode {
+          if let timecode = suggestion.anchor.map({ MeetingClock.label($0) }) {
             Text(timecode)
               .font(Tokens.V1.Text.timecode.font)
               .foregroundStyle(Tokens.V1.Color.ink3)
@@ -251,7 +265,7 @@ struct SpeakerNamingSuggestionBanner: View {
   /// 证据 chip:时间戳 + 引文,点击回跳原话;拿不到秒数就只展示不跳,不编时间。
   /// 窄栏里引文给两行,截成一行看不出这条证据凭什么成立。
   private func evidenceChip(_ suggestion: SpeakerNameSuggestion) -> some View {
-    let timecode = suggestion.anchor?.timecode
+    let timecode = suggestion.anchor.map { MeetingClock.label($0) }
     let seconds = suggestion.anchor?.seconds
     return Button {
       if let seconds {

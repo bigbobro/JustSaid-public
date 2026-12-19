@@ -32,7 +32,7 @@ struct StatusBannerCore: View {
   }
 
   let stage: PostMeetingStage
-  /// 失败正文,由外壳带各自的前缀口径(「会后处理未完成」/「纪要生成未成功」)。
+  /// 失败正文,由外壳带各自的前缀口径(「会后转写没做完」/「纪要生成未成功」)。
   let failedText: (String) -> String
   let failedReasonProbeID: String?
   let probeID: (PostMeetingStage) -> String
@@ -158,9 +158,19 @@ public struct PostMeetingStatusBanner: View {
   public var body: some View {
     StatusBannerCore(
       stage: stage,
-      // issue #27:光说「未完成 + 原因」,用户既不知道录音还在不在、也不知道下一步去哪。
-      // 右侧按钮「查看本场会议」只是导航,真正的修复动作在那一场的详情里,所以这里点名它。
-      failedText: { "会后处理未完成 · \(trimmedFailureReason($0))。录音已保留，可在本场会议处理。" },
+      // 会后这一轮只有转写会失败(纪要要手动生成)。一句说清哪一步没做完、为什么、录音还在
+      // (issue #27:光说未完成,用户不知道录音还在不在);处理入口是右边「查看本场会议」。
+      // ui-polish A-04:原来「会后处理未完成 · …」,分隔只用「：」,句末不加句号。
+      failedText: { reason in
+        // 原因只是换个说法说「没做完」时(云端还没跑完)不重复,带来新信息才写出来。
+        let trimmed = trimmedFailureReason(reason)
+        if Self.restatesTitle(trimmed) { return "会后转写没做完，录音已保留" }
+        // Core 的原因自己带冒号时(「精转失败：…」)拼进来会是「没做完：…：…」,原因里的冒号换成逗号。
+        let reasonText = trimmed
+          .replacingOccurrences(of: "：", with: "，")
+          .replacingOccurrences(of: ": ", with: ", ")
+        return "会后转写没做完：\(reasonText)，录音已保留"
+      },
       failedReasonProbeID: "cockpit.post-meeting.reason",
       probeID: { stage in
         let prefix = "cockpit.post-meeting"
@@ -177,6 +187,13 @@ public struct PostMeetingStatusBanner: View {
       horizontalPadding: Tokens.Spacing.md,
       containsChildren: true
     )
+  }
+
+  /// 和「会后转写没做完」同义的原因。取 Core 自己的错误文案,不另抄一份。
+  static func restatesTitle(_ reason: String) -> Bool {
+    let synonyms = [PostMeetingPipelineError.unfinishedCloudTranscription.errorDescription]
+      .compactMap { $0.map(trimmedFailureReason) }
+    return synonyms.contains(reason)
   }
 
   private var bannerAction: StatusBannerCore.Action? {

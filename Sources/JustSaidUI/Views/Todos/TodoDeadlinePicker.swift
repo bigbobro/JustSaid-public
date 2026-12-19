@@ -11,6 +11,8 @@ struct TodoDeadlinePicker: View {
   var focusRequest = 0
   var compact = false
   var basis: TodoDeadlineBasis?
+  /// 详情里缺截止时框里直接写警示色「截止待确认」；新增表单仍是占位「选择日期」。
+  var namesPending = false
   @State private var isPresented = false
   @State private var hovering = false
   @FocusState private var focused: Bool
@@ -20,8 +22,9 @@ struct TodoDeadlinePicker: View {
       isPresented = true
     } label: {
       V1PopupLabel(
-        value: due == .pending ? "选择日期" : TodoDeadlineCalendar.label(due),
-        placeholder: due == .pending, size: compact ? .compact : .regular, symbol: "calendar"
+        value: due == .pending && !namesPending ? "选择日期" : TodoDeadlineCalendar.label(due),
+        placeholder: due == .pending && !namesPending, size: compact ? .compact : .regular,
+        symbol: "calendar", warns: due == .pending && namesPending
       )
       .modifier(V1FormSurface(focused: isPresented || focused, hovered: hovering))
     }

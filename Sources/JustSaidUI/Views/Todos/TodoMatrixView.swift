@@ -61,8 +61,8 @@ struct TodoMatrixView: View {
           VStack(spacing: 0) {
             ForEach(items) { item in
               TodoRowView(
-                model: model, item: item, narrow: true, popoverTrailingOffset: popoverOffset,
-                onOpenSource: onOpenSource
+                model: model, item: item, narrow: true, showsPriority: false,
+                popoverTrailingOffset: popoverOffset, onOpenSource: onOpenSource
               )
               .runtimeAccessibilityIdentifier(
                 "todos.cell.\(quadrant.rawValue).\(item.id.uuidString)")
@@ -114,9 +114,13 @@ struct TodoMatrixView: View {
   private func shelf(maxHeight: CGFloat) -> some View {
     ScrollView {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-        Text("截止待确认 · \(model.board.duePending.count)")
-          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-          .runtimeAccessibilityIdentifier("todos.quadrant.duePending")
+        // 和四个格头同一写法（ui-polish C-13）。
+        HStack(spacing: Tokens.V1.Space.xs) {
+          Text(TodoText.quadrantTitle(.duePending)).font(Tokens.V1.Text.heading.font)
+          Text("\(model.board.duePending.count)").font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+        }
+        .runtimeAccessibilityIdentifier("todos.quadrant.duePending")
           .modifier(TodoMovePopoverAnchor(model: model, anchor: .quadrant(.duePending)))
         if model.board.duePending.isEmpty {
           Text(TodoText.quadrantEmpty).font(Tokens.V1.Text.meta.font).foregroundStyle(

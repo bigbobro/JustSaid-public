@@ -1,0 +1,195 @@
+import Foundation
+import SherpaOnnxC
+
+/// 一次后台作业持有一个实例。两个 C 句柄只在 actor 内串行使用，段之间不共享流或 VAD 状态。
+package actor VoiceprintExtractor {
+  package static var runtimeVersion: String { String(cString: SherpaOnnxGetVersionStr()) }
+  private let models: VoiceprintModels
+  private let quality = VoiceprintQuality.uncalibratedV1
+
+  package init(modelsRoot: URL, catalog: LocalModelAssetCatalog) throws {
+    models = try VoiceprintModels(modelsRoot: modelsRoot, catalog: catalog, rules: quality)
+  }
+
+  package func extract(
+    file: URL, seconds: Range<Double>, reference: URL? = nil, multipleSpeakers: Bool = false
+  ) throws -> [Float] {
+    let (samples, other) = try readClip(file, seconds, reference)
+    return try extract(mono16k: samples, reference: other, multipleSpeakers: multipleSpeakers)
+  }
+
+  private func readClip(_ file: URL, _ seconds: Range<Double>, _ reference: URL?) throws
+    -> ([Float], [Float]?)
+  {
+    try Task.checkCancellation()
+    guard seconds.lowerBound >= 0,
+      let start = Int(exactly: (seconds.lowerBound * 16_000).rounded()),
+      let end = Int(exactly: (seconds.upperBound * 16_000).rounded()),
+      end - start <= Int32.max
+    else { throw VoiceprintFailure.unavailable }
+    guard Double(end - start) >= quality.minimumSeconds * 16_000 else {
+      throw VoiceprintFailure.tooShort
+    }
+    let samples = try read(file, range: start..<end)
+    let other = try reference.map { try read($0, range: start..<end) }
+    return (samples, other)
+  }
+
+  /// 供后台消费者逐段调用。传入已完成的 16 kHz 单声道 Float PCM，参考轨须同起点、同长度。
+  package func extract(
+    mono16k samples: [Float], reference other: [Float]? = nil, multipleSpeakers: Bool = false
+  ) throws -> [Float] {
+    let speech = try checkedSpeech(samples, reference: other, multipleSpeakers: multipleSpeakers)
+    // 按有效语音等分，防止开头或结尾静音单独形成一个窗口。
+    let count = max(2, Int(Double(speech.count) / (quality.minimumSpeechSeconds * 16_000)))
+    let windows = try (0..<count).map { index in
+      let start = index * speech.count / count
+      let end = (index + 1) * speech.count / count
+      return try models.embedding(Array(speech[start..<end]))
+    }
+    try quality.checkConsistency(windows)
+    return try models.embedding(speech)
+  }
+
+  private func checkedSpeech(
+    _ samples: [Float], reference other: [Float]?, multipleSpeakers: Bool
+  ) throws -> [Float] {
+    try Task.checkCancellation()
+    guard samples.count <= Int32.max, samples.allSatisfy(\.isFinite),
+      other.map({ $0.count == samples.count && $0.allSatisfy(\.isFinite) }) ?? true
+    else { throw VoiceprintFailure.unavailable }
+    guard Double(samples.count) >= quality.minimumSeconds * 16_000 else {
+      throw VoiceprintFailure.tooShort
+    }
+    let speech = try models.voicedSamples(samples)
+    try quality.check(
+      samples: samples, speechCount: speech.count, reference: other,
+      referenceHasSpeech: try other.map { try !models.voicedSamples($0).isEmpty } ?? false,
+      multipleSpeakers: multipleSpeakers)
+    return speech
+  }
+
+  private func read(_ file: URL, range: Range<Int>) throws -> [Float] {
+    guard file.isFileURL else { throw VoiceprintFailure.unavailable }
+    do {
+      let reader = try ImportAudioReader(file: file, primeMethod: .normal)
+      var samples: [Float] = []
+      while reader.sampleCount < range.upperBound, let block = try reader.next() {
+        try Task.checkCancellation()
+        let offset = reader.sampleCount - block.count
+        let slice = range.clamped(to: offset..<reader.sampleCount)
+        samples.append(contentsOf: block[(slice.lowerBound - offset)..<(slice.upperBound - offset)])
+      }
+      guard samples.count == range.count else {
+        throw VoiceprintFailure.unavailable
+      }
+      return samples
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      throw VoiceprintFailure.unavailable
+    }
+  }
+}
+
+/// 非 Sendable，独占两块 C 资源。随所属提取器释放。
+private final class VoiceprintModels {
+  private let extractor: OpaquePointer
+  private let vad: OpaquePointer
+
+  init(modelsRoot: URL, catalog: LocalModelAssetCatalog, rules: VoiceprintQuality) throws {
+    func verified(_ id: String) throws -> URL {
+      guard let asset = catalog.assets(forCapabilityID: LocalModelKnownIDs.voiceprint)
+        .first(where: { $0.id == id }), let file = asset.installedFiles.first else {
+        throw VoiceprintFailure.unavailable
+      }
+      let url = modelsRoot.appendingPathComponent(file.path)
+      do {
+        try LocalModelFileIO.requireDirectory(at: modelsRoot)
+        try LocalModelFileIO.requireDirectory(at: url.deletingLastPathComponent())
+        try LocalModelFileIO.verifyFile(file, at: url)
+      } catch LocalModelPrepareError.verificationFailed {
+        throw VoiceprintFailure.modelIntegrityFailed(assetID: id)
+      } catch {
+        throw VoiceprintFailure.unavailable
+      }
+      return url
+    }
+    let cam = try verified("campplus-zh-en-advanced")
+    let silero = try verified("silero-vad")
+    guard let handle = cam.path.withCString({ model in
+      "cpu".withCString { cpu in
+        var config = SherpaOnnxSpeakerEmbeddingExtractorConfig(
+          model: model, num_threads: 1, debug: 0, provider: cpu)
+        return SherpaOnnxCreateSpeakerEmbeddingExtractor(&config)
+      }
+    })
+    else { throw VoiceprintFailure.unavailable }
+    guard SherpaOnnxSpeakerEmbeddingExtractorDim(handle) == 192,
+      let detector = silero.path.withCString({ model in
+        "cpu".withCString { cpu in
+          var config = SherpaOnnxVadModelConfig()
+          config.silero_vad.model = model
+          config.silero_vad.threshold = rules.vadThreshold
+          config.silero_vad.min_silence_duration = rules.vadSilenceSeconds
+          config.silero_vad.min_speech_duration = rules.vadSpeechSeconds
+          config.silero_vad.max_speech_duration = 10
+          config.silero_vad.window_size = 512
+          config.sample_rate = 16_000
+          config.num_threads = 1
+          config.provider = cpu
+          return SherpaOnnxCreateVoiceActivityDetector(&config, 30)
+        }
+      })
+    else {
+      SherpaOnnxDestroySpeakerEmbeddingExtractor(handle)
+      throw VoiceprintFailure.unavailable
+    }
+    extractor = handle
+    vad = detector
+  }
+
+  deinit {
+    SherpaOnnxDestroyVoiceActivityDetector(vad)
+    SherpaOnnxDestroySpeakerEmbeddingExtractor(extractor)
+  }
+
+  func voicedSamples(_ samples: [Float]) throws -> [Float] {
+    SherpaOnnxVoiceActivityDetectorReset(vad)
+    var speech: [Float] = []
+    try samples.withUnsafeBufferPointer { buffer in
+      guard let base = buffer.baseAddress else { throw VoiceprintFailure.tooShort }
+      for start in stride(from: 0, to: samples.count, by: 512) {
+        try Task.checkCancellation()
+        let n = min(512, samples.count - start)
+        SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad, base + start, Int32(n))
+        if start + n == samples.count { SherpaOnnxVoiceActivityDetectorFlush(vad) }
+        while SherpaOnnxVoiceActivityDetectorEmpty(vad) == 0 {
+          guard let segment = SherpaOnnxVoiceActivityDetectorFront(vad) else {
+            throw VoiceprintFailure.unavailable
+          }
+          defer { SherpaOnnxDestroySpeechSegment(segment) }
+          speech.append(contentsOf: UnsafeBufferPointer(
+            start: segment.pointee.samples, count: Int(segment.pointee.n)))
+          SherpaOnnxVoiceActivityDetectorPop(vad)
+        }
+      }
+    }
+    return speech
+  }
+
+  func embedding(_ samples: [Float]) throws -> [Float] {
+    try Task.checkCancellation()
+    guard let stream = SherpaOnnxSpeakerEmbeddingExtractorCreateStream(extractor) else {
+      throw VoiceprintFailure.unavailable
+    }
+    defer { SherpaOnnxDestroyOnlineStream(stream) }
+    SherpaOnnxOnlineStreamAcceptWaveform(stream, 16_000, samples, Int32(samples.count))
+    SherpaOnnxOnlineStreamInputFinished(stream)
+    guard SherpaOnnxSpeakerEmbeddingExtractorIsReady(extractor, stream) == 1,
+      let vector = SherpaOnnxSpeakerEmbeddingExtractorComputeEmbedding(extractor, stream)
+    else { throw VoiceprintFailure.unavailable }
+    defer { SherpaOnnxSpeakerEmbeddingExtractorDestroyEmbedding(vector) }
+    return try VoiceprintFusion.normalized(Array(UnsafeBufferPointer(start: vector, count: 192)))
+  }
+}

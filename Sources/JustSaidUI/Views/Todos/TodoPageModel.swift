@@ -145,9 +145,6 @@ public final class TodoPageModel: ObservableObject {
   }
   @Published public private(set) var popoverID: UUID?
   @Published public var inspectorVisible = false
-  @Published public var inspectorPinned: Bool {
-    didSet { preferences.set(inspectorPinned, forKey: Self.inspectorPinnedKey) }
-  }
   @Published public var editorFocus: TodoEditorFocus?
   @Published public private(set) var editorFocusRequest = 0
   @Published public var showingRecycleBin = false
@@ -156,7 +153,6 @@ public final class TodoPageModel: ObservableObject {
     didSet { if transientMessage != nil { restartReceiptTimer() } }
   }
   private let preferences: UserDefaults
-  public static let inspectorPinnedKey = "justsaid.todos.inspectorPinned"
   private var receiptTask: Task<Void, Never>?
   private var establishedInitialSelection = false
   @Published public var selectedID: UUID?
@@ -179,20 +175,42 @@ public final class TodoPageModel: ObservableObject {
   @Published public var candidateContext: MeetingCandidateContext?
   @Published public var candidateRows: [TodoCandidateRow] = []
   @Published public var candidateItems: [SummaryActionItem] = []
+  /// 这份纪要里明确撤回的行动 ID（按投影的撤回关联，编号冲突的不算）。它们的候选只能忽略，不能加入。
+  @Published public var candidateWithdrawnActionIDs: Set<UUID> = []
+  /// 这份纪要里一个编号对应几项不同内容的行动 ID。它们的候选不能一键加入。
+  @Published public var candidateConflictingActionIDs: Set<UUID> = []
+  /// 打开「核对」时记下的绑定；关联、另建前按它重判。
+  var reconcileBinding: MeetingCandidateBinding?
+  /// 候选会话正在读的会议（换会那一刻就记下，首读失败也算已读）与它的纪要状态。
+  var candidateReadMeetingID: UUID?
+  @Published public internal(set) var candidateMinutesState: MeetingCandidateMinutesState = .unread
+  /// 每次调用 `reconcileOpenedMeeting` 加一，供验证判断真实页面确实读过。
+  @Published public internal(set) var candidateReadCount = 0
+  /// 成功接纳快照的代次，与每个候选最近一次有位置的代次（R3）。
+  var candidateGeneration = 0
+  var candidateLastIndexed: [UUID: Int] = [:]
+  var candidateOrigins: [UUID: UUID] = [:]
   @Published public var candidateQuestions: [MeetingOpenItem] = []
   @Published public var legacyHits: [TodoLegacyHit] = []
-  @Published public var candidateSelection: Set<UUID> = []
+  @Published public internal(set) var selectedCandidates: [UUID: MeetingCandidateBinding] = [:]
+  public var candidateSelection: Set<UUID> { Set(selectedCandidates.keys) }
   @Published public var expandedFolds: Set<MeetingCandidateFold> = []
   @Published public var roundNotices: [MeetingCandidateNotice] = []
   @Published public var candidateSurface: MeetingCandidateSurface = .meeting
   @Published public var cleanLines: [MeetingCandidateCleanLine] = []
   @Published public var reconcileID: UUID?
+  /// 点左边行动清单里标出的行，右栏表单滚到那一条（ui-polish C-22）。
+  @Published public internal(set) var candidateEditorScrollRequest: MeetingCandidateScrollRequest?
   @Published public var cleanError: String?
   @Published public var cleanRetry = false
   /// 加入后的就地回执，停 `dur-receipt` 后自己收起；新动作替换并重计时。
   @Published public var candidateReceipt: MeetingCandidateReceipt? {
     didSet { restartCandidateReceiptTimer() }
   }
+  // 撤销结果不明时，回执可以过期，对账依据不能随之丢失。
+  var candidateUndoEpoch = UUID()
+  var pendingCandidateUndo: (targets: [CandidateUndoTarget], revision: Int)?
+  var recoveryRetirements: [TodoStore.Retirement] = []
   private var candidateReceiptTask: Task<Void, Never>?
   @Published public var candidateActionError: String?
   @Published public var candidateWritable = false
@@ -208,7 +226,6 @@ public final class TodoPageModel: ObservableObject {
     store: TodoStore, clock: @escaping () -> Date = { .now }, preferences: UserDefaults = .standard
   ) {
     self.preferences = preferences
-    inspectorPinned = preferences.bool(forKey: Self.inspectorPinnedKey)
     self.store = store
     self.clock = clock
     usesDisk = true
@@ -342,13 +359,23 @@ public final class TodoPageModel: ObservableObject {
     preferences.object(forKey: Self.sidebarVisibilityKey(for: layout)) as? Bool ?? (layout == .list)
   }
 
+  /// 详情栏此刻画不画。选中的那条不在搜索结果里时先收起，免得像是搜到了它；选择和详情状态
+  /// 都不动，清空搜索后原样回来（ui-polish C-10）。保存失败的编辑器例外：它是唯一显示草稿、
+  /// 原因和「重试」的地方，条目不在结果里、甚至已被别处删掉也照样画（PR #514 评审）。
+  public var inspectorShown: Bool {
+    guard inspectorVisible else { return false }
+    if isCreating || editor?.error != nil { return true }
+    guard let id = editor?.itemID ?? selectedID, item(id) != nil else { return false }
+    return !isSearching || visibleItems.contains { $0.id == id }
+  }
+
   /// Automatic narrow-window collapse is layout only; it never changes the user's preference.
   public func sidebarIsVisible(contentWidth: CGFloat) -> Bool {
     guard sidebarVisible else { return false }
     let accessoryWidth: CGFloat
     if popoverID != nil {
       accessoryWidth = Tokens.V1.Size.todoPopoverWidth + Tokens.V1.Space.lg
-    } else if inspectorVisible && inspectorIsDocked(contentWidth: contentWidth) {
+    } else if inspectorShown {
       accessoryWidth = Tokens.V1.Size.todoDetailWidth
     } else {
       return true
@@ -363,12 +390,6 @@ public final class TodoPageModel: ObservableObject {
     } else {
       sidebarVisible.toggle()
     }
-  }
-
-  public func inspectorIsDocked(contentWidth: CGFloat) -> Bool {
-    displayedLayout == .list
-      || (inspectorPinned
-        && contentWidth >= Tokens.V1.Size.todoDetailWidth + Tokens.V1.Size.todoListMinWidth)
   }
 
   /// Selection and presentation are separate actions. A click never opens an editing surface.
@@ -477,6 +498,47 @@ public final class TodoPageModel: ObservableObject {
     usesDisk = false
     snapshot = nil
     phase = .loading
+  }
+
+  @Published private var sourceNames: [UUID: [String: String]] = [:]
+
+  // Only the immutable source carries provenance. Never use directoryHint as read authority.
+  func refreshSpeakerReferences(records: [MeetingRecord], store: MeetingStore) async {
+    let sources = (snapshot?.state.todos ?? []).flatMap(\.sources).filter {
+      $0.transcriptFingerprint != nil && ($0.ownerText?.contains("{{") == true
+        || $0.candidateText?.contains("{{") == true || $0.deadlineText?.contains("{{") == true)
+    }
+    sourceNames = [:]
+    guard !sources.isEmpty else { return }
+    let names = await Task.detached(priority: .userInitiated) {
+      let byMeeting = Dictionary(grouping: sources, by: \.meetingID)
+      var result = [UUID: [String: String]]()
+      for record in records {
+        guard let matches = byMeeting[record.metadata.id],
+          let detail = try? store.readNamedTranscript(at: record.paths), detail.metadata.id == record.metadata.id
+        else { continue }
+        for source in matches where source.transcriptFingerprint == detail.transcriptFingerprint {
+          result[source.id] = detail.referenceNames
+        }
+      }
+      return result
+    }.value
+    if !Task.isCancelled { sourceNames = names }
+  }
+
+  func sourceText(_ text: String, source: TodoSource) -> String {
+    MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: sourceNames[source.id] ?? [:])
+  }
+
+  func displayTitle(_ item: TodoItem) -> String {
+    guard let source = item.sources.first, source.candidateText == item.title else { return item.title }
+    return sourceText(item.title, source: source)
+  }
+
+  func displayAssignee(_ item: TodoItem) -> String {
+    let text = TodoText.assignee(item.assignee)
+    guard let source = item.sources.first, source.ownerText == text else { return text }
+    return sourceText(text, source: source)
   }
 
   public func replaceMeetingIndex(directories: [URL], deletedMeetingIDs: Set<UUID>) {
@@ -627,7 +689,9 @@ public final class TodoPageModel: ObservableObject {
   public func emptyRecycleBin() -> Bool {
     guard canMutate, var confirmation = trashConfirmation else { return false }
     do {
-      apply(try store.emptyRecycleBin(expectedRevision: confirmation.revision))
+      let saved = try store.emptyRecycleBin(expectedRevision: confirmation.revision)
+      apply(saved)
+      if saved.state.revision > confirmation.revision { settleClearedTargets(saved.state) }
       trashConfirmation = nil
       if let selectedID, item(selectedID) == nil {
         self.selectedID = nil
@@ -1021,9 +1085,10 @@ public final class TodoPageModel: ObservableObject {
   private func restartCandidateReceiptTimer() {
     candidateReceiptTask?.cancel()
     candidateReceiptTask = nil
-    guard candidateReceipt != nil else { return }
+    guard let receipt = candidateReceipt else { return }
     candidateReceiptTask = Task { @MainActor [weak self] in
-      do { try await Task.sleep(for: .seconds(Tokens.V1.Motion.receipt)) } catch { return }
+      do { try await Task.sleep(until: receipt.deadline, clock: .continuous) } catch { return }
+      guard self?.candidateReceipt?.id == receipt.id else { return }
       self?.candidateReceipt = nil
     }
   }

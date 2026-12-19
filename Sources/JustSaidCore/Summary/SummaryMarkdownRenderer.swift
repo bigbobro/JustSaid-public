@@ -359,7 +359,7 @@ public enum SummaryMarkdownRenderer {
     coveredUntilLabel: String
   ) -> String {
     var lines = [
-      "# 会中总结留痕",
+      "# 会中总结",
       "",
       "> 覆盖至 \(coveredUntilLabel)",
       "",
@@ -388,7 +388,7 @@ public enum SummaryMarkdownRenderer {
 
   public static func chapters(_ topics: [SummaryTopic]) -> String {
     guard !topics.isEmpty else {
-      return "## 章节视图\n\n- 本场会议没有可用的会中总结留痕。\n"
+      return "## 章节视图\n\n- 本场会议没有可用的会中总结。\n"
     }
     var lines = ["## 章节视图", ""]
     for topic in topics {

@@ -27,11 +27,12 @@ https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
 ## What it does
 
 - **Live transcription on your Mac.** Your microphone and the system audio are transcribed side by side with Qwen3-ASR running locally. Live transcription never uploads audio.
+- **Knows who is talking.** Optional on-device speaker separation labels different remote speakers as 发言人 1, 发言人 2 (Speaker 1, Speaker 2).
 - **Notes that organise themselves.** The discussion builds into a living document grouped by topic. When the content fits, a topic gets a table, a timeline, key numbers or a hierarchy.
 - **Covered when someone calls your name.** If someone says your name, a floating window alerts you and shows what the conversation is about.
 - **Promises don't get lost.** Commitments and to-dos mentioned in the meeting are captured with owner and deadline, then land in My To-dos, where you can sort them on an Eisenhower matrix.
 - **Reminds you when a call starts.** When a meeting app starts a call, a prompt appears at the top of the screen; one click starts recording. Recordings started this way capture only that meeting app's audio by default.
-- **Minutes on one page.** After the meeting, the full recording goes to your own speech-recognition service for a high-quality pass, then your model writes the minutes and action items. Bring your own API key, or use your ChatGPT subscription.
+- **Minutes on one page.** After the meeting, the live transcript is turned into the full transcript on your Mac, without uploading the recording; then your model writes the minutes and action items. Bring your own API key, or use your ChatGPT subscription. If you want, you can send the recording to your own cloud speech-recognition service for a second pass instead.
 
 <table>
   <tr>
@@ -68,28 +69,32 @@ The output should match the `.dmg.sha256` file on the same Release page. `VERSIO
 
 ## Setup
 
-No cloud accounts or keys are bundled. Live transcription runs on local models and works right after install. Post-meeting transcription, live summaries and minutes use your own services, configured per role in Settings (`⌘,`) → 模型与服务 (Models & Services):
+No cloud accounts or keys are bundled. Live transcription and the post-meeting transcript use local models by default and work right after install. Live summaries, minutes and the optional cloud transcription use your own services, configured per role in Settings (`⌘,`) → 模型与服务 (Models & Services):
 
 | Role | What you need |
 | --- | --- |
-| Live transcription | Nothing; local Qwen3-ASR by default |
-| Post-meeting transcription | Credentials for Volcengine Doubao recording-file recognition, plus your own Cloudflare R2 bucket for temporary audio transfer |
-| Fast and slow live summaries | An OpenAI-compatible chat model service (base URL, model name, API key), or sign in with your ChatGPT subscription |
+| Live transcription | Nothing; local Qwen3-ASR by default. Turning on 区分发言人 (Speaker separation) downloads one local model |
+| Post-meeting transcript | Nothing; the default 用会中速记 (Use live transcript) builds it on your Mac. Only 云端精转 (Cloud transcription) needs the next row |
+| Cloud transcription (optional) | Credentials for Volcengine Doubao recording-file recognition, plus your own Cloudflare R2 bucket for temporary audio transfer |
+| Fast and slow live summaries | An OpenAI-compatible chat model service (API endpoint, model name, API key), or sign in with your ChatGPT subscription |
 | Minutes | Same as above; all three can share one channel or each use their own channel, model and reasoning level |
 
-**Using your ChatGPT subscription:** in 模型与服务, click 新建渠道 (New Channel), choose ChatGPT 计划用量 (ChatGPT plan usage) as the provider, then click Continue with ChatGPT to sign in in your browser and pick a model for each role. Summaries and minutes count against your ChatGPT plan; post-meeting transcription still uses the recognition service above.
+**Using your ChatGPT subscription:** in 模型与服务, click 新建渠道 (New Channel), choose ChatGPT 计划用量 (ChatGPT plan usage) as the provider, click 保存 (Save) at the bottom right, then click Continue with ChatGPT to sign in in your browser and pick a model for each role. Summaries and minutes count against your ChatGPT plan; cloud transcription still uses the recognition service above.
 
-Step-by-step guides (in Chinese) for Doubao recording-file recognition and Cloudflare R2 ship in the `docs/` folder at the root of the DMG; the 「怎么申请」 (How to apply) buttons under 「会后精转」 (post-meeting transcription) in the app's settings open them too. Keys are stored only in your Mac's keychain; give each credential the minimum permissions the app needs.
+If you use cloud transcription, step-by-step guides (in Chinese) for Doubao recording-file recognition and Cloudflare R2 ship in the `docs/` folder at the root of the DMG; the 「怎么申请」 (How to apply) buttons under 「会后精转」 (post-meeting transcription) in the app's settings open them too. Keys are stored only in your Mac's keychain; give each credential the minimum permissions the app needs.
 
 ## Where your data goes
 
 | Step | Where | Notes |
 | --- | --- | --- |
 | Recording and live transcription | Your Mac | Qwen3-ASR runs locally; live audio is never uploaded |
+| Post-meeting transcript (default) | Your Mac | Built from the live transcript; the recording is not uploaded |
+| Speaker separation | Your Mac | Optional; the model runs locally |
+| Voice recognition (experimental) | Your Mac | Enrollment is optional. Voice profiles and matching stay on this Mac. The enrollment reading is not saved. |
 | Echo cancellation | Your Mac | Applied live and again after the meeting; the original recording is kept |
 | Meeting files | Your Mac, `~/JustSaid/meetings` | Audio, transcripts, minutes and notes, one folder per meeting; back up or delete freely |
 | Live summaries and minutes | Your model service or ChatGPT | Transcript text is sent |
-| Post-meeting transcription | Your R2 bucket and recognition service | The recording is uploaded temporarily and JustSaid deletes the transfer copy when recognition ends. If transcription is interrupted, the copy is deleted once its read link expires, about a day later. If deletion fails, the meeting still completes, the meeting page shows a notice, and the app retries at launch, after you save storage settings and periodically while running. The R2 guide shows how to add a 3-day lifecycle rule to the bucket as a backstop |
+| Cloud transcription (optional) | Your R2 bucket and recognition service | The recording is uploaded temporarily and JustSaid deletes the transfer copy when recognition ends. If transcription is interrupted, the copy is deleted once its read link expires, about a day later. If deletion fails, the meeting still completes, the meeting page shows a notice, and the app retries at launch, after you save storage settings and periodically while running. The R2 guide shows how to add a 3-day lifecycle rule to the bucket as a backstop |
 | API keys and ChatGPT sign-in | Your Mac's keychain | Stored separately |
 | Update checks | This repository's public update feed | No meeting content or system information is sent |
 
@@ -101,10 +106,11 @@ Recordings started from a meeting prompt capture only that meeting app's system 
 - **Name-call alerts.** Add your name or nicknames in Settings → 点名提醒 (Name alerts); alerts work only while recording. They reuse live transcription, so they lag a few seconds and can miss a name. The floating display can dock to an edge, float as a small window, or stay off; the strong alert shows the name with a 知道了 (Got it) button even when the floating display is off. The 点名 button in the left sidebar pauses or resumes alerts.
 - **Notes and highlights.** Add your own notes next to the transcript, or mark the current moment with a shortcut.
 - **Off-the-record.** During a recording, click 闲聊 (Small talk) in the toolbar or press `⌥⌘X` to start, and again to stop. That stretch is still recorded and transcribed but left out of the minutes. You can also exclude passages later in the full transcript.
-- **Speaker naming.** After post-meeting transcription, the app suggests who is who from the conversation (introductions, people being addressed by name), with the quote as evidence. Names change only when you accept.
-- **Three meeting tabs.** 这场会 (This meeting) switches between the structure view and the formal minutes; 完整转写 (Full transcript) is for checking speakers; 会中记录 (Live record) keeps the live notes history next to your own notes.
+- **Speaker naming.** Once the post-meeting transcript is ready, the app suggests who is who from the conversation (introductions, people being addressed by name), with the quote as evidence. Text suggestions change names only when you accept them.
+- **On-device voice recognition (experimental).** Download the voice model under 模型与服务 → 会中速记. Read a sentence in 声纹管理 to enroll yourself for imported recordings. You can also enroll other speakers during transcript review. Automatic names can be wrong. You can correct them, pause recognition or remove a profile.
+- **Three meeting tabs.** 这场会 (This meeting) shows the key points and minutes on one page, where you can tick off to-dos and jump back to the quote; 完整转写 (Full transcript) is for checking speakers; 会中记录 (Live record) keeps the live notes next to your own notes.
 - **Meeting library.** Chronological, with full-text search, client and project grouping, and meeting package export.
-- **Import recordings.** Drop existing audio or video files (mp3, m4a, wav and more) on the home screen's import box to go straight to post-meeting transcription and minutes.
+- **Import recordings.** Drop existing audio or video files (mp3, m4a, wav and more) on the home screen's import box, choose on-device or cloud transcription, then generate minutes.
 - **My To-dos.** Add items by hand or confirm candidates from a meeting; filter by smart views (today, overdue, incomplete) or by client and project, and switch between a list and the four-quadrant matrix.
 - **Glossary.** Keep names and their variants for better transcription and minutes. New terms found while writing minutes wait in a review box until you merge, add or ignore them.
 
@@ -136,7 +142,7 @@ This produces an unpackaged executable; the DMG on Releases is the packaged, sig
 <details>
 <summary>Dependencies and repository scope</summary>
 
-Pinned versions of sherpa-onnx, Sparkle, WebRTC Audio Processing and transcribe.cpp. SwiftPM downloads a roughly 1.25 MB arm64 static XCFramework from the separate `deps-webrtc-apm-2.1` Release, and an arm64 dynamic XCFramework built from transcribe.cpp 0.4.0 (with ggml, MIT, plus one local ggml-metal patch) from the separate `deps-transcribe-cpp-0.4.0-js1` Release, and checks each pinned SHA-256; to install the app, still download the app's DMG.
+Pinned versions of sherpa-onnx, Sparkle, WebRTC Audio Processing, transcribe.cpp and FluidAudio (only the parts used for speaker separation). SwiftPM downloads a roughly 1.25 MB arm64 static XCFramework from the separate `deps-webrtc-apm-2.1` Release, and an arm64 dynamic XCFramework built from transcribe.cpp 0.4.0 (with ggml, MIT, plus one local ggml-metal patch) from the separate `deps-transcribe-cpp-0.4.0-js1` Release, and checks each pinned SHA-256; to install the app, still download the app's DMG.
 
 This repository holds product source selected and exported from the development repository: the app and its two libraries. Verification fixtures, internal research notes and real meeting material are not included. Every export writes `PUBLIC_EXPORT_MANIFEST.json`, recording the source commit and file list; the export boundary is described in `docs/publication/PUBLIC_SCOPE.md`. Please don't submit recordings, credentials, signing material or any meeting data to this repository.
 
@@ -150,7 +156,7 @@ Report problems and suggestions in [Issues](https://github.com/bigbobro/JustSaid
 
 Thanks to the [Linux.do](https://linux.do) community for the discussions, feedback and support.
 
-Thanks also to the open-source projects JustSaid builds on, including Qwen3-ASR, sherpa-onnx, transcribe.cpp, ggml, Silero VAD, Sparkle and WebRTC Audio Processing.
+Thanks also to the open-source projects JustSaid builds on, including Qwen3-ASR, sherpa-onnx, transcribe.cpp, ggml, Silero VAD, FluidAudio, NVIDIA Nemotron 3 Diarization, Sparkle and WebRTC Audio Processing.
 
 ## License
 

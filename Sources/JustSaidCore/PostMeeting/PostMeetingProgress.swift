@@ -4,6 +4,7 @@ import Foundation
 /// 纪要正文流式写入版本文件是**产物**,见 D1 / design §8。
 public enum PostMeetingProgress: Sendable, Equatable {
   case recoveryAdvice(LLMRecoveryAdvice)
+  case localOffline(LocalOfflineProgress)
   case composing
   case uploading
   case submitting
@@ -41,6 +42,7 @@ public enum PostMeetingProgress: Sendable, Equatable {
   public var displayText: String {
     switch self {
     case .recoveryAdvice(let advice): return advice.context.feature.title
+    case .localOffline: return "" // 界面按快照中的类型化进度呈现。
     case .composing:
       return "合成立体声…"
     case .uploading:
@@ -53,12 +55,14 @@ public enum PostMeetingProgress: Sendable, Equatable {
         case .pending: "火山排队中"
         case .processing: "火山处理中"
         }
-      let prefix =
-        switch origin {
-        case .newSubmission: "已提交"
-        case .recovery: "继续查询原任务"
-        }
-      return "\(prefix)，\(vendorLabel) · 已等 \(Self.formatElapsed(elapsed))"
+      // 状态在前。续查原任务时不加前缀:「查看转写进度」是顶栏那颗按钮的名字,
+      // 写进状态句里读起来像一颗按钮(ui-polish T5 评审)。
+      switch origin {
+      case .newSubmission:
+        return "已提交，\(vendorLabel) · 已等 \(Self.formatElapsed(elapsed))"
+      case .recovery:
+        return "\(vendorLabel) · 已等 \(Self.formatElapsed(elapsed))"
+      }
     case .writingTranscript:
       return "写入转写…"
     case .cleaningRemote:
@@ -91,7 +95,7 @@ public enum PostMeetingProgress: Sendable, Equatable {
     case .awaitingTranscription: return "awaitingTranscription"
     case .writingTranscript: return "writingTranscript"
     case .cleaningRemote: return "cleaningRemote"
-    case .minutesThinking, .minutesWriting, .minutesRetrying, .recoveryAdvice: return nil
+    case .localOffline, .minutesThinking, .minutesWriting, .minutesRetrying, .recoveryAdvice: return nil
     }
   }
 

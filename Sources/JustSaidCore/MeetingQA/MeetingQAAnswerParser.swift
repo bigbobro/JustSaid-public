@@ -20,6 +20,18 @@ public struct MeetingQAAnswer: Equatable, Sendable {
     self.citationMarks = citationMarks
   }
 
+  // 来源栏会过滤非法标记，但不能因此把混合来源误判成纯本场。
+  fileprivate var hasUnresolvedSource = false
+
+  /// 来源是整答级别。只有来源明确且全属本场才能把编号关联到本场人物。
+  package func displayText(_ text: String, names: [String: String]) -> String {
+    let current = !hasUnresolvedSource && webCitations.isEmpty && !sources.isEmpty && sources.allSatisfy {
+      if case .thisMeeting = $0 { return true }
+      return false
+    }
+    return MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: current ? names : [:])
+  }
+
   /// 网页引用的编号(胶囊和角标同号);不在编号里返回 nil。
   public func number(of citation: LLMWebCitation) -> Int? {
     webCitations.firstIndex { $0.url == citation.url }.map { $0 + 1 }
@@ -65,8 +77,10 @@ public enum MeetingQAAnswerParser {
     var tokens: [String] = []
     // 来源行开头在原文里的码位;插入点落在它后面(来源行里或更后)当作没有位置。
     var sourceLineStart: Int?
+    var completeSourceLine = false
     if let last = lines.last, let markers = sourceTokens(in: last) {
-      tokens = markers
+      tokens = markers.tokens
+      completeSourceLine = markers.complete
       lines.removeLast()
       sourceLineStart = lines.isEmpty ? 0 : length(lines.joined(separator: "\n")) + 1
     }
@@ -98,9 +112,13 @@ public enum MeetingQAAnswerParser {
       for offset in entry.offsets { marks.append(.init(offset: offset, number: index + 1)) }
     }
     marks.sort { ($0.offset, $0.number) < ($1.offset, $1.number) }
-    return MeetingQAAnswer(
+    var answer = MeetingQAAnswer(
       body: cleaned.text, sources: sources, webCitations: numbered.map(\.citation),
       citationMarks: marks)
+    answer.hasUnresolvedSource = !completeSourceLine || tokens.contains { token in
+      token == "网上" ? web.isEmpty : resolve(token, context: context, strict: true) == nil
+    }
+    return answer
   }
 
   /// 写作过程中可以显示的正文:末尾那行若是(或可能正要写成)来源行,先不显示。
@@ -120,11 +138,14 @@ public enum MeetingQAAnswerParser {
     {
       text.removeSubrange(range)
     }
-    return clean(text, allowsWebSearch: allowsWebSearch).text
+    // 流式阶段还没有完整来源，暂时只显示编号，半个引用留到下一次刷新。
+    let body = clean(text, allowsWebSearch: allowsWebSearch).text
+    let visible = body.replacing(/\x7B(?:\x7B(?:发|发言|发言人|发言人 (?:[1-9][0-9]*\x7D?)?)?)?\z/, with: "")
+    return MeetingTranscriptSnapshot.renderSpeakerReferences(visible, names: [:])
   }
 
   /// 最后一行是来源行时返回其中的标记原文(可能为空);不是来源行返回 nil。
-  static func sourceTokens(in line: String) -> [String]? {
+  private static func sourceTokens(in line: String) -> (tokens: [String], complete: Bool)? {
     let trimmedLine = line.trimmingCharacters(in: .whitespaces)
     guard let prefix = ["来源：", "来源:"].first(where: { trimmedLine.hasPrefix($0) }) else {
       return nil
@@ -132,21 +153,28 @@ public enum MeetingQAAnswerParser {
     let rest = String(trimmedLine.dropFirst(prefix.count))
     var tokens: [String] = []
     var current: String?
+    var closing: Character?
+    var complete = true
     for character in rest {
       switch character {
       case "[", "【":
+        if current != nil { complete = false }
+        closing = character == "[" ? "]" : "】"
         current = ""
       case "]", "】":
+        if character != closing { complete = false }
+        closing = nil
         if let token = current { tokens.append(token.trimmingCharacters(in: .whitespaces)) }
         current = nil
       default:
+        if current == nil && !character.isWhitespace { complete = false }
         current?.append(character)
       }
     }
-    return tokens
+    return (tokens, complete && current == nil && !tokens.isEmpty)
   }
 
-  static func resolve(_ rawToken: String, context: MeetingQAContext) -> MeetingQASource? {
+  static func resolve(_ rawToken: String, context: MeetingQAContext, strict: Bool = false) -> MeetingQASource? {
     let token = rawToken.trimmingCharacters(in: .whitespaces)
     if token == "通用知识" {
       return .generalKnowledge
@@ -154,6 +182,14 @@ public enum MeetingQAAnswerParser {
     if token.hasPrefix("本场") {
       var time = token.dropFirst("本场".count).trimmingCharacters(in: .whitespaces)
       if let end = time.firstIndex(where: { "–—-~～至".contains($0) }) {
+        // 来源按钮沿用起点跳转，套名还要确认范围末端没有夹带未解析内容。
+        if strict {
+          let tail = String(time[time.index(after: end)...])
+          guard let start = MeetingQATimeLabel.parse(String(time[..<end])),
+            let finish = MeetingQATimeLabel.parse(tail), finish >= start,
+            let range = context.transcriptRange, finish <= range.upperBound + timeTolerance
+          else { return nil }
+        }
         time = String(time[..<end]).trimmingCharacters(in: .whitespaces)
       }
       guard let seconds = MeetingQATimeLabel.parse(time), let range = context.transcriptRange,

@@ -112,7 +112,8 @@ public struct CompactOverlayView: View {
                 model.startedAt.map { _ in model.meetingClock(context.date) } ?? 0))
           }
         } else {
-          Text("覆盖至 \(model.coveredUntilLabel)")
+          // 与舞台同一叫法:「覆盖至」放在计时旁像钟点(ui-polish A-05)。
+          Text("已整理到 \(model.coveredUntilLabel)")
         }
       }
       .font(Tokens.V1.Text.meta.font)
@@ -135,15 +136,9 @@ public struct CompactOverlayView: View {
 
   private var summaryContent: some View {
     Group {
-      if model.lines.isEmpty && model.recordingPauseTitle != nil {
-        // 暂停中不预告「第一段大约半分钟后成形」:没有在录,不会成形。
+      if model.lines.isEmpty {
+        // 还没有内容时同舞台只说「正在听…」,那一句在头行;这里不再预告成形时间(ui-polish A-12)。
         Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else if model.lines.isEmpty {
-        Text("第一段大约半分钟后成形。")
-          .font(bodyFont)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-          .runtimeAccessibilityIdentifier("compact.content.text")
       } else {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
           ForEach(Array(model.lines.enumerated()), id: \.element.id) { index, line in
@@ -227,16 +222,14 @@ public struct CompactOverlayView: View {
     }
   }
 
+  /// 麦克风暂停与整场暂停都走警示级 `NoticeShell` 的 compact 档:正文墨色,只有暂停字形是
+  /// 警示色,按钮跟在字后(ui-polish E-05;原来是自画的通栏黄底、整行黄字)。
+  /// 字样与主窗「麦克风已暂停」提示条同一句。
   private var microphonePausedStrip: some View {
-    HStack(spacing: Tokens.V1.Space.sm) {
-      Image(systemName: "pause").foregroundStyle(Tokens.V1.Color.warn).accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-        Text("本侧不再收音，对方/系统声仍在录")
-          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink2)
-        Text("麦克风已暂停")
-          .font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.warn)
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
+    NoticeShell(
+      level: .warn, systemImage: "pause", text: "麦克风已暂停：本侧不再收音，对方/系统声仍在录",
+      density: .compact
+    ) {
       Button(action: model.onResumeMicrophone) { Label("恢复麦克风", systemImage: "mic") }
         .buttonStyle(
           .v1Outline.height(Tokens.V1.Size.controlSm).labelFont(Tokens.V1.Text.meta.font)
@@ -245,22 +238,13 @@ public struct CompactOverlayView: View {
         .accessibilityLabel("恢复麦克风，本侧重新开始收音")
         .runtimeAccessibilityIdentifier("compact.mic-paused.resume")
     }
-    .padding(.leading, Tokens.V1.Space.md)
-    .padding(.trailing, Self.closeZoneWidth)
-    .padding(.vertical, Tokens.V1.Space.sm)
-    .background(Tokens.V1.Color.warnSoft)
-    .fixedSize(horizontal: false, vertical: true)
+    .modifier(OverlayNoticeInsets())
     .runtimeAccessibilityIdentifier("compact.mic-paused")
   }
 
-  /// 整场暂停带:与麦克风暂停带同一种画法(`color-warn-soft` 底、`color-warn` 暂停字形与字、
-  /// 描边按钮),只有一行字。
+  /// 整场暂停带:与麦克风暂停带同一种画法,只有一行字。
   private func recordingPausedStrip(_ title: String) -> some View {
-    HStack(spacing: Tokens.V1.Space.sm) {
-      Image(systemName: "pause").foregroundStyle(Tokens.V1.Color.warn).accessibilityHidden(true)
-      Text(title)
-        .font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.warn)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    NoticeShell(level: .warn, systemImage: "pause", text: title, density: .compact) {
       Button(action: model.onResumeRecording) { Label("继续记录", systemImage: "play.fill") }
         .buttonStyle(
           .v1Outline.height(Tokens.V1.Size.controlSm).labelFont(Tokens.V1.Text.meta.font)
@@ -269,11 +253,7 @@ public struct CompactOverlayView: View {
         .disabled(model.isResumingRecording)
         .runtimeAccessibilityIdentifier("compact.recording-paused.resume")
     }
-    .padding(.leading, Tokens.V1.Space.md)
-    .padding(.trailing, Self.closeZoneWidth)
-    .padding(.vertical, Tokens.V1.Space.sm)
-    .background(Tokens.V1.Color.warnSoft)
-    .fixedSize(horizontal: false, vertical: true)
+    .modifier(OverlayNoticeInsets())
     .runtimeAccessibilityIdentifier("compact.recording-paused")
   }
 
@@ -292,5 +272,16 @@ public struct CompactOverlayView: View {
     .padding(.vertical, Tokens.V1.Space.sm)
     .background(Tokens.V1.Color.paper2)
     .runtimeAccessibilityIdentifier("compact.action-confirmation")
+  }
+}
+
+/// 卡内提示条的边距:左缘与头行对齐,右边让出关闭区,上下各 `space-2xs`。
+private struct OverlayNoticeInsets: ViewModifier {
+  func body(content: Content) -> some View {
+    content
+      .padding(.leading, Tokens.V1.Space.md)
+      .padding(.trailing, CompactOverlayView.closeZoneWidth)
+      .padding(.vertical, Tokens.V1.Space.s2xs)
+      .fixedSize(horizontal: false, vertical: true)
   }
 }

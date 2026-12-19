@@ -95,7 +95,7 @@ struct OnePagerView<Trailing: View>: View {
       .buttonStyle(.textAction)
       .font(.system(size: textScale.size(Tokens.FontSize.ui)))
       .foregroundStyle(Tokens.Color.acDeep)
-      .help("跳到完整转写 \(TranscriptAnchor(seconds: seconds).timecode)")
+      .help("跳到完整转写 \(MeetingClock.label(seconds: seconds))")
       .runtimeAccessibilityIdentifier("one-page.topic-trail.item-\(index)")
     } else {
       Text(item)
@@ -675,20 +675,19 @@ private struct OnePagerTopicTrailLayout: Layout {
   }
 }
 
-/// 一页纸单条复制文本。行动项行口径与 `ActionItemsRenderer.renderPlainText`
-/// 逐字相同（含该条更新行）；renderer 无单行 API，这里只在 UI 侧重拼。
+/// 一页纸单条复制文本。行动项直接用 `ActionItemsRenderer.renderPlainText` 渲染这一条
+/// （含 [待核] 与更新行），只换掉序号，与整份行动清单同一套写法，不在 UI 侧另拼。
 enum OnePagerCopyText {
   static func actionItem(index: Int, action: SummaryActionItem) -> String {
-    let deadline = action.deadline.map { "（时限：\($0)）" } ?? ""
-    let anchor = validTimecode(action.recordedAt).map { "〔回看 \($0)〕" } ?? ""
-    var lines = [
-      "\(index + 1). [ ] \(action.displayOwner)：\(action.text)\(deadline)\(anchor)"
-    ]
-    for update in action.updates {
-      let updateAnchor = validTimecode(update.anchor).map { "〔回看 \($0)〕" } ?? ""
-      lines.append("   更新：\(update.text)\(updateAnchor)")
-    }
-    return lines.joined(separator: "\n")
+    let single = MeetingMinutesDocument(
+      coreConclusions: [], keyDiscussions: [], decisions: [], actionItems: [action], openQuestions: [])
+    guard
+      let rendered = ActionItemsRenderer.renderPlainText(
+        title: "", recap: MeetingRecap(document: single), names: [:])
+    else { return action.text }
+    let body = rendered.split(separator: "\n", omittingEmptySubsequences: false).dropFirst()
+      .joined(separator: "\n").trimmingCharacters(in: .newlines)
+    return body.hasPrefix("1. ") ? "\(index + 1). " + body.dropFirst(3) : body
   }
 
   /// 结论正文。拍板/共识/方向与 [待核]/已修正/已确认不混入。
@@ -706,11 +705,6 @@ enum OnePagerCopyText {
       lines.append("依据：\(decision.rationale)")
     }
     return lines.joined(separator: "\n")
-  }
-
-  private static func validTimecode(_ anchor: TranscriptAnchor?) -> String? {
-    guard let anchor, anchor.seconds != nil else { return nil }
-    return anchor.timecode
   }
 }
 
@@ -777,7 +771,7 @@ private struct OnePagerHoverCopyRow<Content: View>: View {
   }
 }
 
-private struct ConclusionBadge: View {
+struct ConclusionBadge: View {
   let kind: MeetingConclusionKind
 
   var body: some View {
@@ -833,11 +827,11 @@ private struct AnchoredOnePagerRow: View {
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xs) {
       Circle()
         .fill(Tokens.Color.ac)
         .frame(width: 5, height: 5)
-        .padding(.top, Tokens.Spacing.xs)
+        .firstLineBullet(fontSize: textScale.size(Tokens.FontSize.bodyMinimum))
       VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
         Text(content.text)
           .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
@@ -857,7 +851,7 @@ private struct AnchoredOnePagerRow: View {
 ///
 /// 「待核」与「已修正」要你动手或者提醒你这句被改过,值得单独一行;
 /// 「已确认」是常态,原来也占一整行,一屏十条结论就多出十行只写着「已确认」的字,
-/// 读起来很碎(owner 2026-09-20)。它缩成句末一枚小勾,颜色照旧。
+/// 读起来很碎(owner 2026-09-20)。它缩成句末一枚小勾,不再另占一行。
 private struct EvidenceText: View {
   let mark: SummaryEvidenceMark?
 
@@ -868,8 +862,7 @@ private struct EvidenceText: View {
       Text("[待核]")
         .foregroundStyle(Tokens.Color.warn)
     case .corrected:
-      Text("已修正")
-        .foregroundStyle(Tokens.Color.revision)
+      SummaryMarkerBadge(kind: .revision, label: "已修正")
     case .confirmed:
       EmptyView()
     case nil:
@@ -885,9 +878,7 @@ private struct EvidenceConfirmedTick: View {
   @ViewBuilder
   var body: some View {
     if mark == .confirmed {
-      Image(systemName: "checkmark")
-        .font(Tokens.V1.Text.micro.font)
-        .foregroundStyle(Tokens.Color.resolved)
+      SummaryMarkerBadge(kind: .convergence, label: "✓")
         .accessibilityLabel("已确认")
     }
   }

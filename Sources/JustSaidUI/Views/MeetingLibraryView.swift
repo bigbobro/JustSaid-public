@@ -45,6 +45,13 @@ public struct MeetingLibraryView: View {
   @State var transcriptSearchQuery = ""
   @State var isShowingChapterDirectory = false
   @State var returnTrailTask: Task<Void, Never>?
+  /// 复制与导出先给范围预览(05 出口);页内、右栏与顶栏 ⋯ 都只写这一个状态。
+  @State var recapOutputRequest: RecapOutputRequest?
+  /// 「这场会」同一场里按语言与实际版本记的阅读位置和展开态;换会清空(票 02 规则表 3)。
+  @Environment(MeetingPageMemory.self) private var retainedReading: MeetingPageMemory?
+  @State private var localReading = MeetingPageMemory()
+  var meetingPageMemory: MeetingPageMemory { retainedReading ?? localReading }
+  @Environment(\.exportDirectoryChooser) var exportDirectoryChooser
   /// 全库搜索:点开「还有 N 条」的会议组(呈现态,换 query 即收)。
   @State var expandedSearchGroups: Set<String> = []
   /// 全库搜索结果的说话人 chip 过滤(R4,纯呈现;换 query 即清)。
@@ -146,6 +153,10 @@ public struct MeetingLibraryView: View {
 
   public var body: some View {
     meetingActionDialogs(libraryBody)
+      .onReceive(NotificationCenter.default.publisher(for: .voiceprintDisplayChanged)) { _ in
+        if let id = model.selectedID { model.invalidateTranscriptPresentation(forMeetingID: id) }
+        model.reload()
+      }
       .onChange(of: transcriptionSettings, initial: true) { _, settings in
         model.transcriptionSettings = settings
       }
@@ -208,6 +219,8 @@ public struct MeetingLibraryView: View {
   private func libraryLifecycle<Content: View>(_ content: Content) -> some View {
     content
       .onAppear {
+        model.readingMemory = meetingPageMemory
+        meetingPageMemory.select(model.selectedID)
         model.filterSelection = retainedFilters
         model.reload()
         onFilterActionReady?({
@@ -230,6 +243,7 @@ public struct MeetingLibraryView: View {
         }
       }
       .onDisappear {
+        model.readingMemory = nil
         returnTrailTask?.cancel()
         model.cancelViewScopedWork()
       }
@@ -303,22 +317,52 @@ public struct MeetingLibraryView: View {
       }
   }
 
+  // 复制请求已由模型同步撤销，延迟到达的切版通知不能再关掉用户新开的复制预览。
+  private func closePackagePreview() {
+    if recapOutputRequest?.output.text == nil { recapOutputRequest = nil }
+  }
+
   /// 处理信息、导入表单与大文件导入确认。
   private func librarySheets<Content: View>(_ content: Content) -> some View {
     content
-      .sheet(item: $processingInfoMeeting) { item in
-        MeetingProcessingInfoView(item: item)
+      // 复制与导出的范围预览(05 出口):会议页内外、列表行的导出都走这一处。
+      .sheet(item: $recapOutputRequest) { request in
+        MeetingRecapOutputSheet(
+          output: request.output,
+          onCopied: { model.reportCopySuccess($0) },
+          onExport: request.onExport,
+          isCurrent: request.isCurrent,
+          verifySource: request.verifySource,
+          cancel: request.cancel,
+          closePreview: {
+            if recapOutputRequest?.id == request.id { recapOutputRequest = nil }
+          })
+          .id(request.id)
+      }
+      // 换会、换语言或版本就关;重读后来源那一版没了或被改写也关,不留可复制的旧文。
+      .onChange(of: model.selectedID) { _, _ in closePackagePreview() }
+      .onChange(of: model.minutesVariant) { _, _ in closePackagePreview() }
+      .onChange(of: model.minutesRevisionID) { _, _ in closePackagePreview() }
+      .onChange(of: model.activeCopy?.id) { _, _ in
+        if let request = recapOutputRequest, request.output.text != nil, request.id != model.activeCopy?.id {
+          recapOutputRequest = nil
+        }
+      }
+      .onChange(of: model.artifactLoadRevision) { _, _ in
+        if let request = recapOutputRequest, !request.isCurrent() { recapOutputRequest = nil }
       }
       .sheet(item: $model.pendingImportSheet) { sheet in
         ImportRecordingForm(
           suggestedTitle: sheet.suggestedTitle,
           probe: sheet.probe,
+          transcriptionSettings: model.transcriptionSettings,
           onCancel: { model.pendingImportSheet = nil },
-          onConfirm: { title, startedAt, language in
+          onConfirm: { title, startedAt, language, transcription in
             model.confirmImport(
               title: title,
               startedAt: startedAt,
               language: language,
+              transcription: transcription,
               acceptVolumeRisk: false
             )
           }
@@ -343,10 +387,16 @@ public struct MeetingLibraryView: View {
       }
   }
 
-  func openMeetingPage(_ item: MeetingLibraryItem, resetTab: Bool = true) {
-    HangSentinel.shared.note("library:open-meeting")
+  func openMeetingPage(_ item: MeetingLibraryItem) {
     model.select(item.id)
-    if resetTab { model.tab = .onePage }
+    model.tab = .onePage
+    showSelectedMeetingPage()
+  }
+
+  /// 搜索命中已经选场并设置了定位，再选一次会清掉跳转请求。
+  func showSelectedMeetingPage() {
+    guard let item = model.selectedItem else { return }
+    HangSentinel.shared.note("library:open-meeting")
     // 不改锚点(owner 2026-09-20):原来进会议时把锚点改成这一场,返回时它就被顶到
     // 列表第一行,整份列表看着像重新排了序。列表自己在滚动停下和卸载时记住真实位置。
     showsMeetingPage = true
@@ -406,9 +456,9 @@ enum LibraryKeyboardPane: Hashable {
 }
 
 func libraryScrollAnchor(_ anchor: String, oldIDs: [String], newIDs: [String]) -> String? {
-  if anchor.hasPrefix(LibraryListAnchor.sectionPrefix) {
+  if let prefix = LibraryListAnchor.prefix(anchor) {
     return libraryScrollAnchor(LibraryListAnchor.meetingID(anchor), oldIDs: oldIDs, newIDs: newIDs)
-      .map { LibraryListAnchor.sectionPrefix + $0 }
+      .map { prefix + $0 }
   }
   let surviving = Set(newIDs)
   if surviving.contains(anchor) { return anchor }

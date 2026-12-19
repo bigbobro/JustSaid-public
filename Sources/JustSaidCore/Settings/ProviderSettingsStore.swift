@@ -19,6 +19,11 @@ public enum ProviderSecretSlot: String, Sendable {
   case r2SecretKey
 }
 
+struct PostMeetingSettingsChanged: LocalizedError {
+  static let message = "设置已更改，请重试。"
+  var errorDescription: String? { Self.message }
+}
+
 public enum ProviderRuntimeConfigurationError: LocalizedError, Equatable, Sendable {
   case unsupportedRole
   case missingBaseURL(ProviderRole)
@@ -86,9 +91,17 @@ public enum ProviderChannelError: LocalizedError, Sendable {
   /// ChatGPT 认证所有者尚未确认本地授权已清除,不能移除管理入口。
   case chatGPTSignedIn(channelName: String)
   case authenticationTypeChangeRequiresNewChannel
+  /// 新建时预先生成的渠道 ID 已被占用(ui-polish D-13)。
+  case channelIDInUse
+  /// 换了服务商或接口地址的源,却没带新目标必填的密钥(ui-polish D-13)。
+  case retargetRequiresSecret(channelName: String)
 
   public var errorDescription: String? {
     switch self {
+    case .channelIDInUse:
+      return "渠道 ID 已被占用，请重新打开新建渠道"
+    case .retargetRequiresSecret(let channelName):
+      return "渠道「\(channelName)」换了服务商或接口地址，请重新填写密钥"
     case .chatGPTSignedIn(let channelName):
       return "渠道「\(channelName)」尚未确认 ChatGPT 授权已清除，请取消登录或完成退出后再删除"
     case .authenticationTypeChangeRequiresNewChannel:
@@ -123,6 +136,15 @@ public enum ProviderChannelError: LocalizedError, Sendable {
   }
 }
 
+public enum StoredSecretSummary: Equatable, Sendable {
+  case loading, unconfirmed, missing, saved(String)
+
+  public var suffix: String? {
+    if case .saved(let suffix) = self { return suffix }
+    return nil
+  }
+}
+
 @MainActor
 public final class ProviderSettingsStore: ObservableObject {
   public nonisolated static let applicationDefaultsSuiteName = "com.justsaid.app"
@@ -132,14 +154,93 @@ public final class ProviderSettingsStore: ObservableObject {
   @Published public private(set) var cloudTranscriptionReadiness: CloudTranscriptionReadiness =
     .credentialsUnconfirmed
 
+  /// 清理只依赖存储，不要求精转渠道可用。nil 表示还不能确定。
+  @Published public private(set) var cleanupStorageAvailable: Bool?
+  @Published package private(set) var checkingStorageCredentials = false
+  private struct ReadinessInputs: Equatable {
+    let batch: VolcengineBatchRequirements?
+    let storage: StorageConfiguration
+    let missing: [ProviderRuntimeConfigurationError]
+  }
+
+  private var lastReadinessInputs: ReadinessInputs?
+  private var interactionObservation: AnyCancellable?
+  package private(set) var readinessTask: Task<Void, Never>?
+
   public var postMeetingTranscriptionMode: PostMeetingTranscriptionMode {
     savedPostMeetingMode ?? .liveTranscript
   }
 
   public var postMeetingTranscriptionModeNeedsSelection: Bool { savedPostMeetingMode == nil }
 
+  private var restoring = true
+  private var configurationSetDepth = 0
   @Published public private(set) var configuration: ProviderConfiguration {
+    willSet { if !restoring { configurationSetDepth += 1 } }
     didSet {
+      guard !restoring else { return }
+      defer { configurationSetDepth -= 1 }
+      // 凭证发布窗口内，@Published 自动通知回调里再写配置一律撤回，发布完成前不让它插进来。
+      if publication.writing && configurationSetDepth > 1 {
+        restoring = true
+        configuration = oldValue
+        restoring = false
+        return
+      }
+      // 整份配置持久化。旧实例不能因改选其他角色而覆盖另一个实例刚发布的地址。
+      guard ownsConfiguration else {
+        // @Published 的回写会再次触发观察者，借恢复标记跳过，避免无限递归。
+        restoring = true
+        configuration = oldValue
+        restoring = false
+        return
+      }
+      for slot in ProviderSelectionSlot.allCases {
+        let previous = slot.lane.map { oldValue.selection(for: $0) } ?? oldValue.selection(for: slot.role)
+        if previous != currentSelection(slot) { probeSelections[slot, default: 0] &+= 1 }
+      }
+      if oldValue.channels != configuration.channels {
+        // 新增也要登记：没见过这次新增的实例不能再整份覆盖配置，或用同一 ID 新建。
+        if !Set(configuration.channels.map(\.id)).isSubset(of: oldValue.channels.map(\.id)) {
+          publication.layout &+= 1
+          boundLayout = publication.layout
+        }
+        var changed = Set<String>()
+        for var original in oldValue.channels {
+          let updated = configuration.channel(id: original.id)
+          // 展示名变化不影响已经冻结的请求。删除后保留代次，避免同 ID 重建复活旧读取。
+          original.name = updated?.name ?? original.name
+          original.modelDisplayNames = updated?.modelDisplayNames
+          if original != updated { changed.insert(original.id) }
+        }
+        restoring = true
+        for id in changed {
+          publication.targets[id, default: 0] &+= 1
+          boundTargets[id] = publication.targets[id]
+          if let index = configuration.channels.firstIndex(where: { $0.id == id }) {
+            configuration.channels[index].credentialOrigin.version = boundTargets[id, default: 0]
+          }
+        }
+        restoring = false
+      }
+      if oldValue.storage != configuration.storage {
+        // 整份存储配置的代次只管所有权和展示绑定；请求只随实际选中的目标失效。
+        publication.storage &+= 1
+        storageRevision = publication.storage
+        if Self.storageTarget(oldValue.storage) != Self.storageTarget(configuration.storage) {
+          invalidateStorageHealth()
+          publication.storageTarget &+= 1
+          storageTargetRevision = publication.storageTarget
+          postMeetingVersions[.batchASR, default: 0] &+= 1
+        }
+      }
+      for role in Self.postMeetingRoles {
+        let old = oldValue.selection(for: role)
+        let new = configuration.selection(for: role)
+        if old != new || Self.postMeetingChannel(oldValue, role) != Self.postMeetingChannel(configuration, role) {
+          postMeetingVersions[role, default: 0] &+= 1
+        }
+      }
       // 档位偏好变更不清记忆；渠道内容或任一选择(含慢路)的渠道/模型变化使旧请求的回写失效。
       let oldModels = (oldValue.selectionsBySlot.map(\.selection)
         + [oldValue.meetingQASelection].compactMap { $0 }).map {
@@ -169,9 +270,11 @@ public final class ProviderSettingsStore: ObservableObject {
   public let storageConnectionVerified = PassthroughSubject<Void, Never>()
   /// 新旧格式都无法解码时的可诊断错误;旧数据保留未动,不为 nil 时界面上必须能看到。
   @Published public private(set) var migrationFailureMessage: String?
-  /// 每存一次密钥加一。界面要知道「Key 换过了」时看它,不用每次渲染去读钥匙串
-  /// (钥匙串读取在主线程上,更新后首次启动、授权框没点之前会卡住;PR #338 增量评审)。
+  /// 仅保存成功时递增，供界面判断连接测试所用的密钥是否已变。
   @Published public private(set) var secretRevision = 0
+
+  @Published package private(set) var savingCredentials = false
+  private var probeSelections: [ProviderSelectionSlot: UInt64] = [:]
 
   public let registry: ProviderRegistry
   /// ChatGPT 计划用量账户的所有者(App 注入;未注入时 ChatGPT 渠道一律按未登录处理)。
@@ -182,6 +285,200 @@ public final class ProviderSettingsStore: ObservableObject {
   private let healthCheckTransport: any HTTPTransport
   private var storageHealthTask: Task<Void, Never>?
   private var storageHealthGeneration = 0
+  private var storageRevision: UInt64 = 0
+  private var storageTargetRevision: UInt64 = 0
+
+  // 只保留实际选中后端会用到的字段。未选后端的编辑不影响请求和清理。
+  private static func storageTarget(_ storage: StorageConfiguration) -> StorageConfiguration {
+    var target = storage
+    target.kind = storage.selectedKind
+    if storage.selectedKind != .volcengineTOS {
+      target.tosBucket = ""
+      target.tosRegion = ""
+      target.tosSecretEndpointSource = ""
+    }
+    if storage.selectedKind != .azureBlob { target.azureContainerURL = nil }
+    if storage.selectedKind != .cloudflareR2 {
+      target.r2AccountID = nil
+      target.r2Bucket = nil
+    }
+    return target
+  }
+
+  // 只让依赖该目标的会后请求失效。切走又切回同一渠道也不能复用旧结果。
+  private static let postMeetingRoles: [ProviderRole] = [.batchASR, .minutesLLM, .liveSummaryLLM]
+  private var postMeetingVersions: [ProviderRole: Int] = [:]
+
+  // 展示名、其他模型的目录和其他角色的勾选不改变本次请求。
+  private static func postMeetingChannel(
+    _ config: ProviderConfiguration, _ role: ProviderRole
+  ) -> ProviderChannel? {
+    guard let selection = config.selection(for: role),
+      var channel = config.channel(id: selection.channelID)
+    else { return nil }
+    channel.name = ""
+    channel.modelDisplayNames = nil
+    channel.availableModels = []
+    channel.supportedRoles = channel.supportedRoles.intersection([role])
+    channel.modelReasoningLevels = channel.modelReasoningLevels?.filter { $0.key == selection.model }
+    return channel
+  }
+
+  public func postMeetingVersion(_ role: ProviderRole) -> Int {
+    postMeetingVersions[role, default: 0]
+  }
+
+  package struct CredentialReadStamp: Sendable, Equatable {
+    package let channelID: String?
+    package let targetVersion: UInt64
+    package let accounts: [String: UInt64]
+  }
+
+  // 与服务互斥锁同寿命。每个设置实例保留读入配置时的版本，不能在别的实例发布后追认。
+  @MainActor final class Publication {
+    var targets: [String: UInt64] = [:]
+    var accounts: [String: UInt64] = [:]
+    var storage: UInt64 = 0
+    var storageTarget: UInt64 = 0
+    var layout: UInt64 = 0
+    var writing = false
+    var pending: Set<String> = []
+    let readers = NSHashTable<ProviderSettingsStore>.weakObjects()
+  }
+
+  private let publication: Publication
+  private var boundTargets: [String: UInt64] = [:]
+  private var boundLayout: UInt64 = 0
+
+  private var ownsConfiguration: Bool {
+    boundTargets == publication.targets && storageRevision == publication.storage
+      && boundLayout == publication.layout
+  }
+
+  package func requireCurrent(_ channel: ProviderChannel) throws {
+    guard let current = configuration.channel(id: channel.id),
+      current.baseURL == channel.baseURL, current.secretTarget == channel.secretTarget,
+      current.secretReference == channel.secretReference,
+      current.appID == channel.appID,
+      channel.credentialOrigin.version == publication.targets[channel.id, default: 0],
+      boundTargets[channel.id, default: 0] == channel.credentialOrigin.version
+    else { throw PostMeetingSettingsChanged() }
+  }
+
+  /// 只在发起时捕获一次。跨等待始终核对原渠道及全部候选，不重新跟随角色选择。
+  package func captureCredentialRead(channelID: String?, accounts: [String]) throws -> CredentialReadStamp {
+    let stamp = CredentialReadStamp(
+      channelID: channelID,
+      targetVersion: channelID.map { boundTargets[$0, default: 0] } ?? 0,
+      accounts: Dictionary(uniqueKeysWithValues: Set(accounts).map {
+        ($0, publication.accounts[$0, default: 0])
+      }))
+    try validateCredentialRead(stamp)
+    return stamp
+  }
+
+  package func validateCredentialRead(_ stamp: CredentialReadStamp) throws {
+    if let id = stamp.channelID,
+      configuration.channel(id: id) == nil || publication.targets[id, default: 0] != stamp.targetVersion
+    { throw PostMeetingSettingsChanged() }
+    guard policyValid, unavailableAccounts.isDisjoint(with: stamp.accounts.keys),
+      publication.pending.isDisjoint(with: stamp.accounts.keys)
+    else { throw PostMeetingSettingsChanged() }
+    guard stamp.accounts.allSatisfy({ publication.accounts[$0.key, default: 0] == $0.value })
+    else { throw PostMeetingSettingsChanged() }
+  }
+
+  package struct ProbeVersion: Equatable, Sendable {
+    let stamp: CredentialReadStamp
+    let slot: ProviderSelectionSlot?
+    let selection: UInt64
+  }
+
+  package func probeVersion(
+    channel: ProviderChannel, slot: ProviderSelectionSlot? = nil
+  ) -> ProbeVersion? {
+    guard (try? requireCurrent(channel)) != nil else { return nil }
+    let role = slot?.role ?? channel.supportedRoles.first ?? .minutesLLM
+    let slots: [ProviderSecretSlot] = channel.providerID == ChatGPTPlanContract.providerID
+      ? [] : (role == .batchASR ? [.apiKey, .accessToken] : [.apiKey])
+    let accounts = slots.flatMap { channelSecretCandidates(slot: $0, channel: channel, role: role) }
+    guard let stamp = try? captureCredentialRead(channelID: channel.id, accounts: accounts) else { return nil }
+    return ProbeVersion(stamp: stamp, slot: slot, selection: slot.map { probeSelections[$0, default: 0] } ?? 0)
+  }
+
+  private func validateProbe(_ version: ProbeVersion) throws {
+    try validateCredentialRead(version.stamp)
+    if let slot = version.slot, version.selection != probeSelections[slot, default: 0] {
+      throw CancellationError()
+    }
+  }
+
+  private func checkedTransport(
+    _ transport: any HTTPTransport, version: ProbeVersion?
+  ) -> any HTTPTransport {
+    guard let version else { return transport }
+    return transport.checkingAdmission { [self] in
+      try Task.checkCancellation()
+      try validateProbe(version)
+    }
+  }
+
+  private func roleVersion(_ slot: ProviderSelectionSlot, probe: Bool) throws -> ProbeVersion {
+    let (channel, _) = try resolveChannel(in: slot)
+    guard let version = probeVersion(channel: channel, slot: slot) else { throw PostMeetingSettingsChanged() }
+    if probe { return version }
+    return ProbeVersion(stamp: version.stamp, slot: nil, selection: 0)
+  }
+
+  private func noteCredentialChange(_ account: String) {
+    publication.accounts[account, default: 0] &+= 1
+    invalidateDependentRequests(account)
+  }
+
+  private func invalidateDependentRequests(_ account: String) {
+    for role in Self.postMeetingRoles {
+      guard let selection = configuration.selection(for: role),
+        let channel = configuration.channel(id: selection.channelID)
+      else { continue }
+      let slots: [ProviderSecretSlot] = role == .batchASR ? [.apiKey, .accessToken] : [.apiKey]
+      if slots.contains(where: { channelSecretCandidates(slot: $0, channel: channel, role: role).contains(account) }) {
+        postMeetingVersions[role, default: 0] &+= 1
+      }
+    }
+    if storageAccounts.contains(account) {
+      invalidateStorageHealth()
+      postMeetingVersions[.batchASR, default: 0] &+= 1
+    }
+  }
+
+  private var storageAccounts: [String] {
+    let storage = configuration.storage
+    let slots: [ProviderSecretSlot]
+    switch storage.selectedKind {
+    case .volcengineTOS: slots = [.tosAccessKey, .tosSecretKey]
+    case .cloudflareR2: slots = [.r2AccessKey, .r2SecretKey]
+    case .azureBlob: slots = [.azureAccountKey, .azureManagementSAS, .azureReadOnlySAS, .azureSAS]
+    }
+    return slots.map { Self.secretAccount(slot: $0, forStorage: storage) }
+  }
+
+  private func storageTransport(_ transport: any HTTPTransport) throws -> any HTTPTransport {
+    guard storageTargetRevision == publication.storageTarget else { throw PostMeetingSettingsChanged() }
+    let stamp = try captureCredentialRead(channelID: nil, accounts: storageAccounts)
+    return transport.checkingAdmission { [self, storageTargetRevision] in
+      try Task.checkCancellation()
+      guard storageTargetRevision == self.publication.storageTarget else { throw PostMeetingSettingsChanged() }
+      try validateCredentialRead(stamp)
+    }
+  }
+
+  private func invalidateStorageHealth() {
+    storageHealthGeneration &+= 1
+    storageHealthTask?.cancel()
+    storageHealthMessage = nil
+    storageHealthFailureMessage = nil
+  }
+
   private let defaultsKey = "provider-configuration"
   /// 读路径不回写:数据损坏且尚未发生任何显式保存动作时,persist 一律跳过,
   /// 绝不用出厂默认覆盖原始 UserDefaults(旧行为是静默换掉,违反迁移红线)。
@@ -197,14 +494,23 @@ public final class ProviderSettingsStore: ObservableObject {
     secretStore: any ProviderSecretStore = KeychainStore(),
     healthCheckTransport: any HTTPTransport = URLSessionHTTPTransport()
   ) {
+    let publication = (secretStore as? KeychainStore)?.publication ?? Publication()
+    self.publication = publication
+    boundTargets = publication.targets
+    boundLayout = publication.layout
+    storageRevision = publication.storage
+    storageTargetRevision = publication.storageTarget
     self.registry = registry
     self.defaults = defaults
     self.secretStore = secretStore
     self.healthCheckTransport = healthCheckTransport
     configuration = registry.defaultConfiguration()
+    publication.readers.add(self)
+    applyAccountPolicy()
     defer {
+      restoring = false
       migratePostMeetingTranscriptionMode()
-      updateCloudTranscriptionReadiness(load: nil)
+      updateCloudTranscriptionReadiness(probe: false)
     }
 
     guard let data = defaults.data(forKey: defaultsKey) else {
@@ -237,7 +543,11 @@ public final class ProviderSettingsStore: ObservableObject {
       // 盘上旧数据保持原样,首次显式保存才写新格式与迁移后的 Keychain 引用。
       configuration = Self.migratingConfiguration(from: legacy, registry: registry)
     } else {
-      configuration = sanitizedSaved
+      var restored = sanitizedSaved
+      for i in restored.channels.indices {
+        restored.channels[i].credentialOrigin.version = boundTargets[restored.channels[i].id, default: 0]
+      }
+      configuration = restored
     }
   }
 
@@ -256,11 +566,29 @@ public final class ProviderSettingsStore: ObservableObject {
     setPostMeetingTranscriptionMode(cloudConfigured ? .cloudBatch : .liveTranscript)
   }
 
-  public func refreshCloudTranscriptionReadiness() {
-    updateCloudTranscriptionReadiness(load: (secretStore as? KeychainStore)?.nonInteractiveReader())
+  /// 首次实际探测时订阅，避免依赖宿主接线，也不让仅构造设置的宿主触发钥匙串访问。
+  private func observeKeychainInteractions() {
+    guard interactionObservation == nil else { return }
+    interactionObservation = NotificationCenter.default.publisher(for: SystemSecurityItemAccess.interactionEnded)
+      .sink { @Sendable [weak self] _ in
+        Task { @MainActor [weak self] in
+          // 在途探测仍显示上一次结果，可能已经读到忙，尚未回到主线程。
+          guard let self, readinessTask?.isCancelled == false
+            || cloudTranscriptionReadiness == .credentialsUnconfirmed
+            || cleanupStorageAvailable == nil else { return }
+          refreshCloudTranscriptionReadiness()
+        }
+      }
   }
 
-  private func updateCloudTranscriptionReadiness(load: ((String) throws -> String?)?) {
+  public func refreshCloudTranscriptionReadiness() {
+    updateCloudTranscriptionReadiness(probe: true)
+  }
+
+  private func updateCloudTranscriptionReadiness(probe: Bool) {
+    // 非交互查询要独占 Security 交互开关。等旧查询退出再开始，避免自己的探测互相报忙。
+    let previous = readinessTask
+    previous?.cancel()
     var missing: [ProviderRuntimeConfigurationError] = []
     func check<Value>(_ requirements: () throws -> Value) -> Value? {
       do {
@@ -274,20 +602,57 @@ public final class ProviderSettingsStore: ObservableObject {
     }
     let batch = check { try makeVolcengineBatchRequirements() }
     let storage = check { try CloudStorageRequirements(configuration.storage) }
-    guard let batch, let storage, let load else {
+    // 仅当依赖的非密配置改变时撤下旧结果。切换 Pro 模式等无关保存不应闪回未知。
+    let inputs = ReadinessInputs(batch: batch, storage: configuration.storage, missing: missing)
+    if inputs != lastReadinessInputs {
       cloudTranscriptionReadiness = missing.isEmpty ? .credentialsUnconfirmed : .missing(missing)
-      return
     }
-    let authentication = check {
-      try batch.authentication { try Self.firstAvailableSecret($0, load: load) }
+    if inputs.storage != lastReadinessInputs?.storage {
+      cleanupStorageAvailable = storage == nil ? false : nil
     }
-    let storageConfiguration = check { try storage.resolve(load: load) }
-    if !missing.isEmpty {
-      cloudTranscriptionReadiness = .missing(missing)
-    } else {
-      cloudTranscriptionReadiness =
-        authentication != nil && storageConfiguration != nil ? .ready : .credentialsUnconfirmed
+    lastReadinessInputs = inputs
+    checkingStorageCredentials = probe && cleanupStorageAvailable == nil && secretStore is KeychainStore
+    guard probe, let storage, let keychain = secretStore as? KeychainStore else { return }
+    observeKeychainInteractions()
+    let knownMissing = missing
+    readinessTask = Task { [weak self] in
+      await previous?.value
+      guard !Task.isCancelled else { return }
+      let result = await Task.detached(priority: .userInitiated) {
+        Self.probeReadiness(batch: batch, storage: storage, missing: knownMissing,
+          load: keychain.nonInteractiveReader())
+      }.value
+      guard let self, !Task.isCancelled else { return }
+      readinessTask = nil
+      cleanupStorageAvailable = result.storage
+      checkingStorageCredentials = false
+      cloudTranscriptionReadiness = result.cloud
     }
+  }
+
+  private nonisolated static func probeReadiness(
+    batch: VolcengineBatchRequirements?, storage: CloudStorageRequirements,
+    missing: [ProviderRuntimeConfigurationError], load: (String) throws -> String?
+  ) -> (cloud: CloudTranscriptionReadiness, storage: Bool?) {
+    var issues = missing
+    var authenticated = false
+    if let batch {
+      do {
+        _ = try batch.authentication { try firstAvailableSecret($0, load: load) }
+        authenticated = true
+      } catch let issue as ProviderRuntimeConfigurationError { issues.append(issue) }
+      catch {} // 暂不可读，不能当作缺项。
+    }
+    let available: Bool?
+    do {
+      _ = try storage.resolve(load: load)
+      available = true
+    } catch let issue as ProviderRuntimeConfigurationError {
+      issues.append(issue)
+      available = false
+    } catch { available = nil }
+    if !issues.isEmpty { return (.missing(issues), available) }
+    return (authenticated && available == true ? .ready : .credentialsUnconfirmed, available)
   }
 
   // MARK: - 旧格式迁移(内存级,读路径不回写)
@@ -383,17 +748,44 @@ public final class ProviderSettingsStore: ObservableObject {
   // MARK: - 旧绑定表示的读取(投影,供 UI 与历史快照沿用)
 
   public func binding(for role: ProviderRole) -> RoleProviderBinding {
-    guard let saved = configuration.binding(for: role) else {
-      return registry.defaultBinding(for: role)
+    guard var saved = configuration.binding(for: role) else {
+      var fallback = registry.defaultBinding(for: role)
+      fallback.credentialOrigin = bindingOrigin(for: role)
+      return fallback
     }
     // 防御：若持久化的 providerID 在当前 registry 里已解析不出供应商
     // （例如未来供应商改名/下线后读到旧存档），不要把这个悬空绑定交给界面渲染——
     // 那会让厂商专属字段（如火山引擎的 TOS 分区）按错误的“通用”分支显示。
     // 干净地退回默认绑定，比展示一个 ID 对不上号的表单更安全。
     guard registry.provider(id: saved.providerID, for: role) != nil else {
-      return registry.defaultBinding(for: role)
+      var fallback = registry.defaultBinding(for: role)
+      fallback.credentialOrigin = bindingOrigin(for: role)
+      return fallback
     }
+    saved.credentialOrigin = bindingOrigin(for: role)
     return saved
+  }
+
+  private func bindingOrigin(for role: ProviderRole) -> CredentialOrigin {
+    let id = configuration.selection(for: role)?.channelID
+    return CredentialOrigin(
+      version: storageRevision, channelID: id, target: id.map { boundTargets[$0, default: 0] } ?? 0)
+  }
+
+  /// 整绑定只按展示时的原渠道和存储代次核对，不在提交时改签当前版本。凭证写入也递增这些代次。
+  private func requireBound(_ binding: RoleProviderBinding, storage: Bool) throws {
+    let origin = binding.credentialOrigin
+    guard origin.channelID == configuration.selection(for: binding.role)?.channelID
+    else { throw PostMeetingSettingsChanged() }
+    if let id = origin.channelID {
+      guard configuration.channel(id: id) != nil, boundTargets[id, default: 0] == origin.target,
+        publication.targets[id, default: 0] == origin.target
+      else { throw PostMeetingSettingsChanged() }
+    }
+    if storage {
+      guard storageRevision == publication.storage, origin.version == storageRevision
+      else { throw PostMeetingSettingsChanged() }
+    }
   }
 
   public func bindings(for language: MeetingLanguage) -> [RoleProviderBinding] {
@@ -680,10 +1072,14 @@ public final class ProviderSettingsStore: ObservableObject {
     persist()
   }
 
-  /// 旧 UI 的整绑定写入入口(兼容层):连接信息(providerID/地址/APP ID)落到渠道,
-  /// 模型/推理档位/角色专属字段落到角色选择,存储字段落到独立存储配置。
-  /// 渠道被多个角色共享时新建渠道而不是就地改——绝不让一次编辑悄悄改动其他角色。
+  /// 旧 UI 的整绑定写入入口(兼容层):模型/推理档位/角色专属字段落到角色选择,存储字段落到独立存储配置。
+  /// 只收展示时取得、渠道和存储代次仍未变的绑定，过期即忽略。连接信息(providerID/地址/APP ID)
+  /// 与当前渠道不同时只改选或新建渠道，绝不就地改已有渠道的地址而沿用它的凭证。
   public func update(_ binding: RoleProviderBinding) {
+    guard (try? requireBound(binding, storage: binding.role == .batchASR)) != nil else {
+      logger.notice("整绑定写入已过期，未保存")
+      return
+    }
     allowPersist = true
     let safeBinding = Self.sanitizingAzureContainerURL(in: binding)
     syncChannelAndSelection(for: safeBinding)
@@ -716,26 +1112,8 @@ public final class ProviderSettingsStore: ObservableObject {
         && $0.supportedRoles.contains(binding.role)
     }) {
       targetChannelID = reusable.id
-    } else if let current = currentChannel,
-      (current.providerID == ChatGPTPlanContract.providerID)
-        == (binding.providerID == ChatGPTPlanContract.providerID),
-      !configuration.selectionsBySlot.contains(where: {
-        $0.selection.channelID == current.id && $0.slot != ProviderSelectionSlot(role: binding.role)
-      }),
-      configuration.meetingQASelection?.channelID != current.id
-    {
-      // 只被本处选择引用:就地改连接信息,渠道 ID 不变。会中总结的旧入口代表快路,
-      // 慢路(含跟随快路的隐式慢路)也算另一处引用——就地改会让慢路的地址悄悄跟着变。
-      var updated = current
-      updated.providerID = binding.providerID
-      updated.baseURL = binding.baseURL
-      updated.appID = binding.appID
-      if let index = configuration.channels.firstIndex(where: { $0.id == current.id }) {
-        configuration.channels[index] = updated
-      }
-      targetChannelID = current.id
     } else {
-      // 认证类型改变、渠道被其他角色共享或选择悬空时另用 ID;
+      // 连接信息变了就另用 ID:原渠道的地址和凭证保持一致,共用它的角色也不受影响;
       // 原 ChatGPT 渠道必须留下,让用户仍能退出或重试清理。
       targetChannelID =
         findOrCreateChannel(
@@ -880,11 +1258,15 @@ public final class ProviderSettingsStore: ObservableObject {
   /// 会中问答的单独选择不参与引用完整性检查;它引用的渠道被删、不再支持会中总结,
   /// 或声明的模型里没有它用的模型时,清回 nil,回到跟随慢路。
   private func dropInvalidMeetingQASelection() {
+    Self.dropInvalidMeetingQASelection(in: &configuration)
+  }
+
+  private static func dropInvalidMeetingQASelection(in configuration: inout ProviderConfiguration) {
     guard let qa = configuration.meetingQASelection else { return }
     guard let channel = configuration.channel(id: qa.channelID),
       channel.supportedRoles.contains(.liveSummaryLLM),
       channel.availableModels.isEmpty
-        || Self.declaredModel(matching: qa.model, in: channel.availableModels) != nil
+        || declaredModel(matching: qa.model, in: channel.availableModels) != nil
     else {
       configuration.meetingQASelection = nil
       return
@@ -893,17 +1275,46 @@ public final class ProviderSettingsStore: ObservableObject {
 
   // MARK: - 渠道 CRUD 与角色选择(新信息架构的核心 API)
 
-  /// 创建渠道。凭证不进这里:保存后另用 `saveSecret` 按渠道账户写入 Keychain。
+  /// 创建渠道。`id` 是新建表单打开时预先生成的渠道 ID(不给就现生成),`secrets` 是表单里一起填的
+  /// 凭证(ui-polish D-13)。一次保存:校验 → 编码候选配置 → 一次提交密钥 → 发布配置,
+  /// 前一步失败后面都不做,钥匙串和配置都不变。
   @discardableResult
   public func createChannel(
+    id requestedID: String? = nil,
     name: String,
     providerID: String,
     baseURL: String,
     appID: String = "",
     supportedRoles: Set<ProviderRole>,
     availableModels: [String] = [],
-    supportedReasoningLevels: Set<ReasoningEffortLevel>? = nil
+    supportedReasoningLevels: Set<ReasoningEffortLevel>? = nil,
+    secrets: [ProviderSecretSlot: String] = [:]
   ) throws -> ProviderChannel {
+    guard requestedID == nil || requestedID != pendingChannelID else { throw CancellationError() }
+    let plan = try prepareCreation(
+      id: requestedID, name: name, providerID: providerID, baseURL: baseURL, appID: appID,
+      supportedRoles: supportedRoles, availableModels: availableModels,
+      supportedReasoningLevels: supportedReasoningLevels, secrets: secrets)
+    try commitChannelSave(plan)
+    return configuration.channel(id: plan.channel.id) ?? plan.channel
+  }
+
+  private typealias ChannelSave = (
+    candidate: ProviderConfiguration, channel: ProviderChannel, changes: [String: String?],
+    tombstones: Set<String>
+  )
+
+  private func prepareCreation(
+    id requestedID: String? = nil,
+    name: String,
+    providerID: String,
+    baseURL: String,
+    appID: String = "",
+    supportedRoles: Set<ProviderRole>,
+    availableModels: [String] = [],
+    supportedReasoningLevels: Set<ReasoningEffortLevel>? = nil,
+    secrets: [ProviderSecretSlot: String] = [:]
+  ) throws -> ChannelSave {
     allowPersist = true
     let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmedName.isEmpty else {
@@ -919,8 +1330,11 @@ public final class ProviderSettingsStore: ObservableObject {
         throw ProviderChannelError.invalidBaseURL(baseURL)
       }
     }
-    let id = UUID().uuidString
-    let channel = ProviderChannel(
+    let id = requestedID ?? UUID().uuidString
+    guard configuration.channel(id: id) == nil, !retiredIDs.contains(id) else {
+      throw ProviderChannelError.channelIDInUse
+    }
+    var channel = ProviderChannel(
       id: id,
       name: trimmedName,
       providerID: providerID,
@@ -931,14 +1345,37 @@ public final class ProviderSettingsStore: ObservableObject {
       availableModels: availableModels,
       supportedReasoningLevels: supportedReasoningLevels
     )
-    configuration.channels.append(channel)
-    persist()
-    return channel
+    // 新建渠道只用这次填的鉴权(ui-polish D-13 第 2a 行):不回落旧版按角色、服务商和地址派生的账户。
+    // 否则新建火山只填 APP ID 加 Access Token 时,旧派生账户里的 API Key 会优先生效。
+    channel.readsOwnSecretsOnly = true
+    let changes = Self.secretChanges(filled: secrets, for: channel)
+    // 写后未证实的新建 ID 只能由原表单整组重存，不能被空提交或部分重填占用。
+    let own = Set(secretSlots(providerID: providerID).map { Self.secretAccount(slot: $0, for: channel) })
+    guard isolatedGroups.allSatisfy({ own.isDisjoint(with: $0) || Set(changes.keys).isSuperset(of: $0) })
+    else { throw PostMeetingSettingsChanged() }
+    var candidate = configuration
+    candidate.channels.append(channel)
+    let unfilled = secretSlots(providerID: providerID).filter { !Self.isFilled(secrets[$0]) }
+    return (candidate, channel, changes, Set(unfilled.map { Self.secretAccount(slot: $0, for: channel) }))
   }
 
   /// 编辑渠道:ID 及其 ChatGPT / 非 ChatGPT 认证类型不可变;
   /// 不得把仍引用它的角色移出能力集(引用完整性)。
-  public func updateChannel(_ channel: ProviderChannel) throws {
+  ///
+  /// `secrets` 是表单里一起填的密钥,和配置在同一次保存里生效(ui-polish D-13):校验 → 编码候选
+  /// 配置 → 一次提交密钥 → 发布配置。改目标(换服务商或换源)时必须带上新目标的必填密钥;
+  /// 提交时删掉新服务商用得到、这次没填的槽位,并让渠道只读本渠道账户,旧目标的钥匙不再被读到。
+  public func updateChannel(
+    _ channel: ProviderChannel, secrets: [ProviderSecretSlot: String] = [:]
+  ) throws {
+    guard channel.id != pendingChannelID else { throw CancellationError() }
+    let plan = try prepareUpdate(channel, secrets: secrets)
+    try commitChannelSave(plan)
+  }
+
+  private func prepareUpdate(
+    _ channel: ProviderChannel, secrets: [ProviderSecretSlot: String]
+  ) throws -> ChannelSave {
     allowPersist = true
     guard let index = configuration.channels.firstIndex(where: { $0.id == channel.id }) else {
       throw ProviderChannelError.notFound(channelID: channel.id)
@@ -999,9 +1436,332 @@ public final class ProviderSettingsStore: ObservableObject {
     var sanitized = channel
     sanitized.name = trimmedName
     sanitized.baseURL = trimmedURL
-    configuration.channels[index] = sanitized
-    dropInvalidMeetingQASelection()
-    persist()
+    let stored = configuration.channels[index]
+    var secretChanges: [String: String?]
+    if channel.providerID != ChatGPTPlanContract.providerID,
+      stored.secretTarget != sanitized.secretTarget
+    {
+      guard requiredSecretsFilled(providerID: sanitized.providerID, appID: sanitized.appID, secrets: secrets)
+      else { throw ProviderChannelError.retargetRequiresSecret(channelName: trimmedName) }
+      sanitized.legacySecretAccountBase = nil
+      sanitized.readsOwnSecretsOnly = true
+      secretChanges = Self.secretChanges(filled: secrets, for: sanitized)
+      for slot in secretSlots(providerID: sanitized.providerID) where !Self.isFilled(secrets[slot]) {
+        secretChanges[Self.secretAccount(slot: slot, for: sanitized)] = .some(nil)
+      }
+    } else {
+      secretChanges = Self.secretChanges(filled: secrets, for: sanitized)
+    }
+    var candidate = configuration
+    candidate.channels[index] = sanitized
+    Self.dropInvalidMeetingQASelection(in: &candidate)
+    return (candidate, sanitized, secretChanges, [])
+  }
+
+  /// 这家服务商用得到的密钥槽位:火山两把,其他要密钥的一把,本机引擎和 ChatGPT 没有。
+  public func secretSlots(providerID: String) -> [ProviderSecretSlot] {
+    guard let descriptor = registry.providers.first(where: { $0.id == providerID }),
+      descriptor.requiresAPIKey
+    else { return [] }
+    return descriptor.asrVendorKind == .volcengine ? [.apiKey, .accessToken] : [.apiKey]
+  }
+
+  /// 必填密钥是否齐:火山是 API Key,或 APP ID 加 Access Token;其他要密钥的是 API Key。
+  public func requiredSecretsFilled(
+    providerID: String, appID: String, secrets: [ProviderSecretSlot: String]
+  ) -> Bool {
+    let slots = secretSlots(providerID: providerID)
+    guard !slots.isEmpty else { return true }
+    if Self.isFilled(secrets[.apiKey]) { return true }
+    return slots.contains(.accessToken) && Self.isFilled(appID) && Self.isFilled(secrets[.accessToken])
+  }
+
+  private static func isFilled(_ value: String?) -> Bool {
+    !(value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  /// 填了的密钥(空白算没填,不写也不清旧值)按渠道账户展开,去首尾空白。
+  private static func secretChanges(
+    filled secrets: [ProviderSecretSlot: String], for channel: ProviderChannel
+  ) -> [String: String?] {
+    var changes: [String: String?] = [:]
+    for (slot, value) in secrets where isFilled(value) {
+      changes[secretAccount(slot: slot, for: channel)] =
+        value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    return changes
+  }
+
+  // 只互斥设置写入。已进入读改写的操作必须结算，即使视图随后消失。
+  private var pendingChannelID: String?
+
+  // 仅记录非密账户名。每组必须整笔重存，不能以单槽重试放行其他未核实的槽。
+  private var retiredIDs: Set<String> {
+    Set(defaults.stringArray(forKey: "provider-retired-channel-ids") ?? [])
+  }
+
+  private var policyValid: Bool {
+    let groups = defaults.object(forKey: "provider-unconfirmed-writes")
+    let retired = defaults.object(forKey: "provider-retired-channel-ids")
+    guard retired == nil || retired is [String] else { return false }
+    let removed = defaults.object(forKey: "provider-removed-slots")
+    return (groups == nil || groups is [[String]]) && (removed == nil || removed is [String])
+  }
+
+  private var isolatedGroups: [[String]] {
+    defaults.array(forKey: "provider-unconfirmed-writes") as? [[String]] ?? []
+  }
+
+  private var unavailableAccounts: Set<String> { Set(isolatedGroups.joined()) }
+  private var removedAccounts: Set<String> {
+    Set(defaults.stringArray(forKey: "provider-removed-slots") ?? [])
+  }
+
+  private func applyAccountPolicy() {
+    (secretStore as? KeychainStore)?.setAccountPolicy(
+      unavailable: unavailableAccounts, removed: removedAccounts, valid: policyValid)
+  }
+
+  private func setIsolation(_ groups: [[String]]) throws {
+    defaults.set(groups, forKey: "provider-unconfirmed-writes")
+    applyAccountPolicy()
+    guard policyValid, isolatedGroups == groups else { throw PostMeetingSettingsChanged() }
+  }
+
+  private func confirmRemoval(_ changes: [String: String?]) throws {
+    let keys = Set(changes.keys)
+    var removed = removedAccounts.subtracting(keys)
+    for (account, value) in changes where value == nil { removed.insert(account) }
+    if removed != removedAccounts {
+      defaults.set(removed.sorted(), forKey: "provider-removed-slots")
+      guard policyValid, removedAccounts == removed else { throw PostMeetingSettingsChanged() }
+    }
+  }
+
+  // 写前封住的账户在配置、代次和摘要都落定前保持隔离。只清隔离和摘要，通知留到写入结束。
+  private func clearIsolation(_ changes: [String: String?]) throws {
+    let keys = Set(changes.keys)
+    try setIsolation(isolatedGroups.filter { !keys.isSuperset(of: $0) })
+    for reader in publication.readers.allObjects where reader !== self {
+      for key in keys { reader.invalidateDigests(savedAccount: key) }
+    }
+  }
+
+  /// 新建渠道没填的槽位禁回退：同 ID 的总包项和独立旧项在显式保存新钥前都不可读。
+  private func tombstone(_ accounts: Set<String>) throws {
+    let removed = removedAccounts.union(accounts)
+    guard removed != removedAccounts else { return }
+    defaults.set(removed.sorted(), forKey: "provider-removed-slots")
+    applyAccountPolicy()
+    guard policyValid, removedAccounts == removed else { throw PostMeetingSettingsChanged() }
+  }
+
+  private func beginWrite(_ changes: [String: String?]) throws -> [[String]] {
+    guard ownsConfiguration else { throw PostMeetingSettingsChanged() }
+    guard !publication.writing else { throw CancellationError() }
+    let keys = Set(changes.keys)
+    let previous = isolatedGroups
+    guard policyValid, previous.allSatisfy({ keys.isDisjoint(with: $0) || keys.isSuperset(of: $0) })
+    else { throw PostMeetingSettingsChanged() }
+    try setIsolation(previous.filter { keys.isDisjoint(with: $0) } + [keys.sorted()])
+    publication.writing = true
+    publication.pending = keys
+    savingCredentials = true
+    for account in keys {
+      publication.accounts[account, default: 0] &+= 1
+      invalidateDependentRequests(account)
+    }
+    return previous
+  }
+
+  /// 写入占用保持到发布结束，之后才通知其他实例。观察者重入只会被拒或看到完整的新组合。
+  private func endWrite() {
+    publication.writing = false
+    publication.pending = []
+    savingCredentials = false
+    for reader in publication.readers.allObjects where reader !== self {
+      reader.objectWillChange.send()
+    }
+  }
+
+  private func settleFailedCommit(_ error: Error, previous: [[String]]) throws {
+    if !(error is KeychainStore.UnconfirmedWrite) {
+      try setIsolation(previous)
+    }
+    objectWillChange.send()
+    invalidateDigests(savedAccount: nil)
+  }
+
+  /// 仅供无生产调用方的同步兼容入口。与异步写入共用准入、发布和结算。
+  private func writeSynchronously(
+    _ changes: [String: String?], candidates: Set<String>, single: Bool = false,
+    publish: () throws -> Void
+  ) throws {
+    let previous = try beginWrite(changes)
+    defer { endWrite() }
+    do {
+      try Self.commit(changes, candidates: candidates, single: single, to: secretStore)
+    } catch {
+      try settleFailedCommit(error, previous: previous)
+      throw error
+    }
+    try publish()
+  }
+
+  private nonisolated static func commit(
+    _ changes: [String: String?], candidates: Set<String>, single: Bool, to secretStore: any ProviderSecretStore
+  ) throws {
+    if let keychain = secretStore as? KeychainStore {
+      try keychain.commitVerified(changes, candidates: candidates.union(changes.keys))
+    } else if single, let (account, value) = changes.first, let value {
+      try secretStore.save(value, account: account)
+    } else {
+      try secretStore.commit(changes)
+    }
+  }
+
+  private func writeCredentials(
+    _ changes: [String: String?], candidates: Set<String>, single: Bool = false,
+    publish: () throws -> Void
+  ) async throws {
+    try Task.checkCancellation()
+    let previous = try beginWrite(changes)
+    defer { endWrite() }
+    do {
+      try await Task.detached(priority: .userInitiated) { [secretStore] in
+        try Self.commit(changes, candidates: candidates, single: single, to: secretStore)
+      }.value
+    } catch {
+      try settleFailedCommit(error, previous: previous)
+      throw error
+    }
+    try publish()
+  }
+
+  private func candidateAccounts(for channel: ProviderChannel) -> Set<String> {
+    var accounts = Set<String>()
+    for role in channel.supportedRoles {
+      for slot in secretSlots(providerID: channel.providerID) {
+        accounts.formUnion(channelSecretCandidates(slot: slot, channel: channel, role: role))
+      }
+    }
+    return accounts
+  }
+
+  // 凭证改动也是目标改动。持有旧渠道对象或旧绑定的调用方不能再读到这次写入的新钥。
+  private func noteCredentialTargets(_ accounts: Set<String>, skipping added: Set<String> = []) {
+    var channels = configuration.channels
+    for index in channels.indices where !added.contains(channels[index].id)
+      && !candidateAccounts(for: channels[index]).isDisjoint(with: accounts) {
+      let id = channels[index].id
+      publication.targets[id, default: 0] &+= 1
+      boundTargets[id] = publication.targets[id]
+      channels[index].credentialOrigin.version = boundTargets[id, default: 0]
+    }
+    configuration.channels = channels
+    let storage = configuration.storage
+    let storageSlots: [ProviderSecretSlot] = [
+      .tosAccessKey, .tosSecretKey, .r2AccessKey, .r2SecretKey,
+      .azureAccountKey, .azureManagementSAS, .azureReadOnlySAS, .azureSAS,
+    ]
+    if storageSlots.contains(where: { accounts.contains(Self.secretAccount(slot: $0, forStorage: storage)) }) {
+      publication.storage &+= 1
+      storageRevision = publication.storage
+    }
+  }
+
+  package func saveChannelDraft(
+    _ channel: ProviderChannel, creating: Bool, secrets: [ProviderSecretSlot: String]
+  ) async throws -> ProviderChannel {
+    try Task.checkCancellation()
+    guard !savingCredentials else { throw CancellationError() }
+    guard ownsConfiguration, creating || channel.credentialOrigin.version == boundTargets[channel.id, default: 0]
+    else { throw PostMeetingSettingsChanged() }
+    let plan = try creating
+      ? prepareCreation(
+        id: channel.id, name: channel.name, providerID: channel.providerID,
+        baseURL: channel.baseURL, appID: channel.appID, supportedRoles: channel.supportedRoles,
+        availableModels: channel.availableModels, secrets: secrets)
+      : prepareUpdate(channel, secrets: secrets)
+    var candidate = plan.candidate
+    var data = try JSONEncoder().encode(candidate)
+    if plan.changes.isEmpty {
+      try publishChannel(candidate, data: data, secretChanges: [:], tombstones: plan.tombstones)
+    } else {
+      let original = configuration
+      pendingChannelID = channel.id
+      defer { pendingChannelID = nil }
+      var candidates = candidateAccounts(for: plan.channel)
+      if let old = original.channel(id: channel.id) { candidates.formUnion(candidateAccounts(for: old)) }
+      try await writeCredentials(plan.changes, candidates: candidates) {
+        // 等待期间目录刷新、其他设置可能变化，仅发布当前编辑的渠道。
+        if configuration != original {
+          candidate = configuration
+          if let index = candidate.channels.firstIndex(where: { $0.id == channel.id }) {
+            candidate.channels[index] = plan.channel
+          } else {
+            candidate.channels.append(plan.channel)
+          }
+          Self.dropInvalidMeetingQASelection(in: &candidate)
+          data = try JSONEncoder().encode(candidate)
+        }
+        try publishChannel(candidate, data: data, secretChanges: plan.changes, tombstones: plan.tombstones)
+      }
+    }
+    return configuration.channel(id: plan.channel.id) ?? plan.channel
+  }
+
+  /// 仅供同步兼容入口。设置页只有不含密钥的保存走这里。
+  private func commitChannelSave(_ plan: ChannelSave) throws {
+    let data = try JSONEncoder().encode(plan.candidate)
+    guard !plan.changes.isEmpty else {
+      return try publishChannel(plan.candidate, data: data, secretChanges: [:], tombstones: plan.tombstones)
+    }
+    var candidates = candidateAccounts(for: plan.channel)
+    if let old = configuration.channel(id: plan.channel.id) { candidates.formUnion(candidateAccounts(for: old)) }
+    try writeSynchronously(plan.changes, candidates: candidates) {
+      try publishChannel(plan.candidate, data: data, secretChanges: plan.changes, tombstones: plan.tombstones)
+    }
+  }
+
+  private func publishChannel(
+    _ candidate: ProviderConfiguration, data: Data, secretChanges: [String: String?],
+    tombstones: Set<String>
+  ) throws {
+    guard !insidePublishCallback else { throw CancellationError() }
+    guard ownsConfiguration, policyValid else { throw PostMeetingSettingsChanged() }
+    if !secretChanges.isEmpty { try confirmRemoval(secretChanges) }
+    try tombstone(tombstones)
+    let previous = defaults.data(forKey: defaultsKey)
+    if allowPersist {
+      defaults.set(data, forKey: defaultsKey)
+      guard defaults.data(forKey: defaultsKey) == data else {
+        for account in secretChanges.keys { invalidateDigests(savedAccount: account) }
+        throw PostMeetingSettingsChanged()
+      }
+    }
+    if !secretChanges.isEmpty {
+      do {
+        try clearIsolation(secretChanges)
+      } catch {
+        // 解除隔离被拒，保留原表单及其绑定供整组重试。绝不回写旧凭证包。
+        defaults.set(previous, forKey: defaultsKey)
+        if defaults.data(forKey: defaultsKey) != previous { configuration = candidate }
+        throw error
+      }
+    }
+    let added = Set(candidate.channels.map(\.id)).subtracting(configuration.channels.map(\.id))
+    configuration = candidate
+    if !secretChanges.isEmpty {
+      for account in secretChanges.keys {
+        noteCredentialChange(account)
+        invalidateDigests(savedAccount: account)
+      }
+      // 本次新建的渠道此前没有可持有的旧对象。
+      noteCredentialTargets(Set(secretChanges.keys), skipping: added)
+      secretRevision += 1
+    }
+    refreshCloudTranscriptionReadiness()
   }
 
   /// 删除渠道:仍被任一角色选择引用的渠道不能删(错误列出全部引用角色)。
@@ -1013,6 +1773,7 @@ public final class ProviderSettingsStore: ObservableObject {
       throw ProviderChannelError.notFound(channelID: id)
     }
     func checkReferences() throws {
+      guard id != pendingChannelID else { throw CancellationError() }
       guard configuration.channel(id: id) != nil else {
         throw ProviderChannelError.notFound(channelID: id)
       }
@@ -1025,6 +1786,10 @@ public final class ProviderSettingsStore: ObservableObject {
     func removeConfiguration() throws {
       // 认证检查跨 actor 返回后,用户可能已经把某一路切到此渠道。
       try checkReferences()
+      try requireCurrent(channel)
+      let retired = retiredIDs.union([id])
+      defaults.set(retired.sorted(), forKey: "provider-retired-channel-ids")
+      guard retiredIDs == retired else { throw PostMeetingSettingsChanged() }
       configuration.channels.removeAll { $0.id == id }
       dropInvalidMeetingQASelection()
       persist()
@@ -1069,6 +1834,8 @@ public final class ProviderSettingsStore: ObservableObject {
   }
 
   private func selectChannel(channelID: String, in slot: ProviderSelectionSlot) throws {
+    guard ownsConfiguration else { throw PostMeetingSettingsChanged() }
+    guard channelID != pendingChannelID else { throw CancellationError() }
     let role = slot.role
     allowPersist = true
     guard let channel = configuration.channel(id: channelID) else {
@@ -1095,6 +1862,16 @@ public final class ProviderSettingsStore: ObservableObject {
       selection.automaticLanguageRouting = false
     }
     storeSelection(selection, in: slot)
+    persist()
+  }
+
+  public var speakerDiarizationEnabled: Bool {
+    configuration.speakerDiarizationEnabled ?? false
+  }
+
+  public func setSpeakerDiarization(_ enabled: Bool) {
+    allowPersist = true
+    configuration.speakerDiarizationEnabled = enabled ? true : nil
     persist()
   }
 
@@ -1126,6 +1903,7 @@ public final class ProviderSettingsStore: ObservableObject {
     guard let selection = currentSelection(slot) else {
       throw ProviderRuntimeConfigurationError.missingRoleSelection(role)
     }
+    guard selection.channelID != pendingChannelID else { throw CancellationError() }
     guard let channel = configuration.channel(id: selection.channelID) else {
       throw ProviderRuntimeConfigurationError.unknownChannel(
         role,
@@ -1172,26 +1950,62 @@ public final class ProviderSettingsStore: ObservableObject {
   /// ——而格式正确、仅签名错时它返回的是 401。两者含义完全不同,不能让空格伪装成凭证错误。
   ///
   /// 密钥本身不含首尾空白(各家控制台生成的都是 base64/hex),因此 trim 不会损坏合法值。
-  public func saveSecret(
+  package func saveSecret(
     _ value: String,
     slot: ProviderSecretSlot,
     for binding: RoleProviderBinding
   ) throws {
     allowPersist = true
-    let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    switch secretDestination(slot: slot, for: binding) {
-    case .channel(let channel):
-      try secretStore.save(value, account: Self.secretAccount(slot: slot, for: channel))
-    case .storage(let storage):
-      try secretStore.save(value, account: Self.secretAccount(slot: slot, forStorage: storage))
-    case .legacy(let account):
-      try secretStore.save(value, account: account)
-    }
-    secretRevision += 1
-    refreshCloudTranscriptionReadiness()
+    let account = try boundDestination(slot, binding)
+    try saveSecret(value, account: account)
     if binding.role == .batchASR {
       scheduleStorageHealthCheck()
     }
+  }
+
+  // SwiftUI 同一帧会多次询问同一组候选。只保留末四位和状态，按实际账户隔离。
+  private var digestRevision = 0
+  private var digestCache: [[String]: StoredSecretSummary] = [:]
+
+  package func summary(slot: ProviderSecretSlot, for binding: RoleProviderBinding) -> StoredSecretSummary {
+    guard (try? boundDestination(slot, binding)) != nil else { return .unconfirmed }
+    return switch secretDestination(slot: slot, for: binding) {
+    case .channel(let channel):
+      summary(accounts: channelSecretCandidates(slot: slot, channel: channel, role: binding.role))
+    case .storage(let storage):
+      summary(accounts: [Self.secretAccount(slot: slot, forStorage: storage)])
+    case .legacy(let account):
+      summary(accounts: [account])
+    }
+  }
+
+  package func summary(slot: ProviderSecretSlot, forChannel channel: ProviderChannel) -> StoredSecretSummary {
+    // 旧对象或别的实例已改写的目标不显示末四位，避免把新钥摘要贴到旧地址上。
+    guard (try? requireCurrent(channel)) != nil else { return .unconfirmed }
+    return summary(accounts: channelSecretCandidates(slot: slot, channel: channel,
+      role: channel.supportedRoles.first ?? .batchASR))
+  }
+
+  private func summary(accounts: [String]) -> StoredSecretSummary {
+    guard policyValid, unavailableAccounts.isDisjoint(with: accounts) else { return .unconfirmed }
+    if let cached = digestCache[accounts] { return cached }
+    let revision = digestRevision
+    digestCache[accounts] = .loading
+    let store = secretStore
+    Task { [weak self] in
+      let result = await Task.detached(priority: .userInitiated) { () -> StoredSecretSummary in
+        do {
+          guard let value = try Self.firstAvailableSecret(accounts, load: store.load(account:)) else {
+            return .missing
+          }
+          return .saved(String(value.suffix(4)))
+        } catch { return .unconfirmed }
+      }.value
+      guard let self, revision == digestRevision else { return }
+      objectWillChange.send()
+      digestCache[accounts] = result
+    }
+    return .loading
   }
 
   public func hasSecret(slot: ProviderSecretSlot, for binding: RoleProviderBinding) -> Bool {
@@ -1235,7 +2049,7 @@ public final class ProviderSettingsStore: ObservableObject {
   }
 
   /// 便捷封装：绝大多数角色只有一个密钥槽位（LLM 的 API key、通用型 ASR 的 API key）。
-  public func saveAPIKey(_ key: String, for binding: RoleProviderBinding) throws {
+  package func saveAPIKey(_ key: String, for binding: RoleProviderBinding) throws {
     try saveSecret(key, slot: .apiKey, for: binding)
   }
 
@@ -1247,16 +2061,96 @@ public final class ProviderSettingsStore: ObservableObject {
 
   /// 渠道凭证直接落渠道账户:同地址的两个渠道各存各的钥匙,不经绑定坐标推导。
   /// 与绑定入口同样先 trim——凭证几乎总是粘贴来的,尾随空白会让签名头畸形。
-  public func saveSecret(
+  package func saveSecret(
     _ value: String,
     slot: ProviderSecretSlot,
     forChannel channel: ProviderChannel
   ) throws {
     allowPersist = true
-    let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    try secretStore.save(value, account: Self.secretAccount(slot: slot, for: channel))
+    try requireCurrent(channel)
+    try saveSecret(value, account: Self.secretAccount(slot: slot, for: channel))
+  }
+
+  private func destinationAccount(
+    _ slot: ProviderSecretSlot, _ binding: RoleProviderBinding
+  ) -> String {
+    switch secretDestination(slot: slot, for: binding) {
+    case .channel(let channel): Self.secretAccount(slot: slot, for: channel)
+    case .storage(let storage): Self.secretAccount(slot: slot, forStorage: storage)
+    case .legacy(let account): account
+    }
+  }
+
+  /// 同步与异步写入共用：按展示时的原绑定核对渠道和存储代次，再算落点账户。
+  private func boundDestination(_ slot: ProviderSecretSlot, _ binding: RoleProviderBinding) throws -> String {
+    let destination = secretDestination(slot: slot, for: binding)
+    if case .storage = destination {
+      let current = configuration.storage
+      try requireBound(binding, storage: true)
+      guard current.selectedKind == binding.selectedStorageProviderKind,
+        current.r2AccountID == binding.r2AccountID, current.r2Bucket == binding.r2Bucket,
+        current.tosBucket == binding.tosBucket, current.tosRegion == binding.tosRegion,
+        current.azureContainerURL == binding.azureContainerURL else { throw PostMeetingSettingsChanged() }
+    } else {
+      // 只写原绑定所指渠道。改过坐标的绑定不能借同坐标的其他渠道或旧派生账户落盘。
+      try requireBound(binding, storage: false)
+      guard case .channel(let channel) = destination, channel.id == binding.credentialOrigin.channelID
+      else { throw PostMeetingSettingsChanged() }
+    }
+    return destinationAccount(slot, binding)
+  }
+
+  package func saveSecretDraft(
+    _ value: String, slot: ProviderSecretSlot, for binding: RoleProviderBinding
+  ) async throws {
+    try await saveSecretDraft(value, account: boundDestination(slot, binding))
+    if binding.role == .batchASR { scheduleStorageHealthCheck() }
+  }
+
+  /// 成功后返回本次发布的渠道。调用方改持它，旧对象此后按过期处理。
+  @discardableResult
+  package func saveSecretDraft(
+    _ value: String, slot: ProviderSecretSlot, forChannel channel: ProviderChannel
+  ) async throws -> ProviderChannel {
+    try requireCurrent(channel)
+    try await saveSecretDraft(value, account: Self.secretAccount(slot: slot, for: channel))
+    return configuration.channel(id: channel.id) ?? channel
+  }
+
+  private func saveSecretDraft(_ value: String, account: String) async throws {
+    allowPersist = true
+    let changes: [String: String?] = [account: value.trimmingCharacters(in: .whitespacesAndNewlines)]
+    try await writeCredentials(changes, candidates: [account], single: true) {
+      try publishSecret(changes)
+    }
+  }
+
+  private func saveSecret(_ value: String, account: String) throws {
+    let changes: [String: String?] = [account: value.trimmingCharacters(in: .whitespacesAndNewlines)]
+    try writeSynchronously(changes, candidates: [account], single: true) {
+      try publishSecret(changes)
+    }
+  }
+
+  private func publishSecret(_ changes: [String: String?]) throws {
+    try confirmRemoval(changes)
+    try clearIsolation(changes)
+    for account in changes.keys {
+      noteCredentialChange(account)
+      invalidateDigests(savedAccount: account)
+    }
+    noteCredentialTargets(Set(changes.keys))
     secretRevision += 1
     refreshCloudTranscriptionReadiness()
+  }
+
+  private func invalidateDigests(savedAccount: String?) {
+    // 旧读取可能已被拒、尚未回到主线程。用独立的摘要版本拦住这次回填。
+    digestRevision += 1
+    digestCache = digestCache.filter { accounts, summary in
+      if let savedAccount, accounts.contains(savedAccount) { return false }
+      return summary != .unconfirmed && summary != .loading
+    }
   }
 
   /// 「这把 key 存了吗」:任一候选账户(渠道账户 → 迁移来源旧账户 → 坐标派生旧账户)命中即算。
@@ -1290,11 +2184,88 @@ public final class ProviderSettingsStore: ObservableObject {
   /// 渠道上下文的 LLM 客户端:连接测试与模型拉取不经过角色选择——
   /// 渠道可能还没被任何角色引用(新建中),也必须能测、能拉。
   /// 探针是「答不答话」级别的问候，请求 `.off`；自定义渠道仍按响应识别关闭写法。
+  /// `apiKey` 是编辑器里还没保存的密钥草稿(保存前测试连接,ui-polish D-13):只进这次请求,
+  /// 不写钥匙串、不进日志;空或 nil 时照旧读渠道账户。
+  package func channelProbeClient(
+    forChannel channel: ProviderChannel, model: String, apiKey draft: String,
+    editing: ProbeVersion? = nil, creating: Bool = false,
+    transport: any HTTPTransport = URLSessionHTTPTransport()
+  ) async throws -> any LLMClient {
+    try Task.checkCancellation()
+    let version: ProbeVersion?
+    if let editing {
+      try validateProbe(editing)
+      guard editing.stamp.channelID == channel.id else { throw PostMeetingSettingsChanged() }
+      version = editing
+    } else if configuration.channel(id: channel.id) == nil && creating && !retiredIDs.contains(channel.id)
+      && unavailableAccounts.isDisjoint(with: candidateAccounts(for: channel))
+      && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      // 写后未证实的新建 ID 已隔离：禁止探测，只能由原表单整组重存。
+      version = nil
+    } else {
+      try requireCurrent(channel)
+      guard let current = probeVersion(channel: channel) else { throw PostMeetingSettingsChanged() }
+      version = current
+    }
+    let make = try prepareChannelProbe(
+      channel, model: model, apiKey: draft, transport: checkedTransport(transport, version: version))
+    return try await resolveSettingsProbe(version, make)
+  }
+
   public func makeLLMClient(
     forChannel channel: ProviderChannel,
     model: String,
+    apiKey draftAPIKey: String? = nil,
     transport: any HTTPTransport = URLSessionHTTPTransport()
   ) throws -> any LLMClient {
+    try requireCurrent(channel)
+    guard let version = probeVersion(channel: channel) else { throw PostMeetingSettingsChanged() }
+    let make = try prepareChannelProbe(
+      channel, model: model, apiKey: draftAPIKey,
+      transport: checkedTransport(transport, version: version))
+    return try synchronousClient(channel, model: model, version: version, build: make)
+  }
+
+  // 旧同步入口只在写入期间需要延迟解析。未获凭证前仅暴露非密配置，实际调用等待后台工厂。
+  private func synchronousClient(
+    _ channel: ProviderChannel, model: String, version: ProbeVersion,
+    build: @escaping @Sendable () throws -> any LLMClient
+  ) throws -> any LLMClient {
+    guard publication.writing, let keychain = secretStore as? KeychainStore,
+      let url = URL(string: channel.baseURL),
+      !keychain.hasSnapshot(for: version.stamp.accounts.keys)
+    else { return try build() }
+    let pending = Task.detached(priority: .userInitiated, operation: build)
+    return PendingClient(configuration: .init(providerID: channel.providerID, baseURL: url, apiKey: "",
+      model: model, lane: version.slot?.lane)) { [self] in
+        let result = await pending.result
+        try Task.checkCancellation()
+        try await validateProbe(version)
+        return try result.get()
+      }
+  }
+
+  private struct PendingClient: LLMClient {
+    let configuration: LLMClientConfiguration
+    let resolve: @Sendable () async throws -> any LLMClient
+
+    func complete(_ request: LLMRequest) async throws -> LLMResponse {
+      try await resolve().complete(request)
+    }
+
+    func complete(_ request: LLMRequest, options: LLMCallOptions) async throws -> LLMResponse {
+      try await resolve().complete(request, options: options)
+    }
+
+    func availableModels() async -> [String]? {
+      try? await resolve().availableModels()
+    }
+  }
+
+  private func prepareChannelProbe(
+    _ channel: ProviderChannel, model: String, apiKey draftAPIKey: String?,
+    transport: any HTTPTransport
+  ) throws -> @Sendable () throws -> any LLMClient {
     let name = channel.name
     if channel.providerID == ChatGPTPlanContract.providerID {
       // 渠道测试同样是一次真实推理(用户主动触发、计入用量),按该模型支持的最低档发。
@@ -1302,13 +2273,14 @@ public final class ProviderSettingsStore: ObservableObject {
       guard !trimmedModel.isEmpty else {
         throw ProviderChannelError.missingChannelModel(channelName: name)
       }
-      return try makeChatGPTClient(
+      let client = try makeChatGPTClient(
         channel: channel,
         selection: RoleChannelSelection(
           role: .minutesLLM, channelID: channel.id, model: trimmedModel),
         slot: .minutes, transport: transport, reasoningOverride: .off,
         usesPostMeetingTimeouts: true, diagnosticPurpose: "connectionProbe",
         diagnosticOrigin: "channel")
+      return { client }
     }
     let baseURLText = channel.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !baseURLText.isEmpty else {
@@ -1325,47 +2297,53 @@ public final class ProviderSettingsStore: ObservableObject {
     guard !trimmedModel.isEmpty else {
       throw ProviderChannelError.missingChannelModel(channelName: name)
     }
+    let trimmedDraftKey = draftAPIKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let secretCandidates = channelSecretCandidates(
       slot: .apiKey,
       channel: channel,
       role: channel.supportedRoles.first ?? .minutesLLM
     )
-    guard
-      let apiKey = try firstAvailableSecret(secretCandidates),
-      !apiKey.isEmpty
-    else {
-      throw ProviderChannelError.missingChannelSecret(channelName: name, slot: .apiKey)
+    if trimmedDraftKey.isEmpty {
+      guard let current = configuration.channel(id: channel.id),
+        current.secretTarget == channel.secretTarget, current.secretReference == channel.secretReference
+      else { throw PostMeetingSettingsChanged() }
+      _ = try captureCredentialRead(channelID: channel.id, accounts: secretCandidates)
     }
-    let clientConfiguration = LLMClientConfiguration(
-      providerID: channel.providerID,
-      baseURL: baseURL,
-      apiKey: apiKey,
-      model: trimmedModel,
-      reasoningEffort: .off,
-      diagnosticRole: channel.supportedRoles.first?.rawValue,
-      diagnosticPurpose: "connectionProbe",
-      diagnosticOrigin: "channel",
-      recoveryChannelID: channel.id
-    )
-    // 渠道探针(连接测试/模型拉取)是设置页的即时反馈,自己卡 30 秒空闲上限;
-    // 外层 ConnectionProbe 另有同额超时兜底,两个时钟取先响的。
-    // 不设首帧超时:探针的总时长本来就被外层墙钟卡死,再加一层只会多一种失败说法。
-    if channel.providerID == AnthropicMessagesContract.providerID {
-      return AnthropicMessagesLLMClient(
-        configuration: clientConfiguration, transport: transport, idleTimeout: 30)
+    let fallback = channel.providerID == "custom-openai-compatible"
+      && configuration.channel(id: channel.id) == channel
+      ? reasoningFallbackContext(channelID: channel.id, model: trimmedModel) : nil
+    return { [secretStore] in
+      let storedKey = trimmedDraftKey.isEmpty ? try Self.firstAvailableSecret(secretCandidates, load: secretStore.load(account:)) : nil
+      guard let apiKey = trimmedDraftKey.isEmpty ? storedKey : trimmedDraftKey, !apiKey.isEmpty
+      else {
+        throw ProviderChannelError.missingChannelSecret(channelName: name, slot: .apiKey)
+      }
+      let clientConfiguration = LLMClientConfiguration(
+        providerID: channel.providerID,
+        baseURL: baseURL,
+        apiKey: apiKey,
+        model: trimmedModel,
+        reasoningEffort: .off,
+        diagnosticRole: channel.supportedRoles.first?.rawValue,
+        diagnosticPurpose: "connectionProbe",
+        diagnosticOrigin: "channel",
+        recoveryChannelID: channel.id
+      )
+      // 渠道探针(连接测试/模型拉取)是设置页的即时反馈,自己卡 30 秒空闲上限;
+      // 外层 ConnectionProbe 另有同额超时兜底,两个时钟取先响的。
+      // 不设首帧超时:探针的总时长本来就被外层墙钟卡死,再加一层只会多一种失败说法。
+      if channel.providerID == AnthropicMessagesContract.providerID {
+        return AnthropicMessagesLLMClient(
+          configuration: clientConfiguration, transport: transport, idleTimeout: 30)
+      }
+      var client = OpenAICompatibleLLMClient(
+        configuration: clientConfiguration,
+        transport: transport,
+        idleTimeout: 30
+      )
+      client.reasoningFallback = fallback
+      return client
     }
-    var client = OpenAICompatibleLLMClient(
-      configuration: clientConfiguration,
-      transport: transport,
-      idleTimeout: 30
-    )
-    if channel.providerID == "custom-openai-compatible",
-      configuration.channel(id: channel.id) == channel
-    {
-      client.reasoningFallback = reasoningFallbackContext(
-        channelID: channel.id, model: trimmedModel)
-    }
-    return client
   }
 
   /// 旧 API(绑定坐标)写入的落点:存储槽位永远落独立存储配置;
@@ -1414,6 +2392,7 @@ public final class ProviderSettingsStore: ObservableObject {
     role: ProviderRole
   ) -> [String] {
     var accounts = [Self.secretAccount(slot: slot, for: channel)]
+    if channel.readsOwnSecretsOnly { return accounts }
     if let legacyBase = channel.legacySecretAccountBase {
       accounts.append("\(legacyBase).\(slot.rawValue)")
     }
@@ -1436,7 +2415,7 @@ public final class ProviderSettingsStore: ObservableObject {
     try Self.firstAvailableSecret(candidates, load: secretStore.load(account:))
   }
 
-  private static func firstAvailableSecret(
+  private nonisolated static func firstAvailableSecret(
     _ candidates: [String], load: (String) throws -> String?
   ) throws -> String? {
     for account in candidates {
@@ -1600,6 +2579,29 @@ public final class ProviderSettingsStore: ObservableObject {
   /// 探针测连通性不测质量,
   /// 高档思考在外层 30 秒硬超时下只会制造假超时;与渠道上下文探针
   /// (`makeLLMClient(forChannel:model:)` 固定 `.off`)同一口径。
+  private func resolveSettingsProbe<T: Sendable>(
+    _ version: ProbeVersion?,
+    _ resolve: @escaping @Sendable () throws -> T
+  ) async throws -> T {
+    try Task.checkCancellation()
+    let result = await Task.detached(priority: .userInitiated, operation: resolve).result
+    try Task.checkCancellation()
+    if let version {
+      do { try validateProbe(version) } catch { throw CancellationError() }
+    }
+    return try result.get()
+  }
+
+  package func roleProbeClient(
+    for slot: ProviderSelectionSlot, transport: any HTTPTransport = URLSessionHTTPTransport()
+  ) async throws -> any LLMClient {
+    let version = try roleVersion(slot, probe: true)
+    let make = try prepareLLMClient(
+      in: slot, transport: checkedTransport(transport, version: version), reasoningOverride: .off,
+      diagnosticPurpose: "connectionProbe", diagnosticOrigin: "connectionProbe")
+    return try await resolveSettingsProbe(version, make.build)
+  }
+
   public func makeConnectionTestLLMClient(
     for role: ProviderRole,
     transport: any HTTPTransport = URLSessionHTTPTransport()
@@ -1651,16 +2653,35 @@ public final class ProviderSettingsStore: ObservableObject {
     diagnosticPurpose: String,
     diagnosticOrigin: String
   ) throws -> any LLMClient {
+    let version = try roleVersion(slot, probe: diagnosticPurpose == "connectionProbe")
+    let make = try prepareLLMClient(
+      in: slot, transport: checkedTransport(transport, version: version), reasoningOverride: reasoningOverride,
+      usesPostMeetingTimeouts: usesPostMeetingTimeouts, diagnosticPurpose: diagnosticPurpose,
+      diagnosticOrigin: diagnosticOrigin).build
+    let (channel, selection) = try resolveChannel(in: slot)
+    return try synchronousClient(channel, model: selection.model, version: version, build: make)
+  }
+
+  /// 主线程冻结渠道和回写上下文。返回的工厂不再访问设置实例。
+  private func prepareLLMClient(
+    in slot: ProviderSelectionSlot,
+    transport: any HTTPTransport,
+    reasoningOverride: ReasoningEffortLevel?,
+    usesPostMeetingTimeouts: Bool = false,
+    diagnosticPurpose: String,
+    diagnosticOrigin: String
+  ) throws -> (channel: ProviderChannel, accounts: [String], build: @Sendable () throws -> any LLMClient) {
     let role = slot.role
     guard role.isLLMRole else {
       throw ProviderRuntimeConfigurationError.unsupportedRole
     }
     let (channel, selection) = try resolveChannel(in: slot)
     if channel.providerID == ChatGPTPlanContract.providerID {
-      return try makeChatGPTClient(
+      let client = try makeChatGPTClient(
         channel: channel, selection: selection, slot: slot, transport: transport,
         reasoningOverride: reasoningOverride, usesPostMeetingTimeouts: usesPostMeetingTimeouts,
         diagnosticPurpose: diagnosticPurpose, diagnosticOrigin: diagnosticOrigin)
+      return (channel, [], { client })
     }
     let baseURLText = channel.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !baseURLText.isEmpty else {
@@ -1677,16 +2698,6 @@ public final class ProviderSettingsStore: ObservableObject {
       throw ProviderRuntimeConfigurationError.missingModel(role)
     }
     let secretCandidates = channelSecretCandidates(slot: .apiKey, channel: channel, role: role)
-    guard
-      let apiKey = try firstAvailableSecret(secretCandidates),
-      !apiKey.isEmpty
-    else {
-      throw ProviderRuntimeConfigurationError.missingSecret(
-        role,
-        .apiKey,
-        key: secretCandidates.joined(separator: " 或 ")
-      )
-    }
     // 声明能力协商在配置层做完；自定义渠道的响应识别与同次调用兜底由客户端处理。
     // 探针 override 跳过协商直接取「关闭」:每家能力集必含 .off
     // (BatchPipelineVerification 有正断言),不存在发不出去的组合。
@@ -1698,49 +2709,63 @@ public final class ProviderSettingsStore: ObservableObject {
     if let notice = resolution.downgradeNotice {
       logger.notice("\(notice, privacy: .public)")
     }
-    let clientConfiguration = LLMClientConfiguration(
-      providerID: channel.providerID,
-      baseURL: baseURL,
-      apiKey: apiKey,
-      model: model,
-      reasoningEffort: resolution.level,
-      requestedReasoningEffort: requestedLevel,
-      diagnosticRole: role.rawValue,
-      diagnosticPurpose: diagnosticPurpose,
-      diagnosticOrigin: diagnosticOrigin,
-      recoveryChannelID: channel.id,
-      lane: slot.lane
-    )
-    // 会后纪要走 SSE 流式,但 URLRequest.timeoutInterval 是**空闲**超时:推理档开着时,
-    // 模型可能思考数分钟才吐第一个 token,长会议尤甚。2026-08-07 实测:91 分钟会议的
-    // 英文版纪要在 300 秒上超时,而中文版已成功——转写与中文纪要都在盘上,整场却被标失败。
-    // `usesPostMeetingTimeouts`(08-20 naming-first):认名提取借 liveSummary 渠道
-    // 但按会后口径取超时——它的输入是整场转写,会中档超时对它就是假超时制造机。
-    let idleTimeout =
-      role == .liveSummaryLLM && !usesPostMeetingTimeouts
-      ? OpenAICompatibleLLMClient.liveSummaryIdleTimeout : 600
-    // 首帧超时只给会中总结(快、慢两路):它要跟上会议节奏,等不到首帧就该早点认输交给下一轮。
-    // 会后纪要**必须保持 nil**——同上那次事故里首 token 就来在 300 秒之后,
-    // 给它设首帧超时等于当场复刻。
-    let firstFrameTimeout: TimeInterval? =
-      role == .liveSummaryLLM && !usesPostMeetingTimeouts
-      ? OpenAICompatibleLLMClient.liveSummaryFirstFrameTimeout : nil
-    if channel.providerID == AnthropicMessagesContract.providerID {
-      return AnthropicMessagesLLMClient(
-        configuration: clientConfiguration, transport: transport, idleTimeout: idleTimeout,
-        firstFrameTimeout: firstFrameTimeout,
-        supportedReasoningLevels: Set(supportedReasoningLevels(in: slot)))
-    }
-    var client = OpenAICompatibleLLMClient(
-      configuration: clientConfiguration,
-      transport: transport,
-      idleTimeout: idleTimeout,
-      firstFrameTimeout: firstFrameTimeout
-    )
-    if channel.providerID == "custom-openai-compatible" {
-      client.reasoningFallback = reasoningFallbackContext(channelID: channel.id, model: model)
-    }
-    return client
+    let levels = channel.providerID == AnthropicMessagesContract.providerID
+      ? Set(supportedReasoningLevels(in: slot)) : []
+    let fallback = channel.providerID == "custom-openai-compatible"
+      ? reasoningFallbackContext(channelID: channel.id, model: model) : nil
+    return (channel, secretCandidates, { [secretStore] in
+      guard
+        let apiKey = try Self.firstAvailableSecret(secretCandidates, load: secretStore.load(account:)),
+        !apiKey.isEmpty
+      else {
+        throw ProviderRuntimeConfigurationError.missingSecret(
+          role,
+          .apiKey,
+          key: secretCandidates.joined(separator: " 或 ")
+        )
+      }
+      let clientConfiguration = LLMClientConfiguration(
+        providerID: channel.providerID,
+        baseURL: baseURL,
+        apiKey: apiKey,
+        model: model,
+        reasoningEffort: resolution.level,
+        requestedReasoningEffort: requestedLevel,
+        diagnosticRole: role.rawValue,
+        diagnosticPurpose: diagnosticPurpose,
+        diagnosticOrigin: diagnosticOrigin,
+        recoveryChannelID: channel.id,
+        lane: slot.lane
+      )
+      // 会后纪要走 SSE 流式,但 URLRequest.timeoutInterval 是**空闲**超时:推理档开着时,
+      // 模型可能思考数分钟才吐第一个 token,长会议尤甚。2026-08-07 实测:91 分钟会议的
+      // 英文版纪要在 300 秒上超时,而中文版已成功——转写与中文纪要都在盘上,整场却被标失败。
+      // `usesPostMeetingTimeouts`(08-20 naming-first):认名提取借 liveSummary 渠道
+      // 但按会后口径取超时——它的输入是整场转写,会中档超时对它就是假超时制造机。
+      let idleTimeout =
+        role == .liveSummaryLLM && !usesPostMeetingTimeouts
+        ? OpenAICompatibleLLMClient.liveSummaryIdleTimeout : 600
+      // 首帧超时只给会中总结(快、慢两路):它要跟上会议节奏,等不到首帧就该早点认输交给下一轮。
+      // 会后纪要**必须保持 nil**——同上那次事故里首 token 就来在 300 秒之后,
+      // 给它设首帧超时等于当场复刻。
+      let firstFrameTimeout: TimeInterval? =
+        role == .liveSummaryLLM && !usesPostMeetingTimeouts
+        ? OpenAICompatibleLLMClient.liveSummaryFirstFrameTimeout : nil
+      if channel.providerID == AnthropicMessagesContract.providerID {
+        return AnthropicMessagesLLMClient(
+          configuration: clientConfiguration, transport: transport, idleTimeout: idleTimeout,
+          firstFrameTimeout: firstFrameTimeout,
+          supportedReasoningLevels: levels)
+      }
+      var client = OpenAICompatibleLLMClient(
+        configuration: clientConfiguration,
+        transport: transport,
+        idleTimeout: idleTimeout,
+        firstFrameTimeout: firstFrameTimeout
+      )
+      client.reasoningFallback = fallback
+      return client
+    })
   }
 
   /// ChatGPT 计划用量客户端:身份在构造时冻结。账户状态问题(未登录、授权失效等)推迟到
@@ -1797,15 +2822,37 @@ public final class ProviderSettingsStore: ObservableObject {
     )
   }
 
+  public func postMeetingNamingClient(transport: any HTTPTransport) async -> (any LLMClient)? {
+    try? await postMeetingClient(.fastSummary, transport: transport)
+  }
+
+  private func postMeetingClient(
+    _ slot: ProviderSelectionSlot, transport: any HTTPTransport
+  ) async throws -> any LLMClient {
+    let version = postMeetingVersion(slot.role)
+    let naming = slot == .fastSummary
+    let original = try roleVersion(slot, probe: true)
+    let build = try prepareLLMClient(
+      in: slot, transport: checkedTransport(transport, version: original), reasoningOverride: naming ? .off : nil,
+      usesPostMeetingTimeouts: naming,
+      diagnosticPurpose: naming ? CloudUsageRecord.speakerNamingPurpose : slot.role.rawValue,
+      diagnosticOrigin: naming ? "postMeeting" : "production").build
+    let client = await Task.detached(priority: .userInitiated, operation: build).result
+    try Task.checkCancellation()
+    guard version == postMeetingVersion(slot.role) else { throw PostMeetingSettingsChanged() }
+    try validateProbe(original)
+    return try client.get()
+  }
+
   /// 已有权威转写的纯文本纪要入口；不要求配置 ASR、上传存储或认名渠道。
   public func makeMinutesOnlyPipeline(
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
     dictionaryStore: DictionaryStore = DictionaryStore()
-  ) throws -> PostMeetingPipeline {
+  ) async throws -> PostMeetingPipeline {
     PostMeetingPipeline(
-      minutesClient: try makeLLMClient(for: LLMLane.minutes, transport: transport),
+      minutesClient: try await postMeetingClient(.minutes, transport: transport),
       meetingStore: meetingStore,
       configuration: configuration,
       dictionaryStore: dictionaryStore
@@ -1817,14 +2864,16 @@ public final class ProviderSettingsStore: ObservableObject {
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
     dictionaryStore: DictionaryStore = DictionaryStore()
-  ) throws -> PostMeetingPipeline {
-    try makeCloudTranscriptionPipeline(
+  ) async throws -> PostMeetingPipeline {
+    let minutesVersion = postMeetingVersion(.minutesLLM)
+    return try await makeCloudTranscriptionPipeline(
       transport: transport,
       meetingStore: meetingStore,
       configuration: configuration,
       dictionaryStore: dictionaryStore
     ).resolvingMinutesWith { [self] in
-      try makeLLMClient(for: LLMLane.minutes, transport: transport)
+      guard minutesVersion == postMeetingVersion(.minutesLLM) else { throw PostMeetingSettingsChanged() }
+      return try await postMeetingClient(.minutes, transport: transport)
     }
   }
 
@@ -1834,32 +2883,69 @@ public final class ProviderSettingsStore: ObservableObject {
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
     dictionaryStore: DictionaryStore = DictionaryStore()
-  ) throws -> PostMeetingPipeline {
-    try PostMeetingPipeline(
-      storage: makeConfiguredStorageProvider(transport: transport),
-      batchTranscriber: makeConfiguredBatchTranscriptionProvider(
-        transport: transport, dictionaryStore: dictionaryStore),
-      namingClient: try? makeSpeakerNamingLLMClient(transport: transport),
-      meetingStore: meetingStore,
-      configuration: configuration,
-      dictionaryStore: dictionaryStore
-    )
+  ) async throws -> PostMeetingPipeline {
+    let version = postMeetingVersion(.batchASR)
+    let namingVersion = postMeetingVersion(.liveSummaryLLM)
+    let prepared = Result { try makeVolcengineBatchRequirements() }
+    let accounts = (try? prepared.map { $0.apiKeyAccounts + $0.accessTokenAccounts }.get()) ?? []
+    guard storageTargetRevision == publication.storageTarget else { throw PostMeetingSettingsChanged() }
+    let stamp = try captureCredentialRead(channelID: self.configuration.selection(for: .batchASR)?.channelID, accounts: storageAccounts + accounts)
+    // 同一云端任务的上传、提交、续查和清理共用首次准入，不中断已发出的任务。
+    var admitted = false
+    let cloudTransport = transport.checkingAdmission { [self] in
+      guard !admitted else { return }
+      try Task.checkCancellation()
+      guard version == postMeetingVersion(.batchASR) else { throw PostMeetingSettingsChanged() }
+      try validateCredentialRead(stamp)
+      admitted = true
+    }
+    let providers = await Task.detached(priority: .userInitiated) { [secretStore, storage = self.configuration.storage] in
+      let provider = try Self.makeConfiguredStorageProvider(
+        storage: storage, secretStore: secretStore, transport: cloudTransport)
+      let requirements = try prepared.get()
+      let authentication = try requirements.authentication {
+        try Self.firstAvailableSecret($0, load: secretStore.load(account:))
+      }
+      let transcriber = VolcengineBatchTranscriptionProvider(
+        configuration: .init(authentication: authentication, resourceID: requirements.resourceID),
+        transport: cloudTransport, dictionaryStore: dictionaryStore)
+      return (provider, transcriber)
+    }.result
+    try Task.checkCancellation()
+    guard version == postMeetingVersion(.batchASR) else { throw PostMeetingSettingsChanged() }
+    let (storage, batch) = try providers.get()
+    let naming = namingVersion == postMeetingVersion(.liveSummaryLLM)
+      ? await postMeetingNamingClient(transport: transport) : nil
+    try Task.checkCancellation()
+    guard version == postMeetingVersion(.batchASR) else { throw PostMeetingSettingsChanged() }
+    return PostMeetingPipeline(
+      storage: storage, batchTranscriber: batch, namingClient: naming,
+      meetingStore: meetingStore, configuration: configuration, dictionaryStore: dictionaryStore)
   }
 
   public func makeConfiguredBatchTranscriptionProvider(
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     dictionaryStore: DictionaryStore = DictionaryStore()
   ) throws -> any BatchTranscriptionProvider {
-    try makeVolcengineBatchTranscriptionProvider(
-      transport: transport, dictionaryStore: dictionaryStore)
+    let version = try roleVersion(.batchASR, probe: false)
+    return try makeVolcengineBatchTranscriptionProvider(
+      transport: checkedTransport(transport, version: version), dictionaryStore: dictionaryStore)
   }
 
   /// 会后精转角色的「测试连接」(2026-12-08):与正式精转同一渠道、资源与鉴权解析,
   /// 只发一次查询(`VolcengineBatchTranscriptionProvider.verifyCredentials`),不建任务、不计费。
   /// 走 `healthCheckTransport`,与对象存储自检同一注入口。配置不全时抛配置错误。
   public func testBatchASRConnection() async throws {
-    try await makeVolcengineBatchTranscriptionProvider(
-      transport: healthCheckTransport, dictionaryStore: DictionaryStore()
+    let requirements = try makeVolcengineBatchRequirements()
+    let version = try roleVersion(.batchASR, probe: true)
+    let authentication = try await resolveSettingsProbe(version) { [secretStore] in
+      try requirements.authentication {
+        try Self.firstAvailableSecret($0, load: secretStore.load(account:))
+      }
+    }
+    try await VolcengineBatchTranscriptionProvider(
+      configuration: .init(authentication: authentication, resourceID: requirements.resourceID),
+      transport: checkedTransport(healthCheckTransport, version: version), dictionaryStore: DictionaryStore()
     ).verifyCredentials()
   }
 
@@ -1891,16 +2977,36 @@ public final class ProviderSettingsStore: ObservableObject {
     )
   }
 
+  /// 捕获本次操作的存储和版本。读锁、旧账户回退和凭证解析都在协调者的后台任务中。
+  public func remoteCleanupStorageRequest(
+    transport: any HTTPTransport = URLSessionHTTPTransport()
+  ) -> RemoteCleanupStorageRequest {
+    let storage = configuration.storage
+    let stamp = try? captureCredentialRead(channelID: nil, accounts: storageAccounts)
+    return RemoteCleanupStorageRequest(
+      resolve: { [secretStore] in
+        let requirements = try CloudStorageRequirements(storage)
+        let load = (secretStore as? KeychainStore)?.cleanupReader() ?? secretStore.load(account:)
+        return try requirements.resolve(load: load).makeProvider(transport: transport)
+      },
+      isCurrent: { [weak self, storageTargetRevision] in
+        guard let self, let stamp, self.storageTargetRevision == storageTargetRevision,
+          self.publication.storageTarget == storageTargetRevision else { return false }
+        return (try? self.validateCredentialRead(stamp)) != nil
+      })
+  }
+
   /// 对象存储独立解析:只读 `StorageConfiguration`,与 ASR 渠道解耦——
   /// 切换/重建 AI 渠道不影响存储账户;Azure/TOS/R2 永不进入渠道列表。
-  public func makeConfiguredStorageProvider(
+  /// 无生产调用方，仅供验证和真云端工具。凭证在后台解析，主线程不等服务锁，结果和错误不变。
+  package func makeConfiguredStorageProvider(
     transport: any HTTPTransport = URLSessionHTTPTransport()
-  ) throws -> any StorageProvider {
-    try Self.makeConfiguredStorageProvider(
-      storage: configuration.storage,
-      secretStore: secretStore,
-      transport: transport
-    )
+  ) async throws -> any StorageProvider {
+    let storage = configuration.storage
+    let checked = try storageTransport(transport)
+    return try await Task.detached(priority: .userInitiated) { [secretStore] in
+      try Self.makeConfiguredStorageProvider(storage: storage, secretStore: secretStore, transport: checked)
+    }.value
   }
 
   private nonisolated static func makeConfiguredStorageProvider(
@@ -1925,9 +3031,9 @@ public final class ProviderSettingsStore: ObservableObject {
     let expectedGeneration = storageHealthGeneration
     let storageConfiguration = configuration.storage
     let secretStore = secretStore
-    let transport = healthCheckTransport
     let storage: any StorageProvider
     do {
+      let transport = try storageTransport(healthCheckTransport)
       storage = try await Task.detached(priority: .utility) {
         try Self.makeConfiguredStorageProvider(
           storage: storageConfiguration,
@@ -1965,6 +3071,11 @@ public final class ProviderSettingsStore: ObservableObject {
       return
     }
 
+    // 换装后，启动的非交互探测可能先于存储工厂里弹出的授权框。
+    // 普通读取成功后重查共享状态，不等网络，也不把存储凭证可读当成精转已就绪。
+    if cloudTranscriptionReadiness == .credentialsUnconfirmed {
+      refreshCloudTranscriptionReadiness()
+    }
     storageHealthMessage = "正在检查对象存储连接…"
     do {
       let result = try await storage.healthCheck()
@@ -2003,12 +3114,14 @@ public final class ProviderSettingsStore: ObservableObject {
   ) async {
     await refreshStorageHealth(showConfigurationErrors: false, announcesSuccess: false)
     for delay in retryDelays {
+      let generation = storageHealthGeneration
       guard storageHealthFailureMessage != nil, !Task.isCancelled else { return }
       do {
         try await sleep(max(0, delay))
       } catch {
         return
       }
+      guard generation == storageHealthGeneration else { return }
       await refreshStorageHealth(showConfigurationErrors: false, announcesSuccess: false)
     }
   }
@@ -2148,7 +3261,12 @@ public final class ProviderSettingsStore: ObservableObject {
     return updated
   }
 
+  /// 凭证写入期间正处在配置赋值的自动通知回调里。此时写偏好会用发布前的旧配置覆盖。
+  private var insidePublishCallback: Bool { publication.writing && configurationSetDepth > 0 }
+
   private func persist() {
+    // 凭证写入期间只由发布本身落盘配置；通知回调里的重入写不落盘。
+    guard ownsConfiguration, !insidePublishCallback else { return }
     guard allowPersist else {
       logger.notice("供应商配置损坏且尚未显式保存:跳过写入,保留原始数据")
       return
@@ -2294,5 +3412,94 @@ public final class ProviderSettingsStore: ObservableObject {
     var sanitized = binding
     sanitized.azureContainerURL = value
     return sanitized
+  }
+}
+
+extension ProviderSettingsStore {
+  package struct PreparedLiveClient: Sendable {
+    package let supportsWebSearch: Bool
+    private let build: @Sendable () throws -> any LLMClient
+    package let validate: @MainActor @Sendable () throws -> Void
+
+    package init(
+      supportsWebSearch: Bool, build: @escaping @Sendable () throws -> any LLMClient,
+      validate: @escaping @MainActor @Sendable () throws -> Void
+    ) {
+      self.supportsWebSearch = supportsWebSearch
+      self.build = build
+      self.validate = validate
+    }
+
+    @MainActor package func resolve() async throws -> any LLMClient {
+      try Task.checkCancellation()
+      let result = await Task.detached(priority: .userInitiated, operation: build).result
+      try Task.checkCancellation()
+      try validate()
+      return LiveCallClient(base: try result.get(), validate: validate)
+    }
+  }
+
+  package func prepareLiveClient(
+    for lane: LLMLane, transport: any HTTPTransport = URLSessionHTTPTransport()
+  ) throws -> PreparedLiveClient {
+    let target = try prepareLLMClient(
+      in: ProviderSelectionSlot(lane: lane), transport: transport, reasoningOverride: nil,
+      diagnosticPurpose: lane.role.rawValue, diagnosticOrigin: "production")
+    let stamp = try captureCredentialRead(channelID: target.channel.id, accounts: target.accounts)
+    return PreparedLiveClient(
+      supportsWebSearch: OpenAICompatibleLLMClient.productionWebSearch(providerID: target.channel.providerID),
+      build: target.build, validate: { try self.validateCredentialRead(stamp) })
+  }
+
+  public func liveClient(
+    for lane: LLMLane, transport: any HTTPTransport
+  ) async throws -> any LLMClient {
+    try await prepareLiveClient(for: lane, transport: transport).resolve()
+  }
+}
+
+/// 在真正调用模型的任务中逐次准入，包括问答组装材料后的首发与去工具重发。
+struct LiveCallClient: LLMClient {
+  let base: any LLMClient
+  let validate: @MainActor @Sendable () throws -> Void
+  var configuration: LLMClientConfiguration { base.configuration }
+  var supportsWebSearch: Bool { base.supportsWebSearch }
+  var streamsProgress: Bool { base.streamsProgress }
+
+  func complete(_ request: LLMRequest) async throws -> LLMResponse {
+    try await complete(request, options: LLMCallOptions())
+  }
+
+  @MainActor static func admit(_ client: any LLMClient) throws -> any LLMClient {
+    try Task.checkCancellation()
+    guard let live = client as? LiveCallClient else { return client }
+    try live.validate()
+    try Task.checkCancellation()
+    return live.base
+  }
+
+  @MainActor func complete(_ request: LLMRequest, options: LLMCallOptions) async throws -> LLMResponse {
+    try await Self.admit(self).complete(request, options: options)
+  }
+}
+
+/// 一次调用只发布一个绝对期限。未获准时发送任务抛错，任务组取消仍在等信号的计时任务。
+struct LiveCallDeadline: Sendable {
+  private let signal = AsyncStream<ContinuousClock.Instant>.makeStream()
+
+  @MainActor func start(_ client: any LLMClient, timeout: Duration) throws
+    -> (any LLMClient, ContinuousClock.Instant)
+  {
+    let base = try LiveCallClient.admit(client)
+    let deadline = ContinuousClock.now + timeout
+    signal.continuation.yield(deadline)
+    signal.continuation.finish()
+    return (base, deadline)
+  }
+
+  func value() async throws -> ContinuousClock.Instant {
+    var iterator = signal.stream.makeAsyncIterator()
+    guard let deadline = await iterator.next() else { throw CancellationError() }
+    return deadline
   }
 }

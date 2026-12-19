@@ -31,6 +31,7 @@ public struct MinutesHistoryRevision: Identifiable, Equatable, Sendable {
   /// 面向人的版本标签,如「第 3 版 · 11:07」;手工编辑会加标注。
   public let label: String
   public let content: String
+  package let contentDigest: String
   public let source: MinutesHistorySource?
 
   public init(
@@ -40,10 +41,17 @@ public struct MinutesHistoryRevision: Identifiable, Equatable, Sendable {
     content: String,
     source: MinutesHistorySource? = nil
   ) {
+    self.init(id: id, sequence: sequence, label: label, content: content, source: source, bytes: Data(content.utf8))
+  }
+
+  fileprivate init(
+    id: String, sequence: Int, label: String, content: String, source: MinutesHistorySource?, bytes: Data
+  ) {
     self.id = id
     self.sequence = sequence
     self.label = label
     self.content = content
+    self.contentDigest = MinutesFingerprint.hex(of: bytes)
     self.source = source
   }
 }
@@ -228,7 +236,7 @@ public struct MinutesHistoryWriter {
       .filter { $0.pathExtension.lowercased() == "md" }
       .compactMap { url -> MinutesHistoryRevision? in
         guard
-          let content = try? String(contentsOf: url, encoding: .utf8),
+          let data = try? Data(contentsOf: url), let content = String(data: data, encoding: .utf8),
           !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
           return nil
@@ -256,7 +264,8 @@ public struct MinutesHistoryWriter {
             source: source
           ),
           content: content,
-          source: source
+          source: source,
+          bytes: data
         )
       }
       .sorted { $0.sequence < $1.sequence }

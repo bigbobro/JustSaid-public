@@ -65,11 +65,6 @@ public enum ChineseDateText {
     return formatter(sameYear ? "M月d日 HH:mm" : "yyyy年M月d日 HH:mm").string(from: date)
   }
 
-  /// 「2026年9月20日 17:00」。会议详情页的完整写法,始终带年份。
-  public static func fullDayAndTime(_ date: Date) -> String {
-    formatter("yyyy年M月d日 HH:mm").string(from: date)
-  }
-
   /// 「09-20 17:00」。会议库列表紧凑档:同年只留月日。
   public static func compactDayAndTime(_ date: Date, now: Date = .now) -> String {
     let sameYear = SystemTimeZone.calendar.isDate(date, equalTo: now, toGranularity: .year)

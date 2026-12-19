@@ -4,6 +4,8 @@ import JustSaidCore
 /// 补充记录区（步骤 5）的界面侧控制器：把真实的 `NotesWriter` 落盘与“标记重点”交互
 /// 状态机接到一起。会议生命周期（何时创建/切换 writer、何时清空列表）由 `MainWorkspaceView`
 /// 通过 `attachWriter(directory:)` 驱动，控制器本身不直接依赖 `RecordingSession`。
+/// 生产路径只有一份，由 `AppCoordinator.notesController` 持有：关主窗再打开拿到的是同一个控制器，
+/// 列表、在途标记和同一个 writer 都还在（repo-review-2026-12 票 02）。
 ///
 /// 类型名、`note` 字段、`notes.md` 文件名与导出 schema **一律不改**（08-10 明写的
 /// Out of Scope）：改的只有面向用户的说法。
@@ -37,20 +39,81 @@ final class NotesController: ObservableObject {
     }
   }
 
+  /// 右栏能不能接收新记录（票 02「补充记录归属规则表」的「右栏的状态」）。
+  enum Availability: Equatable {
+    /// 空：没有会议、散会完成、废弃、开会失败、停止失败。
+    case none
+    /// 准备中：相位 starting，目录和 writer 可能还没有。
+    case preparing
+    /// 可接收：可写；读失败（writer 为 nil，横幅常驻、行只在内存）也算。
+    case accepting
+    /// 收尾只读：已确认结束，等这一场已接收的写入结束。
+    case closing
+  }
+
+  /// Shaobo 2026-12-13 定（票 02 规则表）：收尾只读期间保留本场列表、只读，界面切走后再清。改成 false 即确认结束就清空列表，
+  /// 其余（拒绝新输入、按目录等完、不误清下一场）不变。
+  static let keepsListWhileClosing = true
+
   @Published private(set) var items: [NoteItem] = []
   @Published private(set) var persistenceWarning: String?
+  @Published private(set) var availability: Availability = .none
+
+  /// 一场会的身份（票 02「一场会的身份」）。生产路径用建会时 record 的 id；目录路径会被同日同名的下一场复用，
+  /// 不能当身份。只有检查程序的旧用法不给 id，这时按目录认。
+  enum Owner: Hashable {
+    case meeting(UUID)
+    case unbound(URL)
+
+    init(meetingID: UUID?, directory: URL) {
+      if let meetingID {
+        self = .meeting(meetingID)
+      } else {
+        self = .unbound(directory.standardizedFileURL)
+      }
+    }
+  }
+
+  /// 三个入口（输入、标记、存为补充记录）只在可接收时生效。
+  var canAcceptNotes: Bool { availability == .accepting }
+  /// 右栏当前所属的那一场（可接收或收尾只读时），溯源弹层据此认它打开时的那一场。
+  var owner: Owner? {
+    availability == .accepting || availability == .closing ? attachedOwner : nil
+  }
 
   /// 生产路径由会中总结引擎注入“标记”提炼；Preview 未注入时按诚实的失败态收尾。
   var markDistillationHandler:
     (@MainActor @Sendable (UUID, TimeInterval, TimeInterval) async throws -> String)?
 
   private var writer: NotesWriter?
+  /// 当前挂着的那一场和它的目录；同一身份再挂一次是空操作，见 `attachWriter(directory:meetingID:)`。
+  private var attachedOwner: Owner?
+  private var attachedDirectory: URL?
+  /// 各代次挂的那一场。换代以后，按身份等写完（`flushPendingWrites(for:)`）要认得旧代次里仍在写的那一场。
+  private var generationOwners: [UInt64: Owner] = [:]
+  /// 已确认结束或废弃的会议。重开主窗时先认它们，再看相位（规则表切换规则 4）。
+  private enum Conclusion {
+    case closing
+    case done
+    case discarded
+  }
+  private var conclusions: [Owner: Conclusion] = [:]
   /// 会议时钟:墙钟时刻 → 会议时刻(`RecordingSession.meetingElapsed(at:)`,扣掉睡眠暂停)。
   /// nil = 还没绑定录音,时刻记 0。
   private var meetingClock: ((Date) -> TimeInterval)?
   private var markTokens: [UUID: NotesMarkToken] = [:]
   private var meetingGeneration: UInt64 = 0
-  private var pendingWorkCounts: [UInt64: Int] = [:]
+  /// 只发仍有任务的会议身份。换场后旧代次仍在计数，不能从当前右栏推断。
+  var pendingMeetingsChanged: ((Set<UUID>) -> Void)?
+  private var pendingWorkCounts: [UInt64: Int] = [:] {
+    didSet {
+      guard pendingWorkCounts.keys != oldValue.keys else { return }
+      pendingMeetingsChanged?(Set(pendingWorkCounts.keys.compactMap { generation in
+        guard case .meeting(let id) = generationOwners[generation] else { return nil }
+        return id
+      }))
+    }
+  }
   private var pendingWorkWaiters: [UInt64: [CheckedContinuation<Void, Never>]] = [:]
   /// 所有实例、所有会议代次上尚未结束的补充记录写入。应用更新的退出守卫只读它;
   /// 与 `pendingWorkCounts` 同步增减,切换会议代次或关闭主窗都不会漏计仍在写的旧任务。
@@ -61,20 +124,124 @@ final class NotesController: ObservableObject {
   }
 
   /// 会议目录变化时（开始新录音 / 结束）重新指向对应的 notes.md，并清空上一场会议的列表。
-  func attachWriter(directory: URL?) {
+  /// 同一场（同一身份）再挂一次（主窗重开时 onAppear 会再调）什么都不做：另建一个 writer 会让两份
+  /// 内存行各自整文件覆写 notes.md，在途标记的提炼结果盖掉重开后新记的行，或被改回占位行。
+  /// 路径相同、身份不同（废弃后同日同名的下一场）必须换场。
+  func attachWriter(directory: URL?, meetingID: UUID? = nil) {
+    let incoming = directory.map { Owner(meetingID: meetingID, directory: $0) }
+    if let incoming, incoming == attachedOwner {
+      return
+    }
+    attachedOwner = incoming
+    attachedDirectory = directory
     meetingGeneration &+= 1
+    generationOwners = generationOwners.filter { pendingWorkCounts[$0.key] != nil }
+    if let incoming {
+      generationOwners[meetingGeneration] = incoming
+      // 结论只管它那一场：换到另一场时回收，只留还在收尾等写完的。
+      conclusions = conclusions.filter { $0.value == .closing }
+    }
     items = []
     persistenceWarning = nil
     markTokens = [:]
+    availability = directory == nil ? .none : .accepting
     guard let directory else {
       writer = nil
       return
     }
     do {
-      writer = try NotesWriter(fileURL: MeetingPaths(directory: directory).notes)
+      writer = try NotesWriter(fileURL: MeetingPaths(directory: directory).notes, meetingID: meetingID)
+    } catch let error as NotesIdentityError {
+      // 身份核对不成：拒绝接收，不是票 01 的例外（票 01 只管身份已确认、notes.md 读不出来）。
+      writer = nil
+      availability = .none
+      persistenceWarning = "补充记录暂时无法写入磁盘：\(error.localizedDescription)"
     } catch {
       writer = nil
       persistenceWarning = "补充记录暂时无法写入磁盘：\(error.localizedDescription)"
+    }
+  }
+
+  /// 主窗按录制相位和当前这一场定右栏状态，`onAppear`、相位监听、目录监听都只调这一个（规则表切换规则 1、4）：
+  /// 先认已确认废弃、已确认结束的那一场（按身份），再看相位；starting 是准备中，recording 挂当前这一场
+  /// （同一身份是空操作），其余都是空。
+  func sync(phase: RecordingSessionPhase, directory: URL?, meetingID: UUID? = nil) {
+    let incoming = directory.map { Owner(meetingID: meetingID, directory: $0) }
+    if let incoming, let conclusion = conclusions[incoming] {
+      switch conclusion {
+      case .closing where availability == .closing && attachedOwner == incoming:
+        return
+      case .closing, .done, .discarded:
+        if availability != .none || attachedOwner != nil { attachWriter(directory: nil) }
+        return
+      }
+    }
+    switch phase {
+    case .starting:
+      guard availability != .preparing else { return }
+      attachWriter(directory: nil)
+      availability = .preparing
+    case .recording where directory != nil:
+      attachWriter(directory: directory, meetingID: meetingID)
+    default:
+      if availability != .none || attachedOwner != nil { attachWriter(directory: nil) }
+    }
+  }
+
+  /// 用户确认结束这一刻（在相位变化之前）：右栏转为收尾只读，拒绝新输入，在途写入照常写这一场。
+  func beginClosing(directory: URL?, meetingID: UUID? = nil) {
+    guard let directory else { return }
+    let closing = Owner(meetingID: meetingID, directory: directory)
+    conclusions[closing] = .closing
+    guard availability == .accepting, attachedOwner == closing else { return }
+    availability = .closing
+    if !Self.keepsListWhileClosing {
+      items = []
+    }
+  }
+
+  /// 按这一场的身份等它已接收的写入全部结束，然后只有右栏仍是这一场时才清空（换到下一场的不动）。
+  func finishClosing(directory: URL, meetingID: UUID? = nil) async {
+    let closing = Owner(meetingID: meetingID, directory: directory)
+    await flushPendingWrites(for: closing)
+    concludeClosing(closing)
+  }
+
+  /// 停止失败：不等写完，这一场直接到空（右栏仍是这一场时）。
+  func concludeClosing(directory: URL?, meetingID: UUID? = nil) {
+    guard let directory else { return }
+    concludeClosing(Owner(meetingID: meetingID, directory: directory))
+  }
+
+  private func concludeClosing(_ closing: Owner) {
+    conclusions[closing] = .done
+    if availability == .closing, attachedOwner == closing {
+      attachWriter(directory: nil)
+    }
+  }
+
+  /// 用户确认废弃这一刻：右栏到空，不经过收尾只读。这一场晚到的写入靠写入者写前核对身份：
+  /// 目录还在时写进它自己的目录（随后删），已删或已被同路径的下一场复用时不写（票 02「一场会的身份」）。
+  func confirmDiscard(directory: URL?, meetingID: UUID? = nil) {
+    guard let directory else { return }
+    let discarded = Owner(meetingID: meetingID, directory: directory)
+    conclusions[discarded] = .discarded
+    if attachedOwner == discarded {
+      attachWriter(directory: nil)
+    }
+  }
+
+  /// 入口接收之前先核对这一场的身份：已经核实不了就拒绝（不加行、不发回执、不请求提炼），给现有告警。
+  /// 不看 writer 在不在：读失败（票 01 例外，writer 为 nil、只进内存）也要身份仍然成立才收（第九轮第 3 条）。
+  private func entryIdentityHolds() -> Bool {
+    guard case .meeting(let expected)? = attachedOwner, let directory = attachedDirectory
+    else { return true }
+    do {
+      try MeetingIdentity.verify(directory: directory, expected: expected)
+      return true
+    } catch {
+      persistenceWarning = "补充记录暂时无法写入磁盘：\(error.localizedDescription)"
+      return false
     }
   }
 
@@ -87,8 +254,11 @@ final class NotesController: ObservableObject {
 
   @discardableResult
   func addNote(_ text: String, elapsedOverride: TimeInterval? = nil) -> Bool {
+    guard canAcceptNotes else {
+      return false
+    }
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else {
+    guard !trimmed.isEmpty, entryIdentityHolds() else {
       return false
     }
     let elapsed = elapsedOverride ?? currentElapsed()
@@ -98,25 +268,41 @@ final class NotesController: ObservableObject {
   }
 
   /// 溯源弹层“存为补充记录”：带原时间戳写入，不额外打标签（仅“标记重点”产出的条目
-  /// 才带“来自标记”标签，与 ui-final-v2.html 的列表一致）。
-  func addSourceQuote(_ reference: SummarySourceReference) {
+  /// 才带“来自标记”标签，与 ui-final-v2.html 的列表一致）。说话人和弹层里一样，
+  /// 有会中定稿编号写「发言人 N」（`SummaryQuoteSpeaker`）。
+  @discardableResult
+  func addSourceQuote(
+    _ reference: SummarySourceReference,
+    speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:]
+  ) -> Bool {
     let composed = reference.lines
-      .map { "\($0.source == .me ? "我" : "对方")：\($0.text)" }
+      .map { "\(SummaryQuoteSpeaker.name(for: $0, labels: speakerLabels))：\($0.text)" }
       .joined(separator: " ")
-    addNote(composed, elapsedOverride: reference.transcriptAnchor)
+    return addNote(composed, elapsedOverride: reference.transcriptAnchor)
   }
 
-  func beginMark() {
+  /// 返回这一次标记有没有被接收；只有接收了才发「已标记」回执（票 02「已标记」回执）。
+  @discardableResult
+  func beginMark() -> Bool {
+    guard canAcceptNotes else {
+      return false
+    }
+    guard entryIdentityHolds() else {
+      return false
+    }
     let id = UUID()
     let elapsed = currentElapsed()
     items.append(NoteItem(id: id, elapsed: elapsed, text: "", kind: .markPending))
     resolveMark(id: id, windowEnd: elapsed)
+    return true
   }
 
   func retryMark(_ id: UUID) {
     guard
+      canAcceptNotes,
       let index = items.firstIndex(where: { $0.id == id }),
-      items[index].kind == .markFailed
+      items[index].kind == .markFailed,
+      entryIdentityHolds()
     else {
       return
     }
@@ -135,6 +321,21 @@ final class NotesController: ObservableObject {
     }
   }
 
+  /// 等某一场（按身份）还没结束的补充记录写入，不管它们发起时是哪个代次：右栏换到下一场会换代，
+  /// 关窗前后发起的标记仍属于这一场，会后处理要等它们；下一场（哪怕路径相同）的写入不在其中。
+  func flushPendingWrites(for owner: Owner) async {
+    while let generation = pendingWorkCounts.keys.first(where: { generationOwners[$0] == owner }) {
+      await withCheckedContinuation { continuation in
+        pendingWorkWaiters[generation, default: []].append(continuation)
+      }
+    }
+  }
+
+  /// 检查程序的旧用法：没有身份的那一场按目录认。
+  func flushPendingWrites(for directory: URL) async {
+    await flushPendingWrites(for: Owner(meetingID: nil, directory: directory))
+  }
+
   private func resolveMark(id: UUID, windowEnd: TimeInterval) {
     let windowStart = max(0, windowEnd - 75)
     let requestGeneration = meetingGeneration
@@ -143,7 +344,8 @@ final class NotesController: ObservableObject {
     let existingToken = markTokens[id]
     let distillationTask: Task<String, Error>? = requestHandler.map { handler in
       Task {
-        try await handler(id, windowStart, windowEnd)
+        guard meetingGeneration == requestGeneration else { throw CancellationError() }
+        return try await handler(id, windowStart, windowEnd)
       }
     }
     beginPendingWork(for: requestGeneration)

@@ -14,7 +14,7 @@ extension MainWorkspaceView {
   ///
   /// 计时仍随红点在轨上,所以这里的会名不带计时器。
   /// 闲聊 ⌥⌘X / 暂停 ⌥⌘P 的全局热键不受位置变动影响。
-  /// 2026-12-08 方案 C:「暂停麦克风」回到轨上麦克风格菜单,这里换成暂停整场的「暂停」。
+  /// 2026-12-08 方案 C:「暂停麦克风」回到轨上麦克风格菜单,这里换成暂停整场的「暂停记录」。
   ///
   /// 2026-11-11 设计走查:这条栏原来 42 高、按钮是旧 `toolbarPill` 家族,其余各页都是
   /// `WorkspaceTopBar` 的 52 高与 V1 按钮,⌘L 在会中与会议库之间切换时底线跳 10 点、
@@ -25,6 +25,8 @@ extension MainWorkspaceView {
 
       Spacer(minLength: Tokens.V1.Space.sm)
 
+      // 「废弃」删的是真录音:放在最左,和「结束会议」隔开整组按钮,不让手和眼误落(ui-polish A-15)。
+      discardToolbarButton
       chatToolbarButton
       recordingPauseToolbarButton
       languageControl
@@ -91,6 +93,8 @@ extension MainWorkspaceView {
       .buttonStyle(
         libraryFilterPanelShown ? V1ButtonStyle.v1Outline : V1ButtonStyle.v1Quiet)
       .accessibilityAddTraits(libraryFilterPanelShown ? [.isSelected] : [])
+      // 一场会都没有时没有可筛的,置灰(ui-polish B-06)。
+      .disabled(libraryMeetingCount == 0)
       .runtimeAccessibilityIdentifier("library.toolbar.filter")
     }
     .runtimeAccessibilityIdentifier("library.toolbar")
@@ -121,9 +125,10 @@ extension MainWorkspaceView {
     }
   }
 
-  /// 暂停整场(2026-12-08 方案 C,设计系统「主动暂停」):顶栏只放作用于整场的动作,整屏只有这一个「暂停」。
+  /// 暂停整场(2026-12-08 方案 C,设计系统「主动暂停」):顶栏只放作用于整场的动作,整屏只有这一个「暂停记录」。
   /// 「暂停麦克风」挪进轨上麦克风格的菜单第一行;⌥⌘P 的 owner 仍在菜单命令。
   /// 暂停中(两种原因)读描边「继续记录」:合盖暂停醒来没答时点它等于暂停提问上的「继续记录」。
+  /// 叫法和菜单栏、App 菜单统一(ui-polish Q2,原来顶栏叫「暂停录音／继续录音」)。
   /// 收尾、起采集的那一下不可点、文字不变。
   @ViewBuilder
   private var recordingPauseToolbarButton: some View {
@@ -132,7 +137,7 @@ extension MainWorkspaceView {
       Button {
         appCoordinator.toggleRecordingPause(origin: .toolbar)
       } label: {
-        Label(isPaused ? "继续记录" : "暂停", systemImage: isPaused ? "play.fill" : "pause.fill")
+        Label(isPaused ? "继续记录" : "暂停记录", systemImage: isPaused ? "play.fill" : "pause.fill")
       }
       .buttonStyle(isPaused ? V1ButtonStyle.v1Outline : V1ButtonStyle.v1Quiet)
       .disabled(
@@ -160,81 +165,33 @@ extension MainWorkspaceView {
     .runtimeAccessibilityIdentifier("library.toolbar.context")
   }
 
-  /// cue 橙录制胶囊:会名 · 计时 · 返回驾驶舱合一,点击回舱、不断录。
-  /// 规格走 `.toolbarPillRecording`(cue 描边/文字/扫光),色值不自创。
-  /// 整场暂停中(录音相位内 `sleepPause != nil`):红点换琥珀暂停字形、不扫光、悬停只写「返回会中」。
+  /// 录制中回到会中的入口：一颗描边按钮「返回会中」，前面一枚静止红点（ui-polish E-04）。
+  /// 顶栏不放计时和键帽（README「页面骨架」），⌘L 只写在悬停提示里。
+  /// 整场暂停中（录音相位内 `sleepPause != nil`）：红点换 `color-warn` 暂停字形。
   private var libraryRecordingCapsule: some View {
     let isPaused = recordingSession.phase == .recording && recordingSession.sleepPause != nil
     return Button {
       appCoordinator.showCockpit()
     } label: {
-      HStack(spacing: Tokens.Spacing.xsm) {
+      HStack(spacing: Tokens.V1.Space.xs) {
         if isPaused {
           Image(systemName: "pause.fill")
-            .font(.system(size: 7, weight: .bold))
+            .font(Tokens.V1.Text.micro.font)
             .foregroundStyle(Tokens.V1.Color.warn)
-            .frame(width: 7, height: 7)
             .runtimeAccessibilityIdentifier("library.toolbar.recording-capsule.paused")
         } else {
-          PulsingDot(color: Tokens.Color.rec, size: 7)
+          Circle()
+            .fill(Tokens.V1.Color.rec)
+            .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
             .runtimeAccessibilityIdentifier("library.toolbar.recording-capsule.dot")
         }
-        Text(recordingSession.currentTitle ?? meetingTitle)
-          .font(.system(size: Tokens.FontSize.uiEmphasis, weight: .semibold))
-          .lineLimit(1)
-          .truncationMode(.tail)
-          .frame(maxWidth: 180, alignment: .leading)
-        Text("·")
-          .foregroundStyle(Tokens.Color.cue)
-        TimelineView(.periodic(from: recordingSession.startedAt ?? .now, by: 1)) { context in
-          Text(
-            // 会议时刻(扣掉睡眠暂停,暂停中停在暂停那一刻),与母带、转写同轴。
-            ElapsedTime.shortLabel(recordingSession.meetingElapsed(at: context.date))
-          )
-          .font(.system(size: Tokens.FontSize.uiEmphasis, weight: .bold, design: .monospaced))
-        }
-        .fixedSize()
         Text("返回会中")
-          .font(.system(size: Tokens.FontSize.uiEmphasis, weight: .semibold))
-        KeycapView(label: "⌘L")
       }
     }
-    .buttonStyle(isPaused ? .toolbarPillRecordingPaused : .toolbarPillRecording)
-    .help(isPaused ? "返回会中" : "返回会中，录制仍在进行")
+    .buttonStyle(.v1Outline)
+    .help(isPaused ? "返回会中 ⌘L" : "返回会中，录制仍在进行 ⌘L")
     .accessibilityLabel(isPaused ? "返回会中" : "返回会中，录制仍在进行")
     .runtimeAccessibilityIdentifier("library.toolbar.recording-capsule")
-  }
-
-  private var libraryOverflowMenu: some View {
-    Button {
-      isShowingLibraryOverflow = true
-    } label: {
-      Image(systemName: "ellipsis")
-        .font(.system(size: Tokens.FontSize.body, weight: .semibold))
-        .frame(width: 28, height: 28)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.iconHover)
-    .popover(isPresented: $isShowingLibraryOverflow, arrowEdge: .bottom) {
-      LibraryOverflowPanel(
-        onImport: wrappedOverflowAction(libraryImportAction),
-        onReload: wrappedOverflowAction(libraryReloadAction)
-      )
-    }
-    .help("更多：导入录音、重新扫描")
-    .accessibilityLabel("更多，导入录音、重新扫描")
-    .runtimeAccessibilityIdentifier("library.toolbar.overflow")
-    .onDisappear {
-      isShowingLibraryOverflow = false
-    }
-  }
-
-  private func wrappedOverflowAction(_ action: (() -> Void)?) -> (() -> Void)? {
-    guard let action else { return nil }
-    return {
-      isShowingLibraryOverflow = false
-      action()
-    }
   }
 
   @ViewBuilder
@@ -285,13 +242,12 @@ extension MainWorkspaceView {
     }
   }
 
+  /// 「废弃」用安静按钮：它是不可逆动作，不该和正常收尾长得一样醒目，但录到一半发现没用时
+  /// 必须一步能到（T15）。排在顶栏动作组最左，和「结束会议」之间隔着闲聊、暂停、语言、缩放
+  /// （ui-polish A-15：原来紧贴「结束会议」，眼睛和鼠标都容易误落）。
   @ViewBuilder
-  private var primaryActionButton: some View {
-    switch recordingSession.phase {
-    case .recording:
-      // 「废弃」放在「结束会议」左侧、用低调样式：它是不可逆动作，
-      // 不该和正常收尾长得一样醒目，但录到一半发现没用时必须一步能到（T15）。
-      // 安静按钮(无底无框)：原来的浮起胶囊和主按钮只隔 8 点、同高同圆角，读成一对并列选项。
+  private var discardToolbarButton: some View {
+    if recordingSession.phase == .recording {
       Button("废弃") {
         isConfirmingDiscard = true
       }
@@ -299,7 +255,13 @@ extension MainWorkspaceView {
       .help("废弃这场会议：停止录音，不做精转、不生成纪要，并删除本场录音与补充记录")
       .accessibilityLabel("废弃并结束当前会议")
       .runtimeAccessibilityIdentifier("toolbar.discard-meeting")
+    }
+  }
 
+  @ViewBuilder
+  private var primaryActionButton: some View {
+    switch recordingSession.phase {
+    case .recording:
       // 主按钮用 `color-primary`(README「按钮」：会中「结束会议」)，与会议库「开始记录」同款。
       // 点了先弹结束选择(结束会议 / 废弃并删除 / 继续录),不立刻结束。
       Button("结束会议") {

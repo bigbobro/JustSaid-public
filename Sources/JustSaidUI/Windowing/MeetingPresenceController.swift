@@ -292,7 +292,7 @@ public final class MeetingPresenceController: ObservableObject {
       .sink { [weak summaryFeed, weak recordingSession] phase in
         guard phase == .recording, let summaryFeed, let recordingSession else { return }
         summaryFeed.start()
-        summaryFeed.ingest(recordingSession.liveSegments)
+        summaryFeed.ingest(recordingSession.liveSegments, speakerLabels: recordingSession.liveSpeakerLabels)
       }
       .store(in: &cancellables)
     // 整场暂停中会中总结两个通道都不跑,继续时重开(manual-pause 票 01)。
@@ -309,10 +309,11 @@ public final class MeetingPresenceController: ObservableObject {
     // 结果任务一次追加会连发 removeAll/append/sort 几次发布;合并到本轮末尾只 ingest 一次,
     // 与原先主窗 onChange 每次视图更新一次的节奏一致(ingest 会读 meeting.json)。
     recordingSession.$liveSegments
+      .combineLatest(recordingSession.$liveSpeakerLabels)
       .dropFirst()
       .debounce(for: .zero, scheduler: DispatchQueue.main)
-      .sink { [weak summaryFeed] segments in
-        summaryFeed?.ingest(segments)
+      .sink { [weak summaryFeed] segments, labels in
+        summaryFeed?.ingest(segments, speakerLabels: labels)
       }
       .store(in: &cancellables)
     summaryFeed.objectWillChange

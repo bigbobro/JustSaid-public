@@ -74,9 +74,7 @@ private struct AppearanceSettingsCard: View {
   @AppStorage(TextScale.defaultsKey) private var textScaleRawValue = TextScale.standard.rawValue
 
   var body: some View {
-    SettingsFormGroup(
-      "外观", hint: "选择界面外观与会议正文的阅读大小。"
-    ) {
+    SettingsFormGroup("外观") {
       SettingsFormRow("界面", labelDetail: "跟随系统，或为 JustSaid 单独选择。", isFirst: true) {
         V1SegmentedPicker(
           "外观", selection: $appearanceRawValue,
@@ -155,13 +153,11 @@ private struct MicrophoneAECSettingsCard: View {
   @AppStorage(MicrophoneAECSettings.defaultsKey) private var aecEnabled = false
 
   var body: some View {
-    SettingsFormGroup(
-      "麦克风采集", hint: "设置录制时的麦克风采集方式。"
-    ) {
-      // 「实验性功能」走 labelDetail(标签下的小字),不要并进标签本身——
-      // 标签列定宽 112,「回声消除（实验性功能）」会折成两行,
-      // 而那正是 owner 一开始就指出的毛病(2026-09-21)。
-      SettingsFormRow("回声消除", labelDetail: "实验性功能", isFirst: true) {
+    // 只有一行的组不写组说明(ui-polish D-07)。
+    SettingsFormGroup("麦克风采集") {
+      // 「实验」是类型,挂在标题后面的小标签上,不写进说明位,也不并进标签文字——
+      // 「回声消除（实验性功能）」会折成两行,那正是 owner 一开始就指出的毛病(2026-09-21)。
+      SettingsFormRow("回声消除", tag: "实验", isFirst: true) {
         Toggle("回声消除", isOn: $aecEnabled)
           .toggleStyle(.v1Switch)
           .labelsHidden()
@@ -176,38 +172,115 @@ private struct MicrophoneAECSettingsCard: View {
 
 // MARK: - 音频保留期
 
-private struct AudioRetentionSettingsCard: View {
+@MainActor
+final class AudioRetentionSelection: ObservableObject {
+  private let meetingsRoot: URL
+  private let diagnosticsRoot: URL
+  private var task: Task<Void, Never>?
+  weak var anchor: NSView?
+  var window: NSWindow? { anchor?.window }
+  private var alert: NSAlert?
+  private let present: @MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse
+  @Published private(set) var busy = false
+
+  init(meetingsRoot: URL = MeetingStore.defaultRootDirectory(),
+    diagnosticsRoot: URL = DiagnosticEventLedger.defaultRootDirectory(),
+    present: @escaping @MainActor (NSAlert, NSWindow) async -> NSApplication.ModalResponse = {
+      await $0.beginSheetModal(for: $1)
+    }
+  ) {
+    self.meetingsRoot = meetingsRoot
+    self.diagnosticsRoot = diagnosticsRoot
+    self.present = present
+  }
+
+  func cancel() {
+    task?.cancel()
+    if let sheet = alert?.window, let parent = sheet.sheetParent {
+      parent.endSheet(sheet, returnCode: .cancel)
+    }
+  }
+
+  // 与会议列表展示同一时区。按截止时刻取偏移，区分夏令时回拨时的两个同名小时。
+  static func cutoffText(_ cutoff: Date) -> String {
+    let format = DateFormatter()
+    format.locale = Locale(identifier: "en_US_POSIX")
+    format.timeZone = SystemTimeZone.current
+    format.dateFormat = "yyyy-MM-dd HH:mm（'UTC'xxx）"
+    return format.string(from: cutoff)
+  }
+
+  func choose(_ policy: AudioRetentionPolicy) {
+    guard !busy, policy != AudioRetentionPolicy.current(), let window, window.isVisible else { return }
+    let change = AudioRetentionScheduler.shared.change(to: policy)
+    let prompt = NSAlert()
+    prompt.messageText = policy == .never ? "改为不删除录音？" : "改为\(policy.displayName)？"
+    prompt.addButton(withTitle: "取消")
+    if let cutoff = change.cutoff {
+      prompt.alertStyle = .warning
+      prompt.informativeText = "将删除 \(Self.cutoffText(cutoff))前开始且已有完整转写的会议录音。删除无法撤销，转写和纪要会保留。今后按此期限自动清理。"
+      prompt.addButton(withTitle: "删除并应用").hasDestructiveAction = true
+    } else {
+      prompt.alertStyle = .informational
+      prompt.informativeText = "将停止自动清理录音。"
+      prompt.addButton(withTitle: "应用")
+    }
+    busy = true
+    task = Task {
+      defer {
+        alert = nil
+        busy = false
+        task = nil
+      }
+      guard !Task.isCancelled, window.isVisible else { return }
+      alert = prompt
+      let response = await present(prompt, window)
+      guard response == .alertSecondButtonReturn, !Task.isCancelled, window.isVisible else { return }
+      AudioRetentionScheduler.shared.apply(change, meetingsRoot: meetingsRoot, diagnosticsRoot: diagnosticsRoot)
+    }
+  }
+}
+
+// 按点击时的实际归属取窗口，视图创建时可能还没有挂到窗口。
+private struct RetentionAnchor: NSViewRepresentable {
+  let selection: AudioRetentionSelection
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView()
+    selection.anchor = view
+    return view
+  }
+
+  func updateNSView(_ view: NSView, context: Context) {}
+}
+
+struct AudioRetentionSettingsCard: View {
+  @StateObject var selection = AudioRetentionSelection()
   @AppStorage(AudioRetentionPolicy.defaultsKey) private var policyRaw =
     AudioRetentionPolicy.never.rawValue
 
   var body: some View {
+    // 在卡片本身读取，避免嵌套表单复用旧的标签。
+    let current = AudioRetentionPolicy(rawValue: policyRaw) ?? .never
+    let busy = selection.busy
     SettingsFormGroup(
       "音频保留期", hint: "到期删除已有完整转写会议的录音，转写和纪要留下。"
     ) {
       SettingsFormRow("保留录音", isFirst: true) {
-        V1Dropdown(
-          value: (AudioRetentionPolicy(rawValue: policyRaw) ?? .never).displayName,
-          identifier: "settings.audio-retention.picker"
-        ) {
+        V1Dropdown(value: current.displayName, identifier: "settings.audio-retention.picker") {
           ForEach(AudioRetentionPolicy.allCases) { policy in
-            Button(policy.displayName) { policyRaw = policy.rawValue }
+            Button(policy.displayName) { selection.choose(policy) }
           }
         }
         .frame(width: Tokens.V1.Size.settingsModelField)
-        .onChange(of: policyRaw) { _, _ in
-          DispatchQueue.global(qos: .utility).async {
-            AudioRetentionScheduler.shared.sweepIfNeeded(
-              meetingsRoot: MeetingStore.defaultRootDirectory(),
-              diagnosticsRoot: FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent("JustSaid", isDirectory: true)
-                .appendingPathComponent("diagnostics", isDirectory: true),
-              defaults: .standard,
-              force: true
-            )
-          }
-        }
+        .disabled(busy)
       }
     }
+    .background(RetentionAnchor(selection: selection))
+    .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+      if note.object as? NSWindow === selection.window { selection.cancel() }
+    }
+    .onDisappear { selection.cancel() }
     .runtimeAccessibilityIdentifier("settings.audio-retention")
   }
 }

@@ -97,33 +97,12 @@ public struct LiveTranscriptPresentationState: Equatable {
   }
 }
 
-/// partial 的文字增长不改变身份；同一路同一秒的碰撞按原有顺序区分。
-public struct LiveTranscriptRowID: Hashable, Sendable {
-  public let source: AudioSource
-  public let t0: TimeInterval
-  public let occurrence: Int
-
-  public static func rows(for segments: [TranscriptSegment]) -> [Self] {
-    var occurrences: [AudioSource: [TimeInterval: Int]] = [:]
-    return segments.map { segment in
-      let occurrence = occurrences[segment.source, default: [:]][segment.t0, default: 0]
-      occurrences[segment.source, default: [:]][segment.t0] = occurrence + 1
-      return Self(source: segment.source, t0: segment.t0, occurrence: occurrence)
-    }
-  }
-
-  public func resolved(in rows: [Self]) -> Self? {
-    if rows.contains(self) { return self }
-    let sameSource = rows.filter { $0.source == source }
-    return (sameSource.isEmpty ? rows : sameSource).min { abs($0.t0 - t0) < abs($1.t0 - t0) }
-  }
-}
-
 /// quick 只覆盖左栏(整理区)下沿，右栏的补充记录不被挡；
 /// pinned 只替换整理区正文，公共降级横幅仍在同一位置。
 public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar: View>: View {
   @Binding var presentation: LiveTranscriptPresentationState
   var transcriptSegments: [TranscriptSegment]
+  var transcriptSpeakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel]
   var transcriptExcludedRanges: [ExcludedRange]
   var transcriptSleepPauses: [SleepPause]
   var onMarkChatFrom: ((TimeInterval) -> Void)?
@@ -135,6 +114,7 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
   public init(
     presentation: Binding<LiveTranscriptPresentationState>,
     transcriptSegments: [TranscriptSegment],
+    transcriptSpeakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:],
     transcriptExcludedRanges: [ExcludedRange] = [],
     transcriptSleepPauses: [SleepPause] = [],
     onMarkChatFrom: ((TimeInterval) -> Void)? = nil,
@@ -145,6 +125,7 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
   ) {
     _presentation = presentation
     self.transcriptSegments = transcriptSegments
+    self.transcriptSpeakerLabels = transcriptSpeakerLabels
     self.transcriptExcludedRanges = transcriptExcludedRanges
     self.transcriptSleepPauses = transcriptSleepPauses
     self.onMarkChatFrom = onMarkChatFrom
@@ -192,7 +173,9 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
       .frame(maxHeight: .infinity)
       if presentation.mode == .closed {
         Divider()
-        TranscriptStripView(segments: transcriptSegments, presentation: $presentation)
+        TranscriptStripView(
+          segments: transcriptSegments, speakerLabels: transcriptSpeakerLabels,
+          presentation: $presentation)
       }
     }
     .runtimeAccessibilityIdentifier("dashboard.two-column")
@@ -200,7 +183,8 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
 
   private var transcript: some View {
     TranscriptPaneView(
-      segments: transcriptSegments, presentation: $presentation,
+      segments: transcriptSegments, speakerLabels: transcriptSpeakerLabels,
+      presentation: $presentation,
       excludedRanges: transcriptExcludedRanges,
       sleepPauses: transcriptSleepPauses,
       onMarkChatFrom: onMarkChatFrom, onRemoveExclusion: onRemoveExclusion

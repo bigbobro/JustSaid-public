@@ -2,8 +2,9 @@ import Foundation
 import JustSaidCore
 
 /// 设置 › 模型与服务 › 会中速记里「Pro 模式」一行此刻长什么样、点开关做什么(PR-10)。
+/// 「区分发言人」一行(local-speaker-diarization 票 06)用同一套状态机,只换 `Wording` 里那三句小字。
 ///
-/// 纯函数:六态与文案以设计系统 README「Pro 模式」那张表为准。开关记的是你的选择
+/// 纯函数:六态与文案以 docs/features/live-pro-mode/prd.md 那张表为准。开关记的是你的选择
 /// (`ProviderSettingsStore.liveProModeEnabled`);隐藏、记录中、模型需要修复都不改它,
 /// 只有你自己关、取消下载、下载失败与删除 Pro 模型会把它关掉。
 public struct ProModeSwitchState: Equatable, Sendable {
@@ -46,7 +47,7 @@ public struct ProModeSwitchState: Equatable, Sendable {
     public var otherJobRunning: Bool
     /// 开始中、记录中、结束中。
     public var isRecording: Bool
-    /// 本机物理内存,按 1024³ 四舍五入取整。
+    /// 本机物理内存,按 1024³ 四舍五入取整。只有 Pro 的内存行用它。
     public var memoryGB: Int
 
     public init(
@@ -55,7 +56,7 @@ public struct ProModeSwitchState: Equatable, Sendable {
       job: Job = .none,
       otherJobRunning: Bool = false,
       isRecording: Bool = false,
-      memoryGB: Int
+      memoryGB: Int = 0
     ) {
       self.intent = intent
       self.proStatus = proStatus
@@ -76,20 +77,64 @@ public struct ProModeSwitchState: Equatable, Sendable {
   /// 行下通栏细进度条;`progress` 为 nil 时画不定进度。
   public let showsProgress: Bool
   public let progress: Double?
-  /// 开关左侧 `color-warn` 小字「模型需要修复」。
+  /// 行下警示「模型需要修复」,右端描边「修复」(ui-polish D-09)。
   public let showsNeedsRepair: Bool
-  /// 行下警示说明(下载失败的原因)。
+  /// 「修复」此刻能不能点:别的模型作业在跑时同一时间只做一项。
+  public let canRepair: Bool
+  /// 行下警示说明(下载失败的原因),右端描边「重试」(ui-polish D-16)。
   public let failureNote: String?
   /// 开关可点时点下去做什么;不可点为 nil。
   public let toggleAction: ToggleAction?
 
-  public static let enabledDetail = "已开启"
+  /// 开着时小字留空:开关已经说了(ui-polish D-16)。
+  public static let enabledDetail = ""
   public static let downloadingDetail = "正在准备 Pro 模式"
   public static let recordingDetail = "记录中不能更改"
   public static let needsRepairText = "模型需要修复"
   /// 开关因外部状态禁用时,小字写原因(设计系统 README「开关」)。
   public static let checkingDetail = "正在检查本机模型"
   public static let otherDownloadDetail = "其他模型下载完成后可开启"
+
+  /// 随开关不同的三句小字;其余(「已开启」「记录中不能更改」「模型需要修复」等)两行共用。
+  public struct Wording: Equatable, Sendable {
+    /// 关着、模型没装(含下载失败、取消之后)。
+    public var offDetail: String
+    /// 关着、模型已在(含需要修复)。空串就不画这一行小字。
+    public var installedOffDetail: String
+    public var downloadingDetail: String
+
+    public init(offDetail: String, installedOffDetail: String, downloadingDetail: String) {
+      self.offDetail = offDetail
+      self.installedOffDetail = installedOffDetail
+      self.downloadingDetail = downloadingDetail
+    }
+
+    public static func pro(memoryGB: Int) -> Wording {
+      let memory = ProModeSwitchState.memoryDetail(memoryGB: memoryGB)
+      return Wording(
+        offDetail: memory, installedOffDetail: memory,
+        downloadingDetail: ProModeSwitchState.downloadingDetail)
+    }
+
+    /// 「区分发言人」(票 06,Shaobo 2026-12-13 批):装好后关着不再提下载。
+    /// 体积取清单的下载体积,和「管理…」里那一行同一个数(ui-polish D-16)。
+    public static func speakerDiarization(downloadBytes: Int64) -> Wording {
+      Wording(
+        offDetail: "首次打开需下载约 \(LocalModelByteDisplay.size(downloadBytes))",
+        installedOffDetail: "",
+        downloadingDetail: "正在准备区分发言人")
+    }
+  }
+
+  /// 下载失败的说明。模型从没装过时「现有模型未被改动」是空话,去掉(ui-polish D-16);
+  /// 装过(需要更新、校验未通过)时照原样。
+  public static func failureText(_ message: String, hasInstalledModel: Bool) -> String {
+    guard !hasInstalledModel else { return message }
+    return
+      message
+      .replacingOccurrences(of: "，现有模型未被改动。", with: "。")
+      .replacingOccurrences(of: "现有模型未被改动。", with: "")
+  }
 
   public static func memoryDetail(memoryGB: Int) -> String {
     "建议 24 GB 内存以上开启 · 这台 Mac \(memoryGB) GB"
@@ -119,8 +164,9 @@ public struct ProModeSwitchState: Equatable, Sendable {
     }
   }
 
-  public init(_ inputs: Inputs) {
-    let memory = Self.memoryDetail(memoryGB: inputs.memoryGB)
+  /// `wording` 为 nil 时用 Pro 模式的写法(内存行取 `inputs.memoryGB`)。
+  public init(_ inputs: Inputs, wording: Wording? = nil) {
+    let wording = wording ?? .pro(memoryGB: inputs.memoryGB)
     var cancel = false
     var progressBar = false
     var fraction: Double?
@@ -136,7 +182,7 @@ public struct ProModeSwitchState: Equatable, Sendable {
     } else if case .downloading(let value) = inputs.job {
       phase = .downloading
       isOn = inputs.intent
-      labelDetail = Self.downloadingDetail
+      labelDetail = wording.downloadingDetail
       cancel = true
       progressBar = true
       fraction = value
@@ -158,20 +204,22 @@ public struct ProModeSwitchState: Equatable, Sendable {
       isOn = false
       if case .failed(let message) = inputs.job {
         phase = .failed
-        note = message
+        var hasInstalledModel = true
+        if case .missing? = inputs.proStatus { hasInstalledModel = false }
+        note = Self.failureText(message, hasInstalledModel: hasInstalledModel)
       } else {
         phase = .off
       }
       switch inputs.proStatus {
       case .ready, .updateRequired, .damaged, .configurationFailed:
         // 模型已在(需要修复也不在这里下载),别的作业在跑也照样可以开。
-        labelDetail = memory
+        labelDetail = wording.installedOffDetail
         action = .enable
       case .missing where inputs.job == .otherDownloading:
         // 同一时间只下载一项:等「管理…」里那一项下完。
         labelDetail = Self.otherDownloadDetail
       case .missing:
-        labelDetail = memory
+        labelDetail = wording.offDetail
         // 作业槽在收尾(取消后旧作业还没停下、刚删完)的那一瞬不让点,免得两次作业互相覆盖。
         if !inputs.otherJobRunning { action = .enableAndDownload }
       case .checking, nil:
@@ -185,6 +233,7 @@ public struct ProModeSwitchState: Equatable, Sendable {
     showsProgress = progressBar
     progress = fraction
     showsNeedsRepair = repair
+    canRepair = repair && !inputs.otherJobRunning
     failureNote = note
     toggleAction = action
   }

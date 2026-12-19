@@ -1,6 +1,6 @@
 import Foundation
 
-// Pro 模式在开会与散会两头的约定(PR-08,owner 2026-10-17 定稿,见 docs/design-system/README.md「Pro 模式」):
+// Pro 模式在开会与散会两头的约定(PR-08,owner 2026-10-17 定稿,见 docs/features/live-pro-mode/prd.md):
 // - 开会不等、不检查:点开始时按 Pro 开关、本场实际的会中引擎与 Pro 模型的本机状态定一次 `LiveProPlan`。
 // - 只对 Qwen3-ASR 生效(「自动」会解析到它);需要修复时用标准识别并在开录时提示一句,还没下载完时用标准识别、不提示。
 // - 会中只在 GPU 出错(含开录后没能装好)时改用标准识别,提示「已改用标准识别继续」;同一场最多一句。
@@ -57,7 +57,7 @@ public enum LiveProPlan: Equatable, Sendable {
   }
 }
 
-/// 会中 Pro 相关的那一句中性提示(界面在 PR-10 画,文案以设计系统 README 为准)。同一场最多一句,散会消失。
+/// 会中 Pro 相关的那一句中性提示(界面在 PR-10 画,文案以 docs/features/live-pro-mode/prd.md 为准)。同一场最多一句,散会消失。
 public enum LiveEngineNotice: Equatable, Sendable {
   /// 开录时:「本场使用标准识别：Pro 模型需要修复」。
   case standardNeedsRepair

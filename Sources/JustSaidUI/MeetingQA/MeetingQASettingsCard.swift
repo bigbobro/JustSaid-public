@@ -7,10 +7,11 @@ struct MeetingQASettingsCard: View {
   @AppStorage(MeetingQASettings.defaultsKey) private var enabled = false
 
   var body: some View {
-    SettingsFormGroup(
-      "会中问答", hint: "会议进行中在右栏向 AI 提问；模型在「模型与服务」里选。"
-    ) {
-      SettingsFormRow("会中问答", labelDetail: "实验性功能", isFirst: true) {
+    // 只有一行的组不写组说明;「实验」是类型小标签,去哪里换模型留在行说明里(ui-polish D-07)。
+    SettingsFormGroup("会中问答") {
+      SettingsFormRow(
+        "会中问答", labelDetail: "模型在「模型与服务」里选。", tag: "实验", isFirst: true
+      ) {
         Toggle("会中问答", isOn: $enabled)
           .toggleStyle(.v1Switch)
           .labelsHidden()

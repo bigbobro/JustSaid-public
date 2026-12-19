@@ -86,7 +86,7 @@ extension MeetingLibraryModel {
     store: MeetingStore
   ) async -> [LibrarySearchHit] {
     guard
-      let snapshot = try? store.readTranscriptSnapshot(at: input.paths),
+      let snapshot = try? store.readNamedTranscript(at: input.paths),
       let transcript = snapshot.transcript,
       !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else {
@@ -108,7 +108,8 @@ extension MeetingLibraryModel {
     guard meetings.contains(where: { $0.id == meetingID }) else { return }
     select(meetingID)
     if let seconds = TranscriptAnchor(timecode: hit.timestamp).seconds {
-      jumpToTranscript(seconds)
+      let key = TranscriptSpeakerNaming.overrideKey(timestamp: hit.timestamp, index: hit.lineIndex)
+      jumpToTranscript(seconds, lineKey: key, isLibrarySearchHit: true)
     } else {
       // 时间戳词面解析不出秒数时不发明定位,只落到转写页。
       tab = .transcript
@@ -117,7 +118,7 @@ extension MeetingLibraryModel {
 
   @discardableResult
   func rename(_ item: MeetingLibraryItem, to title: String) -> String {
-    guard let index = meetings.firstIndex(where: { $0.id == item.id }) else {
+    guard let index = meetings.firstIndex(where: { $0.id == item.id && $0.meetingID == item.meetingID }) else {
       return item.title
     }
     let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -125,9 +126,9 @@ extension MeetingLibraryModel {
       titleError = MeetingStoreError.emptyTitle.localizedDescription
       return item.title
     }
-    guard trimmed != item.title else {
+    guard trimmed != meetings[index].title else {
       titleError = nil
-      return item.title
+      return trimmed
     }
 
     if recordingSession?.currentMeetingDirectory?.standardizedFileURL
@@ -137,14 +138,14 @@ extension MeetingLibraryModel {
         titleError = "会议名称没能保存，录制仍在继续。"
         return item.title
       }
-      meetings[index].title = recordingSession?.currentTitle ?? trimmed
+      applySavedTitle(recordingSession?.currentTitle ?? trimmed, at: index)
       titleError = nil
       return meetings[index].title
     }
 
     do {
       let metadata = try meetingStore.renameMeeting(to: trimmed, at: item.paths)
-      meetings[index].title = metadata.title
+      applySavedTitle(metadata.title, at: index)
       titleError = nil
       return metadata.title
     } catch {
@@ -204,7 +205,7 @@ extension MeetingLibraryModel {
     else {
       return
     }
-    meetings[index].title = title
+    applySavedTitle(title, at: index)
   }
 
   func canExport(_ item: MeetingLibraryItem) -> Bool {

@@ -23,6 +23,8 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
   @Binding var transcriptPresentation: LiveTranscriptPresentationState
   /// 抽屉正文数据与交互全部透传给 `TranscriptPaneView`,本视图不复制一份呈现逻辑。
   var transcriptSegments: [TranscriptSegment] = []
+  /// 系统声行的说话人标注，没有的行显示「对方」。
+  var transcriptSpeakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:]
   var transcriptExcludedRanges: [ExcludedRange] = []
   /// 本场睡眠暂停;闭合的那几条在实时转写的接缝处画分隔行。
   var transcriptSleepPauses: [SleepPause] = []
@@ -36,6 +38,7 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
     LiveTranscriptPresentation(
       presentation: $transcriptPresentation,
       transcriptSegments: transcriptSegments,
+      transcriptSpeakerLabels: transcriptSpeakerLabels,
       transcriptExcludedRanges: transcriptExcludedRanges,
       transcriptSleepPauses: transcriptSleepPauses,
       onMarkChatFrom: onMarkChatFrom,
@@ -44,6 +47,8 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
       organizer: { organizer },
       sidebar: { sidebar }
     )
+    // 整理区、替你记、补充记录一场会一种计时写法(ui-polish A-05):整场话题到了一小时都写 h:mm:ss。
+    .environment(\.meetingClockUsesHours, TopicTimeRangeDisplay.usesHours(feed.topics.map(\.timeRangeLabel)))
   }
 
   /// 会中问答开着时右栏顶部多一行「记录 / 问答」页签;关着时原样。
@@ -110,6 +115,8 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
           onExcludeBulletAnchor: onExcludeBulletAnchor,
           onExcludeTopicRange: onExcludeTopicRange
         )
+        .environment(\.notesEntryAvailability, notesController.availability)
+        .environment(\.notesEntryOwner, notesController.owner)
       }
     }
   }

@@ -6,6 +6,8 @@ struct ActionItemsPaneView: View {
   let items: [SummaryActionItem]
   let onJumpToTranscript: (TimeInterval) -> Void
   @Environment(\.textScale) private var textScale
+  /// 整场到了一小时,跳不了的时间也写 `0:mm:ss`,和整理区同一种写法(A-05)。
+  @Environment(\.meetingClockUsesHours) private var usesHours
 
   var body: some View {
     // 2026-11-11 设计走查(截图「驾驶舱-细条」):原来是一张带描边的白卡,行首一颗墨青点,
@@ -84,22 +86,21 @@ struct ActionItemsPaneView: View {
             .foregroundStyle(Tokens.V1.Color.ink3)
             .runtimeAccessibilityIdentifier("dashboard.action-deadline")
         }
+        // 「更新」整行是状态:`type-meta` `color-ink-3`,不用紫色(ui-polish A-11);
+        // 跳不了的时间同一种计时写法(A-05),能跳的时间仍是墨青按钮。
         ForEach(item.updates) { update in
-          HStack(spacing: Tokens.V1.Space.s2xs) {
+          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
             if let anchor = update.anchor, !canJump(anchor) {
-              Text("更新 \(anchor.timecode)")
-                .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
-                .foregroundStyle(Tokens.V1.Color.ink3)
+              Text("更新 \(MeetingClock.label(anchor, usesHours: usesHours))")
             } else if update.anchor != nil {
               Text("更新")
-                .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
-                .foregroundStyle(Tokens.V1.Color.ink3)
             }
             Text(updateLead(update))
-              .font(.system(size: textScale.size(Tokens.FontSize.badge)))
-              .foregroundStyle(Tokens.Color.revision)
+              .fixedSize(horizontal: false, vertical: true)
             TranscriptAnchorButton(anchor: update.anchor, onJump: onJumpToTranscript)
           }
+          .font(.system(size: textScale.size(Tokens.V1.Text.meta.size)))
+          .foregroundStyle(Tokens.V1.Color.ink3)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -108,7 +109,7 @@ struct ActionItemsPaneView: View {
         if canJump(recorded) {
           TranscriptAnchorButton(anchor: recorded, onJump: onJumpToTranscript)
         } else {
-          Text(recorded.timecode)
+          Text(MeetingClock.label(recorded, usesHours: usesHours))
             .font(Tokens.V1.Text.timecode.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
         }

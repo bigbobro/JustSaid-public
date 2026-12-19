@@ -53,7 +53,7 @@ struct TodoMovePopover: View {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
           Text("移到\(TodoText.quadrantTitle(move.target))")
             .font(Tokens.V1.Text.heading.font)
-          Text(item.title).font(Tokens.V1.Text.body.font)
+          Text(model.displayTitle(item)).font(Tokens.V1.Text.body.font)
             .fixedSize(horizontal: false, vertical: true)
         }
         if move.changesPriority {
@@ -62,7 +62,8 @@ struct TodoMovePopover: View {
         if move.changesDue {
           VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
             changeRow("截止", before: TodoDeadlineCalendar.label(move.original.due)) {
-              Text(afterDue(move)).foregroundStyle(Tokens.V1.Color.ink)
+              Text(afterDue(move))
+                .foregroundStyle(dueUnchosen(move) ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
             }
             .runtimeAccessibilityIdentifier("todos.move.due")
             if move.target != .duePending {
@@ -76,16 +77,19 @@ struct TodoMovePopover: View {
             .runtimeAccessibilityIdentifier("todos.move.error")
         }
         Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+        // 规则句单独一行，按钮另起一行靠右，不和按钮抢宽度折出孤字。
+        Text("高优先级算重要，明天及以前到期算紧急")
+          .font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
         HStack(spacing: Tokens.V1.Space.s2xs) {
-          Text("重要＝高优先级，紧急＝≤明天")
-            .font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
-            .fixedSize()
           Spacer(minLength: 0)
           Button("取消") { model.cancelMove() }
             .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+            .fixedSize()
             .runtimeAccessibilityIdentifier("todos.move.cancel")
           Button("移动") { model.saveMove() }
             .buttonStyle(.v1Primary.height(Tokens.V1.Size.controlSm))
+            .fixedSize()
             .disabled(!model.canSaveMove)
             .runtimeAccessibilityIdentifier("todos.move.save")
         }
@@ -155,10 +159,10 @@ struct TodoMovePopover: View {
         HStack(spacing: Tokens.V1.Space.xs) {
           dayChoice(
             "后天", day: { TodoDeadlineShortcuts.day(now: model.now, zone: zone, offset: 2) },
-            identifier: "day-after-tomorrow", move: move, includesDate: true)
+            identifier: "day-after-tomorrow", move: move)
           dayChoice(
             "下周一", day: { TodoDeadlineShortcuts.nextWeek(now: model.now, zone: zone) },
-            identifier: "next-monday", move: move, includesDate: true)
+            identifier: "next-monday", move: move)
         }
         HStack(spacing: Tokens.V1.Space.xs) {
           choice("无期限", selected: move.dueMode == .none) { choose(.none) }
@@ -170,15 +174,15 @@ struct TodoMovePopover: View {
   }
 
   private func dayChoice(
-    _ title: String, day readDay: @escaping () -> String?, identifier: String, move: TodoQuadrantMove,
-    includesDate: Bool = false
+    _ title: String, day readDay: @escaping () -> String?, identifier: String, move: TodoQuadrantMove
   ) -> some View {
     let day = readDay()
     let rejection = day.flatMap {
       model.moveDueRejection(.date(TodoDay(day: $0, timeZoneIdentifier: move.timeZoneIdentifier)))
     }
     return choice(
-      includesDate ? "\(title) \(day.map(TodoText.monthDay) ?? "")" : title,
+      // 四个日期快捷项都带月日（ui-polish C-15）。
+      "\(title) \(day.map(TodoText.monthDay) ?? "")",
       selected: move.dueMode == .date && day == move.day
     ) {
       if let day = readDay() {
@@ -237,8 +241,12 @@ struct TodoMovePopover: View {
   }
 
   private func afterDue(_ move: TodoQuadrantMove) -> String {
-    if move.dueMode == .date && move.day.isEmpty { return "选一个" }
+    if dueUnchosen(move) { return "待选" }
     return TodoDeadlineCalendar.label(selectedDue)
+  }
+
+  private func dueUnchosen(_ move: TodoQuadrantMove) -> Bool {
+    move.dueMode == .date && move.day.isEmpty
   }
 
   private func choose(_ due: TodoDue) {

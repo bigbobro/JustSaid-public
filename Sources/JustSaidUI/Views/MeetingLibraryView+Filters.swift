@@ -2,10 +2,26 @@ import JustSaidCore
 import SwiftUI
 
 extension MeetingLibraryView {
+  /// 空库时整栏不画(ui-polish B-06):一列全是 0 的灰复选框什么都做不了，白占 290 点。
+  @ViewBuilder
   var libraryFilterPanel: some View {
+    if !model.meetings.isEmpty { libraryFilterPanelContent }
+  }
+
+  private var libraryFilterPanelContent: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 0) {
-        V1SecondaryPanelHeader(title: "筛选") { EmptyView() }
+        V1SecondaryPanelHeader(title: "筛选") {
+          Button {
+            showsFilterPanel = false
+            onFilterPanelVisibilityChange?(false)
+          } label: {
+            Image(systemName: "sidebar.left")
+          }
+          .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
+          .help("收起侧栏").accessibilityLabel("收起侧栏")
+          .runtimeAccessibilityIdentifier("library.filters.collapse")
+        }
         filterSectionTitle("状态")
         ForEach(LibraryQueueFilter.allCases.filter { $0 != .all }, id: \.rawValue) { lane in
           filterCheckRow(
@@ -147,11 +163,7 @@ extension MeetingLibraryView {
         filterChip("只看这场") { searchMeetingFilter = nil }
       }
       if model.filterSelection != LibraryFilterSelection() || model.queueFilter != .all || searchMeetingFilter != nil {
-        Button("清除筛选") {
-          model.filterSelection = .init()
-          model.queueFilter = .all
-          searchMeetingFilter = nil
-        }
+        Button("清除筛选") { clearLibraryFilters() }
         .buttonStyle(.v1Quiet)
         .runtimeAccessibilityIdentifier("library.filters.clear")
       }
@@ -168,6 +180,13 @@ extension MeetingLibraryView {
         .frame(height: Tokens.V1.Size.controlRuleWidth)
     }
     .runtimeAccessibilityIdentifier("library.filters.chips")
+  }
+
+  /// 胶囊行与搜索结果区的「清除筛选」共用。
+  func clearLibraryFilters() {
+    model.filterSelection = .init()
+    model.queueFilter = .all
+    searchMeetingFilter = nil
   }
 
   private func filterChip(_ title: String, clear: @escaping () -> Void) -> some View {

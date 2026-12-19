@@ -6,6 +6,9 @@ public enum LocalModelKnownIDs {
   public static let sensevoiceLive = "sensevoice-live"
   /// 可选的 Pro 模式模型(Qwen3-ASR-1.7B Q8_0 GGUF)。不映射到任何 provider,不进开会门。
   public static let qwenLivePro = "qwen-live-pro"
+  /// 可选的本地分人模型，独立于速记引擎和开会门。
+  public static let speakerDiarization = "speaker-diarization"
+  public static let voiceprint = "voiceprint"
   public static let appleSpeechAnalyzer = "apple-speech-analyzer"
   public static let qwenProvider = "qwen3-asr-0.6b"
   public static let sensevoiceProvider = "sensevoice-small"

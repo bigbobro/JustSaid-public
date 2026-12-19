@@ -130,13 +130,13 @@ struct MeetingPromptCapsule: View {
           .truncationMode(.tail)
           .frame(maxWidth: Tokens.V1.Size.promptNameMaxWidth, alignment: .leading)
           .help(name)
-        Text("通话已结束，结束记录？")
+        Text("通话已结束，结束会议？")
           .lineLimit(1)
       }
       .font(Tokens.V1.Text.body.font)
       .foregroundStyle(Tokens.V1.Color.handleInk)
       .accessibilityElement(children: .combine)
-      .accessibilityLabel("\(name) 通话已结束，结束记录？")
+      .accessibilityLabel("\(name) 通话已结束，结束会议？")
       .runtimeAccessibilityIdentifier("meeting-prompt.stop.label")
     }
   }
@@ -165,11 +165,17 @@ struct MeetingPromptCapsule: View {
           .buttonStyle(PromptCapsuleButtonStyle(role: .quiet))
           .runtimeAccessibilityIdentifier("meeting-prompt.scope-dismiss")
       case .scopeFallback, .scopeFailed:
-        Button("知道了", action: onScopeDismiss)
-          .buttonStyle(PromptCapsuleButtonStyle(role: .quiet))
-          .runtimeAccessibilityIdentifier("meeting-prompt.scope-ack")
+        // 已经发生、用户改不了的事不要「知道了」:几秒后自己收起,末端留一颗关闭(ui-polish A-21)。
+        Button(action: onScopeDismiss) {
+          Image(systemName: "xmark")
+            .font(.system(size: Tokens.V1.Text.micro.size, weight: .semibold))
+        }
+        .buttonStyle(PromptCapsuleButtonStyle(role: .quiet))
+        .help("关闭")
+        .accessibilityLabel("关闭")
+        .runtimeAccessibilityIdentifier("meeting-prompt.scope-ack")
       case .stop:
-        Button("结束记录", action: onEnd)
+        Button("结束会议", action: onEnd)
           .buttonStyle(PromptCapsuleButtonStyle(role: .main))
           .runtimeAccessibilityIdentifier("meeting-prompt.end")
         Button("继续记录", action: onContinue)
@@ -187,7 +193,8 @@ struct MeetingPromptCapsule: View {
 
 /// 暂停提问（设计系统「电脑睡眠暂停」「主动暂停」）：合盖醒来后仍在暂停，或主动暂停满 15 分钟、
 /// 被跟踪的通话在暂停中结束、主动暂停中合盖醒来。和会议提醒胶囊同一块深色胶囊；月亮（合盖）或暂停字形
-/// （主动）占 App 图标的位置，后面没有 App 名。主按钮是「结束记录」（Shaobo 2026-12-07 定）。
+/// （主动）占 App 图标的位置，后面没有 App 名。主按钮是「结束会议」（Shaobo 2026-12-07 定，
+/// 原叫「结束记录」，ui-polish Q2 统一叫法）。
 /// 10:42 是暂停那一刻的钟点，按显示时区。
 struct SleepPausePromptCapsule: View {
   let prompt: PausePrompt
@@ -231,7 +238,7 @@ struct SleepPausePromptCapsule: View {
         .frame(width: Tokens.V1.Size.controlRuleWidth, height: Tokens.V1.Space.md)
         .accessibilityHidden(true)
       HStack(spacing: Tokens.V1.Space.s2xs) {
-        Button("结束记录", action: onEnd)
+        Button("结束会议", action: onEnd)
           .buttonStyle(PromptCapsuleButtonStyle(role: .main))
           .runtimeAccessibilityIdentifier("meeting-prompt.sleep.end")
         Button("继续记录", action: onContinue)

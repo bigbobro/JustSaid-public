@@ -13,7 +13,7 @@ enum ShortTranscriptRecognitionFlags {
     // A rerun can write its language decision before replacing the old transcript.
     // 会中速记稿不标:语言判定与声学观测都是云端转写留下的,对这份正文不成立(post-meeting-transcription-modes
     // 票 06)。只排除已验证会中速记;来源不确定的旧会议照旧可标。
-    guard source != .liveTranscript, metadata.status == .completed,
+    guard !source.isLocal, metadata.status == .completed,
       metadata.batchLanguageDecision == .chinese || metadata.batchLanguageDecision == .english,
       let observations = metadata.speakerAcousticObservations
     else { return [] }

@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import os
+import Synchronization
 
 /// 统一诊断事件的严重级别。事件字段均为结构化事实，不承载业务正文。
 public enum DiagnosticSeverity: String, Codable, Sendable {
@@ -84,16 +85,36 @@ public struct DiagnosticEventFields: Codable, Equatable, Sendable {
   public var providerErrorParam: String?
   /// 供应商给的请求追踪号(火山 `X-Tt-Logid`),提工单用;写入前过 `DiagnosticSanitizer.token`。
   public var providerLogID: String?
-  /// 本进程内存采样(`memory.sample`,长会议性能票 07):只记整数 MB 与两个状态位,不含会议内容。
+  /// 本进程内存采样(`memory.sample`,长会议性能票 07):只记版本、随机打开编号、内存读数和会议条件,不含会议内容。
   /// `footprintMB` 是内核 phys_footprint(活动监视器「内存」列同一口径),`peakFootprintMB` 是进程终身峰值;
   /// `postMeetingActive` 指采样那一刻有会后任务在跑,`meetingActive` 指采样那一刻已在开(或正开、正收)下一场会。
   public var footprintMB: Int?
   public var peakFootprintMB: Int?
   public var postMeetingActive: Bool?
   public var meetingActive: Bool?
+  public var build: String?
+  public var launchID: String?
+  public var mallocInUseMB: Int?
+  public var graphicsMB: Int?
+  public var neuralMB: Int?
+  public var mediaMB: Int?
+  public var compressedMB: Int?
+  public var meetingNumber: Int?
+  public var meetingDurationSeconds: Int?
+  public var liveEngine: String?
+  public var proTookOver: Bool?
+  public var diarizationEnabled: Bool?
+  public var voiceprintEnabled: Bool?
   /// At the health watchdog's system audio rebuild decision. No app, PID or audio content.
   public var sourceOutput: SystemAudioSourceOutput?
   public var capturedFrames: UInt64?
+  /// 只记系统声分离队列和采集缺口的计数，不记内容或槽位。
+  public var diarizationDroppedSeconds: Double?
+  public var diarizationGapFlushes: Int?
+  public var diarizationQueuedSeconds: Double?
+  public var diarizationNumberCount: Int?
+  public var localPro: Bool?
+  public var localFellBack: Bool?
 
   /// 允许原样进账本的错误参数名。参数名由服务端给出,可能回显请求里的任意文本,
   /// 因此不做 token 消毒后放行,只认这几个已知字段名(10-06 PR #179 评审 F3)。
@@ -444,6 +465,26 @@ public struct DiagnosticEventLedger: @unchecked Sendable {
     private let limits: DiagnosticLedgerLimits
     private let fileManager: FileManager
     private let lock = NSLock()
+
+    // HangSentinel 等会临时创建账本。所有实例共用一次预算检查和追加的临界区。
+    // 生产只写一个目录，只记最近一个文件，切换目录或日期时按磁盘内容重建。
+    private struct AppendState {
+      var prunedURL: URL?
+      var retentionDays = 0
+      var file: URL?
+      var records = 0
+      var bytes = 0
+    }
+
+    private static let appendState = Mutex(AppendState())
+    private static let dayFormatter: DateFormatter = {
+      let formatter = DateFormatter()
+      formatter.locale = Locale(identifier: "en_US_POSIX")
+      formatter.timeZone = TimeZone(secondsFromGMT: 0)
+      formatter.dateFormat = "yyyyMMdd"
+      return formatter
+    }()
+
     private let logger = Logger(subsystem: "com.justsaid.app", category: "DiagnosticsLedger")
     private let disabled: Bool
 
@@ -463,32 +504,50 @@ public struct DiagnosticEventLedger: @unchecked Sendable {
       guard !disabled else { return }
       lock.lock()
       defer { lock.unlock() }
+      Self.appendState.withLock { state in
+        append(event, state: &state)
+      }
+    }
+
+    private func append(_ event: DiagnosticEvent, state: inout AppendState) {
       do {
         try ensureDirectory()
-        try pruneOldFiles(now: event.ts)
+        let url = eventURL(for: event.ts)
+        if state.prunedURL != url || state.retentionDays != limits.retentionDays {
+          pruneOldFiles(now: event.ts)
+          state.prunedURL = url
+          state.retentionDays = limits.retentionDays
+        }
         let data = try encodedLine(event)
         guard data.count <= limits.maximumLineBytes else {
           incrementDropped(now: event.ts)
           logger.notice("诊断事件过大，已丢弃 event=\(event.event, privacy: .public)")
           return
         }
-        let url = eventURL(for: event.ts)
-        let current = try currentFileStats(url)
-        guard current.records < limits.maximumDailyRecords,
-          current.bytes + data.count <= limits.maximumDailyBytes
+        let handle = fileManager.fileExists(atPath: url.path) ? try FileHandle(forWritingTo: url) : nil
+        defer { try? handle?.close() }
+        // 即使已满也先核对长度，文件可能被清空、删除或被其他进程追加。
+        let end = try handle?.seekToEnd() ?? 0
+        if state.file != url || end != state.bytes {
+          let current = try currentFileStats(url, size: end)
+          state.file = url
+          state.records = current.records
+          state.bytes = current.bytes
+        }
+        guard state.records < limits.maximumDailyRecords,
+          state.bytes + data.count <= limits.maximumDailyBytes
         else {
           incrementDropped(now: event.ts)
           logger.notice("诊断账本达到每日上限，已丢弃 event=\(event.event, privacy: .public)")
           return
         }
-        if fileManager.fileExists(atPath: url.path) {
-          let handle = try FileHandle(forWritingTo: url)
-          defer { try? handle.close() }
-          try handle.seekToEnd()
+        if let handle {
           try handle.write(contentsOf: data)
         } else {
           try data.write(to: url, options: .withoutOverwriting)
         }
+        state.records += 1
+        state.bytes += data.count
       } catch {
         incrementDropped(now: event.ts)
         logger.error("诊断事件写入失败，已降级 OSLog: \(Self.safeError(error), privacy: .public)")
@@ -591,28 +650,21 @@ public struct DiagnosticEventLedger: @unchecked Sendable {
     }
 
     private func eventURL(for date: Date) -> URL {
-      let formatter = DateFormatter()
-      formatter.locale = Locale(identifier: "en_US_POSIX")
-      formatter.timeZone = TimeZone(secondsFromGMT: 0)
-      formatter.dateFormat = "yyyyMMdd"
       return rootDirectory.appendingPathComponent(
-        "diagnostic-events-\(formatter.string(from: date)).jsonl"
+        "diagnostic-events-\(Self.dayFormatter.string(from: date)).jsonl"
       )
     }
 
-    private func currentFileStats(_ url: URL) throws -> (records: Int, bytes: Int) {
-      guard let data = try? Data(contentsOf: url) else { return (0, 0) }
+    private func currentFileStats(_ url: URL, size: UInt64) throws -> (records: Int, bytes: Int) {
+      guard size > 0 else { return (0, 0) }
+      let data = try Data(contentsOf: url)
       return (data.split(separator: 0x0A).count, data.count)
     }
 
-    private func pruneOldFiles(now: Date) throws {
+    private func pruneOldFiles(now: Date) {
       let calendar = Calendar(identifier: .gregorian)
       let cutoff = calendar.date(byAdding: .day, value: -limits.retentionDays, to: now) ?? now
-      let formatter = DateFormatter()
-      formatter.locale = Locale(identifier: "en_US_POSIX")
-      formatter.timeZone = TimeZone(secondsFromGMT: 0)
-      formatter.dateFormat = "yyyyMMdd"
-      let cutoffName = formatter.string(from: cutoff)
+      let cutoffName = Self.dayFormatter.string(from: cutoff)
       for url in eventFilesUnlocked()
       where url.deletingPathExtension().lastPathComponent < "diagnostic-events-\(cutoffName)" {
         try? fileManager.removeItem(at: url)

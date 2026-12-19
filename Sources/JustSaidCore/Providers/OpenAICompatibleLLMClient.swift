@@ -282,7 +282,8 @@ public struct OpenAICompatibleLLMClient: LLMClient {
   public let firstFrameTimeout: TimeInterval?
 
   private let transport: any HTTPTransport
-  private let diagnosticsLedger: DiagnosticEventLedger
+  // 离线检查给 Store 构造的客户端注入隔离账本，保留真实的探索记忆。
+  package var diagnosticsLedger: DiagnosticEventLedger
   var reasoningFallback: ReasoningFallbackContext?
 
   /// `firstFrameTimeout` 默认 **nil 而不是 45**:本类型是会中总结与会后纪要共用的。
@@ -305,6 +306,10 @@ public struct OpenAICompatibleLLMClient: LLMClient {
       deepSeekWebSearchEnabled: false)
   }
 
+  static func productionWebSearch(providerID: String) -> Bool {
+    providerID == "custom-openai-compatible"
+  }
+
   /// 生产默认在真实验收通过后开启。离线验收用合成流显式启用同一条链路。
   package init(
     configuration: LLMClientConfiguration,
@@ -312,7 +317,10 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     idleTimeout: TimeInterval = 30,
     firstFrameTimeout: TimeInterval? = nil,
     diagnosticsLedger: DiagnosticEventLedger,
-    deepSeekWebSearchEnabled: Bool
+    deepSeekWebSearchEnabled: Bool,
+    glmWebSearchEnabled: Bool = false,
+    arkWebSearchEnabled: Bool = false,
+    bailianWebSearchEnabled: Bool = false
   ) {
     self.configuration = configuration
     self.transport = transport
@@ -320,7 +328,10 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     self.firstFrameTimeout = firstFrameTimeout
     self.diagnosticsLedger = diagnosticsLedger
     self.supportsWebSearch = configuration.providerID == "deepseek" && deepSeekWebSearchEnabled
-      || configuration.providerID == "custom-openai-compatible"
+      || Self.productionWebSearch(providerID: configuration.providerID)
+      || configuration.providerID == "glm" && glmWebSearchEnabled
+      || configuration.providerID == ArkWebSearch.providerID && arkWebSearchEnabled
+      || configuration.providerID == "qwen" && bailianWebSearchEnabled
   }
 
   public func complete(_ request: LLMRequest) async throws -> LLMResponse {
@@ -366,6 +377,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     let callID = UUID().uuidString.lowercased()
     let startedAt = Date()
     let attachesWebSearch = supportsWebSearch && request.allowsWebSearch
+    let searchTool = attachesWebSearch ? ChatCompletionTool(rawValue: configuration.providerID) : nil
     let allowsFallback = configuration.providerID == "custom-openai-compatible"
     var knowledge =
       allowsFallback
@@ -378,7 +390,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
           level: configuration.reasoningEffort,
           offStyle: knowledge.ignoredOffStyle ?? .enableThinking)
       : ReasoningAttempt(
-        level: attachesWebSearch ? .off : configuration.reasoningEffort,
+        level: searchTool == .deepSeek ? .off : configuration.reasoningEffort,
         offStyle: configuration.providerID == "deepseek" ? .thinkingDisabled : .enableThinking)
     let usesResponses = allowsFallback && request.allowsWebSearch
     let responsesEndpoint = usesResponses ? Self.responsesURL(from: configuration.baseURL) : nil
@@ -430,7 +442,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
             instrumented = try await completeInstrumented(
               request,
               execution: execution,
-              attachesWebSearch: attachesWebSearch,
+              searchTool: searchTool,
               progressTimeout: progressTimeout,
               onStreamProgress: onStreamProgress,
               startedAt: startedAt
@@ -448,6 +460,21 @@ public struct OpenAICompatibleLLMClient: LLMClient {
                 : execution.level == .low
                   && knowledge.confirmedLevels[.off]?.contains(.low) != true
             {
+              if !minutesFailureIsPreSend(error) {
+                diagnosticsLedger.append(
+                  event: "modelCall.explorationFailed",
+                  severity: .error,
+                  source: "OpenAICompatibleLLMClient",
+                  correlationID: callID,
+                  fields: DiagnosticEventFields(
+                    family: "llm", operation: "complete", role: role, purpose: purpose,
+                    origin: origin, meetingHash: meetingHash, providerID: configuration.providerID,
+                    effectiveReasoning: execution.level.rawValue, wireReasoning: wireReasoning,
+                    reasoningOffStyle: execution.level == .off ? execution.offStyle.rawValue : nil,
+                    stage: Self.diagnosticStage(for: error), outcome: "failure",
+                    category: DiagnosticSanitizer.category(for: error),
+                    httpStatus: (error as? HTTPTransportError)?.statusCode))
+              }
               knowledge.recordExplorationFailure(
                 execution, clientSide: Self.isClientSideFailure(error))
               if let reasoningFallback { knowledge = await reasoningFallback.merge(knowledge) }
@@ -652,7 +679,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
   private func completeInstrumented(
     _ request: LLMRequest,
     execution: ReasoningAttempt,
-    attachesWebSearch: Bool,
+    searchTool: ChatCompletionTool?,
     progressTimeout: TimeInterval?,
     onStreamProgress: (@Sendable (LLMStreamProgress) throws -> Void)?,
     startedAt: Date
@@ -697,13 +724,17 @@ public struct OpenAICompatibleLLMClient: LLMClient {
         thinking: off && execution.offStyle == .thinkingDisabled
           ? ThinkingMode(type: "disabled") : nil,
         reasoningEffort: wireReasoning,
-        tools: attachesWebSearch ? [ChatCompletionTool(type: "deepseek_web_search")] : nil
+        tools: searchTool?.tools,
+        webSearchOptions: searchTool == .ark ? .init() : nil,
+        enableSearch: searchTool == .bailian ? true : nil,
+        searchOptions: searchTool == .bailian ? BailianWebSearch.options : nil,
+        includeToolUsage: searchTool == .bailian ? true : nil
       )
     )
 
     let accumulated = try await streamGuardedByLiveness(
       urlRequest,
-      readsDeepSeekWebSearch: attachesWebSearch,
+      searchTool: searchTool,
       progressTimeout: progressTimeout,
       onStreamProgress: onStreamProgress,
       startedAt: startedAt
@@ -731,9 +762,11 @@ public struct OpenAICompatibleLLMClient: LLMClient {
           offStyle: off ? execution.offStyle : nil,
           offIgnored: off && accumulated.observedReasoning
         ),
-        webCitations: accumulated.deepSeekWeb?.citations.finish(text: accumulated.content).citations
-          ?? [],
-        webSearchCalls: accumulated.deepSeekWebSearchCalls,
+        webCitations: searchTool == .glm
+          ? GLMWebSearch.citations(accumulated.glmResults, in: accumulated.content)
+          : accumulated.deepSeekWeb?.citations.finish(text: accumulated.content).citations
+            ?? accumulated.arkWeb.sources.citations,
+        webSearchCalls: accumulated.webSearchCalls ?? accumulated.arkWeb.searchCalls,
         webSearchQueries: accumulated.deepSeekWeb?.queries
       ),
       firstFrameMs: accumulated.firstFrameMs,
@@ -752,7 +785,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
   /// 期限与终态语义在 `LLMStreamLiveness`,各协议适配器共用。
   private func streamGuardedByLiveness(
     _ urlRequest: URLRequest,
-    readsDeepSeekWebSearch: Bool,
+    searchTool: ChatCompletionTool?,
     progressTimeout: TimeInterval?,
     onStreamProgress: (@Sendable (LLMStreamProgress) throws -> Void)?,
     startedAt: Date
@@ -765,7 +798,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
       consume: { stream, hooks in
         try await Self.consumeSSE(
           stream,
-          readsDeepSeekWebSearch: readsDeepSeekWebSearch,
+          searchTool: searchTool,
           onFirstFrame: hooks.onFirstFrame,
           onDecodedProgress: hooks.onDecodedProgress,
           onStreamProgress: onStreamProgress,
@@ -787,7 +820,9 @@ public struct OpenAICompatibleLLMClient: LLMClient {
     var cacheMissTokens: Int?
     var reasoningTokens: Int?
     var deepSeekWeb: DeepSeekWebChunk.Delta?
-    var deepSeekWebSearchCalls: Int?
+    var webSearchCalls: Int?
+    var glmResults: [GLMWebSearch.Result] = []
+    var arkWeb = ArkWebSearch()
     var firstFrameMs: Int?
     var responseBytes = 0
   }
@@ -805,7 +840,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
   /// - 上游抛错 -> 原样上抛。
   private static func consumeSSE(
     _ stream: AsyncThrowingStream<String, Error>,
-    readsDeepSeekWebSearch: Bool,
+    searchTool: ChatCompletionTool?,
     onFirstFrame: (@Sendable () -> Void)? = nil,
     onDecodedProgress: (@Sendable () throws -> Void)? = nil,
     onStreamProgress: (@Sendable (LLMStreamProgress) throws -> Void)? = nil,
@@ -893,11 +928,16 @@ public struct OpenAICompatibleLLMClient: LLMClient {
       {
         throw LLMClientError.streamFailed(message)
       }
+      let glm = searchTool == .glm ? try? JSONDecoder().decode(GLMWebSearch.Chunk.self, from: data) : nil
       guard
         let chunk = try? JSONDecoder().decode(ChatCompletionChunk.self, from: data),
-        chunk.isRecognizable
+        chunk.isRecognizable || glm != nil
       else {
         throw LLMClientError.malformedResponse
+      }
+      if let glm { accumulated.glmResults.append(contentsOf: glm.results) }
+      if searchTool == .ark {
+        accumulated.arkWeb.consume(data)
       }
       // 带 usage 的那一帧常见形态是 choices 为空数组(甚至整个键缺席),不能假定非空。
       if let delta = chunk.choices?.first?.delta {
@@ -915,7 +955,7 @@ public struct OpenAICompatibleLLMClient: LLMClient {
           emitProgressIfNeeded()
         }
       }
-      if readsDeepSeekWebSearch,
+      if searchTool == .deepSeek,
         let web = try? JSONDecoder().decode(DeepSeekWebChunk.self, from: data)
       {
         // server_tool_event 在 choice 上，可伴随空 delta。只在实际正文到达时报告写作；
@@ -925,10 +965,13 @@ public struct OpenAICompatibleLLMClient: LLMClient {
         }
         if let usage = web.usage {
           // DeepSeek 在所有工具计数为零时省略 server_tool_use。缺整块 usage 仍为 nil。
-          accumulated.deepSeekWebSearchCalls = usage.serverToolUse == nil ? 0 : usage.serverToolUse?.toolSearch
+          accumulated.webSearchCalls = usage.serverToolUse == nil ? 0 : usage.serverToolUse?.toolSearch
         }
       }
       if let usage = chunk.usage {
+        if searchTool == .bailian {
+          accumulated.webSearchCalls = try? JSONDecoder().decode(BailianWebSearch.self, from: data).count
+        }
         accumulated.promptTokens = usage.promptTokens
         accumulated.completionTokens = usage.completionTokens
         accumulated.cacheHitTokens =
@@ -1206,7 +1249,11 @@ private struct ChatCompletionRequest: Encodable {
   let enableThinking: Bool?
   let thinking: ThinkingMode?
   let reasoningEffort: String?
-  let tools: [ChatCompletionTool]?
+  let tools: [ChatCompletionTool.Definition]?
+  let webSearchOptions: ArkWebSearch.Options?
+  let enableSearch: Bool?
+  let searchOptions: [String: String]?
+  let includeToolUsage: Bool?
 
   enum CodingKeys: String, CodingKey {
     case model
@@ -1218,11 +1265,40 @@ private struct ChatCompletionRequest: Encodable {
     case thinking
     case reasoningEffort = "reasoning_effort"
     case tools
+    case webSearchOptions = "web_search_options"
+    case enableSearch = "enable_search"
+    case searchOptions = "search_options"
+    case includeToolUsage = "include_tool_usage"
   }
 }
 
-private struct ChatCompletionTool: Encodable {
-  let type: String
+private enum ChatCompletionTool: String {
+  case deepSeek = "deepseek"
+  case glm
+  case ark = "volcengine-ark"
+  case bailian = "qwen"
+
+  struct Definition: Encodable {
+    let type: String
+    let webSearch: GLMWebSearch.Options?
+
+    enum CodingKeys: String, CodingKey {
+      case type
+      case webSearch = "web_search"
+    }
+  }
+
+  /// 方舟和百炼只用各自的顶层参数。方舟同时传 tools 会使搜索失效。
+  var tools: [Definition]? {
+    switch self {
+    case .deepSeek:
+      [Definition(type: "deepseek_web_search", webSearch: nil)]
+    case .glm:
+      [Definition(type: "web_search", webSearch: .init())]
+    case .ark, .bailian:
+      nil
+    }
+  }
 }
 
 /// 只在已挂 DeepSeek 搜索时解码的 Chat Completions 扩展。

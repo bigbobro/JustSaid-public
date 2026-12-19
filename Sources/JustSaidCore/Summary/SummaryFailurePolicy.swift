@@ -9,9 +9,12 @@ enum SummaryFailureCategory: String, Sendable {
   case invalidResponse
   case persistence
   case unknown
+  /// 出站署名结构检查不通过(local-voiceprint-naming 票 01 S5):请求没发出。同一输入必然再拒,
+  /// 不排提前恢复,等下一个正常节拍按新输入重新组装、重新检查。
+  case outboundBlocked
 
   var allowsAutomaticRecovery: Bool {
-    self != .configuration
+    self != .configuration && self != .outboundBlocked
   }
 }
 
@@ -28,6 +31,9 @@ enum SummaryFailurePolicy {
   }
 
   static func category(for error: Error) -> SummaryFailureCategory {
+    if error is OutboundNameGuardError {
+      return .outboundBlocked
+    }
     if let liveError = error as? LiveSummaryFeedError {
       switch liveError {
       case .requestTimedOut: return .timeout

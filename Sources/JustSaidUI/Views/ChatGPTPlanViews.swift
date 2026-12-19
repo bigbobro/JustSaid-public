@@ -58,6 +58,7 @@ struct ChatGPTAccountSection: View {
   @State private var message: String?
   @State private var isRefreshingCatalog = false
   @State private var isSigningOut = false
+  @State private var showsModels = false
   @State private var showsPlanConfirmation = false
   @AppStorage("chatgpt-plan.plan-use-confirmed") private var planUseConfirmed = false
 
@@ -68,33 +69,56 @@ struct ChatGPTAccountSection: View {
     settingsStore.configuration.channel(id: channel.id) ?? channel
   }
 
-  private var statusText: String {
+  /// 要你处理的两态(授权失效、本机授权待清理)不写在状态行里,画成行下警示,动作挂在警示右端
+  /// (ui-polish D-14,同设置里的警示 D-09)。状态行只剩邮箱。
+  private var needsAction: Bool {
+    !isExiting && (snapshot?.state == .reauthRequired || snapshot?.state == .cleanupPending)
+  }
+
+  private var statusText: String? {
     let email = snapshot?.email.map { "\($0) · " } ?? ""
     if isExiting { return email + "正在退出…" }
     switch snapshot?.state {
     case .ready?: return email + "已开启计划用量"
     case .signedInWithoutPlan?: return email + "已登录，未开启计划用量"
-    case .reauthRequired?: return email + "授权已失效，需要重新登录"
-    case .cleanupPending?: return email + "本机授权待清理，请重试退出"
+    case .reauthRequired?, .cleanupPending?: return snapshot?.email
     case .signedOut?: return snapshot?.hasRegistration == true ? email + "已退出" : "未登录"
     case nil: return "尚未读取账户状态"
     }
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       Text("ChatGPT 账户")
-        .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-        .foregroundStyle(Tokens.Color.ink3)
-      Text(statusText)
-        .font(.system(size: Tokens.FontSize.uiEmphasis))
-        .foregroundStyle(Tokens.Color.ink2)
-        .runtimeAccessibilityIdentifier("settings.chatgpt.status")
-      HStack(spacing: Tokens.Spacing.sm) {
+        .font(Tokens.V1.Text.micro.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+      if let statusText {
+        Text(statusText)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .runtimeAccessibilityIdentifier("settings.chatgpt.status")
+      }
+      if needsAction, snapshot?.state == .reauthRequired {
+        SettingsFormNote("授权已失效，需要重新登录", tone: .warn, isFirst: true) {
+          Button("重新登录") { signIn() }
+            .buttonStyle(.v1Outline)
+            .disabled(isSigningIn)
+            .runtimeAccessibilityIdentifier("settings.chatgpt.reauth")
+        }
+        .runtimeAccessibilityIdentifier("settings.chatgpt.reauth-required")
+      } else if needsAction, snapshot?.state == .cleanupPending {
+        SettingsFormNote("本机授权待清理，请重试退出", tone: .warn, isFirst: true) {
+          Button("重试退出") { signOut() }
+            .buttonStyle(.v1Outline)
+            .runtimeAccessibilityIdentifier("settings.chatgpt.sign-out")
+        }
+        .runtimeAccessibilityIdentifier("settings.chatgpt.cleanup-pending")
+      }
+      HStack(spacing: Tokens.V1.Space.sm) {
         if isSigningIn {
           Text("请在浏览器里完成授权…")
-            .font(.system(size: Tokens.FontSize.ui))
-            .foregroundStyle(Tokens.Color.ink3)
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
           Button("取消") { service.cancelSignIn(account: channel.id) }
             .buttonStyle(.textAction)
         } else {
@@ -103,14 +127,14 @@ struct ChatGPTAccountSection: View {
               .buttonStyle(.textAction)
               .disabled(isRefreshingCatalog || isExiting)
               .runtimeAccessibilityIdentifier("settings.chatgpt.refresh-catalog")
-          } else if snapshot?.state != .cleanupPending {
+          } else if snapshot?.state != .cleanupPending, snapshot?.state != .reauthRequired {
             ChatGPTContinueButton { signIn() }
               .disabled(isExiting)
           }
           if snapshot?.state == .ready || snapshot?.state == .signedInWithoutPlan
-            || snapshot?.state == .cleanupPending
+            || (isExiting && snapshot?.state == .cleanupPending)
           {
-            Button(isExiting ? "正在退出…" : (snapshot?.state == .cleanupPending ? "重试退出" : "退出")) {
+            Button(isExiting ? "正在退出…" : "退出") {
               signOut()
             }
             .buttonStyle(.textAction)
@@ -119,26 +143,42 @@ struct ChatGPTAccountSection: View {
           }
         }
       }
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Text("选用这个渠道的总结与纪要会使用你的 ChatGPT 计划用量，计入计划或额度。")
-          .font(.system(size: Tokens.FontSize.secondary))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
         Button("管理用量") { NSWorkspace.shared.open(ChatGPTPlanContract.usageSettingsURL) }
           .buttonStyle(.textAction)
-          .font(.system(size: Tokens.FontSize.secondary))
+          .font(Tokens.V1.Text.meta.font)
           .runtimeAccessibilityIdentifier("settings.chatgpt.manage-usage")
       }
+      // 模型目录原来把全部模型名连成一段长句,改成「可用模型 N 个」加展开箭头(ui-polish D-14)。
       let models = currentChannel.availableModels
       if !models.isEmpty {
-        Text(
-          "模型目录："
-            + models.map { currentChannel.modelDisplayNames?[$0] ?? $0 }
-            .joined(separator: "、")
-        )
-        .font(.system(size: Tokens.FontSize.secondary))
-        .foregroundStyle(Tokens.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
+        Button {
+          showsModels.toggle()
+        } label: {
+          HStack(spacing: Tokens.V1.Space.s2xs) {
+            Text("可用模型 \(models.count) 个")
+            Image(systemName: showsModels ? "chevron.down" : "chevron.right")
+              .font(Tokens.V1.Text.micro.font)
+          }
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(showsModels ? "已展开" : "已收起")
+        .runtimeAccessibilityIdentifier("settings.chatgpt.models")
+        if showsModels {
+          Text(models.map { currentChannel.modelDisplayNames?[$0] ?? $0 }.joined(separator: "、"))
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
+            .runtimeAccessibilityIdentifier("settings.chatgpt.models.list")
+        }
       }
       if let message {
         HintText(text: message)
@@ -148,6 +188,8 @@ struct ChatGPTAccountSection: View {
     .runtimeAccessibilityIdentifier("settings.chatgpt.account")
     .task(id: channel.id) { await service.loadSnapshots(accounts: [channel.id]) }
     .onDisappear { service.cancelSignIn(account: channel.id) }
+    // 第一次开启计划用量后弹一次明示,之后不再出现(docs/specs/core/chatgpt-plan-channel.md「界面行为」)。
+    // 它涉及用户花的额度,去不去掉等 Shaobo 定(ui-polish T9 评审),这里保持原样。
     .alert("你正在使用 ChatGPT 计划用量", isPresented: $showsPlanConfirmation) {
       Button("知道了") { planUseConfirmed = true }
     } message: {

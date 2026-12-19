@@ -133,7 +133,8 @@ public struct CompletenessScanner: Sendable {
   /// 否则 red 终态永不重扫,单轨死亡的存量场次(本字段的目标用户)永远看不到它。
   /// v4(08-26):判定口径不变;将用户可见的 startedAt→endedAt 术语统一为本次录音时长,
   /// 让旧快照通过 reconcile 重写文案。
-  public static let version = 4
+  /// v5:导入只检查 system,与转写走本机还是云端无关。
+  public static let version = 5
   public static let lateThreshold: TimeInterval = 60
   public static let gapThreshold: TimeInterval = 300
   /// 「有效母带覆盖短欠」红因的固定前缀。会议库的时长标签靠它**复用本判定**,
@@ -207,9 +208,9 @@ public struct CompletenessScanner: Sendable {
       )
     }
 
-    // 正文是已验证会中速记(票 01 的指纹判定,匹配才算数)才走会中速记规则;云端与来源不确定照旧。
+    // 已验证本机稿与会中速记使用同一规则，报告保留实际来源。
     let liveRules = metadata.verifiedLiveTranscript
-    let sourceKind = liveRules ? TranscriptSource.liveTranscript : nil
+    let sourceKind = liveRules ? metadata.transcriptSource?.kind : nil
 
     if metadata.status == .recording {
       return CompletenessReport(
@@ -227,12 +228,9 @@ public struct CompletenessScanner: Sendable {
       blocking.append("meeting.json 起止时间不可用,本次录音时长对比未执行")
     }
 
-    let mic = audioDuration(at: paths.microphoneAudio)
+    let mic = metadata.importedRecording ? nil : audioDuration(at: paths.microphoneAudio)
     let system = audioDuration(at: paths.systemAudio)
-    let okDurations = [mic, system].compactMap { pair -> TimeInterval? in
-      pair.state == .ok ? pair.seconds : nil
-    }
-    guard let effective = okDurations.max() else {
+    guard let effective = [mic?.seconds, system.seconds].compactMap({ $0 }).max() else {
       return CompletenessReport(
         verdict: .undetermined,
         redReasons: [],
@@ -244,8 +242,8 @@ public struct CompletenessScanner: Sendable {
     }
     // 双轨时长(v3):afinfo 已经跑过,顺手落进 report 供互补轨提示直读。
     let trackCoverage = CompletenessTrackCoverage(
-      micSeconds: mic.state == .ok ? mic.seconds.map { Int($0.rounded()) } : nil,
-      systemSeconds: system.state == .ok ? system.seconds.map { Int($0.rounded()) } : nil
+      micSeconds: mic?.seconds.map { Int($0.rounded()) },
+      systemSeconds: system.seconds.map { Int($0.rounded()) }
     )
 
     if let recordingDuration {
@@ -286,7 +284,7 @@ public struct CompletenessScanner: Sendable {
           )
         }
       }
-      consider(name: "mic", sample: mic, expectedDuration: recordingDuration)
+      if let mic { consider(name: "mic", sample: mic, expectedDuration: recordingDuration) }
       let idleTailStart = metadata.systemIdleTailStart
       let expectedSystemDuration =
         if let idleTailStart, idleTailStart >= 0, idleTailStart <= recordingDuration {
@@ -435,14 +433,14 @@ public struct CompletenessScanner: Sendable {
   /// 「待核」缺口的 kind。只进 `completeness.json`;不进红因,`TranscriptGapNote` 不为它插行。
   public static let tailPendingReviewKind = "tail_pending_review"
 
-  /// 只用票 01 的来源判定:记录的指纹与盘上正文字节一致、且 kind 是会中速记,才算已验证会中速记。
+  /// 本地来源必须与盘上正文字节相符。
   static func isVerifiedLiveTranscript(metadata: MeetingMetadata, transcriptData: Data?) -> Bool {
     let text = transcriptData.flatMap { String(data: $0, encoding: .utf8) }
     let snapshot = MeetingTranscriptSnapshot(
       metadata: metadata,
       transcript: text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? text : nil,
       transcriptFingerprint: transcriptData.map(MinutesFingerprint.hex))
-    return snapshot.verifiedSource == .liveTranscript
+    return snapshot.verifiedSource.isLocal
   }
 
   fileprivate static func hasNoMasterAudio(at paths: MeetingPaths) -> Bool {
@@ -678,21 +676,23 @@ public enum CompletenessBackfill {
       if CompletenessScanner.hasNoMasterAudio(at: paths) {
         continue
       }
-      if report.scannerVersion < CompletenessScanner.version {
+      // v4 → v5 只改变导入的预期轨道，避免为此逐场重读普通会议的母带。
+      let unchanged = report.scannerVersion == 4 && CompletenessScanner.version == 5
+        && record.metadata.importedRecording != true
+      if report.scannerVersion < CompletenessScanner.version && !unchanged {
         logger.info(
           "完整性重扫 \(paths.directory.lastPathComponent, privacy: .public):快照版本 \(report.scannerVersion) < \(CompletenessScanner.version),按新口径重新裁决"
         )
         _ = scanner.scan(paths: paths)
         continue
       }
-      // 本次新增的重扫只给已验证会中速记(票 06):报告不是按会中速记规则判的就按新规则判一次。
-      // 来源记录说是会中速记才读正文核指纹;云端与来源不确定的会议照旧,不因这条多扫。
-      if report.transcriptSourceKind != TranscriptSource.liveTranscript,
-        record.metadata.transcriptSource?.kind == TranscriptSource.liveTranscript,
-        (try? store.verifiedTranscriptSource(at: paths)) == .liveTranscript
+      // 云端与来源不确定的会议不因本地规则多扫。
+      if let kind = record.metadata.transcriptSource?.kind, report.transcriptSourceKind != kind,
+        kind == TranscriptSource.liveTranscript || kind == TranscriptSource.localOffline,
+        (try? store.verifiedTranscriptSource(at: paths))?.isLocal == true
       {
         logger.info(
-          "完整性重扫 \(paths.directory.lastPathComponent, privacy: .public):正文是会中速记,报告按旧规则判的"
+          "完整性重扫 \(paths.directory.lastPathComponent, privacy: .public):本地稿与报告来源不符"
         )
         _ = scanner.scan(paths: paths)
         continue
@@ -740,6 +740,7 @@ struct CompletenessScanInputs: Equatable {
     let id: UUID
     let status: MeetingStatus
     let startedAt: Date
+    let importedRecording: Bool
     let recordingDuration: TimeInterval?
     let systemIdleTailStart: TimeInterval?
     let transcriptSource: TranscriptSource?
@@ -753,6 +754,7 @@ struct CompletenessScanInputs: Equatable {
       id = value.id
       status = value.status
       startedAt = value.startedAt
+      importedRecording = value.importedRecording == true
       // 母带不含暂停段，录音时长要从墙钟跨度扣掉暂停。
       if let endedAt = value.endedAt, endedAt > startedAt {
         recordingDuration = value.recordedDuration
@@ -761,8 +763,7 @@ struct CompletenessScanInputs: Equatable {
       }
       systemIdleTailStart = value.systemAudioScope.flatMap { $0.mode == .perApp ? $0.idleTailStartedAt : nil }
       transcriptSource = value.transcriptSource
-      verifiedLiveTranscript = value.transcriptSource?.kind == TranscriptSource.liveTranscript
-        && CompletenessScanner.isVerifiedLiveTranscript(metadata: value, transcriptData: transcript)
+      verifiedLiveTranscript = CompletenessScanner.isVerifiedLiveTranscript(metadata: value, transcriptData: transcript)
       inMeetingFailures = value.inMeetingFailures
       captureLossStats = value.captureLossStats
       failedAt = value.postMeetingFailedAt

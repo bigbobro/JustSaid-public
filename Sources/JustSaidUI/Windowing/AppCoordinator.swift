@@ -60,6 +60,8 @@ public final class AppCoordinator: ObservableObject {
   /// 它是 app 生命周期内存，但不是观察状态：正文只在滚动结束/idle 时写回，不能为一个
   /// contentOffset 让主窗与菜单根视图广播失效。
   public var libraryTabScrollOffsets: [MeetingDetailTab: Double] = [:]
+  /// 「这场会」跨宿主恢复必须带实际稿件身份，不复用只有页签的偏移。
+  let meetingPageMemory = MeetingPageMemory()
   /// 全库搜索关键词(08-17 #1):与选中/页签同级的用户上下文。remount 后由新 model
   /// 恢复并按当下磁盘重扫——保留的是 query,不缓存旧结果。
   @Published public var libraryGlobalSearchQuery: String = ""
@@ -101,10 +103,13 @@ public final class AppCoordinator: ObservableObject {
   /// 会中呈现的应用级宿主(点名检测、摘要桥接、悬浮载体);主窗首次出现时安装一次,
   /// 主窗关闭或重建都不替换。
   @Published public private(set) var meetingPresence: MeetingPresenceController?
-  public let postMeetingPipelineResolver: (() throws -> PostMeetingPipeline)?
+  public let postMeetingPipelineResolver: (@MainActor () async throws -> PostMeetingPipeline)?
   /// 会后长任务的唯一所有者。这里原先并列着一份续查专用的任务字典,已整体并入协调者
   /// ——两个字典就是两个去重源,启动续查会和手动精转对同一目录各跑一遍。
   public let postMeetingTasks: PostMeetingTaskCoordinator
+  /// 补充记录(列表、「标记」状态机、notes.md 写入者)的唯一所有者。关主窗不停录音,
+  /// 挂在主窗上时重开会另起一个控制器和一个写入者(repo-review-2026-12 票 02)。
+  let notesController = NotesController()
   /// 应用更新入口(设置页卡片)。由 App 层在启动时设置一次;开发构建为 nil。
   public var appUpdates: AppUpdatesModel?
   /// 待办文件与页面状态。多窗口共用这一份,写成功后替换快照,各窗一起刷新。
@@ -143,7 +148,8 @@ public final class AppCoordinator: ObservableObject {
   public private(set) var requestDiscardMeetingHandler: (() -> Void)?
   /// 菜单栏「标记重点」路由到的入口(08-15 G9/F-C7):与右栏补充记录区同一颗
   /// `NotesController.beginMark`,由 MainWorkspaceView onAppear 注册;nil = 主窗不在。
-  public private(set) var requestMarkHandler: (() -> Void)?
+  /// 返回这一次标记有没有被接收(`NotesController.beginMark`);只有接收了才发「已标记」回执。
+  public private(set) var requestMarkHandler: (() -> Bool)?
   /// 菜单 ⌥⌘X「闲聊」路由到主窗同一套排除写入(批1):主窗存活时由
   /// MainWorkspaceView 注册 `toggleChatExclusion`;nil = 主窗不在。
   public private(set) var requestToggleChatHandler: (() -> Void)?
@@ -165,7 +171,9 @@ public final class AppCoordinator: ObservableObject {
   private var pendingEndMeetingRequest = false
   private var pendingEndMeetingChoiceRequest = false
   private var pendingDiscardMeetingRequest = false
-  private var pendingMarkRequest = false
+  /// 主窗关着时点的「标记重点」记下点击时那一场的身份;补发只给那一场(票 02 规则表「旧操作跨场」),
+  /// 路径相同、身份不同(废弃后同日同名的下一场)不补发。补发不发回执,保持 main 上这条路径的表现。
+  private var pendingMarkMeetingID: UUID?
   private var pendingToggleChatRequest = false
   /// 热键/菜单栏标记成功后的不抢焦点回执:悬浮窗在场闪它,否则闪菜单栏图标。
   /// 无可见主窗时重开主窗的 SwiftUI 路由(由主 Scene 内容登记,与菜单命令同一条)。
@@ -193,6 +201,7 @@ public final class AppCoordinator: ObservableObject {
   public var pauseReminderClock = PauseReminderClock.system
   /// 下一次结束写进 `recording.sleepEnd` 的来源;胶囊或提示条「结束记录」置成 `.prompt`,结束时取走。
   var pendingSleepEndOrigin: SleepPauseEndOrigin?
+  private var qaSessionObservation: AnyCancellable?
   var sleepPauseObservation: AnyCancellable?
   private static let mainWindowIdentifier = NSUserInterfaceItemIdentifier(
     "JustSaid.MainWorkspace"
@@ -200,7 +209,7 @@ public final class AppCoordinator: ObservableObject {
 
   public init(
     meetingStore: MeetingStore = MeetingStore(),
-    postMeetingPipelineResolver: (() throws -> PostMeetingPipeline)? = nil,
+    postMeetingPipelineResolver: (@MainActor () async throws -> PostMeetingPipeline)? = nil,
     postMeetingTasks: PostMeetingTaskCoordinator,
     nameAlertDefaults: UserDefaults = .standard,
     todoStore: TodoStore = TodoStore(),
@@ -221,6 +230,9 @@ public final class AppCoordinator: ObservableObject {
     SystemTimeZone.use(timeZone)
     self.postMeetingPipelineResolver = postMeetingPipelineResolver
     self.postMeetingTasks = postMeetingTasks
+    notesController.pendingMeetingsChanged = { [weak postMeetingTasks] ids in
+      postMeetingTasks?.pendingNoteMeetings.send(ids)
+    }
     let store = meetingStore
     Task.detached(priority: .utility) {
       CompletenessBackfill.reconcile(in: store)
@@ -412,6 +424,14 @@ public final class AppCoordinator: ObservableObject {
   public func registerRecordingSession(_ recordingSession: RecordingSession) {
     let changed = self.recordingSession !== recordingSession
     self.recordingSession = recordingSession
+    if changed {
+      // 主窗关着也要让旧问题失效，不等下一场打开问答页。
+      qaSessionObservation = recordingSession.$phase.removeDuplicates()
+        .combineLatest(recordingSession.$currentMeetingDirectory.removeDuplicates())
+        .sink { phase, directory in
+          MeetingQAControllerRegistry.shared.sync(phase: phase, directory: directory)
+        }
+    }
     if changed || sleepPauseObservation == nil { observeSleepPause(of: recordingSession) }
   }
 
@@ -441,7 +461,7 @@ public final class AppCoordinator: ObservableObject {
   }
 
   /// 主窗出现时注册「标记重点」入口(NotesController.beginMark),消失时注销。
-  public func registerRequestMarkHandler(_ handler: (() -> Void)?) {
+  public func registerRequestMarkHandler(_ handler: (() -> Bool)?) {
     requestMarkHandler = handler
     flushPendingMenuRequests()
   }
@@ -542,13 +562,15 @@ public final class AppCoordinator: ObservableObject {
     guard recordingSession?.phase == .recording else { return }
     guard MarkTriggerGate.tryBegin() else { return }
     if let requestMark = requestMarkHandler {
-      requestMark()
-      presentMarkFeedback()
+      // 被拒绝(空、准备中、收尾只读、身份核对不成)绝不闪「已标记」(票 02「已标记」回执)。
+      if requestMark() {
+        presentMarkFeedback()
+      }
       return
     }
-    // 主窗已关闭:标记状态机(NotesController)挂在主窗上,先唤起主窗,
+    // 主窗已关闭:「标记」的入口由主窗注册(状态机本身在 `notesController`),先唤起主窗,
     // onAppear 注册 handler 后由 flushPendingMenuRequests 补发这一颗标记。
-    pendingMarkRequest = true
+    pendingMarkMeetingID = recordingSession?.currentMeetingID
     bringUpMainWindow()
   }
 
@@ -618,7 +640,7 @@ public final class AppCoordinator: ObservableObject {
       pendingEndMeetingRequest = false
       pendingEndMeetingChoiceRequest = false
       pendingDiscardMeetingRequest = false
-      pendingMarkRequest = false
+      pendingMarkMeetingID = nil
       pendingToggleChatRequest = false
       return
     }
@@ -634,9 +656,13 @@ public final class AppCoordinator: ObservableObject {
       pendingDiscardMeetingRequest = false
       Task { @MainActor in requestDiscardMeetingHandler() }
     }
-    if pendingMarkRequest, let requestMarkHandler {
-      pendingMarkRequest = false
-      Task { @MainActor in requestMarkHandler() }
+    if let markMeetingID = pendingMarkMeetingID, let requestMarkHandler {
+      pendingMarkMeetingID = nil
+      Task { @MainActor [weak self] in
+        // 在真正执行补发的那一刻判定:还是点击时那一场才补发,是否接收由入口自己判定。
+        guard self?.recordingSession?.currentMeetingID == markMeetingID else { return }
+        _ = requestMarkHandler()
+      }
     }
     if pendingToggleChatRequest, let requestToggleChatHandler {
       pendingToggleChatRequest = false
@@ -1045,6 +1071,16 @@ public final class AppCoordinator: ObservableObject {
       },
       onToggleRecordingPause: { [weak self] in
         self?.toggleRecordingPause(origin: .statusItem)
+      },
+      // 与 App 菜单「设置…」同一条路:挂起请求再唤起主窗;主窗关着时重开后由 onAppear 补弹。
+      onOpenSettings: { [weak self] in
+        self?.pendingSettingsRequest = true
+        self?.bringUpMainWindow()
+      },
+      markHotkey: {
+        let hotkeys = GlobalHotkeyManager.shared
+        return MenuBarController.shownHotkey(
+          hotkeys.configuration(for: .mark), registrationFailed: hotkeys.statusIsError(for: .mark))
       }
     )
   }
@@ -1075,6 +1111,10 @@ public final class JustSaidAppDelegate: NSObject, NSApplicationDelegate {
     let updaterReply = Self.terminationGuard?() ?? .terminateNow
     guard updaterReply == .terminateNow else { return updaterReply }
     _ = AppUpdateInteraction.endEditing(in: sender.windows)
-    return Self.quitConfirmation?() ?? .terminateNow
+    let reply = Self.quitConfirmation?() ?? .terminateNow
+    if VoiceprintMode.current.includesSelf, reply != .terminateCancel {
+      VoiceprintImportQueue.shared.cancelAll()
+    }
+    return reply
   }
 }

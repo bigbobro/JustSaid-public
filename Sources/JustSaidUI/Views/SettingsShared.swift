@@ -3,35 +3,6 @@ import JustSaidCore
 import SwiftUI
 
 // 2026-08-20 批4 拆分:自 ProviderSettingsView.swift 机械迁出,零行为变更。
-// MARK: - 卡片外壳
-
-struct RoleCardShell<Content: View>: View {
-  let title: String
-  let subtitle: String
-  @ViewBuilder let content: () -> Content
-
-  var body: some View {
-    // 2026-09-20 并到会议页那套积木:细边 + paper-2 底 + 大圆角、标题在块内、不带阴影。
-    // 原来是 raised 白底 + 描边 + 投影 + 32 内边距的大卡,标题 17 号——同一个 app 里
-    // 设置页和会议页长着两种盒子,而且留白松到一屏放不下两张卡。
-    // 副题挪到标题行右侧(SectionHeaderRow 的既有形态),不再自己占一行。
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-      SectionHeaderRow(title: title, subtitle: subtitle)
-      content()
-    }
-    .padding(Tokens.V1.Space.md)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    // 用 background(_:in:) + strokeBorder,不要 background + clipShape:后者会把这一块
-    // 推到离屏图层渲染,文字的次像素抗锯齿被关掉,看着发糊。
-    .background(
-      Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
-    .overlay {
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
-        .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-    }
-  }
-}
-
 struct LabeledField<Content: View>: View {
   let label: String
   /// 传入被编辑的值:它一变就说明已经落盘了,旁边闪一下「已保存」。
@@ -147,40 +118,30 @@ public enum ProviderEffectiveSummary {
   }
 }
 
-/// 角色卡片底部常驻的一行「当前生效」。
+/// 存储配置浮层底部的一行「当前生效」。
 ///
 /// 刻意读**已存值**渲染(设置存档 + Keychain 末四位),而不是表单里正在敲的东西:
 /// 用户要的是「到底什么在生效」,不是「我刚打了什么」。
+/// 有没保存的草稿时换成警示,走 `NoticeShell` 的细带一档(ui-polish E-05),不在这里自己画底色。
 struct EffectiveConfigurationRow: View {
   let summary: String
   var pendingWarning: String?
 
   var body: some View {
-    HStack(alignment: .top, spacing: Tokens.Spacing.xxs) {
-      Image(systemName: pendingWarning == nil ? "checkmark.seal" : "exclamationmark.triangle.fill")
-        .font(.system(size: Tokens.FontSize.caption))
-      Text(pendingWarning ?? summary)
-        .font(.system(size: Tokens.FontSize.secondary))
+    if let pendingWarning {
+      NoticeShell(
+        level: .warn, systemImage: "exclamationmark.triangle", text: pendingWarning,
+        density: .compact
+      ) { EmptyView() }
+      .textSelection(.enabled)
+    } else {
+      Text(summary)
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
         .fixedSize(horizontal: false, vertical: true)
         .textSelection(.enabled)
-      Spacer(minLength: 0)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
-    .foregroundStyle(pendingWarning == nil ? Tokens.Color.ink3 : Tokens.Color.warn)
-    .padding(.horizontal, Tokens.Spacing.xsm)
-    .padding(.vertical, Tokens.Spacing.xs)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(
-      RoundedRectangle(cornerRadius: Tokens.Radius.control)
-        .fill(pendingWarning == nil ? Tokens.Color.surface2 : Tokens.Color.amber)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.Radius.control)
-        .stroke(
-          pendingWarning == nil ? Tokens.Color.surface2Line : Tokens.Color.amberLine,
-          lineWidth: 1
-        )
-    )
-    .accessibilityElement(children: .combine)
   }
 }
 
@@ -188,10 +149,11 @@ struct EffectiveConfigurationRow: View {
 /// 保存失败保留草稿与输入框，并就地给出钥匙串失败原因；成功才清草稿收起。
 struct SecretRow: View {
   let label: String
-  let isSaved: Bool
-  let suffix: String?
+  let summary: StoredSecretSummary
+  private var isSaved: Bool { summary.suffix != nil }
   @Binding var draft: String
-  let onSave: () throws -> Void
+  let onSave: (String) async throws -> Void
+  @State private var saving = false
 
   var focusRequest: UUID? = nil
   var identifierPrefix: String? = nil
@@ -205,9 +167,11 @@ struct SecretRow: View {
         .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
         .foregroundStyle(Tokens.Color.ink3)
 
-      if isSaved && !isEditing {
+      if summary == .loading {
+        ProgressView().controlSize(.small)
+      } else if isSaved && !isEditing {
         HStack(spacing: Tokens.Spacing.sm) {
-          Label("已保存 ····\(suffix ?? "")", systemImage: "checkmark.shield.fill")
+          Label("已保存 ····\(summary.suffix ?? "")", systemImage: "checkmark.shield.fill")
             .font(.system(size: Tokens.FontSize.uiEmphasis))
             .foregroundStyle(Tokens.Color.ac)
           Button("更改") {
@@ -220,6 +184,7 @@ struct SecretRow: View {
           .runtimeAccessibilityIdentifier(identifierPrefix.map { "\($0).change" } ?? "")
         }
       } else {
+        if summary == .unconfirmed { HintText(text: "暂时无法确认凭证") }
         HStack(spacing: Tokens.Spacing.xs) {
           SecureField("粘贴密钥", text: $draft)
             .focused($isKeyFocused)
@@ -229,13 +194,22 @@ struct SecretRow: View {
             .insetPanel()
             .accessibilityLabel(label)
           Button("保存") {
-            do {
-              try onSave()
-              draft = ""
-              isEditing = false
-              saveError = nil
-            } catch {
-              saveError = Self.saveFailureText(error)
+            guard !saving else { return }
+            saving = true
+            let submitted = draft
+            Task { @MainActor in
+              defer { saving = false }
+              do {
+                try await onSave(submitted)
+                guard draft == submitted else { return }
+                draft = ""
+                isEditing = false
+                saveError = nil
+              } catch {
+                guard draft == submitted else { return }
+                isEditing = true
+                saveError = Self.saveFailureText(error)
+              }
             }
           }
           .buttonStyle(.textAction)
@@ -260,7 +234,11 @@ struct SecretRow: View {
         }
       }
     }
+    .disabled(saving)
     .onAppear { focusKey() }
+    .onChange(of: summary) { old, _ in
+      if old == .loading && isEditing { focusKey() }
+    }
     .onChange(of: focusRequest) { _, _ in focusKey() }
   }
 
@@ -347,7 +325,7 @@ public struct ConnectionTestRow: View {
         Button(state.isRunning ? "测试中…" : "测试连接") {
           action?()
         }
-        .buttonStyle(.toolbarPill)
+        .buttonStyle(.v1Outline)
         .disabled(state.isRunning || action == nil)
         if state.isRunning {
           BreathingDots()
@@ -458,9 +436,19 @@ public enum ConnectionTestRunner {
     context: LLMFailureContext,
     makeClient: () throws -> any LLMClient
   ) async -> ConnectionTestState {
+    await runAsync(context: context) { try makeClient() }
+  }
+
+  package static func runAsync(
+    context: LLMFailureContext,
+    makeClient: () async throws -> any LLMClient
+  ) async -> ConnectionTestState {
     let started = Date()
     do {
-      let response = try await ConnectionProbe.run(makeClient())
+      try Task.checkCancellation()
+      let client = try await makeClient()
+      try Task.checkCancellation()
+      let response = try await ConnectionProbe.run(client)
       try Task.checkCancellation()
       return .succeeded(
         latencyMilliseconds: Int(Date().timeIntervalSince(started) * 1_000),

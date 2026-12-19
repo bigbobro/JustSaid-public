@@ -14,14 +14,15 @@ struct JustSaidApp: App {
       processStartedAt: NSRunningApplication.current.launchDate ?? Date()
     )
     AudioRetentionScheduler.shared.start()
+    // queue 为 nil，回调跟随发通知的线程，只写 HangSentinel 加锁保护的面包屑。
     NotificationCenter.default.addObserver(
       forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
-    ) { _ in
+    ) { @Sendable _ in
       HangSentinel.shared.note("app:active")
     }
     NotificationCenter.default.addObserver(
       forName: NSApplication.didResignActiveNotification, object: nil, queue: nil
-    ) { _ in
+    ) { @Sendable _ in
       HangSentinel.shared.note("app:inactive")
     }
   }()
@@ -71,7 +72,7 @@ struct JustSaidApp: App {
       }
     )
     let postMeetingPipelineResolver: LiveSummaryFeed.PostMeetingPipelineResolver = {
-      try providerSettings.makeCloudTranscriptionPipeline(
+      try await providerSettings.makeCloudTranscriptionPipeline(
         transport: transport,
         meetingStore: meetingStore
       )
@@ -82,26 +83,27 @@ struct JustSaidApp: App {
       meetingStore: meetingStore,
       pipelineResolver: postMeetingPipelineResolver,
       recoveryPipelineResolver: {
-        try providerSettings.makeDefaultPostMeetingPipeline(
+        try await providerSettings.makeDefaultPostMeetingPipeline(
           transport: transport,
           meetingStore: meetingStore
         )
       },
       minutesPipelineResolver: {
-        try providerSettings.makeMinutesOnlyPipeline(
+        try await providerSettings.makeMinutesOnlyPipeline(
           transport: transport,
           meetingStore: meetingStore
         )
       },
       liveNamingClientResolver: {
-        try? providerSettings.makeSpeakerNamingLLMClient(transport: transport)
+        await providerSettings.postMeetingNamingClient(transport: transport)
       },
+      providerVersion: providerSettings.postMeetingVersion,
       postMeetingMode: { providerSettings.postMeetingTranscriptionMode },
       failureContextResolver: {
         providerSettings.failureContext(feature: .minutes, lane: .minutes)
       },
       remoteCleanupStorageResolver: {
-        try providerSettings.makeConfiguredStorageProvider(transport: transport)
+        providerSettings.remoteCleanupStorageRequest(transport: transport)
       }
     )
     // 云端临时录音还没删掉的会议:存储设置保存并连通后再删一次(启动时那次挂在续查入口旁边)。
@@ -111,7 +113,21 @@ struct JustSaidApp: App {
       wrappedValue: providerSettings
     )
     // 录制会话、协调者(含会后任务)与模型管理器同时交给更新器的最终退出守卫与退出确认,必须是界面用的同一实例。
-    let recordingSession = RecordingSession(store: meetingStore)
+    let modelAssetManager = LocalModelAssetManager(
+      catalogResult: LocalModelAssetCatalogLoader.loadFromBundle(.main),
+      modelsRoot: LocalModelAssetManager.defaultModelsRoot(),
+      transport: URLSessionModelAssetDownloadTransport()
+    )
+    let recordingSession = RecordingSession(
+      store: meetingStore,
+      configuration: RecordingSessionConfiguration(speakerDiarization: {
+        modelAssetManager.speakerDiarizationPlan(enabled: providerSettings.speakerDiarizationEnabled)
+      }))
+    postMeetingTasks.configureLocalOffline(recordingSession: recordingSession) {
+      LocalOfflinePlan(
+        assets: modelAssetManager, proEnabled: providerSettings.liveProModeEnabled,
+        speakersEnabled: providerSettings.speakerDiarizationEnabled)
+    }
     _recordingSession = StateObject(
       wrappedValue: recordingSession
     )
@@ -119,7 +135,7 @@ struct JustSaidApp: App {
       wrappedValue: LiveSummaryFeed(
         // 快、慢两路每轮各自解析当时的选择;标记提炼由 feed 明确走快路。
         laneClientResolver: { lane in
-          try providerSettings.makeLLMClient(for: lane, transport: transport)
+          try await providerSettings.liveClient(for: lane, transport: transport)
         },
         laneFailureContextResolver: { lane in
           providerSettings.failureContext(feature: .liveSummary, lane: lane)
@@ -137,11 +153,6 @@ struct JustSaidApp: App {
     appCoordinator.startRemoteAudioExpiryChecks()
     _appCoordinator = StateObject(
       wrappedValue: appCoordinator
-    )
-    let modelAssetManager = LocalModelAssetManager(
-      catalogResult: LocalModelAssetCatalogLoader.loadFromBundle(.main),
-      modelsRoot: LocalModelAssetManager.defaultModelsRoot(),
-      transport: URLSessionModelAssetDownloadTransport()
     )
     _modelAssetManager = StateObject(
       wrappedValue: modelAssetManager
@@ -194,6 +205,7 @@ struct JustSaidApp: App {
           accounts: providerSettings.configuration.channels
             .filter { $0.providerID == ChatGPTPlanContract.providerID }.map(\.id))
         await modelAssetManager.refresh()
+        appCoordinator.postMeetingTasks.resumePendingLocalOffline()
         providerSettings.refreshCloudTranscriptionReadiness()
         await providerSettings.refreshStorageHealthForStartup()
         startupStorageFailure = providerSettings.storageHealthFailureMessage
@@ -328,7 +340,7 @@ private struct MeetingSessionCommands: Commands {
   var body: some Commands {
     CommandGroup(replacing: .newItem) {
       // ⌘R 只在文件菜单注册,其他开始入口沿用协调者同一动作。
-      Button("开始一场会议") {
+      Button("开始记录") {
         ensureMainWindow()
         appCoordinator.requestStartMeeting()
       }

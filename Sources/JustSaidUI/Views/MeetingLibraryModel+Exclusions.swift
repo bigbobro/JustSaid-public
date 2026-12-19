@@ -232,11 +232,12 @@ extension MeetingLibraryModel {
   }
 
   /// 单段更正(N2)。`name` 为空即撤销这一段的覆盖,回到全局映射结算的结果。
-  /// 只写 `meeting.json`,`transcript.md` 一个字节都不碰。
+  /// 只写本机昵称库，`transcript.md` 一个字节都不碰。
   public func setSpeakerOverride(
     _ name: String?,
     for line: TranscriptSpeechLine,
-    of item: MeetingLibraryItem
+    of item: MeetingLibraryItem,
+    selectedLabel: Bool = false
   ) {
     guard let index = meetings.firstIndex(where: { $0.id == item.id }) else { return }
     do {
@@ -244,11 +245,12 @@ extension MeetingLibraryModel {
       let metadata = try meetingStore.setSpeakerOverride(
         name,
         forSegment: line.overrideKey,
+        selectedLabel: selectedLabel,
         at: item.paths,
         expectedTranscriptFingerprint: fingerprint
       )
       meetings[index].speakerOverrides = metadata.speakerOverrides ?? [:]
-      updateTranscriptMetadata(metadata, for: item)
+      updateTranscriptMetadata(metadata, for: item, namingChanged: true)
       invalidateTranscriptPresentation(forMeetingID: item.id)
       speakerNameError = nil
       alignSpeakerHighlight(of: detailItem(for: item), jump: false)
@@ -277,11 +279,12 @@ extension MeetingLibraryModel {
     setSpeakerOverride(name, for: pending.line, of: pending.item)
   }
 
-  /// 失焦即存。只写 `meeting.json`,不碰 `transcript.md`(F2 红线:权威转写保持产物纯净)。
+  /// 失焦即存。只写本机昵称库，不碰 `transcript.md`(F2 红线:权威转写保持产物纯净)。
   public func setSpeakerName(_ name: String, for label: String, of item: MeetingLibraryItem) {
     guard let index = meetings.firstIndex(where: { $0.id == item.id }) else { return }
     do {
       let fingerprint = try requireTranscriptEditContext(for: item)
+      guard speakerLabels(for: item).contains(label) else { return }
       let current = detailItem(for: item)
       let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
       guard trimmed != (current.speakerNames[label] ?? "") else {
@@ -298,22 +301,32 @@ extension MeetingLibraryModel {
         at: item.paths,
         expectedTranscriptFingerprint: fingerprint
       )
-      meetings[index].speakerNames = metadata.speakerNames ?? [:]
-      updateTranscriptMetadata(metadata, for: item)
-      invalidateTranscriptPresentation(forMeetingID: item.id)
-      if speakerHighlight == oldDisplayName {
-        speakerHighlight = newDisplayName
-      }
-      if speakerFilters.contains(oldDisplayName) {
-        speakerFilters.remove(oldDisplayName)
-        speakerFilters.insert(newDisplayName)
-      }
-      alignSpeakerHighlight(of: detailItem(for: item), jump: false)
-      speakerReviewDrafts.removeValue(forKey: label)
-      speakerNameError = nil
+      applySpeakerNaming(metadata, at: index, of: item, label: label,
+        from: oldDisplayName, to: newDisplayName)
     } catch {
       speakerNameError = "这个名字没能保存：\(error.localizedDescription)"
     }
+  }
+
+  /// 命名写盘后的界面同步。手填与「采纳声音参考」共用，显示桶跟着改名走。
+  func applySpeakerNaming(
+    _ metadata: MeetingMetadata, at index: Int, of item: MeetingLibraryItem, label: String,
+    from oldDisplayName: String, to newDisplayName: String
+  ) {
+    meetings[index].speakerNames = metadata.speakerNames ?? [:]
+    meetings[index].speakerOverrides = metadata.speakerOverrides ?? [:]
+    updateTranscriptMetadata(metadata, for: item, namingChanged: true)
+    invalidateTranscriptPresentation(forMeetingID: item.id)
+    if speakerHighlight == oldDisplayName {
+      speakerHighlight = newDisplayName
+    }
+    if speakerFilters.contains(oldDisplayName) {
+      speakerFilters.remove(oldDisplayName)
+      speakerFilters.insert(newDisplayName)
+    }
+    alignSpeakerHighlight(of: detailItem(for: item), jump: false)
+    speakerReviewDrafts.removeValue(forKey: label)
+    speakerNameError = nil
   }
 
   // MARK: - 排除时间段(08-14)
@@ -424,7 +437,7 @@ extension MeetingLibraryModel {
       let metadata = try meetingStore.removeExcludedRange(
         id: id, at: item.paths, expectedTranscriptFingerprint: fingerprint)
       meetings[index].excludedRanges = metadata.excludedRanges ?? []
-      updateTranscriptMetadata(metadata, for: item)
+      updateExclusionMetadata(metadata, for: item)
       exclusionError = nil
     } catch {
       exclusionError = "撤销排除没能保存：\(error.localizedDescription)"
@@ -443,11 +456,18 @@ extension MeetingLibraryModel {
         expectedTranscriptFingerprint: fingerprint
       )
       meetings[index].excludedSpeakers = metadata.excludedSpeakers ?? []
-      updateTranscriptMetadata(metadata, for: item)
+      updateExclusionMetadata(metadata, for: item)
       exclusionError = nil
     } catch {
       exclusionError = "发言人排除状态没能保存：\(error.localizedDescription)"
     }
+  }
+
+  private func updateExclusionMetadata(_ metadata: MeetingMetadata, for item: MeetingLibraryItem) {
+    guard var current = artifactCache[item.id]?.transcript.metadata else { return }
+    current.excludedSpeakers = metadata.excludedSpeakers
+    current.excludedRanges = metadata.excludedRanges
+    updateTranscriptMetadata(current, for: item)
   }
 
   private func appendDetailExcludedRange(_ range: ExcludedRange, for item: MeetingLibraryItem) {
@@ -480,7 +500,7 @@ extension MeetingLibraryModel {
             startedAt: item.startedAt,
             endedAt: item.endedAt,
             sleepPauses: item.sleepPauses,
-            participants: displaySpeakers(for: item),
+            participants: TranscriptSpeakerNaming.displaySpeakers(in: artifacts.transcript ?? ""),
             shortCoveredSeconds: item.shortCoveredSeconds,
             document: $0
           )
@@ -488,6 +508,11 @@ extension MeetingLibraryModel {
         emptyHint: "这场会的结构会在中文版纪要生成后出现；拿不准会议骨架时会直接显示要点列表。"
       )
     case .minutes:
+      let references = minutesRevisionID == nil && minutesFreshnessNotice(for: item) == nil
+        ? artifactCache[item.id]?.transcript.referenceNames ?? [:] : [:]
+      func render(_ text: String) -> String {
+        MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: references)
+      }
       // AC13:正在生成的那一版直接铺实时正文,让用户看见"在生成什么"。
       // 排版投影由 `MinutesDocumentPane` 做;这里保留 body = 缓冲区原文,
       // 供「复制当前页全文」等读 body 的路径拿到与盘上 partial 同一份的内容。
@@ -502,6 +527,14 @@ extension MeetingLibraryModel {
       // 明说这一版还没有,比给他一版他没要的东西诚实。
       switch minutesVariant {
       case .chinese:
+        // 选了历史版本就只给那一版;那一版读不到时给缺稿态,不回落最新正文(票 02 规则表 1)。
+        if let minutesRevisionID,
+          !artifacts.minutesRevisions.contains(where: { $0.id == minutesRevisionID })
+        {
+          return MeetingDocument(
+            body: nil,
+            emptyHint: "无法读取这一版纪要。")
+        }
         let body: String? = {
           if let minutesRevisionID,
             let revision = artifacts.minutesRevisions.first(where: { $0.id == minutesRevisionID })
@@ -513,7 +546,7 @@ extension MeetingLibraryModel {
         let structuredMinutes: MeetingMinutesDocument?
         let onJumpToTranscript: ((TimeInterval) -> Void)?
         if minutesRevisionID == nil {
-          structuredMinutes = artifacts.structuredMinutes
+          structuredMinutes = artifacts.structuredMinutes?.renderingSpeakerReferences(references)
           onJumpToTranscript = { [weak self] seconds in
             self?.jumpToTranscript(seconds)
           }
@@ -522,7 +555,7 @@ extension MeetingLibraryModel {
           onJumpToTranscript = nil
         }
         return MeetingDocument(
-          body: body,
+          body: body.map(render),
           emptyHint: chineseMinutesEmptyHint(for: item),
           // 历史修订只有 Markdown、没有对应 sidecar；拿最新结构渲染旧版会所见非所得。
           structuredMinutes: structuredMinutes,
@@ -530,7 +563,7 @@ extension MeetingLibraryModel {
         )
       case .english:
         return MeetingDocument(
-          body: artifacts.minutesEnglish,
+          body: artifacts.minutesEnglish.map(render),
           emptyHint: englishMinutesEmptyHint(for: item)
         )
       }
@@ -591,6 +624,9 @@ extension MeetingLibraryModel {
   /// 当前应铺到纪要页签上的生成中缓冲区(单一事实源):
   /// 只在语种对得上时铺——英文正文铺到中文版下面比不铺更糟;
   /// 也只在「最新」视角下铺:用户翻到某个历史版本时,不该被生成中的内容顶掉。
+  ///
+  /// 失败后草稿留作取证;但这一语言已有成功的一版时,失败草稿不顶掉它
+  /// (「失败保留成功稿」,meeting-recap 票 02 首轮评审:出字后失败会遮住成功稿、旁边还挂着旧行动)。
   func activeLiveMinutesDraft(for item: MeetingLibraryItem) -> PostMeetingLiveMinutesDraft? {
     guard
       let draft = postMeetingTasks.liveMinutesDraft(for: item.paths.directory),
@@ -599,11 +635,27 @@ extension MeetingLibraryModel {
     else {
       return nil
     }
+    var stages = [minutesGenerationStage(for: item)]
+    if minutesVariant == .english { stages.append(englishMinutesRetryStage(for: item)) }
+    let failed = stages.contains { if case .failed = $0 { true } else { false } }
+    if failed, hasPublishedMinutes(for: item, variant: minutesVariant) {
+      return nil
+    }
     return draft
   }
 
+  private func hasPublishedMinutes(for item: MeetingLibraryItem, variant: MinutesVariant) -> Bool {
+    let artifacts = artifacts(for: item)
+    switch variant {
+    case .chinese:
+      return artifacts.minutes.map { !MinutesHistoryWriter.isQuickDraftPlaceholder($0) } ?? false
+    case .english:
+      return artifacts.minutesEnglish != nil
+    }
+  }
+
   func inMeetingNotesEmptyHint() -> String {
-    "这场会议没有补充记录。会中在右栏随手记一句，系统会自动带上「第几分钟」的时间戳。"
+    "这场会议没有补充记录。"
   }
 
   func inMeetingHistoryEmptyHint() -> String {
@@ -676,12 +728,27 @@ extension MeetingLibraryModel {
   /// 「在不在跑」统一问协调者:分裂成三个本地字典时,同一个 model 实例内就能一边
   /// 流式写纪要一边启动全量重精转,remount 一次更是直接把守卫清空。
   package func canGenerateMinutes(for item: MeetingLibraryItem) -> Bool {
-    guard postMeetingTasks.hasPipelineResolver else { return false }
-    guard !item.finalized else { return false }
-    guard item.status != .recording && item.status != .processing else { return false }
-    guard !postMeetingTasks.isRunning(directory: item.paths.directory) else { return false }
-    guard !item.hasUnfinishedCloudTranscription else { return false }
-    return artifacts(for: item).transcript != nil
+    minutesVersion(for: item) != nil
+  }
+
+  /// 列表本身没有指纹，打开确认框时就固定它。已经捕获的版本不能用新缓存替换。
+  func requestMinutes(for item: MeetingLibraryItem) {
+    guard canGenerateMinutes(for: item) else { return }
+    pendingMinutesGeneration = detailItem(for: item)
+  }
+
+  private func minutesVersion(for item: MeetingLibraryItem) -> (meetingID: UUID, fingerprint: String)? {
+    guard postMeetingTasks.hasPipelineResolver, !item.finalized,
+      item.status != .recording, item.status != .processing, !item.hasUnfinishedCloudTranscription,
+      !postMeetingTasks.isRunning(directory: item.paths.directory),
+      artifacts(for: item).transcript != nil,
+      !postMeetingTasks.pendingNoteMeetings.value.contains(item.meetingID),
+      checkingNotes[item.meetingID] == nil,
+      let snapshot = artifactCache[item.id]?.transcript, snapshot.metadata.id == item.meetingID,
+      let fingerprint = snapshot.transcriptFingerprint,
+      item.transcriptFingerprint == nil || item.transcriptFingerprint == fingerprint
+    else { return nil }
+    return (item.meetingID, fingerprint)
   }
 
   /// 纪要生成阶段只读协调者快照(app 生命周期,关窗/remount 都还在)。
@@ -699,13 +766,13 @@ extension MeetingLibraryModel {
     for item: MeetingLibraryItem,
     scope: MinutesGenerationScope
   ) {
-    guard canGenerateMinutes(for: item) else { return }
+    guard let version = minutesVersion(for: item) else { return }
     // 中文必出(主产物);英文只在用户这一次明确要了才出。
     guard
       postMeetingTasks.startMinutes(
         at: item.paths,
         languages: scope.languages,
-        kind: .minutes
+        kind: .minutes, expecting: version
       )
     else {
       return
@@ -736,24 +803,29 @@ extension MeetingLibraryModel {
     postMeetingTasks.stage(for: item.paths.directory, kinds: [.englishMinutes]) ?? .none
   }
 
-  func canRetryEnglishMinutes(for item: MeetingLibraryItem) -> Bool {
+  func offersEnglishRetry(for item: MeetingLibraryItem) -> Bool {
     item.canRetryEnglishMinutes && postMeetingTasks.hasPipelineResolver
       && !postMeetingTasks.isRunning(directory: item.paths.directory)
+  }
+
+  func canRetryEnglishMinutes(for item: MeetingLibraryItem) -> Bool {
+    item.canRetryEnglishMinutes && canGenerateMinutes(for: item)
   }
 
   /// 只重试英文版纪要:走 `regenerateMinutes(languages: [.english])`,
   /// 不上传、不 submit、不追加 batchASR 用量。
   func retryEnglishMinutes(for item: MeetingLibraryItem) {
-    guard canRetryEnglishMinutes(for: item) else { return }
+    guard item.canRetryEnglishMinutes, let version = minutesVersion(for: item) else { return }
     postMeetingTasks.startMinutes(
       at: item.paths,
       languages: [.english],
       kind: .englishMinutes,
-      successNotice: "英文版纪要已重新生成"
+      successNotice: "英文版纪要已重新生成", expecting: version
     )
   }
 
   func postMeetingStage(for item: MeetingLibraryItem) -> PostMeetingStage {
+    if localOfflineProgressOverride[item.id] != nil { return .running }
     if let stage = postMeetingTasks.stage(
       for: item.paths.directory,
       kinds: [.fullPostMeeting, .recovery]
@@ -822,12 +894,8 @@ extension MeetingLibraryModel {
   }
 
   /// 会议页「现在重试」:再删一次这场会议没删掉的云端临时录音,只发删除请求。
-  func retryRemoteAudioCleanup(for item: MeetingLibraryItem) -> RemoteAudioCleanupStart {
+  func retryRemoteAudioCleanup(for item: MeetingLibraryItem) -> Task<RemoteAudioCleanupStart, Never> {
     postMeetingTasks.startRemoteAudioCleanup(at: item.paths)
-  }
-
-  var isRemoteCleanupStorageAvailable: Bool {
-    postMeetingTasks.isRemoteCleanupStorageAvailable
   }
 
   func isCleaningRemoteAudio(for item: MeetingLibraryItem) -> Bool {

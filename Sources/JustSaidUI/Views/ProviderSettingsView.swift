@@ -131,8 +131,7 @@ public struct ProviderSettingsView: View {
   @AppStorage(MeetingQASettings.defaultsKey) private var meetingQAEnabled = false
 
   /// - Parameter secretDigest: 「这把 key 存了吗、末四位多少」的来源。
-  ///   缺省是真读 Keychain;验证程序必须注入 `InMemorySecretDigest`,
-  ///   否则每渲染一帧就向用户弹一次钥匙串授权框。
+  ///   默认在后台读钥匙串并缓存摘要。验证程序注入内存摘要或隔离的凭证桩。
   public init(
     registry: ProviderRegistry,
     settingsStore: ProviderSettingsStore,
@@ -203,13 +202,14 @@ public struct ProviderSettingsView: View {
     .onExitCommand { onDone?() }
     .onAppear { consumeRecoveryRequest() }
     .onChange(of: recoveryRequest?.wrappedValue?.id) { _, _ in consumeRecoveryRequest() }
-    .sheet(item: $channelEditorRequest) { request in
+    .sheet(item: $channelEditorRequest, onDismiss: consumeRecoveryRequest) { request in
       ChannelEditorView(
         request: request,
         registry: registry,
         settingsStore: settingsStore,
         secretDigest: secretDigest
       )
+      .id(request.id)
       .frame(minWidth: Tokens.V1.Size.settingsForm)
     }
   }
@@ -253,8 +253,15 @@ public struct ProviderSettingsView: View {
             isRecording: isRecording
           ) {
             LocalModelsSettingsRow(manager: modelAssetManager, isRecording: isRecording) {
-              // 删除 Pro 模型,开关同步回关(设计系统 README「Pro 模式」)。
+              // 删除 Pro 模型或分离模型,对应开关同步回关(docs/features/live-pro-mode/prd.md、local-speaker-diarization/prd.md「设置与界面行为」)。
               if $0 == LocalModelKnownIDs.qwenLivePro { settingsStore.setLiveProMode(false) }
+              if $0 == LocalModelKnownIDs.speakerDiarization {
+                settingsStore.setSpeakerDiarization(false)
+              }
+            }
+            // 声纹档案独立管理，与「本机模型」同级。
+            if VoiceprintMode.current.includesSelf {
+              VoiceprintSettingsRow(manager: modelAssetManager, isRecording: isRecording)
             }
           }
           // 会中总结拆成快、慢两张卡(10-01 三路配置),各自定位恢复锚点。
@@ -268,7 +275,10 @@ public struct ProviderSettingsView: View {
             }
             .id(lane)
           }
-          PostMeetingTranscriptionSettingsGroup(settingsStore: settingsStore)
+          PostMeetingTranscriptionSettingsGroup(settingsStore: settingsStore) { anchor in
+            // 目标那一行滚到视口中间,一眼看得到(紧挨在下面的组用 .top 几乎不动)。
+            withAnimation { proxy.scrollTo(anchor, anchor: .center) }
+          }
           ChannelRoleCard(
             role: .batchASR, registry: registry, settingsStore: settingsStore,
             secretDigest: secretDigest
@@ -279,7 +289,9 @@ public struct ProviderSettingsView: View {
               meetingStore: meetingStore,
               postMeetingTasks: postMeetingTasks
             )
+            .id(Self.storageAnchor)
           }
+          .id(Self.batchASRAnchor)
           VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
             recoveryContextNotice(for: .minutes)
             ChannelRoleCard(
@@ -311,6 +323,11 @@ public struct ProviderSettingsView: View {
     }
   }
 
+  /// 「会后精转」组的滚动锚点:会后转写缺项时「去配置」滚到这里(ui-polish D-09)。
+  static let batchASRAnchor = "settings.batchASR"
+  /// 对象存储那一行的滚动锚点。
+  static let storageAnchor = "settings.batchASR.storage"
+
   @ViewBuilder
   private func recoveryContextNotice(for lane: LLMLane?) -> some View {
     if let destination = recoveryDestination, destination.lane == lane {
@@ -325,7 +342,8 @@ public struct ProviderSettingsView: View {
   }
 
   private func consumeRecoveryRequest() {
-    guard let request = recoveryRequest?.wrappedValue else { return }
+    // 等当前表单真正关闭再消费恢复请求，写失败时原草稿仍可重试。
+    guard channelEditorRequest == nil, let request = recoveryRequest?.wrappedValue else { return }
     section = .providers
     let destination = RecoverySettingsDestination.resolve(
       request, configuration: settingsStore.configuration)
@@ -345,7 +363,7 @@ struct ChannelEditorRequest: Identifiable {
   let channel: ProviderChannel?
   var recoveryAction: LLMRecoveryAdvice.Action? = nil
 
-  var id: String { channel?.id ?? "new-channel" }
+  let id = UUID()
 }
 
 /// 「会后精转」渠道卡上面的「会后转写」组(post-meeting-transcription-modes 票 07,S1–S6、S8)。
@@ -353,8 +371,26 @@ struct ChannelEditorRequest: Identifiable {
 /// 就绪只读 `ProviderSettingsStore` 的非交互缓存,「重新检查」才重读一次。
 struct PostMeetingTranscriptionSettingsGroup: View {
   @ObservedObject var settingsStore: ProviderSettingsStore
+  /// 缺项时「去配置」:滚到缺的那一行(对象存储那一行,或「会后精转」组的渠道行),参数是滚动锚点。
+  var onConfigure: ((String) -> Void)? = nil
+
+  /// 缺的是对象存储就滚到存储那一行,否则(精转密钥、渠道)滚到「会后精转」组头。
+  private var configureAnchor: String {
+    guard case .missing(let issues) = settingsStore.cloudTranscriptionReadiness else {
+      return ProviderSettingsView.batchASRAnchor
+    }
+    let storageMissing = issues.contains { issue in
+      switch issue {
+      case .missingField, .invalidField: return true
+      case .missingSecret(_, let slot, _): return slot != .apiKey && slot != .accessToken
+      default: return false
+      }
+    }
+    return storageMissing ? ProviderSettingsView.storageAnchor : ProviderSettingsView.batchASRAnchor
+  }
 
   private var mode: PostMeetingTranscriptionMode { settingsStore.postMeetingTranscriptionMode }
+  private var needsSelection: Bool { settingsStore.postMeetingTranscriptionModeNeedsSelection }
 
   private static func title(_ mode: PostMeetingTranscriptionMode) -> String {
     switch mode {
@@ -366,7 +402,11 @@ struct PostMeetingTranscriptionSettingsGroup: View {
   var body: some View {
     SettingsFormGroup("会后转写") {
       SettingsFormRow("默认方式", isFirst: true) {
-        V1Dropdown(value: Self.title(mode), identifier: "settings.post-meeting-mode.picker") {
+        // 存的值不认识时照实写出实际生效的方式(落到会中速记),下面一行警示请你重选(ui-polish D-10)。
+        V1Dropdown(
+          value: Self.title(mode),
+          identifier: "settings.post-meeting-mode.picker"
+        ) {
           ForEach([PostMeetingTranscriptionMode.liveTranscript, .cloudBatch], id: \.self) { option in
             Button(Self.title(option)) { settingsStore.setPostMeetingTranscriptionMode(option) }
           }
@@ -374,15 +414,15 @@ struct PostMeetingTranscriptionSettingsGroup: View {
         .frame(width: Tokens.V1.Size.settingsModelField)
         .runtimeAccessibilityIdentifier("settings.post-meeting-mode.\(mode.rawValue)")
       }
-      if settingsStore.postMeetingTranscriptionModeNeedsSelection {
-        SettingsFormNote("需要重新选择默认方式。", tone: .warn)
-          .runtimeAccessibilityIdentifier("settings.post-meeting-mode.needs-selection")
-      }
+      // 说明在上、警示在下(ui-polish D-09)。
       SettingsFormNote(
         mode == .liveTranscript ? "在本机生成转写，不上传录音。" : "上传录音重新转写，按时长收费。"
       )
       .runtimeAccessibilityIdentifier("settings.post-meeting-mode.note")
-      if mode == .cloudBatch {
+      if needsSelection {
+        SettingsFormNote("原来的选择已不可用，请重新选。", tone: .warn)
+          .runtimeAccessibilityIdentifier("settings.post-meeting-mode.needs-selection")
+      } else if mode == .cloudBatch {
         switch settingsStore.cloudTranscriptionReadiness {
         case .ready:
           EmptyView()
@@ -390,14 +430,16 @@ struct PostMeetingTranscriptionSettingsGroup: View {
           SettingsFormNote(
             "还需配置\(settingsStore.cloudTranscriptionReadiness.missingItemsText ?? "会后精转")。",
             tone: .warn
-          )
+          ) {
+            if let onConfigure {
+              Button("去配置") { onConfigure(configureAnchor) }
+                .buttonStyle(.v1Outline)
+                .runtimeAccessibilityIdentifier("settings.post-meeting-mode.configure")
+            }
+          }
           .runtimeAccessibilityIdentifier("settings.post-meeting-mode.missing")
         case .credentialsUnconfirmed:
-          SettingsFormRow(labelWidth: .fit) {
-            Text("暂时无法确认凭证。")
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.warn)
-          } content: {
+          SettingsFormNote("暂时无法确认凭证。", tone: .warn) {
             Button("重新检查") { settingsStore.refreshCloudTranscriptionReadiness() }
               .buttonStyle(.v1Outline)
               .runtimeAccessibilityIdentifier("settings.post-meeting-mode.recheck")

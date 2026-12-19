@@ -1230,6 +1230,12 @@ public protocol SummaryFeed: ObservableObject {
   func abandon()
   func startPostMeetingProcessing(for meetingDirectory: URL?)
   func discardPostMeetingProcessing(for meetingDirectory: URL?)
+  /// 散会时认「本次暂存」(repo-review-2026-12 票 14):路径上当前暂存输入的标识。
+  func pendingPostMeetingInputID(for meetingDirectory: URL?) -> UUID?
+  /// 只消费 `stashedInput` 那一份;没拿到本次标识(nil)就不消费路径上的输入,续查和在跑观察照旧。
+  func startPostMeetingProcessing(for meetingDirectory: URL?, stashedInput: UUID?)
+  /// 只在路径上的暂存输入仍是 `stashedInput` 那一份时才丢。
+  func discardPostMeetingProcessing(for meetingDirectory: URL?, stashedInput: UUID)
 
   /// 总结不可用时的“重试”动作。
   func retry()
@@ -1237,6 +1243,7 @@ public protocol SummaryFeed: ObservableObject {
   /// 只接数据源、不改变视觉：工作台把当前会议目录和速记快照送入真实引擎。
   func attach(meetingDirectory: URL?)
   func ingest(_ segments: [TranscriptSegment])
+  func ingest(_ segments: [TranscriptSegment], speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel])
 
   /// 整场暂停(合盖暂停,以后的主动暂停)开始与结束:暂停中快、慢两个通道都不跑,继续时按正常节奏重开。
   /// 与 `RecordingSession.sleepPause` 同步调用。
@@ -1255,6 +1262,9 @@ public protocol SummaryFeed: ObservableObject {
 }
 
 extension SummaryFeed {
+  public func ingest(_ segments: [TranscriptSegment], speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel]) {
+    ingest(segments)
+  }
   public var postMeetingNotice: String? { nil }
   public var postMeetingStage: PostMeetingStage { .none }
   public var postMeetingDirectory: URL? { nil }
@@ -1272,6 +1282,12 @@ extension SummaryFeed {
 
   public func startPostMeetingProcessing(for meetingDirectory: URL?) {}
   public func discardPostMeetingProcessing(for meetingDirectory: URL?) {}
+  /// 没有暂存的数据源(预览、检查用的计数源):读不到标识、不丢;带标识的启动转回原来的启动。
+  public func pendingPostMeetingInputID(for meetingDirectory: URL?) -> UUID? { nil }
+  public func startPostMeetingProcessing(for meetingDirectory: URL?, stashedInput: UUID?) {
+    startPostMeetingProcessing(for: meetingDirectory)
+  }
+  public func discardPostMeetingProcessing(for meetingDirectory: URL?, stashedInput: UUID) {}
 
   public func attach(meetingDirectory: URL?) {}
   public func ingest(_ segments: [TranscriptSegment]) {}

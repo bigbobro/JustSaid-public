@@ -24,6 +24,22 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
 
+FluidAudio (Nemotron 3 diarization subset)
+https://github.com/FluidInference/FluidAudio/tree/3621c8fb889383080793f417c42badb045334d23
+Apache License, Version 2.0 (full text below).
+JustSaid adapted the offline loader, model names, logger and streaming state.
+The state updater is a port of NVIDIA NeMo Sortformer, also under Apache-2.0.
+Copyright (c) 2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Optional model files, distributed separately under OpenMDW-1.1
+NVIDIA Nemotron 3 Diarization
+https://huggingface.co/nvidia/Nemotron-3-Diarization/tree/52a432672732425e4c19765b9fec9b5810e6f4ba
+Core ML conversion by Fluid Inference, fast32 FP16, monolithic/v2
+https://huggingface.co/FluidInference/nemotron-3-diarization-coreml/tree/25a90f97f254428d4b30374b76af9c74fdee8327
+JustSaid repackaged the five files unchanged. See OpenMDW-1.1.txt for the license.
+
+--------------------------------------------------------------------------------
+
 sherpa-onnx 1.13.8
 https://github.com/k2-fsa/sherpa-onnx
 

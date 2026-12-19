@@ -1,19 +1,20 @@
 import AppKit
+import Carbon
 import Combine
 import JustSaidCore
 import SwiftUI
 
 /// 菜单栏常驻入口(拍板 T11):
 /// - 左键点击 = 回到/唤起主窗口(录制中亦然);
-/// - 右键 / Control 点击 = 菜单:开始一场会议(录制中变为「标记重点」+「暂停记录」+「结束会议」)、
-///   查看历史会议、退出;
+/// - 右键 / Control 点击 = 菜单:开始记录(录制中变为状态行 +「标记重点」+「暂停记录」+「结束会议」)、
+///   打开 JustSaid、会议库、设置…、退出(项序见 design-system README「菜单栏图标」);
 /// - 未在录制时可直接从菜单栏开录,不必先打开主窗;
 /// - 图标为单色模板图(纯黑 + 透明),由系统按浅/深色自动反转;录制中叠加一枚同色实心点表示状态,
 ///   整场暂停中这枚点换成同尺寸的暂停字形(模板图只能单色,不画琥珀)。
 ///
 /// 2026-07-29 实测后去掉了「查看笔记」:笔记是会中在右栏写的东西,菜单栏直接甩一个
 /// .md 文件出来既不是产品形态、也不该作为独立入口;它现在是会议详情页的一个页签。
-/// 「查看历史会议」也不再打开 Finder,改为唤起应用内会议库。
+/// 「查看历史会议」也不再打开 Finder,改为唤起应用内会议库;2026-12-16 改名「会议库」,跟图标轨同名。
 @MainActor
 public final class MenuBarController: NSObject {
   private var statusItem: NSStatusItem?
@@ -30,6 +31,9 @@ public final class MenuBarController: NSObject {
   private let onOpenLibrary: @MainActor (URL?) -> Void
   /// 右键「暂停记录」/「继续记录」(manual-pause 方案 C),排在「结束会议」之前。
   private let onToggleRecordingPause: @MainActor () -> Void
+  private let onOpenSettings: @MainActor () -> Void
+  /// 「标记重点」右侧显示的全局热键;停用或注册失败时为 nil,不显示(见 `shownHotkey`)。
+  private let markHotkey: @MainActor () -> MarkHotkeyChord?
 
   public init(
     recordingSession: RecordingSession,
@@ -38,7 +42,9 @@ public final class MenuBarController: NSObject {
     onMarkNote: @escaping @MainActor () -> Void,
     onActivateMainWindow: @escaping @MainActor () -> Void,
     onOpenLibrary: @escaping @MainActor (URL?) -> Void,
-    onToggleRecordingPause: @escaping @MainActor () -> Void = {}
+    onToggleRecordingPause: @escaping @MainActor () -> Void = {},
+    onOpenSettings: @escaping @MainActor () -> Void = {},
+    markHotkey: @escaping @MainActor () -> MarkHotkeyChord? = { nil }
   ) {
     self.recordingSession = recordingSession
     self.onStartMeeting = onStartMeeting
@@ -47,6 +53,8 @@ public final class MenuBarController: NSObject {
     self.onActivateMainWindow = onActivateMainWindow
     self.onOpenLibrary = onOpenLibrary
     self.onToggleRecordingPause = onToggleRecordingPause
+    self.onOpenSettings = onOpenSettings
+    self.markHotkey = markHotkey
     super.init()
   }
 
@@ -209,6 +217,13 @@ public final class MenuBarController: NSObject {
     let menu = NSMenu()
 
     if isRecording {
+      let isPaused = recordingSession.phase == .recording && recordingSession.sleepPause != nil
+      // 状态行(D-21):录制中第一眼知道在录哪场、是否暂停。没有动作,不可点。
+      let status = NSMenuItem(title: statusLine(isPaused: isPaused), action: nil, keyEquivalent: "")
+      status.isEnabled = false
+      menu.addItem(status)
+      menu.addItem(.separator())
+
       // 「标记重点」(G9):会中最高频动作进菜单栏——主窗被共享屏幕盖住时
       // 不再需要先把主窗翻出来。放在「结束会议」之前,与右栏同一入口语义。
       let mark = NSMenuItem(
@@ -217,11 +232,11 @@ public final class MenuBarController: NSObject {
         keyEquivalent: ""
       )
       mark.target = self
+      showHotkey(markHotkey(), on: mark)
       menu.addItem(mark)
       menu.addItem(.separator())
 
       // 暂停整场(不设快捷键);暂停中读「继续记录」。只在录音相位可用,开会、收尾那几秒不可点。
-      let isPaused = recordingSession.phase == .recording && recordingSession.sleepPause != nil
       let pause = NSMenuItem(
         title: isPaused ? "继续记录" : "暂停记录",
         action: recordingSession.phase == .recording ? #selector(toggleRecordingPause) : nil,
@@ -239,7 +254,7 @@ public final class MenuBarController: NSObject {
       menu.addItem(end)
     } else {
       let start = NSMenuItem(
-        title: "开始一场会议",
+        title: "开始记录",
         action: #selector(startMeeting),
         keyEquivalent: ""
       )
@@ -249,13 +264,16 @@ public final class MenuBarController: NSObject {
 
     menu.addItem(.separator())
 
-    let history = NSMenuItem(
-      title: "查看历史会议",
-      action: #selector(openHistory),
-      keyEquivalent: ""
-    )
-    history.target = self
-    menu.addItem(history)
+    for (title, action) in [
+      ("打开 JustSaid", #selector(openMainWindow)),
+      ("会议库", #selector(openHistory)),
+      ("设置…", #selector(openSettings)),
+    ] {
+      let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+      item.target = self
+      menu.addItem(item)
+    }
+    menu.addItem(.separator())
 
     let quit = NSMenuItem(title: "退出 JustSaid", action: #selector(quit), keyEquivalent: "")
     quit.target = self
@@ -263,6 +281,71 @@ public final class MenuBarController: NSObject {
 
     return menu
   }
+
+  /// 「正在记录 · 〈会名〉 · 14:05 开始」;整场暂停中「已暂停 · 〈会名〉」。开会那几秒会名或开始时间
+  /// 还没有,缺哪段就不写哪段。
+  private func statusLine(isPaused: Bool) -> String {
+    let title = recordingSession.currentTitle.flatMap { $0.isEmpty ? nil : $0 }
+    let started = isPaused ? nil : recordingSession.startedAt.map { "\(ChineseDateText.time($0)) 开始" }
+    return ([isPaused ? "已暂停" : "正在记录", title, started] as [String?])
+      .compactMap { $0 }
+      .joined(separator: " · ")
+  }
+
+  /// 菜单里只显示按了真能用的热键:停用的不显示;注册失败的(被别的应用占用等,设置里写着未生效)
+  /// 也不显示,免得照着菜单按下去什么都不发生。
+  static func shownHotkey(_ chord: MarkHotkeyChord, registrationFailed: Bool) -> MarkHotkeyChord? {
+    chord.isEnabled && !registrationFailed ? chord : nil
+  }
+
+  /// 在系统菜单自带的快捷键位置显示全局热键。菜单只在弹出那一下挂在状态栏项上,
+  /// 这个 keyEquivalent 不会变成常驻快捷键;按下时 Carbon 热键先吞键,走的仍是同一个入口。
+  /// 热键标签自己也认不出的键(标签写成 KeyNN 的)不显示。
+  private func showHotkey(_ chord: MarkHotkeyChord?, on item: NSMenuItem) {
+    guard let chord, let key = Self.keyEquivalent(keyCode: chord.keyCode) else {
+      return
+    }
+    var modifiers: NSEvent.ModifierFlags = []
+    if chord.carbonModifiers & UInt32(cmdKey) != 0 { modifiers.insert(.command) }
+    if chord.carbonModifiers & UInt32(optionKey) != 0 { modifiers.insert(.option) }
+    if chord.carbonModifiers & UInt32(controlKey) != 0 { modifiers.insert(.control) }
+    if chord.carbonModifiers & UInt32(shiftKey) != 0 { modifiers.insert(.shift) }
+    item.keyEquivalent = key
+    item.keyEquivalentModifierMask = modifiers
+  }
+
+  private static func keyEquivalent(keyCode: UInt32) -> String? {
+    if let special = specialKeys[keyCode] { return special }
+    // 字母、数字、标点:热键标签只写一个字符,小写才不会被菜单读成多按一个 Shift。
+    let name = MarkHotkeyChord.label(keyCode: keyCode, modifiers: 0)
+    return name.count == 1 ? name.lowercased() : nil
+  }
+
+  private static let specialKeys: [UInt32: String] = {
+    var keys: [UInt32: String] = [
+      UInt32(kVK_Space): " ",
+      UInt32(kVK_Return): "\r",
+      UInt32(kVK_ANSI_KeypadEnter): "\u{3}",
+      UInt32(kVK_Tab): "\t",
+      UInt32(kVK_Delete): "\u{8}",
+      UInt32(kVK_ForwardDelete): "\u{7f}",
+      UInt32(kVK_Escape): "\u{1b}",
+    ]
+    let functionKeys: [(Int, Int)] = [
+      (kVK_LeftArrow, NSLeftArrowFunctionKey), (kVK_RightArrow, NSRightArrowFunctionKey),
+      (kVK_DownArrow, NSDownArrowFunctionKey), (kVK_UpArrow, NSUpArrowFunctionKey),
+      (kVK_Home, NSHomeFunctionKey), (kVK_End, NSEndFunctionKey),
+      (kVK_PageUp, NSPageUpFunctionKey), (kVK_PageDown, NSPageDownFunctionKey),
+      (kVK_F1, NSF1FunctionKey), (kVK_F2, NSF2FunctionKey), (kVK_F3, NSF3FunctionKey),
+      (kVK_F4, NSF4FunctionKey), (kVK_F5, NSF5FunctionKey), (kVK_F6, NSF6FunctionKey),
+      (kVK_F7, NSF7FunctionKey), (kVK_F8, NSF8FunctionKey), (kVK_F9, NSF9FunctionKey),
+      (kVK_F10, NSF10FunctionKey), (kVK_F11, NSF11FunctionKey), (kVK_F12, NSF12FunctionKey),
+    ]
+    for (keyCode, function) in functionKeys {
+      keys[UInt32(keyCode)] = UnicodeScalar(function).map { String(Character($0)) }
+    }
+    return keys
+  }()
 
   // MARK: - 菜单动作
 
@@ -280,6 +363,14 @@ public final class MenuBarController: NSObject {
 
   @objc private func markNote() {
     onMarkNote()
+  }
+
+  @objc private func openMainWindow() {
+    onActivateMainWindow()
+  }
+
+  @objc private func openSettings() {
+    onOpenSettings()
   }
 
   @objc private func openHistory() {

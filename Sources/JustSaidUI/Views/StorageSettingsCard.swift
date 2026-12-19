@@ -38,6 +38,7 @@ final class StorageSwitchState: ObservableObject {
 /// 独立 `StorageConfiguration` 的冻结账户,与渠道账户互不相干。
 struct StorageSettingsCard: View {
   @ObservedObject var settingsStore: ProviderSettingsStore
+  @Environment(\.postMeetingTranscriptionSettings) private var transcriptionSettings
   let secretDigest: any StoredSecretDigest
   var meetingStore: MeetingStore? = nil
   var postMeetingTasks: PostMeetingTaskCoordinator? = nil
@@ -111,7 +112,7 @@ struct StorageSettingsCard: View {
         SettingsSheetShell(
           "对象存储",
           subtitle: "录音先上传到对象存储，再交给 ASR 拉取；与 AI 渠道相互独立",
-          onDone: handleSheetDone
+          onDone: { [binding] in handleSheetDone(from: binding) }
         ) {
           cardContent
         }
@@ -119,6 +120,8 @@ struct StorageSettingsCard: View {
         cardContent
       }
     }
+    .disabled(settingsStore.savingCredentials)
+    .interactiveDismissDisabled(settingsStore.savingCredentials)
     .onAppear {
       syncDraftsFromBinding()
       refreshCleanupStatus()
@@ -143,9 +146,9 @@ struct StorageSettingsCard: View {
       titleVisibility: .visible,
       presenting: switchState.pendingProviderSwitch
     ) { targetKind in
-      Button("仍要切换", role: .destructive) {
+      Button("仍要切换", role: .destructive) { [binding] in
         switchState.cancel()
-        applyStorageKindSwitch(to: targetKind)
+        applyStorageKindSwitch(to: targetKind, from: binding)
       }
       Button("先不切换", role: .cancel) {
         switchState.cancel()
@@ -158,8 +161,8 @@ struct StorageSettingsCard: View {
       isPresented: $isConfirmingUnsavedDone,
       titleVisibility: .visible
     ) {
-      Button("仍要切换", role: .destructive) {
-        commitTargetDrafts()
+      Button("仍要切换", role: .destructive) { [binding] in
+        commitTargetDrafts(from: binding)
         onDone?()
       }
       Button("放弃修改") {
@@ -187,13 +190,10 @@ struct StorageSettingsCard: View {
           .buttonStyle(.v1Outline)
           .disabled(
             isCleaningRemoteAudio
-              || postMeetingTasks?.isRemoteCleanupStorageAvailable != true
+              || postMeetingTasks?.hasRemoteCleanupResolver != true
+              || transcriptionSettings.cleanupStorageAvailable != true
           )
-          .help(
-            postMeetingTasks?.isRemoteCleanupStorageAvailable == true
-              ? "重新尝试删除当前对象存储中待清理的临时录音"
-              : "请先完成对象存储配置并保存密钥"
-          )
+          .help(transcriptionSettings.cleanupRetryHelp)
           .runtimeAccessibilityIdentifier("settings.storage.card.cleanup.retry-all")
         }
         .runtimeAccessibilityIdentifier("settings.storage.card.cleanup")
@@ -254,8 +254,8 @@ struct StorageSettingsCard: View {
           systemImage: "exclamationmark.triangle",
           text: cleanupSummary.switchWarningMessage
         ) {
-          Button("仍要保存") {
-            commitTargetDrafts()
+          Button("仍要保存") { [binding] in
+            commitTargetDrafts(from: binding)
           }
           .buttonStyle(.v1Outline)
           .runtimeAccessibilityIdentifier("settings.storage.target-change.confirm")
@@ -272,8 +272,8 @@ struct StorageSettingsCard: View {
           systemImage: "info.circle",
           text: "待清理录音已全部处理完，可以保存刚才修改的存储目标。"
         ) {
-          Button("保存修改") {
-            commitTargetDrafts()
+          Button("保存修改") { [binding] in
+            commitTargetDrafts(from: binding)
           }
           .buttonStyle(.v1Outline)
           .runtimeAccessibilityIdentifier("settings.storage.target-change.confirm")
@@ -307,16 +307,15 @@ struct StorageSettingsCard: View {
     }
     SecretRow(
       label: "账户密钥",
-      isSaved: secretDigest.exists(slot: .azureAccountKey, for: binding),
-      suffix: secretDigest.suffix(slot: .azureAccountKey, for: binding),
+      summary: secretDigest.summary(slot: .azureAccountKey, for: binding),
       draft: $azureAccountKeyDraft,
-      onSave: {
+      onSave: { [binding] submitted in
         guard !hasUnsavedAzureContainerDraft else {
           throw StorageSecretSaveError.unsavedTargetScope(
             field: "容器地址", confirmTitle: targetConfirmButtonTitle)
         }
-        try settingsStore.saveSecret(
-          azureAccountKeyDraft, slot: .azureAccountKey, for: binding)
+        try await settingsStore.saveSecretDraft(
+          submitted, slot: .azureAccountKey, for: binding)
         lastSavedAt = Date()
       },
       identifierPrefix: "settings.storage.azure.account-key"
@@ -331,21 +330,19 @@ struct StorageSettingsCard: View {
   private var tosFields: some View {
     SecretRow(
       label: "Access Key",
-      isSaved: secretDigest.exists(slot: .tosAccessKey, for: binding),
-      suffix: secretDigest.suffix(slot: .tosAccessKey, for: binding),
+      summary: secretDigest.summary(slot: .tosAccessKey, for: binding),
       draft: $tosAccessKeyDraft,
-      onSave: {
-        try settingsStore.saveSecret(tosAccessKeyDraft, slot: .tosAccessKey, for: binding)
+      onSave: { [binding] submitted in
+        try await settingsStore.saveSecretDraft(submitted, slot: .tosAccessKey, for: binding)
         lastSavedAt = Date()
       }
     )
     SecretRow(
       label: "Secret Key",
-      isSaved: secretDigest.exists(slot: .tosSecretKey, for: binding),
-      suffix: secretDigest.suffix(slot: .tosSecretKey, for: binding),
+      summary: secretDigest.summary(slot: .tosSecretKey, for: binding),
       draft: $tosSecretKeyDraft,
-      onSave: {
-        try settingsStore.saveSecret(tosSecretKeyDraft, slot: .tosSecretKey, for: binding)
+      onSave: { [binding] submitted in
+        try await settingsStore.saveSecretDraft(submitted, slot: .tosSecretKey, for: binding)
         lastSavedAt = Date()
       }
     )
@@ -380,15 +377,14 @@ struct StorageSettingsCard: View {
     }
     SecretRow(
       label: "Access Key ID",
-      isSaved: secretDigest.exists(slot: .r2AccessKey, for: binding),
-      suffix: secretDigest.suffix(slot: .r2AccessKey, for: binding),
+      summary: secretDigest.summary(slot: .r2AccessKey, for: binding),
       draft: $r2AccessKeyDraft,
-      onSave: {
+      onSave: { [binding] submitted in
         guard !hasUnsavedR2AccountDraft else {
           throw StorageSecretSaveError.unsavedTargetScope(
             field: "Account ID", confirmTitle: targetConfirmButtonTitle)
         }
-        try settingsStore.saveSecret(r2AccessKeyDraft, slot: .r2AccessKey, for: binding)
+        try await settingsStore.saveSecretDraft(submitted, slot: .r2AccessKey, for: binding)
         lastSavedAt = Date()
       },
       identifierPrefix: "settings.storage.r2.access-key"
@@ -396,15 +392,14 @@ struct StorageSettingsCard: View {
     .disabled(hasUnsavedR2AccountDraft)
     SecretRow(
       label: "Secret Access Key",
-      isSaved: secretDigest.exists(slot: .r2SecretKey, for: binding),
-      suffix: secretDigest.suffix(slot: .r2SecretKey, for: binding),
+      summary: secretDigest.summary(slot: .r2SecretKey, for: binding),
       draft: $r2SecretKeyDraft,
-      onSave: {
+      onSave: { [binding] submitted in
         guard !hasUnsavedR2AccountDraft else {
           throw StorageSecretSaveError.unsavedTargetScope(
             field: "Account ID", confirmTitle: targetConfirmButtonTitle)
         }
-        try settingsStore.saveSecret(r2SecretKeyDraft, slot: .r2SecretKey, for: binding)
+        try await settingsStore.saveSecretDraft(submitted, slot: .r2SecretKey, for: binding)
         lastSavedAt = Date()
       },
       identifierPrefix: "settings.storage.r2.secret-key"
@@ -503,20 +498,21 @@ struct StorageSettingsCard: View {
   private var storageKindSelection: Binding<StorageProviderKind> {
     Binding(
       get: { binding.selectedStorageProviderKind },
-      set: { newKind in
+      set: { [binding] newKind in
         refreshCleanupStatus()
         switchState.requestSwitch(
           from: binding.selectedStorageProviderKind,
           to: newKind,
           summary: cleanupSummary,
-          apply: applyStorageKindSwitch(to:)
+          apply: { applyStorageKindSwitch(to: $0, from: binding) }
         )
       }
     )
   }
 
-  private func applyStorageKindSwitch(to newKind: StorageProviderKind) {
-    var updated = binding
+  // 整绑定按展示时取得的版本提交，期间设置已变就不保存。
+  private func applyStorageKindSwitch(to newKind: StorageProviderKind, from shown: RoleProviderBinding) {
+    var updated = shown
     updated.storageProviderKind = newKind
     settingsStore.update(updated)
     syncDraftsFromBinding()
@@ -525,20 +521,20 @@ struct StorageSettingsCard: View {
     refreshCleanupStatus()
   }
 
-  private func handleSheetDone() {
+  private func handleSheetDone(from shown: RoleProviderBinding) {
     refreshCleanupStatus()
     if hasUnsavedTargetDraft && !cleanupSummary.isEmpty {
       isConfirmingUnsavedDone = true
       return
     }
     if hasUnsavedTargetDraft {
-      commitTargetDrafts()
+      commitTargetDrafts(from: shown)
     }
     onDone?()
   }
 
-  private func commitTargetDrafts() {
-    var updated = binding
+  private func commitTargetDrafts(from shown: RoleProviderBinding) {
+    var updated = shown
     updated.azureContainerURL = normalizedOptional(azureContainerDraft)
     updated.r2AccountID = normalizedOptional(r2AccountIDDraft)
     updated.r2Bucket = normalizedOptional(r2BucketDraft)
@@ -586,7 +582,7 @@ struct StorageSettingsCard: View {
   private var azureContainerBinding: Binding<String> {
     Binding(
       get: { azureContainerDraft },
-      set: { newValue in
+      set: { [binding] newValue in
         azureContainerDraft = newValue
         // 复用已由 onAppear / onReceive / onChange 维护的 cleanupSummary，避免每次击键同步扫盘。
         guard cleanupSummary.isEmpty else { return }
@@ -601,7 +597,7 @@ struct StorageSettingsCard: View {
   private var r2AccountIDBinding: Binding<String> {
     Binding(
       get: { r2AccountIDDraft },
-      set: { newValue in
+      set: { [binding] newValue in
         r2AccountIDDraft = newValue
         guard cleanupSummary.isEmpty else { return }
         var updated = binding
@@ -615,7 +611,7 @@ struct StorageSettingsCard: View {
   private var r2BucketBinding: Binding<String> {
     Binding(
       get: { r2BucketDraft },
-      set: { newValue in
+      set: { [binding] newValue in
         r2BucketDraft = newValue
         guard cleanupSummary.isEmpty else { return }
         var updated = binding
@@ -629,7 +625,7 @@ struct StorageSettingsCard: View {
   private var tosBucketBinding: Binding<String> {
     Binding(
       get: { tosBucketDraft },
-      set: { newValue in
+      set: { [binding] newValue in
         tosBucketDraft = newValue
         guard cleanupSummary.isEmpty else { return }
         var updated = binding
@@ -643,7 +639,7 @@ struct StorageSettingsCard: View {
   private var tosRegionBinding: Binding<String> {
     Binding(
       get: { tosRegionDraft },
-      set: { newValue in
+      set: { [binding] newValue in
         tosRegionDraft = newValue
         guard cleanupSummary.isEmpty else { return }
         var updated = binding
@@ -660,6 +656,7 @@ struct StorageSettingsCard: View {
 /// 地址与凭证收进「配置…」浮层——填一次就不再看,不该常驻在你改主意用的表单上。
 struct StorageSettingsRow: View {
   @ObservedObject var settingsStore: ProviderSettingsStore
+  @Environment(\.postMeetingTranscriptionSettings) private var transcriptionSettings
   let secretDigest: any StoredSecretDigest
   var meetingStore: MeetingStore? = nil
   var postMeetingTasks: PostMeetingTaskCoordinator? = nil
@@ -700,7 +697,7 @@ struct StorageSettingsRow: View {
           identifier: "settings.storage.kind"
         ) {
           ForEach(StorageProviderKind.allCases) { kind in
-            Button(kind.displayName) { requestStorageKindSwitch(to: kind) }
+            Button(kind.displayName) { [binding] in requestStorageKindSwitch(to: kind, from: binding) }
           }
         }
         .frame(width: Tokens.V1.Size.settingsModelField)
@@ -735,13 +732,10 @@ struct StorageSettingsRow: View {
           .buttonStyle(.v1Outline)
           .disabled(
             isCleaningRemoteAudio
-              || postMeetingTasks?.isRemoteCleanupStorageAvailable != true
+              || postMeetingTasks?.hasRemoteCleanupResolver != true
+              || transcriptionSettings.cleanupStorageAvailable != true
           )
-          .help(
-            postMeetingTasks?.isRemoteCleanupStorageAvailable == true
-              ? "重新尝试删除当前对象存储中待清理的临时录音"
-              : "请先完成对象存储配置并保存密钥"
-          )
+          .help(transcriptionSettings.cleanupRetryHelp)
           .runtimeAccessibilityIdentifier("settings.storage.cleanup.retry-all")
         }
         .runtimeAccessibilityIdentifier("settings.storage.cleanup")
@@ -774,9 +768,9 @@ struct StorageSettingsRow: View {
       titleVisibility: .visible,
       presenting: switchState.pendingProviderSwitch
     ) { targetKind in
-      Button("仍要切换", role: .destructive) {
+      Button("仍要切换", role: .destructive) { [binding] in
         switchState.cancel()
-        applyStorageKindSwitch(to: targetKind)
+        applyStorageKindSwitch(to: targetKind, from: binding)
       }
       Button("先不切换", role: .cancel) {
         switchState.cancel()
@@ -803,32 +797,35 @@ struct StorageSettingsRow: View {
       let bucket = binding.r2Bucket ?? ""
       target = bucket.isEmpty ? "未填桶" : bucket
     }
-    return "\(target) · \(hasStoredSecret ? "密钥已保存" : "未存密钥")"
+    let key = storedSecret
+    if key == .loading { return target }
+    if key == .unconfirmed { return "\(target) · 暂时无法确认凭证" }
+    return "\(target) · \(key.suffix != nil ? "密钥已保存" : "未存密钥")"
   }
 
-  private var hasStoredSecret: Bool {
+  private var storedSecret: StoredSecretSummary {
     switch binding.selectedStorageProviderKind {
     case .azureBlob:
-      return secretDigest.exists(slot: .azureAccountKey, for: binding)
+      return secretDigest.summary(slot: .azureAccountKey, for: binding)
     case .volcengineTOS:
-      return secretDigest.exists(slot: .tosAccessKey, for: binding)
+      return secretDigest.summary(slot: .tosAccessKey, for: binding)
     case .cloudflareR2:
-      return secretDigest.exists(slot: .r2AccessKey, for: binding)
+      return secretDigest.summary(slot: .r2AccessKey, for: binding)
     }
   }
 
-  private func requestStorageKindSwitch(to newKind: StorageProviderKind) {
+  private func requestStorageKindSwitch(to newKind: StorageProviderKind, from shown: RoleProviderBinding) {
     refreshCleanupStatus()
     switchState.requestSwitch(
-      from: binding.selectedStorageProviderKind,
+      from: shown.selectedStorageProviderKind,
       to: newKind,
       summary: cleanupSummary,
-      apply: applyStorageKindSwitch(to:)
+      apply: { applyStorageKindSwitch(to: $0, from: shown) }
     )
   }
 
-  private func applyStorageKindSwitch(to newKind: StorageProviderKind) {
-    var updated = binding
+  private func applyStorageKindSwitch(to newKind: StorageProviderKind, from shown: RoleProviderBinding) {
+    var updated = shown
     updated.storageProviderKind = newKind
     settingsStore.update(updated)
     testState = .idle
@@ -852,6 +849,16 @@ struct StorageSettingsRow: View {
         testState = .idle
       }
       refreshCleanupStatus()
+    }
+  }
+}
+
+private extension PostMeetingTranscriptionSettings {
+  var cleanupRetryHelp: String {
+    switch cleanupStorageAvailable {
+    case .some(true): "重新尝试删除当前对象存储中待清理的临时录音"
+    case .some(false): "请先完成对象存储配置并保存密钥"
+    case nil: checkingStorageCredentials ? "" : "暂时无法确认凭证"
     }
   }
 }

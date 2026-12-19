@@ -34,7 +34,7 @@ struct TodoComposeIdentifiers {
     project: "todos.editor.project", note: "todos.editor.note")
 }
 
-/// 「加入待办表单」（docs/design-system README › 我的待办 › 加入待办表单）。
+/// 「加入待办表单」（docs/features/todos/prd.md › 加入待办表单）。
 /// 会议右栏「加入待办」与我的待办「新增待办」共用；容器只管顶栏、滚动和确认条。
 /// 会议独有的部分（歧义日期、负责人冲突、取消这一条、旧勾选的完成状态）由调用方从插槽传入。
 struct TodoComposeForm<SourceAccessory: View, Followup: View, Trailing: View>: View {
@@ -62,7 +62,13 @@ struct TodoComposeForm<SourceAccessory: View, Followup: View, Trailing: View>: V
 
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-      TodoComposeGroup(source == nil ? "事项" : "来源与事项", accessory: sourceAccessory) {
+      TodoComposeGroup(source == nil ? "事项" : "来源与事项") {
+        HStack(spacing: Tokens.V1.Space.sm) {
+          // 原话和事项一字不差时不重复画一遍，只在组标题右端留「原话」（C-23）。
+          if let source, !showsSourceText(source) { quoteButton(source) }
+          sourceAccessory()
+        }
+      } content: {
         if let source { sourceLine(source) }
         V1TextField(
           placeholder: "写下要跟进的事", text: $draft.title, multiline: true, minimumLines: 2,
@@ -123,32 +129,54 @@ struct TodoComposeForm<SourceAccessory: View, Followup: View, Trailing: View>: V
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
+  private func showsSourceText(_ source: TodoComposeSource) -> Bool {
+    let trimmed = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines) }
+    return trimmed(source.text) != trimmed(draft.title)
+  }
+
+  /// 原话不同于事项时照旧引用一行，行尾不写裸时间码，换成「原话」：点了左边转写跳到那句，
+  /// 表单留在原处（C-23）。
+  @ViewBuilder
   private func sourceLine(_ source: TodoComposeSource) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        Text("原话").foregroundStyle(Tokens.V1.Color.ink3)
-        Text(source.text)
-          .foregroundStyle(Tokens.V1.Color.ink2)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .runtimeAccessibilityIdentifier(source.identifier)
-        if let anchor = source.anchor {
-          // 点时间回跳转写，表单留在原处，对着原话填。
-          let target = TranscriptAnchor(timecode: anchor)
-          if TranscriptAnchorButton.canRender(target, onJump: onJump) {
-            TranscriptAnchorButton(anchor: target, onJump: onJump)
-          } else {
-            Text(TodoClock.sourceTime(anchor))
-              .font(Tokens.V1.Text.timecode.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
+    let showsText = showsSourceText(source)
+    if showsText || source.missingContext {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        if showsText {
+          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+            if !canJump(source) { Text("原话").foregroundStyle(Tokens.V1.Color.ink3) }
+            Text(source.text)
+              .foregroundStyle(Tokens.V1.Color.ink2)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .runtimeAccessibilityIdentifier(source.identifier)
+            quoteButton(source)
           }
         }
+        if source.missingContext {
+          Text("原负责人、截止和位置无法恢复").foregroundStyle(Tokens.V1.Color.ink2)
+        }
       }
-      if source.missingContext {
-        Text("原负责人、截止和位置无法恢复").foregroundStyle(Tokens.V1.Color.ink2)
-      }
+      .font(Tokens.V1.Text.meta.font)
     }
-    .font(Tokens.V1.Text.meta.font)
+  }
+
+  private func canJump(_ source: TodoComposeSource) -> Bool {
+    TranscriptAnchorButton.canRender(source.anchor.map(TranscriptAnchor.init(timecode:)), onJump: onJump)
+  }
+
+  @ViewBuilder
+  private func quoteButton(_ source: TodoComposeSource) -> some View {
+    if let anchor = source.anchor, let seconds = TranscriptAnchor(timecode: anchor).seconds,
+      let onJump
+    {
+      Button("原话") { onJump(seconds) }
+        .buttonStyle(.textAction)
+        .font(Tokens.V1.Text.meta.font)
+        .fontWeight(Tokens.V1.Text.strong.weight)
+        .foregroundStyle(Tokens.V1.Color.accent)
+        .accessibilityLabel("回跳转写 \(anchor)")
+        .runtimeAccessibilityIdentifier("\(source.identifier).quote")
+    }
   }
 }
 
@@ -236,7 +264,8 @@ struct TodoComposeField<Content: View>: View {
   }
 }
 
-/// 「表单里的待确认行」：按提示的规矩画成一行，左边字形加一句话，右边贴右的 24 高小按钮。
+/// 「表单里的待确认行」：走 `NoticeShell` 细带一档（ui-polish E-05），左边字形加一句话，
+/// 右边贴右的 24 高小按钮（README「表单里的待确认行」：不留空角）。
 /// 负责人冲突用警示（warn-soft 底、感叹号），「N 天内」用中性（paper-2 底、问号）。
 struct TodoComposeNotice<Actions: View>: View {
   enum Level { case warn, neutral }
@@ -244,6 +273,7 @@ struct TodoComposeNotice<Actions: View>: View {
   let level: Level
   let text: String
   /// 按钮标签本身带要点（如两个日期）、一行放不下时，问句一行、按钮另起一行等分撑满。
+  /// `NoticeShell` 没有两行的形状，这一种仍按细带的同一套尺寸自己排。
   var stacked = false
   var identifier: String
   @ViewBuilder var actions: () -> Actions
@@ -253,48 +283,45 @@ struct TodoComposeNotice<Actions: View>: View {
       if stacked {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
           HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-            glyph
-            message
+            Image(systemName: systemImage)
+              .foregroundStyle(noticeLevel.iconColor)
+              .accessibilityHidden(true)
+            Text(text)
+              .foregroundStyle(noticeLevel.textColor)
+              .fixedSize(horizontal: false, vertical: true)
           }
           HStack(spacing: Tokens.V1.Space.xs) { actions() }
         }
+        .font(Tokens.V1.Text.meta.font)
+        .padding(.horizontal, Tokens.V1.Space.xs)
+        .padding(.vertical, Tokens.V1.Space.xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(noticeLevel.background, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
       } else {
-        HStack(alignment: .center, spacing: Tokens.V1.Space.xs) {
-          glyph
-          message
-          Spacer(minLength: Tokens.V1.Space.sm)
-          // 按钮不省略；放不下时让左边那句话换行。
-          HStack(spacing: Tokens.V1.Space.xs) { actions() }.fixedSize()
+        NoticeShell(
+          level: noticeLevel, systemImage: systemImage, text: text,
+          density: .compact
+        ) {
+          HStack(spacing: Tokens.V1.Space.xs) {
+            Spacer(minLength: 0)
+            // 按钮不省略；放不下时让左边那句话换行。
+            HStack(spacing: Tokens.V1.Space.xs) { actions() }.fixedSize()
+          }
         }
       }
     }
-    .font(Tokens.V1.Text.meta.font)
-    .padding(.horizontal, Tokens.V1.Space.sm)
-    .padding(.vertical, Tokens.V1.Space.xs)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(
-      level == .warn ? Tokens.V1.Color.warnSoft : Tokens.V1.Color.paper2,
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
-    )
     .runtimeAccessibilityIdentifier(identifier)
   }
 
-  private var glyph: some View {
-    Image(
-      systemName: level == .warn ? StatusGlyph.State.attention.systemImage : "questionmark.circle"
-    )
-    .foregroundStyle(level == .warn ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
-    .accessibilityHidden(true)
-  }
+  /// 两种画法同取 `NoticeLevel` 的底色、图标色和字色，不另写颜色。
+  private var noticeLevel: NoticeLevel { level == .warn ? .warn : .hint }
 
-  private var message: some View {
-    Text(text)
-      .foregroundStyle(Tokens.V1.Color.ink)
-      .fixedSize(horizontal: false, vertical: true)
+  private var systemImage: String {
+    level == .warn ? StatusGlyph.State.attention.systemImage : "questionmark.circle"
   }
 }
 
-/// 负责人只有一个框：「我」「待确认」加用过的名字，可搜索、Return 新建名字；清除即待确认。
+/// 负责人只有一个框：「我」「待确认」加用过的名字，可搜索、Return 新建名字。列表里已有「待确认」，不另画「清除」。
 struct TodoAssigneeComboBox: View {
   @Binding var draft: TodoEditorDraft
   let suggestions: [String]
@@ -303,13 +330,16 @@ struct TodoAssigneeComboBox: View {
   var identifier: String
   var focusRequested = false
   var focusRequest = 0
+  /// 详情里负责人缺值时框里的「待确认」用警示色，框下不另写一行（ui-polish C-08 第二轮）。
+  var warnsPending = false
   var onCommit: () -> Void = {}
 
   var body: some View {
     V1ComboBox(
       label: "负责人", value: draft.assigneeComboValue, suggestions: suggestions,
       details: details, size: size, identifier: identifier, focusRequested: focusRequested,
-      focusRequest: focusRequest
+      focusRequest: focusRequest, listsEmptyChoice: true,
+      valueWarns: warnsPending && draft.assigneeKind == .pending
     ) { value in
       draft.setAssignee(fromComboValue: value)
       onCommit()
@@ -351,6 +381,9 @@ struct TodoComposeFooter: View {
   var cancelIdentifier: String
   var saveIdentifier: String
   var disabledSaveIdentifier: String?
+  /// 主按钮置灰时按钮左侧那一句（「还有 N 处要确认」），点了滚到第一处（ui-polish C-21）。
+  var pendingNote: String? = nil
+  var onPendingNote: () -> Void = {}
   var onCancel: () -> Void
   var onSave: () -> Void
 
@@ -364,6 +397,13 @@ struct TodoComposeFooter: View {
           .runtimeAccessibilityIdentifier(errorIdentifier)
       }
       HStack(spacing: Tokens.V1.Space.sm) {
+        if let pendingNote, !saveEnabled {
+          Button(pendingNote, action: onPendingNote)
+            .buttonStyle(.textAction)
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.warn)
+            .runtimeAccessibilityIdentifier("\(saveIdentifier).pending")
+        }
         Spacer()
         Button("取消", action: onCancel)
           .buttonStyle(.v1Quiet)

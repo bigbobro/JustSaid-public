@@ -22,7 +22,7 @@ struct MeetingQACitedText: NSViewRepresentable {
     let openURL = context.environment.openURL
     view.openURL = { openURL($0) }
     view.identifier = NSUserInterfaceItemIdentifier(identifier)
-    view.configure(answer: answer, dimmed: dimmed)
+    view.configure(answer: answer, dimmed: dimmed, names: context.environment.liveReferenceNames)
   }
 
   func sizeThatFits(
@@ -52,6 +52,7 @@ final class MeetingQACitationTextView: NSTextView {
 
   private var configuredAnswer: MeetingQAAnswer?
   private var configuredDimmed = false
+  private var configuredNames: [String: String]?
   private var pressedLink: Int?
   private var linkElements: [MeetingQACitationAccessibilityElement] = []
   private var trackingArea: NSTrackingArea?
@@ -85,11 +86,12 @@ final class MeetingQACitationTextView: NSTextView {
 
   // MARK: 内容
 
-  func configure(answer: MeetingQAAnswer, dimmed: Bool) {
-    guard answer != configuredAnswer || dimmed != configuredDimmed else { return }
+  func configure(answer: MeetingQAAnswer, dimmed: Bool, names: [String: String]? = nil) {
+    guard answer != configuredAnswer || dimmed != configuredDimmed || names != configuredNames else { return }
+    configuredNames = names
     configuredAnswer = answer
     configuredDimmed = dimmed
-    let (text, links) = Self.attributedBody(answer: answer, dimmed: dimmed)
+    let (text, links) = Self.attributedBody(answer: answer, dimmed: dimmed, names: names)
     textStorage?.setAttributedString(text)
     self.links = links
     focusedLink = nil
@@ -101,9 +103,13 @@ final class MeetingQACitationTextView: NSTextView {
 
   /// 正文与角标。角标插在 `citationMarks` 给的码位处；万一落在一个字形簇中间（如 emoji 和肤色），
   /// 挪到这个字形簇之后，不把字拆开。
-  static func attributedBody(answer: MeetingQAAnswer, dimmed: Bool)
+  static func attributedBody(answer: MeetingQAAnswer, dimmed: Bool, names: [String: String]? = nil)
     -> (NSAttributedString, [Link])
   {
+    // 按原始码位切片后再渲染，昵称长度变化不移动正文角标的切点。
+    func render(_ slice: Substring) -> String {
+      answer.displayText(String(slice), names: names ?? [:])
+    }
     let body = answer.body
     let bodyFont = NSFont.systemFont(ofSize: Tokens.V1.Text.body.size)
     let bodyAttributes: [NSAttributedString.Key: Any] = [
@@ -131,7 +137,7 @@ final class MeetingQACitationTextView: NSTextView {
         index = body.rangeOfComposedCharacterSequence(at: index).upperBound
       }
       if index > consumed {
-        result.append(NSAttributedString(string: String(body[consumed..<index]), attributes: bodyAttributes))
+        result.append(NSAttributedString(string: render(body[consumed..<index]), attributes: bodyAttributes))
         consumed = index
       }
       for number in group.numbers.sorted() {
@@ -159,7 +165,7 @@ final class MeetingQACitationTextView: NSTextView {
       }
     }
     if consumed < body.endIndex {
-      result.append(NSAttributedString(string: String(body[consumed...]), attributes: bodyAttributes))
+      result.append(NSAttributedString(string: render(body[consumed...]), attributes: bodyAttributes))
     }
     return (result, links)
   }
@@ -372,10 +378,12 @@ final class MeetingQACitationTextView: NSTextView {
 }
 
 /// 每个角标一个朗读元素：角色是链接，名字是编号加网页标题，按下就打开。
+/// 文本视图在主 actor 上创建角标。AppKit 的三个重写方法继承非隔离签名。
 final class MeetingQACitationAccessibilityElement: NSAccessibilityElement {
   private weak var owner: MeetingQACitationTextView?
   let index: Int
 
+  @MainActor
   init(owner: MeetingQACitationTextView, index: Int) {
     self.owner = owner
     self.index = index
@@ -387,13 +395,25 @@ final class MeetingQACitationAccessibilityElement: NSAccessibilityElement {
     setAccessibilityParent(owner)
   }
 
-  override func accessibilityFrame() -> NSRect { owner?.screenRect(for: index) ?? .zero }
+  // 外部 AX 请求在主线程到达。本进程若从后台直接查询，按角标不可用处理，不跨线程访问视图。
+  private func withOwner<Result: Sendable>(
+    _ body: @MainActor (MeetingQACitationTextView, Int) -> Result
+  ) -> Result? {
+    guard Thread.isMainThread, let owner else { return nil }
+    // Safety invariant: 上一行已确认在主线程，主线程就是主 actor 的执行器。
+    return MainActor.assumeIsolated { [index] in body(owner, index) }
+  }
 
-  override func isAccessibilityFocused() -> Bool { owner?.focusedLink == index }
+  override func accessibilityFrame() -> NSRect {
+    withOwner { $0.screenRect(for: $1) } ?? .zero
+  }
+
+  override func isAccessibilityFocused() -> Bool {
+    withOwner { $0.focusedLink == $1 } ?? false
+  }
 
   override func accessibilityPerformPress() -> Bool {
-    owner?.open(index)
-    return owner != nil
+    withOwner { $0.open($1) } != nil
   }
 }
 

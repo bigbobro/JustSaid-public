@@ -35,7 +35,13 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
     self.reason = reason
   }
 
+  // 沿用旧版本可解码的配置类原因，只认本应用写入的固定提示。
+  public var settingsChanged: Bool {
+    cause == .configuration && reason == PostMeetingSettingsChanged.message
+  }
+
   public var message: String {
+    if settingsChanged { return reason }
     guard let cause else { return reason }
     switch cause {
     case .offline: return "这台 Mac 没有连上网络，录音没能交给云端"
@@ -62,6 +68,7 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
   }
 
   public var steps: [String] {
+    if settingsChanged { return [] }
     let retry = "处理好之后点「重新精转…」。"
     let diagnostics = "仍然失败时，导出本场诊断包发给 JustSaid 开发者。"
     guard let cause else {
@@ -150,6 +157,7 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
     _ error: Error, step: PostMeetingFailureStep?
   ) -> PostMeetingFailureCause? {
     if error is CancellationError || (error as? URLError)?.code == .cancelled { return nil }
+    if error is PostMeetingSettingsChanged { return .configuration }
     if let url = error as? URLError {
       return url.code == .notConnectedToInternet ? .offline : .network
     }

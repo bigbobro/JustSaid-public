@@ -10,6 +10,12 @@ public struct ProcessMemoryReading: Equatable, Sendable {
   public var footprintBytes: UInt64
   public var peakFootprintBytes: UInt64?
 
+  public var mallocInUseBytes: UInt64?
+  public var graphicsBytes: UInt64?
+  public var neuralBytes: UInt64?
+  public var mediaBytes: UInt64?
+  public var compressedBytes: UInt64?
+
   public init(footprintBytes: UInt64, peakFootprintBytes: UInt64?) {
     self.footprintBytes = footprintBytes
     self.peakFootprintBytes = peakFootprintBytes
@@ -32,7 +38,51 @@ public struct ProcessMemoryReading: Equatable, Sendable {
         proc_pid_rusage(getpid(), RUSAGE_INFO_V6, $0) == 0
       }
     } ? usage.ri_lifetime_max_phys_footprint : nil
-    return ProcessMemoryReading(footprintBytes: info.phys_footprint, peakFootprintBytes: peak)
+    var reading = ProcessMemoryReading(footprintBytes: info.phys_footprint, peakFootprintBytes: peak)
+    var stats = malloc_statistics_t()
+    malloc_zone_statistics(nil, &stats)  // nil 汇总所有 zone。
+    reading.mallocInUseBytes = UInt64(exactly: stats.size_in_use)
+    reading.compressedBytes = info.compressed
+    // task_info 返回的是 natural_t 个数。旧版结构没有 rev3 标签，不能把尾部初始值当读数。
+    // 三个标签只取未压缩部分，压缩量单列。负的有符号账目不作为有效字节数。
+    if let offset = MemoryLayout<task_vm_info_data_t>.offset(of: \.ledger_tag_neural_footprint),
+      Int(count) * MemoryLayout<natural_t>.size >= offset + MemoryLayout<Int64>.size
+    {
+      reading.graphicsBytes = UInt64(exactly: info.ledger_tag_graphics_footprint)
+      reading.neuralBytes = UInt64(exactly: info.ledger_tag_neural_footprint)
+      reading.mediaBytes = UInt64(exactly: info.ledger_tag_media_footprint)
+    }
+    return reading
+  }
+}
+
+/// 停录时冻结本场条件。只允许已知的引擎标识，不传递原始渠道名、模型名或路径。
+package struct MeetingMemoryContext: Sendable {
+  let durationSeconds: Int
+  let liveEngine: String
+  let proTookOver: Bool
+  let diarizationEnabled: Bool
+  let voiceprintEnabled: Bool
+
+  package init(
+    durationSeconds: Int, transcriber: LiveTranscriberRecord?, proTookOver: Bool,
+    diarizationEnabled: Bool, voiceprintEnabled: Bool
+  ) {
+    self.durationSeconds = durationSeconds
+    switch transcriber?.mode {
+    case .standard: liveEngine = "standard"
+    case .pro: liveEngine = "pro"
+    case .other:
+      switch transcriber?.providerID {
+      case "sensevoice-small": liveEngine = "sensevoice-small"
+      case "apple-speech-analyzer": liveEngine = "apple-speech-analyzer"
+      default: liveEngine = "other"
+      }
+    case nil: liveEngine = "none"
+    }
+    self.proTookOver = proTookOver
+    self.diarizationEnabled = diarizationEnabled
+    self.voiceprintEnabled = voiceprintEnabled
   }
 }
 
@@ -58,6 +108,8 @@ public final class ProcessMemorySampler {
   private let isMeetingActive: @MainActor () -> Bool
   private let launchDelay: TimeInterval
   private let postMeetingDelay: TimeInterval
+  private static let launchID = String(UUID().uuidString.prefix(18))
+  private var meetingCount = 0
   private var started = false
 
   public init(
@@ -96,7 +148,7 @@ public final class ProcessMemorySampler {
       isPostMeetingActive: { [weak postMeetingTasks] in postMeetingTasks?.hasActiveTasks ?? false },
       isMeetingActive: { [weak recordingSession] in recordingSession?.phase.isBusy ?? false }
     )
-    recordingSession.onMeetingEnded = { sampler.meetingEnded(meetingID: $0) }
+    recordingSession.onMeetingEnded = { sampler.meetingEnded(meetingID: $0, context: $1) }
     sampler.start()
     return sampler
   }
@@ -111,29 +163,39 @@ public final class ProcessMemorySampler {
   }
 
   /// 一场会结束(`RecordingSession.stop` 收尾完成)时调。只留哈希,不留会议 ID。
-  public func meetingEnded(meetingID: UUID) {
+  package func meetingEnded(meetingID: UUID, context: MeetingMemoryContext) {
+    meetingCount += 1
+    let number = meetingCount
     let meetingHash = MeetingDiagnosticsPackageExporter.meetingHash(for: meetingID)
     // 弱引用:采样器没了(进程退出)就不记;到点时才读状态位,读的是采样那一刻。
     schedule(postMeetingDelay) { [weak self] in
-      self?.record(stage: "postMeeting", meetingHash: meetingHash)
+      self?.record(stage: "postMeeting", meetingHash: meetingHash, number: number, context: context)
     }
   }
 
-  private func record(stage: String, meetingHash: String?) {
+  private func record(
+    stage: String, meetingHash: String?, number: Int? = nil, context: MeetingMemoryContext? = nil
+  ) {
     guard let reading = readMemory() else { return }
-    ledger.append(
-      event: Self.eventName,
-      source: "ProcessMemorySampler",
-      fields: DiagnosticEventFields(
-        family: "memory",
-        meetingHash: meetingHash,
-        stage: stage,
-        footprintMB: Self.megabytes(reading.footprintBytes),
-        peakFootprintMB: reading.peakFootprintBytes.map(Self.megabytes),
-        postMeetingActive: isPostMeetingActive(),
-        meetingActive: isMeetingActive()
-      )
-    )
+    var fields = DiagnosticEventFields(
+      family: "memory", meetingHash: meetingHash, stage: stage,
+      footprintMB: Self.megabytes(reading.footprintBytes),
+      peakFootprintMB: reading.peakFootprintBytes.map(Self.megabytes),
+      postMeetingActive: isPostMeetingActive(), meetingActive: isMeetingActive())
+    fields.build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "dev"
+    fields.launchID = Self.launchID
+    fields.mallocInUseMB = reading.mallocInUseBytes.map(Self.megabytes)
+    fields.graphicsMB = reading.graphicsBytes.map(Self.megabytes)
+    fields.neuralMB = reading.neuralBytes.map(Self.megabytes)
+    fields.mediaMB = reading.mediaBytes.map(Self.megabytes)
+    fields.compressedMB = reading.compressedBytes.map(Self.megabytes)
+    fields.meetingNumber = number
+    fields.meetingDurationSeconds = context?.durationSeconds
+    fields.liveEngine = context?.liveEngine
+    fields.proTookOver = context?.proTookOver
+    fields.diarizationEnabled = context?.diarizationEnabled
+    fields.voiceprintEnabled = context?.voiceprintEnabled
+    ledger.append(event: Self.eventName, source: "ProcessMemorySampler", fields: fields)
   }
 
   /// 与 `procsample` 同一除数(1,048,576),取整到最近的 MB。

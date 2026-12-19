@@ -38,6 +38,7 @@ struct MeetingQASnapshot {
   let meetingDirectory: URL?
   /// 取材料那一刻的会议时刻(`RecordingSession.meetingElapsed`,扣掉睡眠暂停);nil = 不在会中。
   let meetingElapsed: TimeInterval?
+  var speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:]
 }
 
 /// 一场会一个控制器(会中问答,10-09 实验性)。由 `MeetingQAControllerRegistry` 按会议目录持有,
@@ -51,9 +52,9 @@ final class MeetingQAController: ObservableObject {
   /// 这一问会不会带上历史纪要;决定预置问题里多不多「上次会留了哪些事没了结？」。
   @Published private(set) var hasPastMinutes = false
   /// 每一问取模型客户端的地方。验证程序换成离线桩,生产不改。
-  var makeClient: (ProviderSettingsStore) throws -> any LLMClient = {
-    try $0.makeLLMClient(for: .meetingQA)
-  }
+  var makeClient: ((ProviderSettingsStore) throws -> any LLMClient)?
+  private var invalidated = false
+  private var attempt: UInt64 = 0
 
   let meetingDirectory: URL?
   private var session = MeetingQASession()
@@ -85,14 +86,14 @@ final class MeetingQAController: ObservableObject {
   /// 送出输入框里的问题。正在答时不送(输入框照常可打字)。
   func submitDraft(snapshot: MeetingQASnapshot, settings: ProviderSettingsStore) {
     let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !question.isEmpty, !isAnswering else { return }
+    guard accepts(snapshot), !question.isEmpty, !isAnswering else { return }
     draft = ""
     ask(question, snapshot: snapshot, settings: settings)
   }
 
   /// 直接发一问(预置问题走这里,不碰输入框里打了一半的字)。正在答时不送。
   func ask(_ question: String, snapshot: MeetingQASnapshot, settings: ProviderSettingsStore) {
-    guard !question.isEmpty, !isAnswering else { return }
+    guard accepts(snapshot), !question.isEmpty, !isAnswering else { return }
     let turn = MeetingQATurn(
       id: UUID(), question: question, askedAt: elapsed(snapshot), state: .answering(partial: ""))
     items.append(.turn(turn))
@@ -101,7 +102,7 @@ final class MeetingQAController: ObservableObject {
 
   /// 重试 = 同一个问题重发,上下文按此刻重新组装。
   func retry(turnID: UUID, snapshot: MeetingQASnapshot, settings: ProviderSettingsStore) {
-    guard !isAnswering, let index = position(of: turnID), case .turn(var turn) = items[index] else {
+    guard accepts(snapshot), !isAnswering, let index = position(of: turnID), case .turn(var turn) = items[index] else {
       return
     }
     turn.state = .answering(partial: "")
@@ -133,7 +134,12 @@ final class MeetingQAController: ObservableObject {
     hasPastMinutes = found
   }
 
+  private func accepts(_ snapshot: MeetingQASnapshot) -> Bool {
+    !invalidated && snapshot.meetingDirectory?.standardizedFileURL == meetingDirectory
+  }
+
   func cancel() {
+    invalidated = true
     task?.cancel()
     task = nil
   }
@@ -144,54 +150,66 @@ final class MeetingQAController: ObservableObject {
       question: turn.question, askedAt: turn.askedAt, history: session.recentHistory,
       segments: snapshot.segments, topics: snapshot.topics,
       meetingPaths: (snapshot.meetingDirectory ?? meetingDirectory).map(MeetingPaths.init(directory:)),
-      allowsWebSearch: MeetingQASettings.allowsWebSearch())
-    let client: any LLMClient
+      allowsWebSearch: MeetingQASettings.allowsWebSearch(), speakerLabels: snapshot.speakerLabels)
+    var context = settings.failureContext(feature: .meetingQA, lane: .meetingQA)
+    let prepared: ProviderSettingsStore.PreparedLiveClient
     do {
-      // 每一问解析一次当时的选择,问到一半改设置不影响这一问。
-      client = try makeClient(settings)
+      if let makeClient {
+        let stub = try makeClient(settings)
+        prepared = .init(supportsWebSearch: stub.supportsWebSearch, build: { stub }, validate: {})
+      } else {
+        prepared = try settings.prepareLiveClient(for: .meetingQA)
+      }
     } catch {
-      finish(
-        turnID: turn.id, question: turn.question, error: error,
-        context: settings.failureContext(feature: .meetingQA, lane: .meetingQA))
+      finish(turnID: turn.id, question: turn.question, error: error, context: context)
       return
     }
     let store = store
     let diagnostics = diagnostics
     let webFirstBodyTimeout = webFirstBodyTimeout
     let turnID = turn.id
-    updateWebSearch(
-      turnID: turnID,
-      policy: MeetingQAWebSearch(
-        question: input.question, enabled: input.allowsWebSearch, client: client))
-    // 一问最长几分钟;期间控制器由这个任务持有,答完即释放。
+    attempt &+= 1
+    let revision = attempt
+    setWebSearch(turnID: turnID, policy: MeetingQAWebSearch(
+      question: input.question, enabled: input.allowsWebSearch, supportsWebSearch: prepared.supportsWebSearch))
     task = Task {
+      guard !Task.isCancelled else { return }
       do {
+        let client = try await prepared.resolve()
+        guard !Task.isCancelled, accepts(snapshot), attempt == revision else { return }
+        context = LLMFailureContext(feature: .meetingQA, configuration: client.configuration)
         let answer = try await MeetingQAService.ask(
           input, client: client, store: store, diagnostics: diagnostics,
           webFirstBodyTimeout: webFirstBodyTimeout,
           onFallback: { reason in
-            await self.updateWebSearch(turnID: turnID, policy: .fallback(reason))
+            await self.updateWebSearch(turnID: turnID, revision: revision, policy: .fallback(reason))
           }
         ) { partial in
-          Task { @MainActor in self.updatePartial(turnID: turnID, partial: partial) }
+          Task { @MainActor in self.updatePartial(turnID: turnID, revision: revision, partial: partial) }
         }
+        guard !Task.isCancelled else { return }
         finish(turnID: turnID, question: input.question, answer: answer)
       } catch {
-        finish(
-          turnID: turnID, question: input.question, error: error,
-          context: LLMFailureContext(feature: .meetingQA, configuration: client.configuration))
+        guard !Task.isCancelled else { return }
+        finish(turnID: turnID, question: input.question, error: error, context: context)
       }
     }
   }
 
-  private func updateWebSearch(turnID: UUID, policy: MeetingQAWebSearch) {
+  private func updateWebSearch(turnID: UUID, revision: UInt64, policy: MeetingQAWebSearch) {
+    guard !invalidated, attempt == revision, task != nil else { return }
+    setWebSearch(turnID: turnID, policy: policy)
+  }
+
+  private func setWebSearch(turnID: UUID, policy: MeetingQAWebSearch) {
     guard let index = position(of: turnID), case .turn(var turn) = items[index] else { return }
     turn.webSearch = policy
     items[index] = .turn(turn)
   }
 
-  private func updatePartial(turnID: UUID, partial: String) {
-    guard let index = position(of: turnID), case .turn(var turn) = items[index],
+  private func updatePartial(turnID: UUID, revision: UInt64, partial: String) {
+    guard !invalidated, attempt == revision, task != nil,
+      let index = position(of: turnID), case .turn(var turn) = items[index],
       case .answering(let current) = turn.state,
       // 增量回调经各自的 Task 回到主线程,先后不保证;累计正文只会变长。
       partial.count > current.count
@@ -215,8 +233,8 @@ final class MeetingQAController: ObservableObject {
   ) {
     task = nil
     guard let index = position(of: turnID), case .turn(var turn) = items[index] else { return }
-    if error is CancellationError { return }
-    let advice = LLMRecoveryAdvice.project(error, context: context)
+    let advice = MeetingQAService.isSettingsChange(error)
+      ? nil : LLMRecoveryAdvice.project(error, context: context)
     turn.state = .failed(
       advice: advice, message: advice?.message ?? error.localizedDescription)
     items[index] = .turn(turn)
@@ -239,6 +257,13 @@ final class MeetingQAControllerRegistry {
   private var current: MeetingQAController?
   /// ⌘J 在问答页还没出现时按下(主窗刚打开):等控制器建好再补一次取焦。
   private var pendingFocus = false
+
+  func sync(phase: RecordingSessionPhase, directory: URL?) {
+    guard !phase.isBusy || current?.meetingDirectory != directory?.standardizedFileURL else { return }
+    current?.cancel()
+    current = nil
+    if !phase.isBusy { pendingFocus = false }
+  }
 
   func controller(for directory: URL?) -> MeetingQAController {
     let key = directory?.standardizedFileURL

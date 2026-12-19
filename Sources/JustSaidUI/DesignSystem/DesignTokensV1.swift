@@ -15,6 +15,17 @@ extension Tokens {
       static let paper = SwiftUI.Color(light: 0xf8fafc, dark: 0x121518)
       static let paper2 = SwiftUI.Color(light: 0xeff2f5, dark: 0x191c1f)
       static let paper3 = SwiftUI.Color(light: 0xe4e8ec, dark: 0x22262a)
+      /// 分段控件选中格底：浅色同 raised；深色比 paper-3 轨道亮一档（ui-polish D-08）。
+      static let segmentSelected = SwiftUI.Color(light: 0xfcfdff, dark: 0x31363c)
+      /// 「这场会」结论浅底块；深色比 raised 亮一档（票 08 走查 F-06）。
+      static let recapConclusion = SwiftUI.Color(light: 0xeff2f5, dark: 0x272b30)
+      /// 「这场会」中性类型标签底；深色比结论块再亮一档。
+      static let recapTag = SwiftUI.Color(light: 0xd9dee4, dark: 0x3a3f46)
+      /// 「这场会」悬停一条内容的底：结论块外、结论块里各一种（票 08 增量评审）。
+      static let recapHover = SwiftUI.Color(light: 0xeceff3, dark: 0x2a2f35)
+      static let recapHoverInConclusion = SwiftUI.Color(light: 0xe1e5ea, dark: 0x31363c)
+      /// 读过的议题序号描边：浅色同 rule，深色用 ink-4，不然圆圈看不见（ui-polish F-06）。
+      static let recapTopicReadRule = SwiftUI.Color(light: 0xd9dde0, dark: 0x6e7276)
       static let raised = SwiftUI.Color(light: 0xfcfdff, dark: 0x1c2023)
       static let rail = SwiftUI.Color(light: 0xeaedf1, dark: 0x0a0d10)
       static let rule = SwiftUI.Color(light: 0xd9dde0, dark: 0x282c2f)
@@ -181,9 +192,31 @@ extension Tokens {
       static let recordBlock = CGSize(width: 48, height: 60)
       static let panelWidth: CGFloat = 232
       static let meetingRailWidth: CGFloat = 300
+      static let meetingPlaybackListMaxHeight: CGFloat = 200
+      /// 「这场会」目录栏宽；放不下目录栏加 `meetingReadingMinWidth` 时目录收成横条。
+      static let meetingTocWidth: CGFloat = 200
+      static let meetingReadingMinWidth: CGFloat = 600
+      /// 「这场会」条目正文最大行宽（约每行 43 个汉字，票 08）。
+      static let meetingReadingMeasure: CGFloat = 560
+      /// 成段正文的最大行宽，`meetingReadingMeasure` 的通用名（ui-polish Q3）。
+      static let readingMeasure: CGFloat = meetingReadingMeasure
+      /// 页面级提示条最宽：行宽加按钮区（ui-polish B-10、E-05）。
+      static let noticeMaxWidth: CGFloat = 720
+      /// 「这场会」行首类型标签列宽；没有类型的行留同宽空列。
+      static let meetingRecapTagWidth: CGFloat = 56
+      /// 议题序号圆圈：目录里与正文标题前的直径。
+      static let meetingTopicNumberSmall: CGFloat = 18
+      static let meetingTopicNumber: CGFloat = 24
+      /// 条目行宽右侧放「原话」的边距宽。
+      static let meetingRecapQuoteWidth: CGFloat = 40
+      /// 条目正文的最小可读宽；行尾处理按钮放不下时挪到下一行。
+      static let meetingRecapTextMinWidth: CGFloat = 280
+      /// 展开的出处左侧竖线宽。
+      static let meetingEvidenceBarWidth: CGFloat = 2
       /// 会议右栏的编辑态宽（#146）：加入待办表单在右栏原位展开，左边纪要与转写照常可读。
       static let meetingEditorWidth: CGFloat = 480
-      /// 阅读列宽。设计系统 `reading-w` 一直是 1040,但正文一直用遗留的
+      /// 宽内容（表格类）的列宽；成段正文用 `readingMeasure`（ui-polish Q3）。
+      /// 设计系统 `reading-w` 一直是 1040,但正文一直用遗留的
       /// `Tokens.Layout.readingContentWidth = 780` 断行,窗口再宽也在 780 折
       /// (owner 2026-09-20:「页面还有很大,文章文本却在中间一个地方开始换行」)。
       static let reading: CGFloat = 1040
@@ -199,6 +232,8 @@ extension Tokens {
       static let settingsModelField: CGFloat = 220
       static let settingsRow: CGFloat = 32
       static let settingsSheetMinHeight: CGFloat = 420
+      /// 按内容收短的设置浮层（声纹管理、本机模型）的高度上限，超出滚动。
+      static let settingsSheetMaxHeight: CGFloat = 640
       static let sideWidth: CGFloat = 332
       static let handleRimWidth: CGFloat = 0.75
       static let handleInnerRimWidth: CGFloat = 0.85
@@ -208,6 +243,10 @@ extension Tokens {
       static let handleGlintHeadWidth: CGFloat = 1.8
       static let handleGlintGlowRadius: CGFloat = 3
       static let todoDetailWidth: CGFloat = 340
+      /// 待办详情属性行的标签列宽（ui-polish C-12）。
+      static let todoPropertyLabelWidth: CGFloat = 64
+      /// 会中实时转写左侧发言人列宽（发言人和时间同一行，ui-polish A-14）。
+      static let liveTranscriptLabelWidth: CGFloat = 120
       static let todoPopoverWidth: CGFloat = 360
       static let todoListMinWidth: CGFloat = 440
       static let overlayWidth: CGFloat = 408
@@ -218,7 +257,7 @@ extension Tokens {
       static let stripHeight: CGFloat = 28
       /// StatusGlyphs component contract (design.md).
       static let statusGlyphWidth: CGFloat = 40
-      /// README accessibility contract: 2pt ring, 2pt outside the control.
+      /// README「可访问性」: 2pt focus line on the control's own border; rows and links use a 2pt outside ring.
       static let focusWidth: CGFloat = 2
       static let controlRuleWidth: CGFloat = 1
     }

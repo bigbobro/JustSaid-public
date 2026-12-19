@@ -245,13 +245,8 @@ public struct VerifyWorkbenchView: View {
     VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
       ForEach(record.misses) { miss in
         HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
-          Text("漏")
-            .font(.system(size: Tokens.FontSize.badge, weight: .semibold))
-            .foregroundStyle(Tokens.Color.warn)
-            .padding(.horizontal, Tokens.Spacing.xs)
-            .padding(.vertical, Tokens.Spacing.hairline)
-            .background(Tokens.Color.warnSoft)
-            .clipShape(Capsule())
+          // 「漏」是这一行的类型:行首中性类型标签(ui-polish E-06)。
+          RecapTypeTag(label: "漏")
           Text(missLabel(miss))
             .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
             .foregroundStyle(Tokens.Color.ink2)
@@ -276,16 +271,18 @@ public struct VerifyWorkbenchView: View {
 
   private func missLabel(_ miss: CheckMissEntry) -> String {
     guard let seconds = miss.atSeconds, seconds.isFinite else { return miss.text }
-    return "\(TranscriptAnchor(seconds: seconds).timecode) \(miss.text)"
+    return "\(MeetingClock.label(seconds: seconds)) \(miss.text)"
   }
 
   // MARK: - 旧版纪要判定(只读留存)
 
   private var staleSection: some View {
     VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      Text("以下判定对应旧版纪要(纪要已重新生成，新队列从零开始)")
-        .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-        .foregroundStyle(Tokens.Color.warn)
+      // 提示走 NoticeShell 细带,正文墨色、只有图标带级别色(ui-polish E-05)。
+      NoticeShell(
+        level: .warn, systemImage: "exclamationmark.triangle.fill",
+        text: "以下判定对应旧版纪要(纪要已重新生成，新队列从零开始)", density: .compact
+      ) { EmptyView() }
         .runtimeAccessibilityIdentifier("library.minutes.check.stale-banner")
       ForEach(Array(supersededItems.enumerated()), id: \.offset) { _, item in
         HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
@@ -310,7 +307,7 @@ public struct VerifyWorkbenchView: View {
       }
     }
     .padding(Tokens.Spacing.xsm)
-    .background(RoundedRectangle(cornerRadius: Tokens.Radius.widget).fill(Tokens.Color.warnSoft))
+    .background(RoundedRectangle(cornerRadius: Tokens.Radius.widget).fill(Tokens.Color.cardWash))
   }
 
   // MARK: - 队列行
@@ -594,16 +591,16 @@ public struct VerifyWorkbenchView: View {
 
   private func verdictColor(_ verdict: CheckVerdict) -> Color {
     switch verdict {
-    case .correct: return Tokens.Color.resolved
-    case .wrong: return Tokens.Color.disagreement
+    case .correct: return Tokens.V1.Color.ok
+    case .wrong: return Tokens.V1.Color.danger
     case .doubt: return Tokens.Color.warn
     }
   }
 
   private func verdictSoftColor(_ verdict: CheckVerdict) -> Color {
     switch verdict {
-    case .correct: return Tokens.Color.resolvedSoft
-    case .wrong: return Tokens.Color.disagreementSoft
+    case .correct: return Tokens.V1.Color.okSoft
+    case .wrong: return Tokens.V1.Color.recSoft
     case .doubt: return Tokens.Color.warnSoft
     }
   }

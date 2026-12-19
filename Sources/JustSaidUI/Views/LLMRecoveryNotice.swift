@@ -48,25 +48,27 @@ public struct LLMRecoveryNotice: View {
   public var recovering: String?
   public var affectedArea: String?
   public var retry: (() -> Void)?
+  var retryDisabled = false
   private let diagnostics: RecoveryDiagnosticsModel?
 
   public init(
     advice: LLMRecoveryAdvice, paths: MeetingPaths? = nil, recovering: String? = nil,
     affectedArea: String? = nil, retry: (() -> Void)? = nil,
-    diagnostics: RecoveryDiagnosticsModel? = nil
+    retryDisabled: Bool = false, diagnostics: RecoveryDiagnosticsModel? = nil
   ) {
     self.advice = advice
     self.paths = paths
     self.recovering = recovering
     self.affectedArea = affectedArea
     self.retry = retry
+    self.retryDisabled = retryDisabled
     self.diagnostics = diagnostics
   }
 
   public var body: some View {
     RecoveryNoticeContents(
       advice: advice, paths: paths, recovering: recovering, affectedArea: affectedArea,
-      retry: retry, diagnostics: diagnostics
+      retry: retry, retryDisabled: retryDisabled, diagnostics: diagnostics
     )
     .id(PresentationIdentity(advice: advice, directory: paths?.directory))
   }
@@ -84,6 +86,7 @@ private struct RecoveryNoticeContents: View {
   public var recovering: String?
   public var affectedArea: String?
   public var retry: (() -> Void)?
+  var retryDisabled = false
   @Environment(\.llmRecoveryServices) private var services
   @State private var showsDetails = false
   @State private var copied = false
@@ -92,13 +95,14 @@ private struct RecoveryNoticeContents: View {
   public init(
     advice: LLMRecoveryAdvice, paths: MeetingPaths? = nil, recovering: String? = nil,
     affectedArea: String? = nil, retry: (() -> Void)? = nil,
-    diagnostics: RecoveryDiagnosticsModel? = nil
+    retryDisabled: Bool = false, diagnostics: RecoveryDiagnosticsModel? = nil
   ) {
     self.advice = advice
     self.paths = paths
     self.recovering = recovering
     self.affectedArea = affectedArea
     self.retry = retry
+    self.retryDisabled = retryDisabled
     _diagnostics = StateObject(wrappedValue: diagnostics ?? RecoveryDiagnosticsModel())
   }
 
@@ -115,10 +119,10 @@ private struct RecoveryNoticeContents: View {
         text:
           "\(affectedArea ?? advice.context.feature.title) · \(recovering ?? advice.message)"
       ) {
-        if recovering == nil {
+        if recovering == nil, advice.action != .retry || retry != nil {
           Button(advice.actionTitle) { perform(advice.action) }
             .buttonStyle(.v1Outline)
-            .disabled(diagnostics.isExporting)
+            .disabled(diagnostics.isExporting || (advice.action == .retry && retryDisabled))
             .runtimeAccessibilityIdentifier("recovery.primary.\(advice.action.rawValue)")
         }
         Button("查看详情") { showsDetails.toggle() }
@@ -133,8 +137,9 @@ private struct RecoveryNoticeContents: View {
           if advice.channelIssue, services != nil {
             Button("修改本次使用的渠道配置") { perform(.editKey) }.buttonStyle(.v1Quiet)
           }
-          if let retry {
+          if let retry, advice.action != .retry {
             Button("重试…", action: retry).buttonStyle(.v1Quiet)
+              .disabled(retryDisabled)
               .runtimeAccessibilityIdentifier("recovery.retry")
           }
           Text(supportText).textSelection(.enabled).font(Tokens.V1.Text.meta.font)
@@ -186,6 +191,7 @@ private struct RecoveryNoticeContents: View {
   }
   private func perform(_ action: LLMRecoveryAdvice.Action) {
     switch action {
+    case .retry: retry?()
     case .steps: showsDetails = true
     case .exportDiagnostics:
       diagnostics.chooseDestination(paths: paths, settings: settings, advice: advice)

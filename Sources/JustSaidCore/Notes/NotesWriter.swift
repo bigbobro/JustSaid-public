@@ -14,6 +14,43 @@ public enum NotesWriterError: LocalizedError, Sendable {
   }
 }
 
+/// 会议目录里 `meeting.json` 的身份核对不成(缺失、读失败、解码失败、没有有效 id、id 不是预期那一场)。
+/// 说明沿用底层错误的系统说明,不新增界面文字(票 02「一场会的身份」)。
+public struct NotesIdentityError: LocalizedError, Sendable {
+  public let underlying: any Error
+
+  public var errorDescription: String? { underlying.localizedDescription }
+}
+
+/// 一场会的身份核对:读会议目录里 `meeting.json` 的 `id`,必须等于建会时 record 的 id。
+/// 只解出 `id` 一个字段,不依赖元数据其余字段的格式。读不出、解不开、没有 id 或 id 不同都算核对不成。
+public enum MeetingIdentity {
+  private struct IdentityOnly: Decodable {
+    let id: UUID
+  }
+
+  public static func verify(directory: URL, expected: UUID) throws {
+    let metadataURL = MeetingPaths(directory: directory).metadata
+    let data: Data
+    do {
+      data = try Data(contentsOf: metadataURL)
+    } catch {
+      throw NotesIdentityError(underlying: error)
+    }
+    let found: UUID
+    do {
+      found = try JSONDecoder().decode(IdentityOnly.self, from: data).id
+    } catch {
+      throw NotesIdentityError(
+        underlying: CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: metadataURL.path]))
+    }
+    guard found == expected else {
+      throw NotesIdentityError(
+        underlying: CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: metadataURL.path]))
+    }
+  }
+}
+
 public struct NotesMarkToken: Hashable, Sendable {
   fileprivate let id: UUID
 
@@ -26,24 +63,33 @@ public struct NotesMarkToken: Hashable, Sendable {
 /// `- [HH:MM:SS] 自由文本`。与 `LiveTranscriptWriter` 同构（actor + 原子写入 + 追加即持久化）。
 public actor NotesWriter {
   private let fileURL: URL
+  /// 这个写入者属于哪一场(建会时 record 的 id)。nil 只给检查程序的旧用法:不核对身份。
+  private let meetingID: UUID?
   private var lines: [String] = []
   private var markLineIndexes: [UUID: Int] = [:]
 
-  public init(fileURL: URL) throws {
+  /// `meetingID` 给出时,建文件、读旧行和之后每次写盘之前都先核对目录里 `meeting.json` 的身份;
+  /// 核对不成抛 `NotesIdentityError`,不建目录、不建空 notes.md、不读路径上已有的行。
+  public init(fileURL: URL, meetingID: UUID? = nil) throws {
     self.fileURL = fileURL
+    self.meetingID = meetingID
+    if let meetingID {
+      try MeetingIdentity.verify(directory: fileURL.deletingLastPathComponent(), expected: meetingID)
+    }
 
     try FileManager.default.createDirectory(
       at: fileURL.deletingLastPathComponent(),
       withIntermediateDirectories: true
     )
 
-    if let existing = try? String(contentsOf: fileURL, encoding: .utf8) {
+    do {
+      let existing = try String(contentsOf: fileURL, encoding: .utf8)
       lines =
         existing
         .split(separator: "\n", omittingEmptySubsequences: true)
         .map(String.init)
-    } else {
-      try Data().write(to: fileURL, options: .atomic)
+    } catch CocoaError.fileReadNoSuchFile {
+      try Data().write(to: fileURL, options: .withoutOverwriting)
     }
   }
 
@@ -63,7 +109,13 @@ public actor NotesWriter {
     let suffixText = suffix.map { "（\($0)）" } ?? ""
     let line = "- [\(timestamp)] \(trimmed)\(suffixText)"
     lines.append(line)
-    try persist()
+    do {
+      try persist()
+    } catch {
+      // 被拒的写入不留在内存里,免得下一次整文件覆写把它夹带出去。
+      lines.removeLast()
+      throw error
+    }
     return line
   }
 
@@ -73,14 +125,27 @@ public actor NotesWriter {
     elapsed: TimeInterval
   ) throws -> NotesMarkToken {
     let token = token ?? NotesMarkToken()
-    let line = "- [\(Self.formatTimestamp(elapsed))] 已标记，提炼中…"
+    let line = Self.pendingMarkLine(Self.formatTimestamp(elapsed))
     if let index = markLineIndexes[token.id], lines.indices.contains(index) {
+      let previous = lines[index]
       lines[index] = line
+      do {
+        try persist()
+      } catch {
+        lines[index] = previous
+        throw error
+      }
     } else {
       markLineIndexes[token.id] = lines.count
       lines.append(line)
+      do {
+        try persist()
+      } catch {
+        lines.removeLast()
+        markLineIndexes.removeValue(forKey: token.id)
+        throw error
+      }
     }
-    try persist()
     return token
   }
 
@@ -118,11 +183,38 @@ public actor NotesWriter {
       throw NotesWriterError.unknownMarkPlaceholder
     }
     let timestamp = Self.timestamp(from: lines[index]) ?? "00:00:00"
-    lines[index] = "- [\(timestamp)] 标记于 \(timestamp)（提炼失败，可重试）"
-    try persist()
+    let previous = lines[index]
+    lines[index] = Self.failedMarkLine(timestamp)
+    do {
+      try persist()
+    } catch {
+      lines[index] = previous
+      throw error
+    }
+  }
+
+  private static func pendingMarkLine(_ timestamp: String) -> String {
+    "- [\(timestamp)] 已标记，提炼中…"
+  }
+
+  private static func failedMarkLine(_ timestamp: String) -> String {
+    "- [\(timestamp)] 标记于 \(timestamp)（提炼失败，可重试）"
+  }
+
+  /// notes.md 不保存来源。手写整行与模板字节相同也会命中。
+  static func unresolvedMarkTimestamp(in line: String) -> String? {
+    guard line.hasPrefix("- ["), let time = timestamp(from: line),
+      time.wholeMatch(of: /(?:[0-9]{2}|[1-9][0-9]{2,}):[0-5][0-9]:[0-5][0-9]/) != nil,
+      line.utf8.elementsEqual(pendingMarkLine(time).utf8)
+        || line.utf8.elementsEqual(failedMarkLine(time).utf8)
+    else { return nil }
+    return time
   }
 
   private func persist() throws {
+    if let meetingID {
+      try MeetingIdentity.verify(directory: fileURL.deletingLastPathComponent(), expected: meetingID)
+    }
     let content = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
     guard let data = content.data(using: .utf8) else {
       return

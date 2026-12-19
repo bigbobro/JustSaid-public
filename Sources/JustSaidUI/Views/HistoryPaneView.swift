@@ -21,16 +21,10 @@ struct HistoryPaneView: View {
   @State private var isFollowing = true
   @State private var openSourceBulletID: UUID?
   @State private var highlightedTopicID: UUID?
-  @State private var isLegendHovering = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
-      // 头部要整体压在时间线之上。「图例」悬停卡是 topBar 内的 overlay,越界往下画,
-      // 但 VStack 里后面的兄弟(时间线)默认画在前面的兄弟之上——于是浮卡被话题行
-      // 穿过来盖住,看着像这层是半透明的(owner 2026-09-21 实测:「跟背后那个进行中叠在一起」)。
-      // legend 自己那句 zIndex(1) 只在 topBar 的 HStack 内排序,管不到这一层。
       topBar
-        .zIndex(1)
       ScrollViewReader { proxy in
         ZStack(alignment: .bottom) {
           ScrollView {
@@ -74,6 +68,7 @@ struct HistoryPaneView: View {
       }
     }
     .background(Tokens.V1.Color.paper)
+    .environment(\.meetingClockUsesHours, timeRangeUsesHours)
   }
 
   private func handleScrollRequest(_ topicID: UUID, proxy: ScrollViewProxy) {
@@ -100,8 +95,8 @@ struct HistoryPaneView: View {
     }
   }
 
-  /// 整理区头部。**图例不常驻**（2026-08-19 R8）：五枚徽章是「第一次见时的说明」，
-  /// 常驻一整行就成了每次开会都要跳过的噪声——收进「图例」悬停卡，需要时才浮出。
+  /// 整理区头部:「整理区」加一句状态元信息。工作画面上不放图例(ui-polish E-06):
+  /// 标注改成和「这场会」同一套标记,字面就是意思,不用再查对照表。
   private var topBar: some View {
     HStack(spacing: Tokens.V1.Space.sm) {
       Text("整理区")
@@ -109,26 +104,9 @@ struct HistoryPaneView: View {
         .foregroundStyle(Tokens.V1.Color.ink)
       EngineStatusChip(status: engineStatus)
       Spacer()
-      legend
     }
     .padding(.horizontal, Tokens.V1.Space.lg)
     .frame(height: Tokens.V1.Size.controlLg)
-  }
-
-  private var legend: some View {
-    Text("图例")
-      .font(Tokens.V1.Text.meta.font)
-      .foregroundStyle(isLegendHovering ? Tokens.V1.Color.ink2 : Tokens.V1.Color.ink3)
-      .contentShape(Rectangle())
-      .onHover { isLegendHovering = $0 }
-      .overlay(alignment: .topTrailing) {
-        if isLegendHovering {
-          SummaryMarkerLegendCard()
-            .offset(y: Tokens.Spacing.lg)
-        }
-      }
-      .zIndex(1)
-      .accessibilityLabel("五种标注词汇图例")
   }
 
   private var timeRangeUsesHours: Bool {
@@ -140,7 +118,6 @@ struct HistoryPaneView: View {
       ForEach(Array(topics.enumerated()), id: \.element.id) { index, topic in
         SummaryTopicCardView(
           topic: topic,
-          accent: Tokens.Color.chapterAccent(index),
           isHighlighted: highlightedTopicID == topic.id,
           fontSize: textScale.size(Tokens.FontSize.body),
           timeRangeUsesHours: timeRangeUsesHours,
@@ -165,8 +142,8 @@ struct HistoryPaneView: View {
 
       Color.clear.frame(height: 1).id(bottomSentinelID)
     }
-    .padding(.bottom, Tokens.Spacing.md)
-    .frame(maxWidth: Tokens.Layout.historyContentWidth, alignment: .leading)
+    .padding(.bottom, Tokens.V1.Space.md)
+    // 整栏宽:文字条目在话题块里各自封顶 `reading-measure`,部件用整栏宽(ui-polish A-06)。
     .frame(maxWidth: .infinity, alignment: .leading)
     // 新卡片入场淡入+上移 160ms（ui-spec §4）；用 `topics.count` 而非整个数组作为
     // 动画触发键，这样“已有卡片内容变更”命中同一 count、不会被误动画（另一条 §4 规则）。
@@ -244,15 +221,18 @@ private struct TopicExcludeContextMenu: ViewModifier {
 }
 
 struct SummaryTopicCardView: View {
+  @Environment(\.liveReferenceNames) private var names
+  private var displayTitle: String {
+    MeetingTranscriptSnapshot.renderSpeakerReferences(topic.title, names: names)
+  }
   let topic: SummaryTopic
-  let accent: Color
   let isHighlighted: Bool
   let fontSize: CGFloat
   /// 这场会的卡是否写小时(`TopicTimeRangeDisplay.usesHours`),由调用方按整场话题算好传入,
   /// 同一场会所有卡一种写法。
   let timeRangeUsesHours: Bool
   /// 话题卡层级(P3,用户拍板原型 08-驾驶舱卡片层级-v1):驾驶舱时间线由调用方
-  /// 按「末张 focus、旧卡 calm」传入;会议库留痕页保持 .standard,视觉零变化。
+  /// 按「末张 focus、旧卡 calm」传入;会议页会中记录保持 .standard。
   var tier: Tokens.CardTier = .standard
   @Binding var openSourceBulletID: UUID?
   let onSaveSourceAsNote: ((SummarySourceReference) -> Void)?
@@ -260,25 +240,19 @@ struct SummaryTopicCardView: View {
   /// 排除入口(08-14),optional:留痕页不传 = 无菜单,不污染只读留痕。
   var onExcludeBulletAnchor: ((TimeInterval) -> Void)? = nil
   var onExcludeTopicRange: ((ClosedRange<TimeInterval>) -> Void)? = nil
-  /// 去掉内层那一圈底色与描边,由调用方统一套外框。
-  ///
-  /// 原来是「裸标题在块外 + 要点区自己一个 card 底和描边」,和「这场会」那边的积木
-  /// (细边 + paper-2 + 大圆角、标题在块内)不是一套,同一个会议页里两种盒子
-  /// (owner 2026-09-20:要跟前面这些页天然融合一体)。默认 false,驾驶舱零变化。
-  var chromeless: Bool = false
   /// 平铺画法下块顶那条 1 点细线。第一块、进行中的浅井、紧跟浅井的那一块不画,由调用方算好传入。
   var showsTopRule: Bool = false
 
   /// 会中整理区(focus / calm)按设计系统「板块隔离」平铺:话题块之间一条细线,
-  /// 进行中的那一块是浅井。会议页留痕(standard)仍是原来的盒子。
+  /// 进行中的那一块是浅井。会议页会中记录(standard)不画块,块间细线由调用方画(ui-polish B-22)。
   private var isFlat: Bool { tier != .standard }
 
   var body: some View {
     Group {
-      if isFlat { flatBlock } else { boxedCard }
+      if isFlat { flatBlock } else { plainBlock }
     }
     .accessibilityElement(children: .contain)
-    .accessibilityLabel("话题：\(topic.title)，\(displayedTimeRange)")
+    .accessibilityLabel("话题：\(displayTitle)，\(displayedTimeRange)")
     .runtimeAccessibilityIdentifier(tier.accessibilityID)
   }
 
@@ -315,75 +289,54 @@ struct SummaryTopicCardView: View {
     }
   }
 
-  private var boxedCard: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
+  /// 会议页会中记录:不画卡、不画左侧竖条,标题与要点直接落在阅读列里(ui-polish B-22)。
+  private var plainBlock: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       titleRow
       content
-        .padding(.horizontal, chromeless ? .zero : Tokens.Spacing.smd)
-        .padding(.vertical, chromeless ? .zero : Tokens.Spacing.sm)
-        .background(
-          chromeless ? Color.clear : Tokens.Color.card,
-          in: RoundedRectangle(cornerRadius: Tokens.Radius.card)
-        )
-        .overlay {
-          if !chromeless {
-            RoundedRectangle(cornerRadius: Tokens.Radius.card)
-              .stroke(
-                // 录制中/章节定位强调的优先级高于默认描边。
-                topic.isInProgress || isHighlighted ? Tokens.Color.ac : Tokens.Color.line,
-                lineWidth: topic.isInProgress || isHighlighted ? 1.5 : 1
-              )
-          }
-        }
-        .tokenShadow(chromeless ? (color: .clear, radius: 0, y: 0) : Tokens.Shadow.sh1)
     }
-    .padding(.bottom, chromeless ? .zero : Tokens.Spacing.xsm)
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private var displayedTimeRange: String {
     TopicTimeRangeDisplay.label(topic.timeRangeLabel, usesHours: timeRangeUsesHours)
   }
 
+  /// 状态用设计系统的状态字形(勾 / 环),名字在悬停提示与无障碍标签里。
+  private var statusGlyph: some View {
+    StatusGlyph(
+      topic.isInProgress ? .running : .done,
+      label: topic.isInProgress ? "进行中" : "已沉淀",
+      width: Tokens.V1.Size.controlSm)
+  }
+
+  /// 类型(★ 重点、分歧)排在标题前;提醒与状态在标题下一行(ui-polish E-06)。
+  /// 进行中由状态字形表达,不再重复。
   private var titleRow: some View {
-    HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xsm) {
-      if !isFlat {
-        RoundedRectangle(cornerRadius: 2)
-          .fill(topic.isInProgress ? Tokens.Color.ac : accent)
-          .frame(width: 5, height: 14)
-      }
-      Text(topic.title)
-        .font(.system(size: fontSize, weight: isFlat ? .semibold : .bold))
-        .foregroundStyle(titleColor)
-      Text(displayedTimeRange)
-        .font(.system(size: Tokens.FontSize.caption, design: .monospaced))
-        .foregroundStyle(Tokens.Color.ink3)
-      if topic.hasVisualization {
-        ChapterVisualizationTag()
-      }
-      ForEach(topic.annotations.filter { $0.kind != .inProgress }) { annotation in
-        HStack(spacing: Tokens.Spacing.hairline) {
+    let annotations = topic.annotations.filter { $0.kind != .inProgress }
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        ForEach(annotations.filter(\.kind.isMarkType)) { annotation in
           SummaryMarkerBadge(kind: annotation.kind, label: annotation.label)
-          TranscriptAnchorButton(
-            anchor: annotation.anchor,
-            onJump: onJumpToTranscript
-          )
         }
+        Text(displayTitle)
+          .font(.system(size: fontSize, weight: isFlat ? .semibold : .bold))
+          .foregroundStyle(titleColor)
+          .fixedSize(horizontal: false, vertical: true)
+        Text(displayedTimeRange)
+          .font(Tokens.V1.Text.timecode.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize()
+        // 字形紧跟时间段,跟着首行文字走(ui-polish B-22)。整理区原来放在标题行右端,
+        // 标题行封顶 reading-measure、部件却是整栏宽,有部件时勾悬在一行中间(#495 评审)。
+        statusGlyph
+        Spacer(minLength: 0)
       }
-      Spacer(minLength: 0)
-      if isFlat {
-        // 状态用设计系统的状态字形(勾 / 环),名字在悬停提示与无障碍标签里。
-        StatusGlyph(
-          topic.isInProgress ? .running : .done,
-          label: topic.isInProgress ? "进行中" : "已沉淀",
-          width: Tokens.V1.Size.controlSm)
-      } else if topic.isInProgress {
-        SummaryMarkerBadge(kind: .inProgress)
-      } else {
-        Text("已沉淀")
-          .font(.system(size: Tokens.FontSize.badge, weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink3)
-      }
+      SummaryAnnotationMarksLine(
+        annotations: annotations.filter { !$0.kind.isMarkType },
+        onJumpToTranscript: onJumpToTranscript)
     }
+    .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
     // 留痕页不传 onExcludeTopicRange,原来仍然挂着 .contextMenu,右键弹出一个**空菜单**。
     // 空菜单比没有菜单更糟:它让人以为这里本该有东西、是坏了。没有回调就整条不挂。
     .modifier(
@@ -403,8 +356,9 @@ struct SummaryTopicCardView: View {
     isFlat && topic.isInProgress ? Tokens.V1.Color.ink : Tokens.V1.Color.ink2
   }
 
+  /// 文字条目(要点、修订、分歧)封顶 `reading-measure`;部件用整栏宽(ui-polish A-06)。
   private var content: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       ForEach(topic.bullets) { bullet in
         BulletRow(
           bullet: bullet,
@@ -418,6 +372,7 @@ struct SummaryTopicCardView: View {
           onJumpToTranscript: onJumpToTranscript,
           onExcludeBulletAnchor: onExcludeBulletAnchor
         )
+        .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
       }
 
       ForEach(Array(topic.visualizations.enumerated()), id: \.offset) { _, visualization in
@@ -425,10 +380,8 @@ struct SummaryTopicCardView: View {
       }
 
       ForEach(topic.revisions) { revision in
-        RevisionTraceView(
-          revision: revision,
-          onJumpToTranscript: onJumpToTranscript
-        )
+        TopicRevisionView(revision: revision, onJumpToTranscript: onJumpToTranscript)
+          .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
       }
 
       ForEach(topic.disagreements) { disagreement in
@@ -436,6 +389,7 @@ struct SummaryTopicCardView: View {
           disagreement: disagreement,
           onJumpToTranscript: onJumpToTranscript
         )
+        .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
       }
     }
   }
@@ -455,7 +409,7 @@ extension Tokens.CardTier {
 private struct BulletRow: View {
   let bullet: SummaryBullet
   let fontSize: CGFloat
-  var textColor: Color = Tokens.Color.ink2
+  var textColor: Color = Tokens.V1.Color.ink2
   let isSourceOpen: Bool
   let onToggleSource: () -> Void
   let onSaveSourceAsNote: ((SummarySourceReference) -> Void)?
@@ -466,39 +420,33 @@ private struct BulletRow: View {
   @State private var isRevisionExpanded = false
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      HStack(alignment: .top, spacing: Tokens.Spacing.xsm) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Circle()
-          .fill(Tokens.Color.ink4)
+          .fill(Tokens.V1.Color.ink4)
           .frame(width: 4, height: 4)
-          .padding(.top, Tokens.Spacing.xs)
-        VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-          WrappingBulletText(
-            bullet: bullet,
-            fontSize: fontSize,
-            textColor: textColor,
-            isSourceOpen: isSourceOpen,
-            onToggleSource: onToggleSource,
-            onSaveSourceAsNote: onSaveSourceAsNote,
-            onJumpToTranscript: onJumpToTranscript
-          )
-          HStack(spacing: Tokens.Spacing.xxs) {
-            ForEach(bullet.annotations) { annotation in
-              HStack(spacing: Tokens.Spacing.hairline) {
-                SummaryMarkerBadge(kind: annotation.kind, label: annotation.label)
-                TranscriptAnchorButton(
-                  anchor: annotation.anchor,
-                  onJump: onJumpToTranscript
-                )
-              }
+          .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 3 }
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+            // 类型在行首(ui-polish E-06)。
+            ForEach(bullet.annotations.filter(\.kind.isMarkType)) { annotation in
+              SummaryMarkerBadge(kind: annotation.kind, label: annotation.label)
             }
-            if let revision = bullet.revision {
-              RevisionDisclosureButton(
-                revision: revision,
-                isExpanded: $isRevisionExpanded
-              )
-            }
+            WrappingBulletText(
+              bullet: bullet,
+              fontSize: fontSize,
+              textColor: textColor,
+              isSourceOpen: isSourceOpen,
+              onToggleSource: onToggleSource,
+              onSaveSourceAsNote: onSaveSourceAsNote,
+              onJumpToTranscript: onJumpToTranscript
+            )
           }
+          // 提醒与状态在内容下一行;修订只写「✎ 已修正」,点开看原说法与时间(ui-polish A-10)。
+          SummaryAnnotationMarksLine(
+            annotations: bullet.annotations.filter { !$0.kind.isMarkType },
+            onJumpToTranscript: onJumpToTranscript,
+            revisionToggle: bullet.revision == nil ? nil : $isRevisionExpanded)
         }
       }
 
@@ -507,14 +455,14 @@ private struct BulletRow: View {
           revision: revision,
           onJumpToTranscript: onJumpToTranscript
         )
-        .padding(.leading, Tokens.Spacing.smd)
+        .padding(.leading, Tokens.V1.Space.sm)
       }
       if let disagreement = bullet.disagreement {
         DisagreementTraceView(
           disagreement: disagreement,
           onJumpToTranscript: onJumpToTranscript
         )
-        .padding(.leading, Tokens.Spacing.smd)
+        .padding(.leading, Tokens.V1.Space.sm)
       }
     }
     .contextMenu {
@@ -527,44 +475,58 @@ private struct BulletRow: View {
   }
 }
 
-/// 要点文本 + 行内「来自」溯源标签；标签本身用 `.popover` 承载溯源内容。
+/// 要点文本 + 句末「原话」(ui-polish B-23)。会议页有原话上下文时直接用「这场会」那颗
+/// 「原话」和它的弹层(回听、在完整转写中打开);会中用溯源弹层,能「存为补充记录」。
 private struct WrappingBulletText: View {
   let bullet: SummaryBullet
   let fontSize: CGFloat
-  var textColor: Color = Tokens.Color.ink2
+  var textColor: Color = Tokens.V1.Color.ink2
   let isSourceOpen: Bool
   let onToggleSource: () -> Void
   let onSaveSourceAsNote: ((SummarySourceReference) -> Void)?
   let onJumpToTranscript: (TimeInterval) -> Void
-
+  @Environment(\.liveSpeakerLabels) private var speakerLabels
+  @Environment(\.liveReferenceNames) private var names
+  @Environment(\.originalQuoteContext) private var quoteContext
   var body: some View {
-    HStack(alignment: .top, spacing: 0) {
-      RichText(bullet.text)
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+      RichText(bullet.text.renderingSpeakers(names))
         .font(.system(size: fontSize))
         .foregroundStyle(textColor)
         .fixedSize(horizontal: false, vertical: true)
       if let sourceRef = bullet.sourceRef {
-        Button(action: onToggleSource) {
-          SourceTagLabel(isActive: isSourceOpen)
-        }
-        .buttonStyle(.plain)
-        .padding(.leading, Tokens.Spacing.xxs)
-        .popover(isPresented: sourcePopoverBinding, arrowEdge: .trailing) {
-          SourcePopoverView(
-            reference: sourceRef,
-            onSaveAsNote: onSaveSourceAsNote.map { saveSourceAsNote in
-              {
-                saveSourceAsNote(sourceRef)
+        if quoteContext != nil {
+          OriginalQuoteButton(anchor: TranscriptAnchor(seconds: sourceRef.transcriptAnchor))
+            // 常显的句末入口,字样与「这场会」悬停时露出的那颗一致。
+            .environment(\.originalQuoteInlineReveal, true)
+            .fixedSize()
+        } else {
+          Button(action: onToggleSource) {
+            Text("原话")
+              .font(RecapReading.quoteFont)
+              .foregroundStyle(Tokens.V1.Color.accent)
+              .underline(isSourceOpen)
+              .fixedSize()
+          }
+          .buttonStyle(.plain)
+          .popover(isPresented: sourcePopoverBinding, arrowEdge: .trailing) {
+            SourcePopoverView(
+              reference: sourceRef,
+              speakerLabels: speakerLabels,
+              onSaveAsNote: onSaveSourceAsNote.map { saveSourceAsNote in
+                {
+                  saveSourceAsNote(sourceRef)
+                  onToggleSource()
+                }
+              },
+              onJumpToTranscript: {
+                onJumpToTranscript(sourceRef.transcriptAnchor)
                 onToggleSource()
               }
-            },
-            onJumpToTranscript: {
-              onJumpToTranscript(sourceRef.transcriptAnchor)
-              onToggleSource()
-            }
-          )
+            )
+          }
+          .accessibilityLabel("原话，展开查看原文")
         }
-        .accessibilityLabel("来自转写，展开查看原文")
       }
     }
   }
@@ -574,60 +536,79 @@ private struct WrappingBulletText: View {
   }
 }
 
+extension SummaryAnnotationKind {
+  /// 按「这场会」的标记规则分类(ui-polish E-06):★ 重点、分歧是类型,排在行首;
+  /// 待核是提醒;已收敛、已修正、进行中是状态。后两类在内容下一行。
+  var isMarkType: Bool { self == .highlight || self == .disagreement }
+  fileprivate var isRemind: Bool { self == .toVerify }
+}
+
+/// 内容下一行:先提醒、再状态,各自跟着能点的时间;有修订时最后是「✎ 已修正」展开开关。
+struct SummaryAnnotationMarksLine: View {
+  let annotations: [SummaryAnnotation]
+  let onJumpToTranscript: ((TimeInterval) -> Void)?
+  var revisionToggle: Binding<Bool>? = nil
+
+  var body: some View {
+    let ordered = annotations.filter(\.kind.isRemind) + annotations.filter { !$0.kind.isRemind }
+    if !ordered.isEmpty || revisionToggle != nil {
+      RecapFlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s3xs) {
+        ForEach(ordered) { annotation in
+          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
+            SummaryMarkerBadge(kind: annotation.kind, label: annotation.label)
+            TranscriptAnchorButton(anchor: annotation.anchor, onJump: onJumpToTranscript)
+          }
+        }
+        if let revisionToggle {
+          RevisionToggle(isExpanded: revisionToggle)
+        }
+      }
+    }
+  }
+}
+
+/// 标注。2026-12-16 起和「这场会」同一套画法(ui-polish E-06):不画胶囊、不用紫和绿。
+/// 类型(★ 重点、分歧)是行首中性小标签;提醒(待核)`type-meta` `color-warn`、不画底;
+/// 状态(已收敛、已确认、已修正、进行中)`type-meta` `color-ink-3`。位置由调用方按类别放。
 struct SummaryMarkerBadge: View {
   let kind: SummaryAnnotationKind
   var label: String?
-  /// 可点徽标(修订展开)在悬停时描边微亮;不可点场景保持 false 零成本。
-  var isHovering: Bool = false
 
-  private var appearance: (text: String, foreground: Color, background: Color) {
+  private var text: String {
     switch kind {
-    case .highlight:
-      return (label ?? "★ 重点", Tokens.Color.warn, Tokens.Color.amber)
-    case .disagreement:
-      return (
-        label ?? "⚑ 分歧",
-        Tokens.V1.Color.disagreement,
-        Tokens.V1.Color.disagreementSoft
-      )
-    case .convergence:
-      return (label ?? "✓ 已收敛", Tokens.Color.resolved, Tokens.Color.resolvedSoft)
-    case .revision:
-      return (label ?? "✎ 已修正", Tokens.Color.revision, Tokens.Color.revisionSoft)
-    case .inProgress:
-      return (label ?? "● 进行中", Tokens.Color.ac, Tokens.Color.acSoft)
+    case .highlight: return label ?? "★ 重点"
+    case .disagreement: return label ?? "⚑ 分歧"
+    case .convergence: return label ?? "✓ 已收敛"
+    case .revision: return label ?? "✎ 已修正"
+    case .inProgress: return label ?? "● 进行中"
+    // 「[待核]」去括号(ui-polish A-17)。
     case .toVerify:
-      return (label ?? "[待核]", Tokens.Color.warn, Tokens.Color.amber)
-    }
-  }
-
-  /// P3 徽章权重分级(用户拍板原型 08-驾驶舱卡片层级-v1):★⚑[待核] 保软底
-  /// (需要行动),✓✎● 降描边款(只是状态)——扫屏时不再五个色块抢注意力。
-  private var usesOutlineChrome: Bool {
-    switch kind {
-    case .convergence, .revision, .inProgress:
-      return true
-    case .highlight, .disagreement, .toVerify:
-      return false
+      return (label ?? "待核").trimmingCharacters(in: CharacterSet(charactersIn: "[]［］"))
     }
   }
 
   var body: some View {
-    Text(appearance.text)
-      .font(.system(size: Tokens.FontSize.badge, weight: .semibold))
-      .foregroundStyle(usesOutlineChrome ? Tokens.Color.ink3 : appearance.foreground)
-      .padding(.horizontal, Tokens.Spacing.xs)
-      .padding(.vertical, Tokens.Spacing.hairline)
-      .background(usesOutlineChrome ? Color.clear : appearance.background)
-      .overlay(
-        Capsule().stroke(
-          usesOutlineChrome
-            ? (isHovering ? Tokens.Color.ink2 : Tokens.Color.line)
-            : appearance.foreground.opacity(isHovering ? 0.55 : 0),
-          lineWidth: 1
-        )
-      )
-      .clipShape(Capsule())
+    if kind.isMarkType {
+      RecapTypeTag(label: text)
+    } else {
+      Text(text)
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(kind.isRemind ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+        .lineLimit(1)
+        .fixedSize()
+    }
+  }
+}
+
+/// 「✎ 已修正 ▸」:状态,能展开看原说法。不带时间,时间只在展开的原说法里(ui-polish A-10)。
+private struct RevisionToggle: View {
+  @Binding var isExpanded: Bool
+
+  var body: some View {
+    RecapMarksRow(marks: [
+      .toggle("✎ 已修正", isOn: $isExpanded, accessibilityLabel: "展开修订原说法")
+    ])
+    .fixedSize()
   }
 }
 
@@ -635,82 +616,69 @@ struct RevisionDisclosureButton: View {
   let revision: SummaryRevisionTrace
   @Binding var isExpanded: Bool
 
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var isHovering = false
-
   var body: some View {
-    Button {
-      isExpanded.toggle()
-    } label: {
-      SummaryMarkerBadge(
-        kind: .revision,
-        label: revision.revisedAt.map { "已修正 · \($0.timecode)" },
-        isHovering: isHovering
-      )
-    }
-    .buttonStyle(.plain)
-    .onHover { isHovering = $0 }
-    .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
-    .accessibilityLabel("展开修订原说法")
+    RevisionToggle(isExpanded: $isExpanded)
   }
 }
 
+/// 话题级修订:不挂在哪条要点上,同样先只写「✎ 已修正」,点开看原说法。
+private struct TopicRevisionView: View {
+  let revision: SummaryRevisionTrace
+  let onJumpToTranscript: (TimeInterval) -> Void
+  @State private var isExpanded = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      RevisionToggle(isExpanded: $isExpanded)
+      if isExpanded {
+        RevisionTraceView(revision: revision, onJumpToTranscript: onJumpToTranscript)
+      }
+    }
+  }
+}
+
+/// 展开的修订原说法:`type-meta` `color-ink-3`,左侧一道 `color-rule` 细竖线,不铺紫底
+/// (ui-polish A-10、E-06)。时间写在这里:能跳就是一颗时间按钮,跳不了就是 ink-3 的字。
 struct RevisionTraceView: View {
+  @Environment(\.liveReferenceNames) private var names
+  @Environment(\.meetingClockUsesHours) private var usesHours
   let revision: SummaryRevisionTrace
   let onJumpToTranscript: ((TimeInterval) -> Void)?
-  @Environment(\.textScale) private var textScale
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-      HStack(spacing: Tokens.Spacing.xxs) {
-        SummaryMarkerBadge(
-          kind: .revision,
-          label: revision.revisedAt.map { "已修正 · \($0.timecode)" }
-        )
-        TranscriptAnchorButton(
-          anchor: revision.revisedAt,
-          onJump: onJumpToTranscript
-        )
-        if let reason = revision.reason, !reason.isEmpty {
-          Text(reason)
-            .font(.system(size: textScale.size(Tokens.FontSize.badge)))
-            .foregroundStyle(Tokens.Color.revision)
-        }
-      }
-      Text("原说法：\(revision.originalText)")
-        .font(.system(size: textScale.size(Tokens.FontSize.secondary)))
-        .foregroundStyle(Tokens.Color.ink3)
-        .strikethrough()
+    let original = MeetingTranscriptSnapshot.renderSpeakerReferences(revision.originalText, names: names)
+    let reason = revision.reason.flatMap { $0.isEmpty ? nil : $0 }
+      .map { MeetingTranscriptSnapshot.renderSpeakerReferences($0, names: names) }
+    let canJump = TranscriptAnchorButton.canRender(revision.revisedAt, onJump: onJumpToTranscript)
+    let time = canJump ? nil : revision.revisedAt.map { MeetingClock.label($0, usesHours: usesHours) }
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+      RecapEvidenceLine(
+        text: Text("原说法：") + Text(original).strikethrough() + Text(reason.map { "　\($0)" } ?? "")
+          + Text(time.map { "　\($0)" } ?? "").font(Tokens.V1.Text.timecode.font))
+      TranscriptAnchorButton(anchor: revision.revisedAt, onJump: onJumpToTranscript)
     }
-    .padding(.horizontal, Tokens.Spacing.xsm)
-    .padding(.vertical, Tokens.Spacing.xs)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Tokens.Color.revisionSoft)
-    .overlay(alignment: .leading) {
-      Rectangle().fill(Tokens.Color.revision).frame(width: 2)
-    }
-    .clipShape(RoundedRectangle(cornerRadius: Tokens.Radius.chipLarge))
   }
 }
 
+/// 分歧:与「这场会」的分歧框同一画法(未收敛 `color-disagreement-soft` 底,已收敛 `paper-2` 底),
+/// 不再用旧的红绿两色(ui-polish E-06)。
 struct DisagreementTraceView: View {
+  @Environment(\.liveReferenceNames) private var names
   let disagreement: SummaryDisagreement
   let onJumpToTranscript: ((TimeInterval) -> Void)?
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      SummaryMarkerBadge(
-        kind: disagreement.status == .resolved ? .convergence : .disagreement
-      )
+    let resolved = disagreement.status == .resolved
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      SummaryMarkerBadge(kind: resolved ? .convergence : .disagreement)
       ForEach(disagreement.positions) { position in
-        HStack(alignment: .top, spacing: Tokens.Spacing.xxs) {
-          Text(position.speaker)
-            .font(.system(size: textScale.size(Tokens.FontSize.caption), weight: .semibold))
-            .foregroundStyle(Tokens.Color.ink2)
-          Text(position.text)
-            .font(.system(size: textScale.size(Tokens.FontSize.secondary)))
-            .foregroundStyle(Tokens.Color.ink2)
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
+          (Text(MeetingTranscriptSnapshot.renderSpeakerReferences(position.speaker, names: names))
+            .fontWeight(.semibold)
+            + Text("　") + Text(MeetingTranscriptSnapshot.renderSpeakerReferences(position.text, names: names)))
+            .foregroundStyle(Tokens.V1.Color.ink2)
+            .fixedSize(horizontal: false, vertical: true)
           TranscriptAnchorButton(
             anchor: position.anchor,
             onJump: onJumpToTranscript
@@ -718,10 +686,10 @@ struct DisagreementTraceView: View {
         }
       }
       if let resolution = disagreement.resolution, !resolution.isEmpty {
-        HStack(spacing: Tokens.Spacing.xxs) {
-          Text("收敛：\(resolution)")
-            .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .medium))
-            .foregroundStyle(Tokens.Color.resolved)
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
+          Text("收敛：\(MeetingTranscriptSnapshot.renderSpeakerReferences(resolution, names: names))")
+            .foregroundStyle(Tokens.V1.Color.ink)
+            .fixedSize(horizontal: false, vertical: true)
           TranscriptAnchorButton(
             anchor: disagreement.resolvedAt,
             onJump: onJumpToTranscript
@@ -729,15 +697,13 @@ struct DisagreementTraceView: View {
         }
       }
     }
-    .padding(.horizontal, Tokens.Spacing.xsm)
-    .padding(.vertical, Tokens.Spacing.xs)
+    .font(.system(size: textScale.size(Tokens.V1.Text.meta.size)))
+    .padding(.horizontal, Tokens.V1.Space.sm)
+    .padding(.vertical, Tokens.V1.Space.xs)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      disagreement.status == .resolved
-        ? Tokens.Color.resolvedSoft
-        : Tokens.V1.Color.disagreementSoft
-    )
-    .clipShape(RoundedRectangle(cornerRadius: Tokens.Radius.chipLarge))
+      resolved ? Tokens.V1.Color.paper2 : Tokens.V1.Color.disagreementSoft,
+      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
   }
 }
 
@@ -800,30 +766,5 @@ private struct JumpToLatestButton: View {
       .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
     }
     .buttonStyle(.plain)
-  }
-}
-
-/// 五标注词汇图例卡（2026-08-19）：从整理区常驻头部收进悬停层。
-/// 词汇本身不变（★重点/⚑分歧/✓已收敛/✎已修正/●进行中），只换承载位置。
-/// 独立类型是为了验证能单独摆一页探针——headless 布局弹不出悬停层。
-public struct SummaryMarkerLegendCard: View {
-  public init() {}
-
-  public var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
-      SummaryMarkerBadge(kind: .highlight)
-      SummaryMarkerBadge(kind: .disagreement)
-      SummaryMarkerBadge(kind: .convergence)
-      SummaryMarkerBadge(kind: .revision)
-      SummaryMarkerBadge(kind: .inProgress)
-    }
-    .padding(Tokens.Spacing.smd)
-    .cardShell()
-    .tokenShadow(Tokens.Shadow.sh2)
-    // 浮层锚点是窄小的「图例」按钮；固定为内容理想宽度，避免 overlay
-    // 把五枚徽章按锚点提案压成看似空白的卡片。
-    .fixedSize(horizontal: true, vertical: true)
-    .accessibilityElement(children: .contain)
-    .runtimeAccessibilityIdentifier("dashboard.organizer.legend")
   }
 }

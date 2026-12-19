@@ -251,7 +251,16 @@ private enum CaptureRebuildOutcome: @unchecked Sendable {
 @MainActor
 public final class RecordingSession: ObservableObject {
   @Published public private(set) var phase: RecordingSessionPhase = .idle {
-    didSet { reconcileMicrophoneInput() }
+    didSet {
+      reconcileMicrophoneInput()
+      guard VoiceprintMode.current.includesAcquaintances else { return }
+      LiveVoiceprintReview.recordingChanged(phase.isBusy)
+      if phase == .stopping || phase == .failed || phase == .idle {
+        voiceprintSession?.finish()
+        voiceprintSession = nil
+        liveVoiceprintNames = [:]
+      }
+    }
   }
   @Published public private(set) var microphoneInputPreference: MicrophoneInputPreference =
     .automatic
@@ -261,6 +270,11 @@ public final class RecordingSession: ObservableObject {
     reason: "正在读取麦克风设备"
   )
   @Published public private(set) var currentMeetingDirectory: URL?
+  /// 当前这一场的身份:建会成功那一刻 record 里 `meeting.json` 的 id,单独保存。目录路径会被同日同名的下一场复用,
+  /// 认「是不是同一场」用它(票 02「一场会的身份」)。只在真正换场(下一场建会成功)、清会、开会失败时重置;
+  /// 改名、切语言、暂停区间落盘、stop 刷新 record 都会用磁盘上的元数据重建 `currentRecord`,不改它
+  /// ——磁盘上的 id 被换掉时,重建出来的是别人的身份。在目录发布之前就位,目录变化时已经可读。
+  public private(set) var currentMeetingID: UUID?
   @Published public private(set) var currentTitle: String?
   /// 本场开录语言。成功开录后偏好会回到 auto，会中标签和横幅读这里，不读偏好。
   @Published public private(set) var currentLanguage: MeetingLanguage?
@@ -268,6 +282,9 @@ public final class RecordingSession: ObservableObject {
   @Published public private(set) var canSwitchLanguageLive = false
   @Published public private(set) var issue: RecordingSessionIssue?
   @Published public private(set) var liveSegments: [TranscriptSegment] = []
+  /// 系统声行的说话人标注，按行身份另存，不改 `liveSegments` 和 jsonl。没有的行显示「对方」。
+  /// 只在本场有说话人时间线时才有值（local-speaker-diarization 票 03）。
+  @Published public private(set) var liveSpeakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:]
 
   /// 会中每次解码的非持久观察(引擎支持时)。结果任务收到观察、经幻听过滤后立即在主线程同步送出,
   /// 带 segment 的观察先于该 segment 的写盘等待与 `liveSegments` 更新发出:订阅方(点名提醒)按收到时刻
@@ -374,6 +391,24 @@ public final class RecordingSession: ObservableObject {
   private var finalLiveTranscriberRecord: LiveTranscriberRecord?
   private var liveEngineDrainedAt: Date?
   private var liveTranscriptWriter: LiveTranscriptWriter?
+  private var speakerSlot: SpeakerStageSlot?
+  // 采集入口可以先换成新队列。进度和标注仍交给正在收尾的那一段。
+  private var voiceprintSession: LiveVoiceprintSession?
+  @Published package private(set) var liveVoiceprintNames: [Int: String] = [:]
+
+  package func canRejectVoiceprint(_ number: Int) -> Bool { voiceprintSession?.canReject(number) == true }
+
+  package func correctLiveVoiceprint(number: Int, nickname: String?) async throws {
+    guard let voiceprintSession else { throw VoiceprintStore.Error.stale }
+    try await voiceprintSession.correct(number: number, nickname: nickname)
+  }
+
+  private var speakerStage: SpeakerDiarizationStage?
+  private var speakerReleaseTask: Task<SpeakerPause?, Never>?
+  private var speakerReloadTask: Task<Void, Never>?
+  private var speakerProgressTask: Task<Void, Never>?
+  private var speakerTimeline: SpeakerTimeline?
+  private var speakerLabeler = LiveSpeakerLabeler()
   /// 下面两项与 `liveEngineReport` 都按整场累计:暂停中释放的引擎停下时并入,散会时再并入最后一个,
   /// 与不暂停的会同一口径(manual-pause 票 01)。
   private var transcriberASRAnchorGapFrames: [AudioSource: UInt64] = [:]
@@ -395,9 +430,9 @@ public final class RecordingSession: ObservableObject {
   private let hostClock: @Sendable () -> UInt64
   /// 诊断事件账本。验证注入临时目录,产品代码一律 `.shared`。
   private let diagnosticLedger: DiagnosticEventLedger
-  /// 每场会 `stop()` 收尾完成后调一次(成功或失败都调),参数是会议 ID。App 用它排「散会 5 分钟」
+  /// 每场会 `stop()` 收尾完成后调一次(成功或失败都调),传会议 ID 与本场条件。App 用它排「散会 5 分钟」
   /// 的内存采样(`ProcessMemorySampler`,长会议性能票 07);不影响结束流程。
-  public var onMeetingEnded: (@MainActor (UUID) -> Void)?
+  package var onMeetingEnded: (@MainActor (UUID, MeetingMemoryContext) -> Void)?
   /// 本场全部睡眠暂停记录(含未闭合的那条),整表落 meeting.json。
   /// 界面只读:实时转写区按闭合的那几条画接缝分隔行。
   @Published public private(set) var sleepPauses: [SleepPause] = []
@@ -579,6 +614,10 @@ public final class RecordingSession: ObservableObject {
     return true
   }
 
+  /// 一台麦克风都没有时的未就绪原因。会中提示条按它补上影响和出路(ui-polish A-02),
+  /// 开录失败的对话框只说这一句,不承诺「接上后自动用」。
+  public nonisolated static let noMicrophoneReason = "没找到麦克风"
+
   private func receiveMicrophoneDirectory(_ snapshot: MicrophoneInputDirectorySnapshot) {
     microphoneInputDirectoryIsKnown = snapshot.queryFailure == nil
     microphoneInputDevices = snapshot.devices
@@ -605,7 +644,7 @@ public final class RecordingSession: ObservableObject {
     guard let device else {
       desiredMicrophoneTarget = nil
       lastResolvedMicrophoneDevice = nil
-      microphoneDirectoryFailure = "没有可用的麦克风输入；已保留你的选择"
+      microphoneDirectoryFailure = Self.noMicrophoneReason
       reconcileMicrophoneInput()
       return
     }
@@ -822,6 +861,7 @@ public final class RecordingSession: ObservableObject {
     // A previous timed-out physical start still owns the microphone until it returns.
     if let pending = legRebuildTasks[.microphone] { await pending.value }
     guard phase == .idle || phase == .completed || phase == .failed else { return }
+    let speakerPlan = configuration.speakerDiarization()
     let startupStartedAt = Date()
     diagnosticLedger.append(
       event: "recording.start",
@@ -879,11 +919,15 @@ public final class RecordingSession: ObservableObject {
     inMeetingFailures.reset()
     partialCaptureNotice = nil
     currentRecord = nil
+    currentMeetingID = nil
     currentMeetingDirectory = nil
     currentTitle = nil
     currentLanguage = nil
     canSwitchLanguageLive = false
     liveSegments = []
+    speakerTimeline = nil
+    speakerLabeler = LiveSpeakerLabeler()
+    liveSpeakerLabels = [:]
     startedAt = nil
     transcriberASRAnchorGapFrames = [:]
     transcriberLiveEmissionStats = [:]
@@ -940,6 +984,7 @@ public final class RecordingSession: ObservableObject {
       )
       logStartupStage("createMeeting")
       currentRecord = record
+      currentMeetingID = record.metadata.id
       currentMeetingDirectory = record.paths.directory
       currentTitle = record.metadata.title
       currentLanguage = record.metadata.language
@@ -977,10 +1022,20 @@ public final class RecordingSession: ObservableObject {
         slot: liveEngineSlot, source: .others, logger: logger, delivery: delivery)
       let systemAudioHandler: AudioPCMBufferHandler?
       if let baseSystemHandler {
+        let speakers = activeTranscriber?.usesCaptureTime == true
+          ? speakerPlan.map {
+            SpeakerDiarizationStage(
+              plan: $0, paths: record.paths, ledger: diagnosticLedger,
+              meetingHash: MeetingDiagnosticsPackageExporter.meetingHash(for: record.metadata.id))
+          } : nil
+        let slot = speakers.map { SpeakerStageSlot($0) }
+        speakerSlot = slot
+        if let speakers { installSpeakerStage(speakers) }
         systemAudioHandler = { buffer, captureTime in
           stage?.pushReference(buffer, at: captureTime)
           delivery.admit(buffer, source: .others)
           baseSystemHandler(buffer, captureTime)
+          slot?.current?.push(buffer, at: captureTime)
         }
       } else {
         systemAudioHandler = nil
@@ -1158,6 +1213,13 @@ public final class RecordingSession: ObservableObject {
           await cleanUpCaptures()
           surfacedError = error
         }
+        speakerProgressTask?.cancel()
+        speakerProgressTask = nil
+        speakerStage?.cancel()
+        speakerStage = nil
+        speakerSlot?.current = nil
+        speakerSlot = nil
+        speakerTimeline = nil
         _ = await stopTranscription()
         self.sessionEpochHostTime = nil
         markFailed(record: record)
@@ -1214,6 +1276,8 @@ public final class RecordingSession: ObservableObject {
       )
       startupWatchdog.cancel()
       sessionEpochHostTime = nil
+      // 开会失败:这一场的身份复位(目录保留给失败诊断,补充记录按相位为空)。
+      currentMeetingID = nil
       transition(to: .failed, reason: .startFailed)
       let issue = Self.makeIssue(error, action: "开始录音")
       self.issue = issue
@@ -1253,12 +1317,16 @@ public final class RecordingSession: ObservableObject {
     // 下面等落盘期间相位已经是 idle,用户可以开新的一场;等完以后这里只删本场捕获的
     // `directory`,不再碰任何会话状态——那时的状态可能已经属于新的一场。
     currentRecord = nil
+    currentMeetingID = nil
     currentMeetingDirectory = nil
     currentTitle = nil
     currentLanguage = nil
     canSwitchLanguageLive = false
     startedAt = nil
     liveSegments = []
+    speakerTimeline = nil
+    speakerLabeler = LiveSpeakerLabeler()
+    liveSpeakerLabels = [:]
     issue = nil
     transition(to: .idle, reason: .discarded)
     // 竞态收敛(08-20 高负载实证「废弃动作返回失败」,da39ab6 引入):stop 尾部
@@ -1296,6 +1364,9 @@ public final class RecordingSession: ObservableObject {
       appendScopeDiagnostic("sourceIdleEnded", category: "stop", sourceOutput: currentSourceOutput(at: Date()))
     }
 
+    // 进入 stopping 就会清空声纹会话。开关取本场已接入的旁路，引擎报告则等排空后取。
+    let diarizationEnabled = speakerSlot != nil
+    let voiceprintEnabled = voiceprintSession != nil
     transition(to: .stopping, reason: .stopRequested)
     let stopRequestedAt = Date()
     microphoneLevel = 0
@@ -1335,6 +1406,15 @@ public final class RecordingSession: ObservableObject {
       }
     }
 
+    // 两路采集已经排空。先封口让分离任务独立冲刷，速记不用等它。
+    // 暂停中结束复用已排空的结果。若正在收尾，不能和暂停争同一份最后标注。
+    speakerStage?.cancelPendingLoadAtStop()
+    await speakerReloadTask?.value
+    _ = await speakerReleaseTask?.value
+    speakerReloadTask = nil
+    speakerReleaseTask = nil
+    let speakers = speakerStage
+    async let speakerResult = speakers?.drain()
     let transcriptionError = await stopTranscription()
     sessionEpochHostTime = nil
     if let transcriptionError {
@@ -1344,6 +1424,25 @@ public final class RecordingSession: ObservableObject {
     }
 
     let endedAt = endingSleepPause?.sleptAt ?? Date()
+    let memoryContext = MeetingMemoryContext(
+      durationSeconds: Int(meetingElapsed(at: endingSleepPause?.sleptAt ?? stopRequestedAt)),
+      transcriber: finalLiveTranscriberRecord,
+      proTookOver: finalLiveEngineReport?.proReadyAfterSeconds != nil,
+      diarizationEnabled: diarizationEnabled, voiceprintEnabled: voiceprintEnabled)
+    let finalTimeline = await speakerResult
+    await speakerProgressTask?.value
+    speakerProgressTask = nil
+    // 主线程此时已经拿到最后的定稿句和全部区间。最终编号在这里交还旁路，再写会议终态。
+    // 重载失败仍返回前段时间线供写盘，不能拿它恢复已经撤下的暂定编号。
+    if speakerTimeline != nil {
+      speakerTimeline = finalTimeline
+      refreshSpeakerLabels()
+    }
+    let speakerSummary = await speakers?.close(
+      numbers: speakerLabeler.numbering.table, finalLabels: speakerLabeler.finalLabels)
+    speakerSlot?.current = nil
+    speakerSlot = nil
+    speakerStage = nil
     let bothLegsFailed = microphoneError != nil && systemAudioError != nil
     let legFailures =
       bothLegsFailed
@@ -1364,6 +1463,7 @@ public final class RecordingSession: ObservableObject {
         captureLegFailures: legFailures.isEmpty ? nil : legFailures,
         captureInterruptions: captureInterruptions.isEmpty ? nil : captureInterruptions,
         liveTranscriber: finalLiveTranscriberRecord,
+        speakerDiarization: speakerSummary,
         for: record
       )
     } catch {
@@ -1446,7 +1546,7 @@ public final class RecordingSession: ObservableObject {
     pendingCompletenessScan = Task.detached(priority: .utility) {
       scan(scannedPaths)
     }
-    onMeetingEnded?(record.metadata.id)
+    onMeetingEnded?(record.metadata.id, memoryContext)
   }
 
   /// 诊断账本每场一行(引擎、Pro 接手与改用、三个完成点),落在 `diagnosticsRoot`。留痕不挡散会。
@@ -1652,8 +1752,9 @@ public final class RecordingSession: ObservableObject {
       currentRecord = MeetingRecord(paths: record.paths, metadata: metadata)
     } catch {
       issue = RecordingSessionIssue(
-        title: "麦克风暂停记录保存失败",
-        message: "麦克风暂停或恢复已经生效，但时间点未能写入 meeting.json。\n\n"
+        // 会中细带只读 title 和 message 第一段(ui-polish T1):不把文件名写给用户。
+        title: "麦克风暂停记录没存上",
+        message: "暂停已生效，但这段时间点没存下来。\n\n"
           + error.localizedDescription,
         settingsDestination: nil,
         cause: .session
@@ -1711,6 +1812,7 @@ public final class RecordingSession: ObservableObject {
     // 合盖暂停不在睡前 5 秒里停引擎:醒来后仍在暂停就停(manual-pause prd「暂停时的资源占用」)。
     if transition == .didWake, phase == .recording, sleepPause != nil {
       releaseLiveEngineWhilePaused()
+      releaseSpeakersWhilePaused()
     }
   }
 
@@ -1838,6 +1940,7 @@ public final class RecordingSession: ObservableObject {
       guard cause == .manual else { return }
       // 主动暂停没有睡前上限要守:收尾做完立刻停掉并释放速记引擎(manual-pause 票 01)。
       self.releaseLiveEngineWhilePaused()
+      self.releaseSpeakersWhilePaused(afterManualSuspend: true)
       self.diagnosticLedger.append(
         event: "recording.manualPause",
         source: "RecordingSession",
@@ -1952,6 +2055,40 @@ public final class RecordingSession: ObservableObject {
     await liveEngineReleaseTask?.value
     guard phase == .recording, sleepPause?.id == pause.id else { return false }
     let resumeStarted = ProcessInfo.processInfo.systemUptime
+    if !sleepRequestedDuringResume, let release = speakerReleaseTask, let slot = speakerSlot {
+      // 开门前只换队列。前段可能还在首次加载，不能让它卡住速记和采集。
+      speakerReleaseTask = nil
+      let input = SpeakerInput()
+      slot.current = input
+      let plan = configuration.speakerDiarization()
+      speakerReloadTask = Task { @MainActor [weak self] in
+        guard let previous = await release.value, let self else {
+          input.disable()
+          return
+        }
+        let hash = MeetingDiagnosticsPackageExporter.meetingHash(for: record.metadata.id)
+        guard self.phase == .recording, let plan else {
+          // 资产不可用，或等待交接时已点结束。保留封口的前段，丢掉新队列。
+          let queued = input.queuedSeconds
+          input.disable()
+          self.abandonSpeakerLabels()
+          var fields = DiagnosticEventFields(
+            family: "audio", operation: "speakerDiarization", purpose: "recording", origin: "app",
+            meetingHash: hash, stage: "pauseReload",
+            outcome: self.phase == .recording ? "unavailable" : "cancelled",
+            latencyMs: Int((ProcessInfo.processInfo.systemUptime - resumeStarted) * 1000))
+          fields.diarizationQueuedSeconds = queued
+          self.diagnosticLedger.append(
+            event: "recording.speakerDiarization", source: "RecordingSession", fields: fields)
+          return
+        }
+        // 再暂停后旧段仍要排空分人。若又继续了，释放任务已移交，但采集槽已换段。
+        let attachVoiceprint = self.speakerReleaseTask == nil && slot.current === input
+        self.installSpeakerStage(SpeakerDiarizationStage(
+          plan: plan, paths: record.paths, ledger: self.diagnosticLedger,
+          meetingHash: hash, resuming: previous, input: input), attachVoiceprint: attachVoiceprint)
+      }
+    }
 
     // 暂停中释放了速记引擎:与两路采集源同时重新起,两样都返回才开门(加载耗时落在暂停段里,不丢字)。
     // 上一次继续被睡眠作废时已加载好的引擎沿用,不再建。
@@ -2061,6 +2198,66 @@ public final class RecordingSession: ObservableObject {
   }
 
   // MARK: - 暂停中释放速记引擎(docs/features/manual-pause/prd.md「暂停时的资源占用」,票 01)
+
+  private func installSpeakerStage(_ speakers: SpeakerDiarizationStage, attachVoiceprint: Bool = true) {
+    speakerStage = speakers
+    if VoiceprintMode.current.includesAcquaintances, let id = currentMeetingID, let paths = currentRecord?.paths {
+      if voiceprintSession == nil {
+        voiceprintSession = LiveVoiceprintSession(meetingID: id, meeting: store, paths: paths, store: .shared) { [weak self] names in
+          guard let self, self.currentMeetingID == id else { return }
+          self.liveVoiceprintNames = names
+        }
+      }
+      if attachVoiceprint { voiceprintSession?.attach(speakers) }
+    }
+    speakerProgressTask = Task { @MainActor [weak self] in
+      for await timeline in speakers.progress {
+        guard let self, self.speakerStage === speakers else { return }
+        self.speakerTimeline = timeline
+        self.refreshSpeakerLabels()
+        if let session = self.voiceprintSession {
+          var snapshot = timeline
+          snapshot.numbers = self.speakerLabeler.numbering.table
+          session.timeline(snapshot)
+        }
+      }
+      // 暂停时后台收尾要等本任务交完最后一批标注，失败也由释放任务处理。
+      // 这里再等 speakers.failed（等后台返回）会互等。
+      guard let self, self.speakerStage === speakers, self.speakerProgressTask != nil else { return }
+      if await speakers.failed { await self.keepFinalSpeakerLabels(afterFailureOf: speakers) }
+    }
+  }
+
+  // 连按暂停和继续时，继续还在等本次手动收源，必须先登记分离收尾。
+  // 唤醒通知则不能在一次有效的继续已经起采集时再关掉它刚装上的分离器。
+  private func releaseSpeakersWhilePaused(afterManualSuspend: Bool = false) {
+    guard phase == .recording, sleepPause != nil, systemSleepStartedAt == nil,
+      speakerSlot != nil, speakerReleaseTask == nil,
+      afterManualSuspend || sleepResumeTask == nil || sleepRequestedDuringResume
+    else { return }
+    voiceprintSession?.pause()
+    // 每一段只等前一段的交接。继续又被暂停时，先等已经换好的队列装上分离器。
+    let reload = speakerReloadTask
+    speakerReloadTask = nil
+    let suspend = sleepSuspendTask
+    let retire = liveEngineReleaseTask
+    speakerReleaseTask = Task { @MainActor [weak self] in
+      await reload?.value
+      await suspend?.value
+      guard let self, self.phase == .recording,
+        let progress = self.speakerProgressTask, let speakers = self.speakerStage
+      else { return nil }
+      // 先接过进度流的收尾责任，避免与后台冲刷互等。
+      self.speakerProgressTask = nil
+      let snapshot = await speakers.pause(progress: progress) { [weak self] in
+        await retire?.value
+        await progress.value
+        self?.refreshSpeakerLabels()
+      }
+      if snapshot == nil { await self.keepFinalSpeakerLabels(afterFailureOf: speakers) }
+      return snapshot
+    }
+  }
 
   /// 整场暂停中停掉并释放会中速记引擎(本机模型几百 MB 到几 GB,Pro 的 GPU 保活每秒唤醒一百多次)。
   /// 先等暂停收尾与上一次作废的重新加载落定,再停:AEC 压着的音频先进引擎,停时把暂停前最后半句定稿,
@@ -3654,6 +3851,44 @@ public final class RecordingSession: ObservableObject {
         return $0.t0 < $1.t0
       }
       return $0.source.rawValue < $1.source.rawValue
+    }
+    refreshSpeakerLabels()
+  }
+
+  /// 验证用：会中让分离旁路按失败收场（取消后台任务），走和加载、推理、写盘失败同一条收尾路径。
+  @_spi(Verification) public func failSpeakerDiarizationForVerification() {
+    speakerStage?.cancel()
+  }
+
+  /// 失败前定稿的编号立即落盘，结束时 close 再照常写一次。
+  private func keepFinalSpeakerLabels(afterFailureOf speakers: SpeakerDiarizationStage) async {
+    abandonSpeakerLabels()
+    await speakers.keep(numbers: speakerLabeler.numbering.table, finalLabels: speakerLabeler.finalLabels)
+  }
+
+  private func abandonSpeakerLabels() {
+    voiceprintSession?.finish()
+    voiceprintSession = nil
+    liveVoiceprintNames = [:]
+    speakerTimeline = nil
+    if speakerLabeler.abandonProvisional() {
+      liveSpeakerLabels = speakerLabeler.labels
+    }
+  }
+
+  /// 新句子或新时间线到了就补判。新编号同步交给旁路，之后的限频写和最终文件都带上。
+  private func refreshSpeakerLabels() {
+    guard speakerStage != nil else { return }
+    let numbers = speakerLabeler.numbering
+    let recorded = speakerLabeler.finalLabels.count
+    if speakerLabeler.refresh(segments: liveSegments, timeline: speakerTimeline) {
+      liveSpeakerLabels = speakerLabeler.labels
+    }
+    if speakerLabeler.numbering != numbers {
+      speakerStage?.record(numbers: speakerLabeler.numbering.table)
+    }
+    if speakerLabeler.finalLabels.count > recorded {
+      speakerStage?.record(finalLabels: Array(speakerLabeler.finalLabels[recorded...]))
     }
   }
 

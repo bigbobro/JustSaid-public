@@ -564,7 +564,7 @@ public enum MicrophoneInputStatus: Equatable, Sendable {
   public var notice: String? {
     switch self {
     case .idle(let target): return target.fallbackReason
-    case .pending(let target): return "正在切换至\(target.device.name)，实际输入尚未确认。"
+    case .pending(let target): return "正在换到 \(target.device.name)"
     case .active(let binding, let fallback):
       let reasons = [fallback, binding.processingFallbackReason].compactMap { $0 }
       return reasons.isEmpty ? nil : "当前使用：\(binding.device.name)。" + reasons.joined(separator: "；")

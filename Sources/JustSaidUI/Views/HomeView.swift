@@ -103,10 +103,12 @@ struct HomeView<Notices: View>: View {
     .sheet(item: $model.pendingImportSheet) { sheet in
       ImportRecordingForm(
         suggestedTitle: sheet.suggestedTitle, probe: sheet.probe,
+        transcriptionSettings: model.transcriptionSettings,
         onCancel: { model.pendingImportSheet = nil },
-        onConfirm: { title, date, language in
+        onConfirm: { title, date, language, transcription in
           model.confirmImport(
-            title: title, startedAt: date, language: language, acceptVolumeRisk: false)
+            title: title, startedAt: date, language: language, transcription: transcription,
+            acceptVolumeRisk: false)
         })
     }
     .confirmationDialog(
@@ -125,7 +127,7 @@ struct HomeView<Notices: View>: View {
   // MARK: - 入口
 
   /// 首页入口,这一页的主角(owner 2026-09-21 第二版参考稿):两张卡并排、等高。
-  /// 左卡「开始一场会议」:标题带副题、成行的开会表单、点名提醒一小块,底部一颗通栏的
+  /// 左卡「开始记录」:标题带副题、成行的开会表单、点名提醒一小块,底部一颗通栏的
   /// 墨青主按钮。右卡「查找会议」:搜索框,一条「或」,下面一小块「导入录音」。
   /// 录制时左卡换成正在录的这一场,主按钮换成「返回会议」——任何时候只有一颗饱和主按钮。
   /// 录音拖到两张卡的任意一处都能导入,落点高亮画在「导入录音」那一块上。
@@ -237,7 +239,7 @@ struct HomeView<Notices: View>: View {
         entryBadge(
           systemImage: "video", size: Tokens.V1.Size.homeEntryBadge,
           iconSize: Tokens.V1.Size.railIcon, ink: Tokens.V1.Color.accent)
-        entryTitle("开始一场会议")
+        entryTitle("开始记录")
       }
       // 每行一个 HStack,只共用行首的标签列(定宽)。不用一张四列 Grid:Grid 会把第 2、4 列
       // 均分,于是设备名(长)和语言分段(短)拿到一样宽,在 1060 宽的窗里设备名被截成
@@ -313,11 +315,14 @@ struct HomeView<Notices: View>: View {
   private var liveNowBox: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       HStack(spacing: Tokens.V1.Space.xs) {
-        MicLevelBar(level: session.microphoneLevel, isPaused: session.isMicrophonePaused)
+        // 麦克风没就绪时不画电平条:电平是「在收音」的证据,这时没有可证明的(ui-polish A-01)。
+        if !isMicrophoneUnready {
+          MicLevelBar(level: session.microphoneLevel, isPaused: session.isMicrophonePaused)
+        }
         Text(liveNowStatus)
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(
-            session.isMicrophonePaused || isManuallyPaused
+            session.isMicrophonePaused || isManuallyPaused || isMicrophoneUnready
               ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
           .runtimeAccessibilityIdentifier("home.recording.live.status")
       }
@@ -336,9 +341,16 @@ struct HomeView<Notices: View>: View {
   }
 
   /// 「此刻」那一行:主动暂停中写「录音已暂停」(设计系统「主动暂停」),否则说麦克风收没收音。
+  /// 麦克风没就绪时和设备框、轨上同一个说法,不再说「在收音」(ui-polish A-01)。
   private var liveNowStatus: String {
     if isManuallyPaused { return "录音已暂停" }
-    return session.isMicrophonePaused ? "麦克风已暂停" : "麦克风在收音"
+    if session.isMicrophonePaused { return "麦克风已暂停" }
+    return isMicrophoneUnready ? "麦克风未就绪" : "麦克风在收音"
+  }
+
+  private var isMicrophoneUnready: Bool {
+    if case .unready = session.microphoneInputStatus { return true }
+    return false
   }
 
   /// 主动暂停着(会还没开完、只是休息):左卡照录制中画。合盖暂停按没有在记录画(Shaobo 2026-12-08)。
@@ -358,7 +370,8 @@ struct HomeView<Notices: View>: View {
   private var primaryAction: some View {
     if preparationVisible {
       HomeModelPreparationView(
-        manager: modelManager, capabilityID: capabilityID, onStart: onStart)
+        manager: modelManager, capabilityID: capabilityID, onStart: onStart,
+        onOpenSettings: { coordinator.showSettings(section: .providers) })
     } else if isRecording {
       // 录制时主动作换成「返回会议」,而不是留一颗灰掉的「开始记录」。
       // 快捷键 ⌘L 由 app 菜单「会议 › 返回驾驶舱」持有,写进悬停提示,不画键帽。
@@ -373,7 +386,7 @@ struct HomeView<Notices: View>: View {
       .help("返回会议  ⌘L")
       .runtimeAccessibilityIdentifier("home.return-to-meeting")
     } else {
-      // 这一页唯一的主动作。⌘R 由 app 菜单「会议 › 开始一场会议」持有,写进悬停提示。
+      // 这一页唯一的主动作。⌘R 由 app 菜单「会议 › 开始记录」持有,写进悬停提示。
       Button(action: onStart) {
         Label("开始记录", systemImage: "waveform")
           .labelStyle(.titleAndIcon)

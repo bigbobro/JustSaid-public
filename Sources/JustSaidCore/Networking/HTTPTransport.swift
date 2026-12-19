@@ -90,7 +90,39 @@ public enum HTTPTransportError: LocalizedError, Sendable {
   }
 }
 
+/// 保留 URLSession 的具体类型，Responses 才能继续安装同源重定向代理。
+extension HTTPTransport {
+  func checkingAdmission(_ check: @escaping @MainActor @Sendable () throws -> Void) -> any HTTPTransport {
+    if var session = self as? URLSessionHTTPTransport {
+      session.admit = check
+      return session
+    }
+    return CheckedTransport(base: self, admit: check)
+  }
+}
+
+private struct CheckedTransport: HTTPTransport {
+  let base: any HTTPTransport
+  let admit: @MainActor @Sendable () throws -> Void
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    try await admit()
+    return try await base.data(for: request)
+  }
+
+  func upload(for request: URLRequest, fromFile fileURL: URL) async throws -> (Data, HTTPURLResponse) {
+    try await admit()
+    return try await base.upload(for: request, fromFile: fileURL)
+  }
+
+  func lines(for request: URLRequest) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
+    try await admit()
+    return try await base.lines(for: request)
+  }
+}
+
 public struct URLSessionHTTPTransport: HTTPTransport {
+  fileprivate var admit: (@MainActor @Sendable () throws -> Void)?
   private let session: URLSession
   private let streamingLimits: HTTPStreamingLimits
 
@@ -110,6 +142,7 @@ public struct URLSessionHTTPTransport: HTTPTransport {
   }
 
   public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    try await admit?()
     let (data, response) = try await session.data(for: request)
     guard let httpResponse = response as? HTTPURLResponse else {
       throw HTTPTransportError.nonHTTPResponse
@@ -121,6 +154,7 @@ public struct URLSessionHTTPTransport: HTTPTransport {
     for request: URLRequest,
     fromFile fileURL: URL
   ) async throws -> (Data, HTTPURLResponse) {
+    try await admit?()
     let (data, response) = try await session.upload(
       for: request,
       fromFile: fileURL
@@ -144,6 +178,7 @@ public struct URLSessionHTTPTransport: HTTPTransport {
   func lines(
     for request: URLRequest, delegate: (any URLSessionTaskDelegate)?
   ) async throws -> (AsyncThrowingStream<String, Error>, HTTPURLResponse) {
+    try await admit?()
     let (bytes, response) = try await session.bytes(for: request, delegate: delegate)
     guard let httpResponse = response as? HTTPURLResponse else {
       throw HTTPTransportError.nonHTTPResponse

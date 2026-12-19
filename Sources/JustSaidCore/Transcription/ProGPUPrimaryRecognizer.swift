@@ -248,6 +248,7 @@ struct ProRecognizerHooks: Sendable {
   /// 后台加载任务;没开始、已做完或已散会为 nil。
   private var loader: Task<Void, Never>?
   private var loadingRequested = false
+  private var processingFile = false
   private var stopped = false
   private var readinessValue: ProGPUReadiness?
   private let hotSpare: any ProHotSpareDecoding
@@ -319,6 +320,14 @@ struct ProRecognizerHooks: Sendable {
     await loader?.value
   }
 
+  /// 只供新建的文件引擎使用。取消不能排在同步 run 后面等 actor；弱引用也不延长回退后的会话寿命。
+  func prepareFile() async -> @Sendable () -> Void {
+    processingFile = true
+    beginLoading()
+    await loadingFinished()
+    return { [weak session = gpu as? TranscribeGPUSession] in session?.requestAbort() }
+  }
+
   /// 散会:引擎排空两路之后调用。先取消加载任务并等它退出(正在建会话或预热时要等这一步做完,C 调用不能
   /// 中途打断;做完的会话直接丢掉,不再装上),再放掉 GPU 会话。返回时本识别器不再持有 1.7B。
   public func shutdown() async {
@@ -331,6 +340,7 @@ struct ProRecognizerHooks: Sendable {
   }
 
   public func decode(_ samples: [Float]) async -> String {
+    if processingFile && Task.isCancelled { return "" }
     decodeCount += 1
     let index = decodeCount
     let started = Self.uptimeNanos()
@@ -367,6 +377,8 @@ struct ProRecognizerHooks: Sendable {
     let gpuStarted = Self.uptimeNanos()
     let outcome = Self.run(gpu, samples: samples, language: selectedLanguage)
     let gpuEnded = Self.uptimeNanos()
+    // 文件取消触发的 ABORTED 不能再送 0.6B 重解这一段。
+    if processingFile && Task.isCancelled { return "" }
 
     switch outcome {
     case .result(let result):

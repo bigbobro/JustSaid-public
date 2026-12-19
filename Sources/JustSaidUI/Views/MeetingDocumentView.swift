@@ -29,15 +29,16 @@ struct MeetingDocumentView: View {
         plainTextBody(body)
       }
     } else {
-      VStack(spacing: 0) {
-        Text(document.emptyHint)
-          .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-          .foregroundStyle(Tokens.Color.ink3)
-          .multilineTextAlignment(.center)
-          .frame(maxWidth: Tokens.Layout.emptyStateContentWidth)
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .padding(Tokens.Spacing.lg)
+      // 空态和正文同在居中阅读列，左上对齐、正文字号（ui-polish B-19），不再居中摆在整页正中。
+      Text(document.emptyHint)
+        .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
+        .foregroundStyle(Tokens.V1.Color.ink2)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+        .padding(.top, Tokens.V1.Space.lg)
+        .readingColumn()
+        .frame(maxHeight: .infinity, alignment: .top)
+        .runtimeAccessibilityIdentifier("meeting.document.empty")
     }
   }
 
@@ -49,15 +50,17 @@ struct MeetingDocumentView: View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 0) {
         ForEach(Array(lines(of: body).enumerated()), id: \.offset) { _, line in
-          MarkdownLineView(line: line, fontSize: textScale.size(Tokens.FontSize.body))
+          MarkdownLineView(line: line, fontSize: textScale.size(Tokens.V1.Text.body.size))
         }
       }
-      .frame(maxWidth: Tokens.Layout.readingContentWidth, alignment: .leading)
-      .padding(.horizontal, Tokens.Spacing.lg)
-      .padding(.vertical, Tokens.Spacing.md)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      // 英文版、中文历史版本等只有 Markdown 的正文：进和「这场会」同一个居中阅读列，左缘对齐，
+      // 正文封顶 `reading-measure`；拿不到结构，不画类型列（ui-polish F-03）。
+      .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+      .padding(.vertical, Tokens.V1.Space.lg)
+      .readingColumn()
+      .runtimeAccessibilityIdentifier("meeting.document.body")
     }
-    .rememberedScrollOffset(scrollOffset)
+    .rememberedScrollOffset(scrollOffset, versionedDocument: true)
   }
 }
 

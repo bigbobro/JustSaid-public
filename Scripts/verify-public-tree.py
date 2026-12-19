@@ -53,6 +53,7 @@ PUBLIC_FILES = (
     "Support/LocalModelAssets.json",
     "Support/ThirdPartyNotices.txt",
     "Support/ThirdPartyLicenses/FunASR-MODEL-LICENSE.txt",
+    "Support/ThirdPartyLicenses/OpenMDW-1.1.txt",
     "Support/ThirdPartyLicenses/Qwen3-ASR-MODEL-LICENSE.txt",
     "Support/ThirdPartyLicenses/Silero-VAD-LICENSE.txt",
 )
@@ -72,6 +73,8 @@ PUBLIC_TEMPLATE_MAP = {
 PUBLIC_SOURCE_ALIASES = {
     "Support/ThirdPartyLicenses/FunASR-MODEL-LICENSE.txt":
         "Distribution/InternalBeta/LICENSES/FunASR-MODEL-LICENSE.txt",
+    "Support/ThirdPartyLicenses/OpenMDW-1.1.txt":
+        "Distribution/InternalBeta/LICENSES/OpenMDW-1.1.txt",
     "Support/ThirdPartyLicenses/Qwen3-ASR-MODEL-LICENSE.txt":
         "Distribution/InternalBeta/LICENSES/Qwen3-ASR-MODEL-LICENSE.txt",
     "Support/ThirdPartyLicenses/Silero-VAD-LICENSE.txt":
@@ -144,6 +147,9 @@ SENSITIVE_SUFFIXES = (
     ".db",
     ".zip",
     ".tar",
+    ".bz2",
+    ".bin",
+    ".mil",
     ".gz",
 )
 
@@ -1209,6 +1215,9 @@ def run_self_test() -> int:
         workflow.write_text("name: temporary\n", encoding="utf-8")
 
         (root / "secret.pem").write_text("not-a-real-certificate\n", encoding="utf-8")
+        model_files = ("weight.bin", "model.mil", "fast32.tar.bz2")
+        for name in model_files:
+            (root / name).write_text("synthetic\n", encoding="utf-8")
 
         git_head = root / ".git" / "HEAD"
         git_head.parent.mkdir(parents=True, exist_ok=True)
@@ -1341,6 +1350,8 @@ def run_self_test() -> int:
             {"PRIVATE_PATH", "TASK1_CONSTRUCTION_WORKFLOW"},
         )
         require("secret.pem", {"SENSITIVE_ARTIFACT_EXTENSION"})
+        for name in model_files:
+            require(name, {"SENSITIVE_ARTIFACT_EXTENSION"})
         require(".git/HEAD", {"GIT_METADATA"})
         require("assignment.swift", {"CREDENTIAL_ASSIGNMENT"})
         require("token-format.txt", {"CREDENTIAL_FORMAT"})

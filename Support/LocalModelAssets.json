@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "catalogRevision": "2026-10-17.1",
+  "catalogRevision": "2026-12-14.1",
   "assets": [
     {
       "id": "qwen3-asr-0.6b-int8",
@@ -195,6 +195,102 @@
           "sha256": "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7"
         }
       ]
+    },
+    {
+      "id": "nemotron-3-diarization-fast32",
+      "revision": "25a90f97f254428d4b30374b76af9c74fdee8327",
+      "kind": "archive",
+      "displayName": "Nemotron 3 Diarization fast32",
+      "url": "https://github.com/bigbobro/JustSaid-public/releases/download/deps-nemotron-3-diarization-fast32-v2/nemotron-3-diarization-fast32-v2.tar.bz2",
+      "downloadBytes": 138169476,
+      "downloadSHA256": "ea0d9a5ee3ca1ec1b8431b8bdd8019d182fce308c1eef39d2532e1236c6a637e",
+      "archiveKind": "tar.bz2",
+      "archiveRoot": "nemotron-3-diarization-fast32-v2",
+      "allowedMembers": [
+        "learnable_sil_emb.bin",
+        "Nemotron3Diarizer_fast32.mlmodelc/analytics/coremldata.bin",
+        "Nemotron3Diarizer_fast32.mlmodelc/coremldata.bin",
+        "Nemotron3Diarizer_fast32.mlmodelc/model.mil",
+        "Nemotron3Diarizer_fast32.mlmodelc/weights/weight.bin",
+        "OpenMDW-1.1.txt",
+        "SOURCES.txt"
+      ],
+      "extract": [
+        {
+          "member": "learnable_sil_emb.bin",
+          "installPath": "Nemotron-3-Diarization-fast32/learnable_sil_emb.bin"
+        },
+        {
+          "member": "Nemotron3Diarizer_fast32.mlmodelc/analytics/coremldata.bin",
+          "installPath": "Nemotron-3-Diarization-fast32/Nemotron3Diarizer_fast32.mlmodelc/analytics/coremldata.bin"
+        },
+        {
+          "member": "Nemotron3Diarizer_fast32.mlmodelc/coremldata.bin",
+          "installPath": "Nemotron-3-Diarization-fast32/Nemotron3Diarizer_fast32.mlmodelc/coremldata.bin"
+        },
+        {
+          "member": "Nemotron3Diarizer_fast32.mlmodelc/model.mil",
+          "installPath": "Nemotron-3-Diarization-fast32/Nemotron3Diarizer_fast32.mlmodelc/model.mil"
+        },
+        {
+          "member": "Nemotron3Diarizer_fast32.mlmodelc/weights/weight.bin",
+          "installPath": "Nemotron-3-Diarization-fast32/Nemotron3Diarizer_fast32.mlmodelc/weights/weight.bin"
+        }
+      ],
+      "installedFiles": [
+        {
+          "path": "Nemotron-3-Diarization-fast32/learnable_sil_emb.bin",
+          "bytes": 2048,
+          "sha256": "d4417b3c0eabdf7c47032fac2b5b5a7ee83d819a6ddda8fd8eaf74e2b5cc4ac7"
+        },
+        {
+          "path": "Nemotron-3-Diarization-fast32/Nemotron3Diarizer_fast32.mlmodelc/analytics/coremldata.bin",
+          "bytes": 243,
+          "sha256": "7932ba85d07f09ba8feff996e1278f376a9139e31141d2827021f1c225e590ae"
+        },
+        {
+          "path": "Nemotron-3-Diarization-fast32/Nemotron3Diarizer_fast32.mlmodelc/coremldata.bin",
+          "bytes": 755,
+          "sha256": "fbc2d4dc25147427269e4774a5b8e3dd6b613e8c8458d74c7462a1a377dbae75"
+        },
+        {
+          "path": "Nemotron-3-Diarization-fast32/Nemotron3Diarizer_fast32.mlmodelc/model.mil",
+          "bytes": 501830,
+          "sha256": "e2f0cbbf88e824385475779b637c36281c5f98f339783840bdf7b3dfcd08c123"
+        },
+        {
+          "path": "Nemotron-3-Diarization-fast32/Nemotron3Diarizer_fast32.mlmodelc/weights/weight.bin",
+          "bytes": 198566016,
+          "sha256": "7353d8e7a5d29a8d15edf86dbf40bed4e82b7b8f456f302d5cdcbf850ed25358"
+        }
+      ]
+    },
+    {
+      "id": "campplus-zh-en-advanced",
+      "revision": "2026-11-19",
+      "kind": "file",
+      "displayName": "CAM++",
+      "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+      "downloadBytes": 28281165,
+      "downloadSHA256": "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+      "archiveKind": null,
+      "archiveRoot": null,
+      "allowedMembers": [
+        "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+      ],
+      "extract": [
+        {
+          "member": "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+          "installPath": "CAMPlus/campplus.onnx"
+        }
+      ],
+      "installedFiles": [
+        {
+          "path": "CAMPlus/campplus.onnx",
+          "bytes": 28281165,
+          "sha256": "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+        }
+      ]
     }
   ],
   "capabilities": [
@@ -225,6 +321,25 @@
       "required": false,
       "assetIDs": [
         "qwen3-asr-1.7b-q8-gguf"
+      ]
+    },
+    {
+      "id": "speaker-diarization",
+      "displayName": "区分发言人",
+      "summary": "可选",
+      "required": false,
+      "assetIDs": [
+        "nemotron-3-diarization-fast32"
+      ]
+    },
+    {
+      "id": "voiceprint",
+      "displayName": "CAM++",
+      "summary": "可选",
+      "required": false,
+      "assetIDs": [
+        "campplus-zh-en-advanced",
+        "silero-vad"
       ]
     }
   ],

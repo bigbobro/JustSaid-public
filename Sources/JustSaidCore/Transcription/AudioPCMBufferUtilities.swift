@@ -110,13 +110,21 @@ final class PCMBufferConverter: @unchecked Sendable {
   private var converter: AVAudioConverter?
   private var inputFormat: AVAudioFormat?
   private let primeMethod: AVAudioConverterPrimeMethod
+  private let downmix: Bool
 
-  init(outputFormat: AVAudioFormat, primeMethod: AVAudioConverterPrimeMethod = .normal) {
+  init(
+    outputFormat: AVAudioFormat, primeMethod: AVAudioConverterPrimeMethod = .normal,
+    downmix: Bool = false
+  ) {
     self.outputFormat = outputFormat
     self.primeMethod = primeMethod
+    self.downmix = downmix
   }
 
-  func convert(_ input: sending AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
+  /// 文件最后一块通知转换器排空，并将输出限制在源文件结束位置。采集继续按块取数。
+  func convert(
+    _ input: sending AVAudioPCMBuffer, finalFrameCount: AVAudioFrameCount? = nil
+  ) throws -> AVAudioPCMBuffer {
     if input.format == outputFormat {
       return try SendablePCMBuffer(copying: input).value
     }
@@ -125,13 +133,14 @@ final class PCMBufferConverter: @unchecked Sendable {
       inputFormat = input.format
       converter = AVAudioConverter(from: input.format, to: outputFormat)
       converter?.primeMethod = primeMethod
+      if downmix && input.format.channelCount > 1 { converter?.downmix = true }
     }
     guard let converter else {
       throw TranscriptionAudioError.converterUnavailable
     }
 
     let rateRatio = outputFormat.sampleRate / input.format.sampleRate
-    let frameCapacity = AVAudioFrameCount(
+    let frameCapacity = finalFrameCount ?? AVAudioFrameCount(
       ceil(Double(input.frameLength) * rateRatio) + 32
     )
     guard
@@ -145,7 +154,7 @@ final class PCMBufferConverter: @unchecked Sendable {
 
     // The converter pulls its input synchronously through a Sendable block. The caller hands the
     // buffer over (`sending`), it waits in a mutex, and the block takes it out exactly once, so the
-    // block owns nothing it did not take and a second pull reports no data.
+    // block owns nothing it did not take. Only a file's final buffer ends the stream.
     let pendingInput = Mutex<AVAudioPCMBuffer?>(input)
     var conversionError: NSError?
     let status = converter.convert(
@@ -157,7 +166,7 @@ final class PCMBufferConverter: @unchecked Sendable {
         return pending
       }
       guard let buffer else {
-        inputStatus.pointee = .noDataNow
+        inputStatus.pointee = finalFrameCount == nil ? .noDataNow : .endOfStream
         return nil
       }
       inputStatus.pointee = .haveData

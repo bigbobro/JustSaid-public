@@ -62,6 +62,12 @@ private let runtimeAccessibilityProbesEnabled: Bool = {
 }()
 
 extension View {
+  /// 圆点中心对齐首行大写字母的中线，随正文字号缩放。
+  func firstLineBullet(fontSize: CGFloat) -> some View {
+    let halfCapHeight = NSFont.systemFont(ofSize: fontSize).capHeight / 2
+    return alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + halfCapHeight }
+  }
+
   @ViewBuilder
   func runtimeAccessibilityIdentifier(
     _ identifier: String, tracksHitRegion: Bool = false, probeLabel: String? = nil
@@ -123,11 +129,21 @@ public enum NoticeLevel: Sendable {
   var isFullBleed: Bool { self == .interrupt }
 }
 
+/// 提示条的两档疏密。`.regular` 是页面级提示；`.compact` 给表单里、栏里的细带
+/// （`type-meta`、`radius-sm`、`control-h-sm`，ui-polish E-05）。
+public enum NoticeDensity: Sendable {
+  case regular
+  case compact
+}
+
+/// 正文一律 `color-ink`，只有图标带级别色。整条封顶 `notice-max-w`，按钮跟在文字后面
+/// 隔 `space-md`，不推到行尾（ui-polish B-10、E-05）；打断级仍整宽。
 public struct NoticeShell<Trailing: View>: View {
   let level: NoticeLevel
   let systemImage: String
   let text: String
   let detail: String?
+  let density: NoticeDensity
   @ViewBuilder var trailing: () -> Trailing
 
   public init(
@@ -135,19 +151,30 @@ public struct NoticeShell<Trailing: View>: View {
     systemImage: String,
     text: String,
     detail: String? = nil,
+    density: NoticeDensity = .regular,
     @ViewBuilder trailing: @escaping () -> Trailing
   ) {
     self.level = level
     self.systemImage = systemImage
     self.text = text
     self.detail = detail
+    self.density = density
     self.trailing = trailing
   }
 
+  private var isCompact: Bool { density == .compact }
+  private var textStyle: Tokens.V1.TextStyle { isCompact ? Tokens.V1.Text.meta : Tokens.V1.Text.body }
+  private var rowSpacing: CGFloat { isCompact ? Tokens.V1.Space.xs : Tokens.V1.Space.sm }
+
+  private var cornerRadius: CGFloat {
+    if level.isFullBleed { return 0 }
+    return isCompact ? Tokens.V1.Radius.sm : Tokens.V1.Radius.md
+  }
+
   public var body: some View {
-    HStack(spacing: Tokens.V1.Space.sm) {
+    HStack(spacing: rowSpacing) {
       Image(systemName: systemImage)
-        .font(.system(size: Tokens.V1.Text.body.size))
+        .font(.system(size: textStyle.size))
         .foregroundStyle(level.iconColor)
         .accessibilityHidden(true)
       Text(text)
@@ -159,17 +186,28 @@ public struct NoticeShell<Trailing: View>: View {
           .foregroundStyle(level.textColor.opacity(0.7))
           .fixedSize()
       }
-      Spacer(minLength: Tokens.V1.Space.xs)
-      trailing()
+      // 内边距加在按钮组外面:直接挂在多颗按钮上会每颗各加一份,按钮之间也成了 space-md。
+      // 字到第一颗 space-md,按钮之间仍是行内间距(收尾修补,#492 评审实测 12 变 16)。
+      if Trailing.self != EmptyView.self {
+        HStack(spacing: rowSpacing) { trailing() }
+          .padding(.leading, Tokens.V1.Space.md - rowSpacing)
+      }
     }
-    .font(Tokens.V1.Text.body.font)
-    .padding(.horizontal, level.isFullBleed ? Tokens.V1.Space.lg : Tokens.V1.Space.sm)
-    .padding(.vertical, Tokens.V1.Space.xs)
-    .frame(minHeight: Tokens.V1.Size.control + Tokens.V1.Space.xs)
+    .font(textStyle.font)
+    .padding(
+      .horizontal,
+      level.isFullBleed ? Tokens.V1.Space.lg : (isCompact ? Tokens.V1.Space.xs : Tokens.V1.Space.sm)
+    )
+    .padding(.vertical, isCompact ? Tokens.V1.Space.s2xs : Tokens.V1.Space.xs)
+    .frame(
+      minHeight: isCompact ? Tokens.V1.Size.controlSm : Tokens.V1.Size.control + Tokens.V1.Space.xs,
+      alignment: .leading
+    )
+    .frame(
+      maxWidth: level.isFullBleed ? .infinity : Tokens.V1.Size.noticeMaxWidth, alignment: .leading
+    )
+    .background(level.background, in: RoundedRectangle(cornerRadius: cornerRadius))
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(
-      level.background,
-      in: RoundedRectangle(cornerRadius: level.isFullBleed ? 0 : Tokens.V1.Radius.md))
     .accessibilityElement(children: .contain)
   }
 }
@@ -384,160 +422,16 @@ struct BreathingDots: View {
   }
 }
 
-/// 快捷键内联展示（`.kbd`）：等宽字体 + 浅底描边，不写成说明文字。
-struct KeycapView: View {
-  let label: String
-
-  var body: some View {
-    Text(label)
-      .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
-      .foregroundStyle(Tokens.Color.ink3)
-      .padding(.horizontal, Tokens.Spacing.xxs)
-      .padding(.vertical, Tokens.Spacing.hairline)
-      .background(
-        // P1:键帽是浮在卡片上的最小单元,深色走 surface2 亮一档,不然沉入底里。
-        RoundedRectangle(cornerRadius: 4)
-          .fill(Tokens.Color.surface2)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: 4)
-          .stroke(Tokens.Color.surface2Line, lineWidth: 1)
-      )
-  }
-}
-
-/// 工具栏胶囊按钮样式（`.btn` / `.btn.acc`）。
-struct ToolbarPillButtonStyle: ButtonStyle {
-  var isAccent = false
-  /// 录制语义强调档(08-09 R1/R1'''):录制中身处会议库时,「返回驾驶舱」用中性底 +
-  /// cue 橙描边/文字 + 流动扫光(周期渐变扫过,传达"回去继续开会")。
-  /// 色彩口径:用户拍板不用录制红(过重且与 rec 录制指示语义混淆),也不用 warn
-  /// 警示橙,定 Claude 品牌橙 cue;扫光在 Reduce Motion 下退化为静态描边。
-  var isRecording = false
-  /// 录制档的扫光只在真正在录时走;整场暂停中停掉(连同 30 帧/秒的走帧),留静态橙描边/橙字。
-  var sweeps = true
-
-  func makeBody(configuration: Configuration) -> some View {
-    PillBody(
-      configuration: configuration, isAccent: isAccent, isRecording: isRecording, sweeps: sweeps)
-  }
-
-  /// 悬停态要存 `@State`，而 `ButtonStyle` 自己不是 `View`、存不住状态——
-  /// 所以样式的实体落在这个内嵌视图里。
-  ///
-  /// 桌面端「能点的东西鼠标扫过去要有反应」是 macOS 的基本礼貌：原先只有按压态，
-  /// 移上去毫无动静，一排胶囊看着像标签而不是按钮。
-  private struct PillBody: View {
-    let configuration: ButtonStyleConfiguration
-    let isAccent: Bool
-    let isRecording: Bool
-    let sweeps: Bool
-
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovering = false
-
-    /// 禁用态（「正在启动…」「正在保存…」）不给悬停反馈：它不可点，亮起来是撒谎。
-    private var isHighlighted: Bool { isHovering && isEnabled }
-
-    private var isEmphasized: Bool { isAccent || isRecording }
-
-    private var fillColor: Color {
-      if isAccent {
-        return isHighlighted ? Tokens.Color.acHi : Tokens.Color.ac
-      }
-      // 录制档底色与中性胶囊一致,强调交给描边/文字/扫光(R1' 用户实测:纯红底过重)。
-      return isHighlighted ? Tokens.Color.pane : Tokens.Color.card
-    }
-
-    private var strokeColor: Color {
-      if isRecording {
-        return Tokens.Color.cue
-      }
-      if isAccent {
-        return Tokens.Color.acDeep
-      }
-      return isHighlighted ? Tokens.Color.hoverStroke : Tokens.Color.line
-    }
-
-    private var labelColor: Color {
-      if isAccent {
-        return Tokens.Color.onAccent
-      }
-      if isRecording {
-        return Tokens.Color.cue
-      }
-      return Tokens.Color.ink2
-    }
-
-    var body: some View {
-      configuration.label
-        .opacity(isEnabled ? 1 : 0.45)
-        .font(
-          .system(size: Tokens.FontSize.uiEmphasis, weight: isEmphasized ? .semibold : .regular)
-        )
-        .foregroundStyle(labelColor)
-        .padding(.horizontal, Tokens.Spacing.sm)
-        .padding(.vertical, Tokens.Spacing.xxs)
-        .background(
-          RoundedRectangle(cornerRadius: Tokens.Radius.control)
-            .fill(fillColor)
-        )
-        .overlay(
-          RoundedRectangle(cornerRadius: Tokens.Radius.control)
-            .stroke(strokeColor, lineWidth: 1)
-        )
-        .overlay {
-          // 流动扫光:cue 橙渐变带 1.4s 扫过一次(带宽 0.7,峰值 0.45)。
-          // 用 TimelineView 驱动:ButtonStyle 内嵌视图的 onAppear+withAnimation 会被
-          // 首次渲染事务吞掉(实测不动),TimelineView 只要可见就持续走帧,没有这个坑。
-          // Reduce Motion 下不挂这层,保留静态橙描边/橙字。
-          if isRecording && sweeps && !reduceMotion {
-            TimelineView(.animation(minimumInterval: loopAnimationFrameInterval)) { context in
-              let period: TimeInterval = Tokens.Motion.sweep
-              let phase =
-                context.date.timeIntervalSinceReferenceDate
-                .truncatingRemainder(dividingBy: period) / period
-              // 扫光带从胶囊左外(-0.7)匀速移向右外(1.0):带尾出界即一轮结束。
-              let leading = -0.7 + phase * 1.7
-              RoundedRectangle(cornerRadius: Tokens.Radius.control)
-                .fill(
-                  LinearGradient(
-                    colors: [.clear, Tokens.Color.cue.opacity(0.45), .clear],
-                    startPoint: UnitPoint(x: leading, y: 0.5),
-                    endPoint: UnitPoint(x: leading + 0.7, y: 0.5)
-                  )
-                )
-                .allowsHitTesting(false)
-            }
-            .runtimeAccessibilityIdentifier("toolbar.pill.sweep")
-          }
-        }
-        .opacity(configuration.isPressed ? 0.7 : 1)
-        .tokenShadow(Tokens.Shadow.sh1)
-        .onHover { isHovering = $0 }
-        .animation(
-          reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHighlighted)
-    }
-  }
-}
-
-extension ButtonStyle where Self == ToolbarPillButtonStyle {
-  static var toolbarPill: ToolbarPillButtonStyle { ToolbarPillButtonStyle() }
-  static var toolbarPillAccent: ToolbarPillButtonStyle { ToolbarPillButtonStyle(isAccent: true) }
-  static var toolbarPillRecording: ToolbarPillButtonStyle {
-    ToolbarPillButtonStyle(isRecording: true)
-  }
-  /// 录制胶囊的暂停态:同一套橙描边/橙字,不扫光。
-  static var toolbarPillRecordingPaused: ToolbarPillButtonStyle {
-    ToolbarPillButtonStyle(isRecording: true, sweeps: false)
-  }
+/// 旧胶囊按钮的名字，在定义处改成 V1 画法（ui-polish E-03）：`toolbarPill` 是描边按钮，
+/// `toolbarPillAccent` 是这一屏的主按钮（`color-primary` 实底）。调用处随各区域票改成 v1 名。
+extension ButtonStyle where Self == V1ButtonStyle {
+  static var toolbarPill: V1ButtonStyle { .v1Outline }
+  static var toolbarPillAccent: V1ButtonStyle { .v1Primary }
 }
 
 /// 纯文字动作按钮的悬停态:没有描边 chrome 的文字按钮(横幅动作、行内「重试」)
 /// 扫过加下划线,120ms easeOut,按压降不透明度——下划线不增布局尺寸,
-/// 横幅高度断言不受影响。与 ToolbarPillButtonStyle 分工:有 chrome 的用 toolbarPill,
-/// 纯文字的用这个。
+/// 横幅高度断言不受影响。有 chrome 的用 V1 按钮,纯文字的用这个。
 struct TextActionHoverStyle: ButtonStyle {
   func makeBody(configuration: Configuration) -> some View {
     HoverBody(configuration: configuration)
@@ -915,7 +809,7 @@ struct TranscriptAnchorChip: View {
   @State private var isHovering = false
 
   var body: some View {
-    // 时间戳按 meeting.html:贴卡右内缘的等宽数字,没有时钟图标也没有药丸底。
+    // 时间戳贴卡右内缘的等宽数字,没有时钟图标也没有药丸底。
     // 原来是「⊙ 30:44」加一层 acSoft 底,一张卡里三五个,右边糊成一排小药丸。
     // 悬停才显出可点:加下划线,不再靠底色。
     Text(label)
@@ -925,42 +819,6 @@ struct TranscriptAnchorChip: View {
       .underline(isHovering)
       .onHover { isHovering = $0 }
     .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
-  }
-}
-
-/// 状态胶囊徽章(2026-08-20 批2 收编:库三个同构手写徽章的公共结构)。
-/// 语义色由调用方给;描边统一 0.45 半透(收敛此前 0.4/0.45 两种手写 alpha);
-/// 需要垫底的(完备度徽章)传 fill,纯描边的不传。
-public struct StatusCapsuleBadge: View {
-  public let label: String
-  public let color: Color
-  public var fontSize: CGFloat = Tokens.FontSize.secondary
-  public var fill: Color?
-
-  public init(
-    label: String,
-    color: Color,
-    fontSize: CGFloat? = nil,
-    fill: Color? = nil
-  ) {
-    self.label = label
-    self.color = color
-    self.fontSize = fontSize ?? Tokens.FontSize.secondary
-    self.fill = fill
-  }
-
-  public var body: some View {
-    Text(label)
-      .font(.system(size: fontSize, weight: .semibold))
-      .foregroundStyle(color)
-      .padding(.horizontal, Tokens.Spacing.xsm)
-      .padding(.vertical, Tokens.Spacing.hairline)
-      .background {
-        if let fill {
-          Capsule().fill(fill)
-        }
-      }
-      .overlay(Capsule().stroke(color.opacity(0.45), lineWidth: 1))
   }
 }
 
@@ -1003,7 +861,7 @@ struct SectionHeaderRow: View {
   var subtitleIdentifier: String? = nil
 
   var body: some View {
-    // 卡头按 meeting.html:标题是深色小标题,计数与副题一起贴右内缘,不是标题旁边的徽章。
+    // 卡头:标题是深色小标题,计数与副题一起贴右内缘,不是标题旁边的徽章。
     // 原来标题用 ink3 小字 + 紧贴的计数圆圈,一屏几张卡下来分不出哪是标题哪是内容。
     HStack(spacing: Tokens.V1.Space.xs) {
       Text(title)
@@ -1038,16 +896,12 @@ private struct OptionalIdentifier: ViewModifier {
   }
 }
 
-/// 小号轮廓动作钮(2026-08-20 批2 收编:转写抽屉「关闭/折叠」两份手写复制)。
-/// 图标+文字、chip 圆角描边、悬停加深(120ms easeOut,Reduce Motion 兜底),悬停态自持。
+/// 带字形的描边动作钮（转写「回到最新」）。画法就是 `.v1Outline` 加字形（ui-polish E-03）。
 public struct OutlineActionButton: View {
   public let icon: String
   public let title: String
   public var keyboardShortcut: KeyboardShortcut?
   public let action: () -> Void
-
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var isHovering = false
 
   public init(
     icon: String,
@@ -1063,93 +917,15 @@ public struct OutlineActionButton: View {
 
   public var body: some View {
     let button = Button(action: action) {
-      HStack(spacing: Tokens.Spacing.xxs) {
-        Image(systemName: icon)
-          .accessibilityHidden(true)
-        Text(title)
-      }
-      .font(.system(size: Tokens.FontSize.secondary))
-      .foregroundStyle(isHovering ? Tokens.Color.ink2 : Tokens.Color.ink3)
-      .padding(.horizontal, Tokens.Spacing.xxs)
-      .overlay(
-        RoundedRectangle(cornerRadius: Tokens.Radius.chip)
-          .stroke(
-            isHovering ? Tokens.Color.hoverStroke : Tokens.Color.line,
-            lineWidth: 1
-          )
-      )
-      .onHover { isHovering = $0 }
-      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
+      Label(title, systemImage: icon)
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.v1Outline)
 
     if let keyboardShortcut {
       button.keyboardShortcut(keyboardShortcut)
     } else {
       button
     }
-  }
-}
-
-/// 缩略窗胶囊按钮样式(2026-08-20 批2 由 CompactOverlayView 本地实现并入组件库,
-/// 与 toolbarPill 家族同一悬停纪律:0.12s easeOut、Reduce Motion 不动画)。
-/// 强调款(标记)悬停软底加深一档;素款悬停从透明底浮出面板底,
-/// 让 .ultraThinMaterial 上的描边框读作「能点的按钮」而不是标签。
-public struct CompactPillButtonStyle: ButtonStyle {
-  public var isAccent = false
-
-  public init(isAccent: Bool = false) {
-    self.isAccent = isAccent
-  }
-
-  public func makeBody(configuration: Configuration) -> some View {
-    PillBody(configuration: configuration, isAccent: isAccent)
-  }
-
-  private struct PillBody: View {
-    let configuration: ButtonStyleConfiguration
-    let isAccent: Bool
-
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovering = false
-
-    private var fillColor: Color {
-      if isAccent {
-        return isHovering ? Tokens.Color.washMark : Tokens.Color.acSoft
-      }
-      return isHovering ? Tokens.Color.pane : Color.clear
-    }
-
-    private var strokeColor: Color {
-      if isAccent {
-        return isHovering ? Tokens.Color.acHi : Tokens.Color.acLine
-      }
-      return isHovering ? Tokens.Color.hoverStroke : Tokens.Color.line
-    }
-
-    var body: some View {
-      configuration.label
-        .opacity(isEnabled ? 1 : 0.45)
-        .padding(.horizontal, Tokens.Spacing.sm)
-        .padding(.vertical, Tokens.Spacing.xxs)
-        .background(RoundedRectangle(cornerRadius: Tokens.Radius.control).fill(fillColor))
-        .overlay(
-          RoundedRectangle(cornerRadius: Tokens.Radius.control).stroke(strokeColor, lineWidth: 1)
-        )
-        .opacity(configuration.isPressed ? 0.7 : 1)
-        .onHover { isHovering = $0 }
-        .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
-    }
-  }
-}
-
-extension ButtonStyle where Self == CompactPillButtonStyle {
-  /// 缩略窗素款胶囊。
-  public static var compactPill: CompactPillButtonStyle { CompactPillButtonStyle() }
-  /// 缩略窗强调款胶囊(标记重点)。
-  public static var compactPillAccent: CompactPillButtonStyle {
-    CompactPillButtonStyle(isAccent: true)
   }
 }
 

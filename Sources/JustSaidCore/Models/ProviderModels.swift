@@ -483,7 +483,17 @@ public struct ProviderDescriptor: Identifiable, Hashable, Sendable {
   }
 }
 
+// 仅用于识别已经展示的值。运行时代次不落盘，也不参与配置内容比较。
+struct CredentialOrigin: Equatable, Sendable {
+  var version: UInt64 = 0
+  // 绑定展示时所指渠道及其代次。凭证改动也递增该代次，提交时不能重新取当前值。
+  var channelID: String?
+  var target: UInt64 = 0
+  static func == (_: Self, _: Self) -> Bool { true }
+}
+
 public struct RoleProviderBinding: Equatable, Identifiable, Sendable {
+  var credentialOrigin = CredentialOrigin()
   public var role: ProviderRole
   public var providerID: String
   public var baseURL: String
@@ -506,8 +516,8 @@ public struct RoleProviderBinding: Equatable, Identifiable, Sendable {
   /// Cloudflare R2 非密字段。凭证(Access Key / Secret Key)只进钥匙串,绝不可进 meeting.json。
   public var r2AccountID: String?
   public var r2Bucket: String?
-  /// 火山录音文件识别模型版本(2026-07-30 新控制台迁移):nil 等价 2.0(volc.seedasr.auc)。
-  /// 1.0(volc.bigasr.auc)额度更充裕(实测 120h vs 20h),质量对测后由用户定默认。
+  /// 火山录音文件识别模型版本(2026-07-30 新控制台迁移):nil 等价产品默认 1.0(volc.bigasr.auc),
+  /// 见 `selectedASRResourceID`;2.0 是 volc.seedasr.auc。
   public var asrResourceID: String?
   /// 会中速记默认按会议语言选本地引擎；用户在设置里点选具体引擎后改为 false。
   /// 旧配置没有该字段，nil 按自动路由迁移。
@@ -660,6 +670,7 @@ extension RoleProviderBinding: Codable {
 /// 凭证值绝不进本结构体(它会整体序列化进 UserDefaults):只保存 `secretReference`
 /// 这个 Keychain 账户基址,实际账户为 `\(secretReference).\(slot)`。
 public struct ProviderChannel: Codable, Equatable, Identifiable, Sendable {
+  var credentialOrigin = CredentialOrigin()
   /// 稳定、不可复用的 UUID 字符串;编辑渠道不得改变它。
   public var id: String
   /// 用户可见名称,用于错误诊断与渠道列表。
@@ -685,6 +696,10 @@ public struct ProviderChannel: Codable, Equatable, Identifiable, Sendable {
   public var modelDisplayNames: [String: String]?
   /// ChatGPT 账户渠道的模型级推理档位(slug → 档位);缺某个 slug 表示该模型档位未知。
   public var modelReasoningLevels: [String: [ReasoningEffortLevel]]?
+  /// 只读本渠道账户,不回落迁移来源账户、也不回落按角色/服务商/地址派生的旧账户。
+  /// 新建渠道和改目标(换服务商或换源)并重填密钥时置真(ui-polish D-13),渠道只用自己这次填的鉴权。
+  /// 可选键,旧版本忽略;存量渠道没改过目标的保持兼容读取。
+  public var readsOwnSecretsOnly = false
 
   public init(
     id: String,
@@ -731,7 +746,7 @@ extension ProviderChannel {
   private enum CodingKeys: String, CodingKey {
     case id, name, providerID, baseURL, appID, secretReference, legacySecretAccountBase
     case supportedRoles, availableModels, supportedReasoningLevels, reasoningLevels
-    case modelDisplayNames, modelReasoningLevels
+    case modelDisplayNames, modelReasoningLevels, readsOwnSecretsOnly
   }
 
   public init(from decoder: Decoder) throws {
@@ -762,6 +777,8 @@ extension ProviderChannel {
     modelReasoningLevels = try container.decodeIfPresent(
       [String: [String]].self, forKey: .modelReasoningLevels
     )?.mapValues { $0.compactMap(ReasoningEffortLevel.init(rawValue:)).sorted() }
+    readsOwnSecretsOnly =
+      try container.decodeIfPresent(Bool.self, forKey: .readsOwnSecretsOnly) ?? false
   }
 
   public func encode(to encoder: Encoder) throws {
@@ -784,6 +801,36 @@ extension ProviderChannel {
     try container.encodeIfPresent(
       modelReasoningLevels?.mapValues { $0.sorted().map(\.rawValue) },
       forKey: .modelReasoningLevels)
+    if readsOwnSecretsOnly {
+      try container.encode(true, forKey: .readsOwnSecretsOnly)
+    }
+  }
+}
+
+/// 渠道凭证对准的目标:服务商加接口地址的源(协议、主机、端口;默认端口与写明的默认端口等价,
+/// 同 `SameOriginRedirect.allows`)。同一主机只改路径不算换目标;地址解析不出主机时按原文比较。
+/// 换目标后旧密钥不能再发往新目标(ui-polish D-13)。
+public struct ChannelSecretTarget: Equatable, Sendable {
+  public let providerID: String
+  public let origin: String
+
+  public init(providerID: String, baseURL: String) {
+    self.providerID = providerID
+    let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let url = URL(string: trimmed), let scheme = url.scheme?.lowercased(),
+      let host = url.host()?.lowercased(), !host.isEmpty
+    {
+      let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : -1)
+      origin = "\(scheme)://\(host):\(port)"
+    } else {
+      origin = trimmed
+    }
+  }
+}
+
+extension ProviderChannel {
+  public var secretTarget: ChannelSecretTarget {
+    ChannelSecretTarget(providerID: providerID, baseURL: baseURL)
   }
 }
 
@@ -1018,6 +1065,8 @@ public struct ProviderConfiguration: Codable, Equatable, Sendable {
   /// 会中速记的 Pro 模式开关(PR-08):记的是用户的选择,只对「自动」与 Qwen3-ASR 生效。
   /// nil = 关(旧配置与旧格式都解码为 nil);关掉写回 nil,旧版本忽略此键。
   public var liveProModeEnabled: Bool?
+  /// 只保存用户的选择。旧配置和关闭时都没有这个键。
+  public var speakerDiarizationEnabled: Bool?
   /// 旧格式解码保留(迁移输入)。非 nil 时本值是"旧表示":`bindings` 原样返回它,
   /// 编码也只写 `bindings` 键——验证夹具借此继续构造旧格式数据。
   public var legacyBindings: [RoleProviderBinding]?
@@ -1138,6 +1187,7 @@ public struct ProviderConfiguration: Codable, Equatable, Sendable {
     case slowSummarySelection
     case meetingQASelection
     case liveProModeEnabled
+    case speakerDiarizationEnabled
     case bindings
   }
 
@@ -1157,6 +1207,8 @@ public struct ProviderConfiguration: Codable, Equatable, Sendable {
       meetingQASelection = try container.decodeIfPresent(
         RoleChannelSelection.self, forKey: .meetingQASelection)
       liveProModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .liveProModeEnabled)
+      speakerDiarizationEnabled = try container.decodeIfPresent(
+        Bool.self, forKey: .speakerDiarizationEnabled)
       legacyBindings = nil
     } else if let legacy = try container.decodeIfPresent(
       [RoleProviderBinding].self,
@@ -1193,5 +1245,6 @@ public struct ProviderConfiguration: Codable, Equatable, Sendable {
     try container.encodeIfPresent(slowSummarySelection, forKey: .slowSummarySelection)
     try container.encodeIfPresent(meetingQASelection, forKey: .meetingQASelection)
     try container.encodeIfPresent(liveProModeEnabled, forKey: .liveProModeEnabled)
+    try container.encodeIfPresent(speakerDiarizationEnabled, forKey: .speakerDiarizationEnabled)
   }
 }

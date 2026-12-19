@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Synchronization
 
 /// 界面用哪个时区显示时间。
 ///
@@ -83,10 +84,10 @@ public final class DisplayTimeZone: ObservableObject {
   /// 用检测到的新时区替换。
   public func adopt(_ zone: TimeZone) {
     pinned = zone
+    SystemTimeZone.update(from: self)
     defaults.set(zone.identifier, forKey: Key.pinned)
     defaults.removeObject(forKey: Key.declined)
     drift = nil
-    ChineseDateText.invalidateFormatterCache()
   }
 
   /// 保留正在用的,并记住这个决定。
@@ -124,18 +125,10 @@ public final class DisplayTimeZone: ObservableObject {
 /// 界面格式化取时区的入口。默认跟着 `DisplayTimeZone` 走;
 /// 没装配时(截图装置、纯逻辑验证)退回本机时区。
 public enum SystemTimeZone {
-  private static let lock = NSLock()
-  nonisolated(unsafe) private static var resolver: (() -> TimeZone)?
-  nonisolated(unsafe) private static var override: TimeZone?
+  private static let zones = Mutex<(pinned: TimeZone?, override: TimeZone?)>((nil, nil))
 
   public static var current: TimeZone {
-    lock.lock()
-    let resolver = resolver
-    let override = override
-    lock.unlock()
-    if let override { return override }
-    if let resolver { return resolver() }
-    return DisplayTimeZone.machineTimeZone()
+    zones.withLock { $0.override ?? $0.pinned } ?? DisplayTimeZone.machineTimeZone()
   }
 
   /// 跟着显示时区走的日历。`Calendar.current` 同样认 TZ,
@@ -147,19 +140,24 @@ public enum SystemTimeZone {
     return calendar
   }
 
-  /// App 启动时把显示时区接进来。
-  public static func use(_ store: DisplayTimeZone) {
-    lock.lock()
-    resolver = { MainActor.assumeIsolated { store.pinned } }
-    lock.unlock()
+  // 仅装配时和 adopt 时在主 actor 上确认来源,截图等临时实例不能改写显示时区。
+  @MainActor private static weak var installed: DisplayTimeZone?
+
+  @MainActor public static func use(_ store: DisplayTimeZone) {
+    installed = store
+    update(from: store)
+  }
+
+  @MainActor fileprivate static func update(from store: DisplayTimeZone) {
+    guard installed === store else { return }
+    let zone = store.pinned
+    zones.withLock { $0.pinned = zone }
     ChineseDateText.invalidateFormatterCache()
   }
 
   /// 仅供验证装置摆出不同时区。传 nil 还原。
   public static func setOverrideForVerification(_ zone: TimeZone?) {
-    lock.lock()
-    override = zone
-    lock.unlock()
+    zones.withLock { $0.override = zone }
     ChineseDateText.invalidateFormatterCache()
   }
 }

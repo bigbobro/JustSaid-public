@@ -8,25 +8,35 @@ extension MeetingLibraryView {
   /// 说话人命名行(F2)。
   ///
   /// 痛点实证:A/B 仲裁时「这个参数收集的责任人到底是 张三 还是 李四」无法定论,
-  /// 因为我方转写通篇只有「发言人 N」。填一次真名,这场会的转写与后续重生成的纪要都认得人。
+  /// 因为我方转写通篇只有「发言人 N」。填一次真名,这场会的转写就认得人
+  /// (纪要请求只带编号,local-voiceprint-naming 票 01)。
   /// 转写还没跑出来时整行不出现——没有发言人可命名。
   @ViewBuilder
   func transcriptFilterRow(_ item: MeetingLibraryItem) -> some View {
+    TranscriptExclusionNotice(item: item) { dismissed, dismiss in
+      transcriptControls(item, dismissed: dismissed, dismiss: dismiss)
+    }
+    .id(item.id)
+  }
+
+  @ViewBuilder
+  private func transcriptControls(
+    _ item: MeetingLibraryItem, dismissed: Bool, dismiss: @escaping () -> Void
+  ) -> some View {
     // 出错信息也挂在这一行:命名行只在「有非我说话人」时才出现,而右键更正对每一段都开放
     // (包括「我」的段落)。只靠命名行报错,通篇都是「我」的会议就会静默失败——
     // 那正是 speakerNameError 存在要防的事。
     let overrideError = model.speakerNameError
     let contextRevision = model.transcriptContextRevision
     let normalizedQuery = normalizedTranscriptSearchQuery
-    let transcriptRows = model.transcriptRows(for: item)
-    let filteredCount = TranscriptDocumentView.filtering(
-      transcriptRows, to: model.speakerFilters, matching: normalizedQuery
+    let filteredCount = normalizedQuery.isEmpty ? 0 : TranscriptDocumentView.filtering(
+      model.transcriptRows(for: item), to: model.speakerFilters, matching: normalizedQuery
     ).reduce(into: 0) { count, row in
       if case .speech = row { count += 1 }
     }
     let excludedRangeCount = item.excludedRanges.count
     let excludedSpeakerCount = item.excludedSpeakers.count
-    let hasExclusions = excludedRangeCount > 0 || excludedSpeakerCount > 0
+    let hasExclusions = !dismissed && (excludedRangeCount > 0 || excludedSpeakerCount > 0)
     let hasFilterCombination =
       !normalizedQuery.isEmpty
       || !model.speakerFilters.isEmpty
@@ -37,7 +47,7 @@ extension MeetingLibraryView {
       || model.exclusionError != nil
       || overrideError != nil
     {
-      VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         if isTranscriptSearchPresented {
           HStack(spacing: Tokens.Spacing.xs) {
             Image(systemName: "magnifyingglass")
@@ -53,15 +63,13 @@ extension MeetingLibraryView {
                 return .handled
               }
               .runtimeAccessibilityIdentifier("transcript.search.field")
-            Text(
-              normalizedQuery.isEmpty
-                ? "共 \(filteredCount) 条"
-                : "命中 \(filteredCount) 条"
-            )
-            .font(.system(size: Tokens.FontSize.secondary, weight: .semibold))
-            .foregroundStyle(Tokens.Color.ink3)
-            .fixedSize(horizontal: true, vertical: false)
-            .runtimeAccessibilityIdentifier("transcript.search.count")
+            if !normalizedQuery.isEmpty {
+              Text("命中 \(filteredCount) 条")
+                .font(Tokens.V1.Text.meta.font)
+                .foregroundStyle(Tokens.V1.Color.ink3)
+                .fixedSize(horizontal: true, vertical: false)
+                .runtimeAccessibilityIdentifier("transcript.search.count")
+            }
             Button {
               closeTranscriptSearch()
             } label: {
@@ -87,34 +95,14 @@ extension MeetingLibraryView {
           )
         }
         if hasFilterCombination {
-          HStack(spacing: Tokens.Spacing.xs) {
-            Text("当前呈现")
-              .font(.system(size: Tokens.FontSize.secondary, weight: .semibold))
-              .foregroundStyle(Tokens.Color.ink3)
-            if !normalizedQuery.isEmpty {
-              TranscriptFilterStatePill(
-                text: "搜索：\(normalizedQuery) · \(filteredCount) 条",
-                identifier: "transcript.filter-summary.search"
-              )
-            }
-            if !model.speakerFilters.isEmpty {
-              TranscriptFilterStatePill(
-                text: "只看：\(model.speakerFilters.sorted().joined(separator: "、"))",
-                identifier: "transcript.filter-summary.speaker"
-              )
-            }
-            if hasExclusions {
-              TranscriptFilterStatePill(
-                text: exclusionStateLabel(
-                  rangeCount: excludedRangeCount,
-                  speakerCount: excludedSpeakerCount
-                ),
-                identifier: "transcript.filter-summary.excluded"
-              )
-            }
-            Spacer(minLength: 0)
-          }
-          .runtimeAccessibilityIdentifier("transcript.filter-summary")
+          TranscriptFilterSummary(
+            query: normalizedQuery, count: filteredCount, speakers: model.speakerFilters,
+            exclusion: hasExclusions ? exclusionStateLabel(
+              rangeCount: excludedRangeCount, speakerCount: excludedSpeakerCount
+            ) : nil,
+            dismiss: dismiss,
+            clearSearch: closeTranscriptSearch, clearSpeakers: model.clearSpeakerFilters
+          )
         }
         if let exclusionError = model.exclusionError {
           Text(exclusionError)
@@ -127,26 +115,6 @@ extension MeetingLibraryView {
             .font(.system(size: Tokens.FontSize.secondary))
             .foregroundStyle(Tokens.Color.warn)
             .fixedSize(horizontal: false, vertical: true)
-        }
-        if !model.speakerFilters.isEmpty {
-          // 一人一枚,各自可摘。多选之后「清除」必须分得清是摘谁——
-          // 只给一颗总的清除,选了三个人想去掉一个就只能全清重来。
-          HStack(spacing: Tokens.Spacing.xs) {
-            ForEach(model.speakerFilters.sorted(), id: \.self) { filter in
-              SpeakerFilterChip(filter: filter) {
-                model.toggleSpeakerFilter(filter)
-              }
-            }
-            if model.speakerFilters.count > 1 {
-              Button("全部看回来") { model.clearSpeakerFilters() }
-                .buttonStyle(.textAction)
-                .font(.system(size: Tokens.FontSize.secondary))
-            }
-            Text("其余发言暂时藏起来了，原文没有改动。")
-              .font(.system(size: Tokens.FontSize.secondary))
-              .foregroundStyle(Tokens.Color.ink3)
-            Spacer(minLength: 0)
-          }
         }
         // 高亮常驻条与「只看」同款纪律:隐蔽状态必须可见。两者互斥(model 里结算),
         // 不会同时出现;高亮对象在当前行集里一段都没有时整条不出现。
@@ -173,73 +141,85 @@ extension MeetingLibraryView {
           .id("\(pending.item.id):\(pending.item.transcriptFingerprint ?? "")")
         }
       }
-      .padding(.horizontal, Tokens.Spacing.lg)
-      .padding(.vertical, Tokens.Spacing.sm)
+      .padding(.horizontal, Tokens.V1.Space.lg)
+      .padding(.vertical, Tokens.V1.Space.sm)
       .frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 }
 
-// MARK: - 列表行
-
-/// 「只看：某人」筛选 chip:点击清除筛选;悬停描边加深(可点元素悬停态纪律)。
-private struct SpeakerFilterChip: View {
-  let filter: String
-  let onClear: () -> Void
-  @Environment(\.accessibilityReduceMotion) var reduceMotion
-  @State private var isHovering = false
+/// 搜索和只看可以直接解除。排除写在会议记录里，关闭胶囊只收起提示。
+private struct TranscriptExclusionNotice<Content: View>: View {
+  let item: MeetingLibraryItem
+  let content: (Bool, @escaping () -> Void) -> Content
+  @State private var dismissed = false
 
   var body: some View {
-    Button(action: onClear) {
-      HStack(spacing: Tokens.Spacing.xxs) {
-        Text("只看：\(filter)")
-          .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-        Image(systemName: "xmark")
-          .font(.system(size: Tokens.FontSize.glyphTiny, weight: .bold))
+    content(dismissed, { dismissed = true })
+      .onChange(of: item.excludedRanges) { _, _ in dismissed = false }
+      .onChange(of: item.excludedSpeakers) { _, _ in dismissed = false }
+  }
+}
+
+package struct TranscriptFilterSummary: View {
+  let query: String
+  let count: Int
+  let speakers: Set<String>
+  let exclusion: String?
+  let dismiss: () -> Void
+  let clearSearch: () -> Void
+  let clearSpeakers: () -> Void
+
+  package init(
+    query: String, count: Int, speakers: Set<String>, exclusion: String? = nil,
+    dismiss: @escaping () -> Void = {},
+    clearSearch: @escaping () -> Void, clearSpeakers: @escaping () -> Void
+  ) {
+    self.query = query
+    self.count = count
+    self.speakers = speakers
+    self.exclusion = exclusion
+    self.dismiss = dismiss
+    self.clearSearch = clearSearch
+    self.clearSpeakers = clearSpeakers
+  }
+
+  package var body: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      if !query.isEmpty {
+        pill("搜索：\(query) · \(count) 条", id: "search", action: clearSearch)
       }
-      .foregroundStyle(Tokens.Color.acDeep)
-      .padding(.horizontal, Tokens.Spacing.xsm)
-      .padding(.vertical, Tokens.Spacing.xxs)
-      .background(Capsule().fill(Tokens.Color.acSoft))
-      .overlay(
-        Capsule()
-          .stroke(isHovering ? Tokens.Color.acDeep : Tokens.Color.acLine, lineWidth: 1)
-      )
+      if !speakers.isEmpty {
+        pill("只看：\(speakers.sorted().joined(separator: "、"))", id: "speaker", action: clearSpeakers)
+      }
+      if let exclusion {
+        pill(exclusion, id: "excluded", symbol: "chevron.up", action: dismiss)
+      }
+    }
+    .runtimeAccessibilityIdentifier("transcript.filter-summary")
+  }
+
+  private func pill(
+    _ text: String, id: String, symbol: String = "xmark", action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        Text(text).lineLimit(1).truncationMode(.middle)
+        Image(systemName: symbol).font(Tokens.V1.Text.micro.font)
+      }
+      .font(Tokens.V1.Text.meta.font)
+      .foregroundStyle(Tokens.V1.Color.ink2)
+      .padding(.horizontal, Tokens.V1.Space.xs)
+      .padding(.vertical, Tokens.V1.Space.s2xs)
+      .background(Tokens.V1.Color.paper2, in: Capsule())
       .contentShape(Capsule())
-      .onHover { isHovering = $0 }
-      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
     }
     .buttonStyle(.plain)
-    .accessibilityLabel("清除「只看 \(filter)」的筛选")
+    .help(text)
+    .runtimeAccessibilityIdentifier("transcript.filter-summary.\(id)")
   }
 }
 
-/// 只读状态徽签：说清哪些呈现通道正在叠加，不承担清除动作。
-private struct TranscriptFilterStatePill: View {
-  let text: String
-  let identifier: String
-
-  var body: some View {
-    Text(text)
-      .font(.system(size: Tokens.FontSize.secondary, weight: .semibold))
-      .foregroundStyle(Tokens.Color.ink2)
-      .lineLimit(1)
-      .truncationMode(.middle)
-      .padding(.horizontal, Tokens.Spacing.xsm)
-      .padding(.vertical, Tokens.Spacing.xxs)
-      .background(Capsule().fill(Tokens.Color.cardWash))
-      .overlay(Capsule().stroke(Tokens.Color.line, lineWidth: 1))
-      .help(text)
-      .runtimeAccessibilityIdentifier(identifier)
-  }
-}
-
-// MARK: - 高亮通读常驻条
-
-/// 「高亮:X · 第 k/n 处 · 上一处 下一处 ✕」(08-14 chip 交互单)。
-///
-/// 高亮是隐蔽状态:全文都还在,只是一个人着了色——激活期顶上必须常驻这一条,
-/// 与「只看」同一纪律。与「只看」互斥(在 model 的 toggle 里结算),两条不会同时出现。
 /// public:验证程序直接摆出来断言结构(整页 probe 预置不了高亮态)。
 public struct SpeakerHighlightBar: View {
   private let speaker: String
@@ -267,28 +247,20 @@ public struct SpeakerHighlightBar: View {
   }
 
   public var body: some View {
-    HStack(spacing: Tokens.Spacing.xs) {
-      Text("高亮：\(speaker) · 第 \(index + 1)/\(count) 处")
-        .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-        .foregroundStyle(Tokens.Color.acDeep)
-      Button("上一处", action: onPrevious)
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Text("高亮：\(speaker) · \(index + 1)/\(count)").lineLimit(1)
+      Button("上一处", systemImage: "chevron.left", action: onPrevious)
         .runtimeAccessibilityIdentifier("transcript.highlight-bar.previous")
-      Button("下一处", action: onNext)
+      Button("下一处", systemImage: "chevron.right", action: onNext)
         .runtimeAccessibilityIdentifier("transcript.highlight-bar.next")
-      Button(action: onClear) {
-        Image(systemName: "xmark")
-          .font(.system(size: Tokens.FontSize.glyphTiny, weight: .bold))
-      }
-      .accessibilityLabel("退出对「\(speaker)」的高亮")
-      .runtimeAccessibilityIdentifier("transcript.highlight-bar.clear")
-      Text("全文都还在，只是这个人的发言着了色。")
-        .font(.system(size: Tokens.FontSize.secondary))
-        .foregroundStyle(Tokens.Color.ink3)
-      Spacer(minLength: 0)
+      Button(action: onClear) { Image(systemName: "xmark") }
+        .accessibilityLabel("退出对「\(speaker)」的高亮")
+        .runtimeAccessibilityIdentifier("transcript.highlight-bar.clear")
     }
-    .buttonStyle(.textAction)
-    .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-    .foregroundStyle(Tokens.Color.acDeep)
+    .labelStyle(.iconOnly)
+    .buttonStyle(.v1Icon)
+    .font(Tokens.V1.Text.label.font)
+    .foregroundStyle(Tokens.V1.Color.ink2)
     .runtimeAccessibilityIdentifier("transcript.highlight-bar")
   }
 }

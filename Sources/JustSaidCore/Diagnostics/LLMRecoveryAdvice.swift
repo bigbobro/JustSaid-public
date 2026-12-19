@@ -92,9 +92,12 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case reasoningTooLong, connectionInterrupted
     /// Anthropic(10-08):模型拒答;输出达到长度上限(思考也计入上限)。
     case contentRefused, outputTooLong
+    /// 出站闸门拒发(local-voiceprint-naming 票 01):请求里有本机昵称,没有发出。
+    case speakerNameBlocked
+    case settingsChanged
   }
   public enum Action: String, Sendable {
-    case steps, editKey, editModel, editConfiguration, chooseChannel, exportDiagnostics
+    case retry, steps, editKey, editModel, editConfiguration, chooseChannel, exportDiagnostics
     /// 打开 ChatGPT 用量设置(外部网页,不发请求)。
     case manageChatGPTUsage
     /// 打开该渠道的账户区,由用户重新登录。
@@ -112,6 +115,7 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
   }
   public var action: Action {
     switch cause {
+    case .settingsChanged: return .retry
     case .chatGPTUsageLimit: return .manageChatGPTUsage
     case .chatGPTSignIn: return .signInChatGPT
     case .missingKey: return .editKey
@@ -121,12 +125,13 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .reasoningTooLong, .outputTooLong: return .editModel
     case .unsupported where context.role != nil, .contentRefused where context.role != nil:
       return .chooseChannel
-    case .connection, .unknown, .history: return .exportDiagnostics
+    case .connection, .unknown, .history, .speakerNameBlocked: return .exportDiagnostics
     default: return .steps
     }
   }
   public var message: String {
     switch cause {
+    case .settingsChanged: return PostMeetingSettingsChanged.message
     case .chatGPTUsageLimit:
       return "ChatGPT 计划用量已达上限，可能是整个计划或本应用的额度"
     case .chatGPTSignIn: return "ChatGPT 授权不可用，需要重新登录或开启计划用量"
@@ -150,10 +155,12 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .outputTooLong: return "模型输出达到长度上限，内容不完整，未采用"
     case .unknown: return "暂时无法判断失败原因，请导出诊断包交给 JustSaid 开发者排查"
     case .history: return "历史失败缺少精确上下文，请导出诊断包交给 JustSaid 开发者排查"
+    case .speakerNameBlocked: return OutboundNameGuardError.message
     }
   }
   public var actionTitle: String {
     switch cause {
+    case .settingsChanged: return "重试…"
     case .chatGPTUsageLimit: return "管理用量"
     case .chatGPTSignIn: return "重新登录 ChatGPT"
     case .missingKey: return "填写密钥"
@@ -169,11 +176,12 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .offline, .connectionInterrupted: return "查看网络检查步骤"
     case .reasoningTooLong, .outputTooLong: return "调低推理档位"
     case .contentRefused: return context.role == nil ? "查看处理步骤" : "更换渠道或模型"
-    case .connection, .unknown, .history: return "导出诊断包"
+    case .connection, .unknown, .history, .speakerNameBlocked: return "导出诊断包"
     }
   }
   public var steps: [String] {
     switch cause {
+    case .settingsChanged: return []
     case .chatGPTUsageLimit:
       return [
         "在 ChatGPT 设置 → 用量里查看计划与本应用的额度，必要时调整本应用的上限。",
@@ -291,8 +299,13 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     }
     var cause: Cause = .unknown
     var status: Int?
+    if error is OutboundNameGuardError {
+      return Self(cause: .speakerNameBlocked, context: context, httpStatus: nil, providerCode: nil, eventID: nil)
+    }
     var code: String?
-    if let configuration = error as? ProviderRuntimeConfigurationError {
+    if error is PostMeetingSettingsChanged {
+      cause = .settingsChanged
+    } else if let configuration = error as? ProviderRuntimeConfigurationError {
       switch configuration {
       case .missingSecret: cause = .missingKey
       case .missingModel: cause = .missingModel

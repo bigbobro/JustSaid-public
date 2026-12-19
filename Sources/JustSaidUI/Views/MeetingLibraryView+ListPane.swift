@@ -57,20 +57,11 @@ extension MeetingLibraryView {
           .padding(Tokens.V1.Space.md)
           Spacer()
         } else {
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-            Text("还没有会议记录")
-              .font(.system(size: textScale.size(Tokens.V1.Text.body.size), weight: .semibold))
-              .foregroundStyle(Tokens.V1.Color.ink2)
-            // 空态不再自带按钮:顶栏已有「开始记录」,同屏两颗会违反 MW-R8c。
-            // 这句话把人指向那一颗,位置在满库与空库下都不变。
-            Text("用上面的「开始记录」开一场会，结束后这里会出现纪要、转写和补充记录。")
-              .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
-              .foregroundStyle(Tokens.V1.Color.ink3)
-              .runtimeAccessibilityIdentifier("library.empty-start-hint")
-          }
-          .runtimeAccessibilityIdentifier("library.empty-list-content")
-          .padding(Tokens.V1.Space.md)
-          Spacer()
+          V1EmptyState(title: "还没有会议", message: "点「开始记录」开一场，或把录音拖进来。")
+            .runtimeAccessibilityIdentifier("library.empty-start-hint")
+            .runtimeAccessibilityIdentifier("library.empty-list-content")
+            .padding(.horizontal, Tokens.V1.Space.lg)
+            .padding(.vertical, Tokens.V1.Space.md)
         }
       } else if !normalizedLibrarySearchQuery.isEmpty {
         // 全库搜索态:结果组代替满库列表;清空 query 即回满库(呈现切换,零落盘)。
@@ -81,12 +72,23 @@ extension MeetingLibraryView {
         // LazyVStack 的 lazy 只是延迟创建,创建过的行一直挂在视图图里不销毁——
         // 从头滚到尾,45 行全变成活的。List 背后是 NSTableView,做真复用,
         // 只有可视区那十几行活着(无障碍树元素数 200 → 53)。
+        let clients = model.grouping.isSectioned ? model.clientSections : []
+        let days = model.grouping == .day ? meetingDaySections : []
+        let groups = clients.map(\.items) + days.map(\.items)
+        let rowIDs: [String?] = model.grouping == .none
+          ? model.queueFilteredMeetings.map(\.id)
+          : groups.flatMap { [nil] + $0.map { Optional($0.id) } }
         List {
           // 分组是纯呈现(08-17 R-b):同一份 rows、同一个容器,开了只是插节头;
           // 方向键遍历走 model.visibleOrderedMeetings,与这里的可视顺序同源。
+          // 三种分组头同一写法(ui-polish B-02)。节头仍是普通行，吸顶单独叠画:试过 Section header,
+          // 背后的表格对没画过的组行估高 25、画出来 50,滚下去再回会议库锚点会错一到两行
+          // (`UIHierarchyVerification --library-entry-scroll` 腿 1、2 红)。
           if model.grouping.isSectioned {
-            ForEach(model.clientSections) { section in
-              clientSectionHeader(section).v1LibraryListRow()
+            ForEach(clients) { section in
+              libraryGroupHeader(section.title, count: section.items.count)
+                .accessibilityLabel("客户「\(section.title)」\(section.items.count) 场会议")
+                .v1LibraryListRow()
               ForEach(section.items) { item in
                 meetingRow(item).v1LibraryListRow()
               }
@@ -97,18 +99,12 @@ extension MeetingLibraryView {
               meetingRow(item).v1LibraryListRow()
             }
           } else {
-            ForEach(meetingDaySections) { section in
-              // 日期分隔要一眼认出来:原来用 meta + ink3,和正文同一个重量,扫过去分不清。
+            ForEach(days) { section in
               // `.formatted(date: .abbreviated)` 跟系统区域走,英文机器上会画成
               // 「Jul 28, 2026」——整个 app 是中文,这一行忽然变英文(2026-09-20
               // 从截图装置拍出的会议库列表里看出来的)。照设计稿写死中文:
               // 今天/昨天优先,其余「9月16日 周三」。
-              Text(Self.dayHeaderLabel(section.day))
-                .font(Tokens.V1.Text.micro.font)
-                .foregroundStyle(Tokens.V1.Color.accent)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Tokens.V1.Space.md)
-                .padding(.vertical, Tokens.V1.Space.xs)
+              libraryGroupHeader(Self.dayHeaderLabel(section.day), count: section.items.count)
                 .v1LibraryListRow()
               ForEach(section.items) { item in
                 meetingRow(item).v1LibraryListRow()
@@ -118,7 +114,14 @@ extension MeetingLibraryView {
         }
         .modifier(
           RememberedListScrollPositionModifier(
-            $retainedListScrollPosition, rowIDs: listScrollRowIDs)
+            $retainedListScrollPosition, rowIDs: rowIDs, grouping: model.grouping
+          ) { index in
+            if clients.indices.contains(index) {
+              libraryGroupHeader(clients[index].title, count: clients[index].items.count)
+            } else if days.indices.contains(index) {
+              libraryGroupHeader(Self.dayHeaderLabel(days[index].day), count: days[index].items.count)
+            }
+          }
         )
         .listStyle(.plain)
         .scrollContentBackground(.hidden)
@@ -169,17 +172,6 @@ extension MeetingLibraryView {
     }
   }
 
-  /// 与 List 的原生行顺序一致；nil 是分组头，不参与会议选择。
-  private var listScrollRowIDs: [String?] {
-    if model.grouping.isSectioned {
-      return model.clientSections.flatMap { [nil] + $0.items.map { Optional($0.id) } }
-    }
-    if model.grouping == .none {
-      return model.queueFilteredMeetings.map { Optional($0.id) }
-    }
-    return meetingDaySections.flatMap { [nil] + $0.items.map { Optional($0.id) } }
-  }
-
   /// 按天分组走一遍列表就够。原来是「先求出所有日子,再为每一天把整份列表 filter 一遍」,
   /// 天数 × 会议数次 `Calendar.current` + `isDate`,每次 body 求值都重来一遍。
   private var meetingDaySections: [MeetingDaySection] {
@@ -200,7 +192,8 @@ extension MeetingLibraryView {
   private var libraryColumnHeader: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
       Text("时间").frame(width: Tokens.V1.Size.libraryColTime, alignment: .leading)
-      Text("时长").frame(width: Tokens.V1.Size.libraryColDuration, alignment: .trailing)
+      Text("时长").frame(width: Tokens.V1.Size.libraryColDuration, alignment: .leading)
+        .padding(.trailing, Tokens.V1.Space.md - Tokens.V1.Space.xs)
       Text("会议").frame(maxWidth: .infinity, alignment: .leading)
       Text("客户").frame(width: Tokens.V1.Size.libraryColClient, alignment: .leading)
       Text("项目").frame(width: Tokens.V1.Size.libraryColProject, alignment: .leading)
@@ -275,29 +268,32 @@ extension MeetingLibraryView {
         openMeetingPage(item)
         focusedMeetingTitleID = item.id
       },
-      onExport: { chooseExportDestination(for: item) }
+      onExport: { requestPackageOutput(for: item, preselecting: nil) }
     )
   }
 
-  /// 分组节头(08-17 R-b):客户名 + 场数;「未标注」段与有名段同一构造。
-  private func clientSectionHeader(_ section: MeetingClientSection) -> some View {
+  /// 分组节头(08-17 R-b;ui-polish B-02):按天、按客户、按项目同一写法——
+  /// `type-micro` ink-3 加「N 场」,不用墨青(像链接);下沿一条细线。
+  private func libraryGroupHeader(_ title: String, count: Int) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-      Text(section.title)
-        .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
-        .foregroundStyle(Tokens.V1.Color.ink2)
+      Text(title)
         .lineLimit(1)
         .truncationMode(.tail)
-      Text("\(section.items.count) 场")
-        .font(.system(size: Tokens.V1.Text.micro.size))
-        .foregroundStyle(Tokens.V1.Color.ink3)
+      Text("\(count) 场")
         .fixedSize(horizontal: true, vertical: false)
       Spacer(minLength: .zero)
     }
+    .font(Tokens.V1.Text.micro.font)
+    .foregroundStyle(Tokens.V1.Color.ink3)
+    // 节头行同样带 List 那 8 点原生内距，和表头、行的左缘对齐用 md。
     .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.top, Tokens.V1.Space.sm)
-    .padding(.bottom, Tokens.V1.Space.s2xs)
+    .padding(.vertical, Tokens.V1.Space.xs)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+    .overlay(alignment: .bottom) {
+      Rectangle().fill(Tokens.V1.Color.rule)
+        .frame(height: Tokens.V1.Size.controlRuleWidth)
+    }
     .accessibilityElement(children: .combine)
-    .accessibilityLabel("客户「\(section.title)」\(section.items.count) 场会议")
     .runtimeAccessibilityIdentifier("library.group.header")
   }
 }
@@ -352,8 +348,10 @@ private struct LibraryMeetingRowButton: View {
           .monospacedDigit()
           .foregroundStyle(Tokens.V1.Color.ink3)
           .lineLimit(1)
-          // 右对齐:「1 小时 30 分钟」与「33 分钟」左对齐时右边缘参差,数字列按右缘对齐更好扫。
-          .frame(width: Tokens.V1.Size.libraryColDuration, alignment: .trailing)
+          // 左对齐、紧跟开始时间，和会名之间留 space-md(ui-polish B-03):原来右对齐，
+          // 时长离开始时间远、贴着会名，读成「35m示例周会」。
+          .frame(width: Tokens.V1.Size.libraryColDuration, alignment: .leading)
+          .padding(.trailing, Tokens.V1.Space.md - Tokens.V1.Space.xs)
           .allowsHitTesting(false)
           .runtimeAccessibilityIdentifier("library.row.duration")
         VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
@@ -600,7 +598,7 @@ struct LibraryOutcomePopover: View {
     Button(title) {
       dismiss()
       model.select(item.id)
-      model.pendingMinutesGeneration = item
+      model.requestMinutes(for: item)
     }
     .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
     .fixedSize()
@@ -652,6 +650,7 @@ struct LibraryOutcomePopover: View {
       if model.isCleaningRemoteAudio(for: item) {
         return "正在清理云端临时录音，完成前暂不能重新精转。"
       }
+      if let notice = model.localOfflineNotice(for: item) { return notice }
       if let advice = model.postMeetingFailureAdvice(for: item) {
         return model.isCloudUpgradeFailureWithUsableTranscript(item)
           ? "云端精转失败，原转写仍可用。" : advice.message
@@ -669,6 +668,8 @@ struct LibraryOutcomePopover: View {
           : "录音已删除，只查原任务。"
       case .cloudTranscribe, .cloudUpgrade, .cloudRerun:
         return "\(model.transcriptionStatusLabel(for: item))。将按全长计费，下一步会再确认。"
+      case .localTranscribe, .localRerun:
+        return nil
       }
     default:
       if let blocked = model.minutesBlockedReason(for: item) { return blocked }

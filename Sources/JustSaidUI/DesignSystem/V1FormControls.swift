@@ -78,11 +78,14 @@ struct V1PopupLabel: View {
   var placeholder = false
   var size: V1FormSize = .regular
   var symbol = "chevron.down"
+  /// 值本身是提醒（详情里的「待确认」「截止待确认」）时用警示色，框下不再另写一行。
+  var warns = false
 
   var body: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
       Text(value).lineLimit(1)
-        .foregroundStyle(placeholder ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
+        .foregroundStyle(
+          placeholder ? Tokens.V1.Color.ink3 : (warns ? Tokens.V1.Color.warn : Tokens.V1.Color.ink))
       Spacer(minLength: 0)
       Image(systemName: symbol).font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.ink3).accessibilityHidden(true)
@@ -128,6 +131,11 @@ struct V1ComboBox: View {
   /// 「补全」等入口要直接展开时用，与日期框同一套请求方式。
   var focusRequested = false
   var focusRequest = 0
+  /// 负责人这类「待确认」本身就在列表里的框，清除和它重复：不画「清除」，
+  /// 没输入时也不画灰的「新建…」占位（ui-polish C-25）。
+  var listsEmptyChoice = false
+  /// 有值时把值画成警示色，见 `V1PopupLabel.warns`。
+  var valueWarns = false
   var onSelect: (String) -> Void
   @State private var presented = false
   @State private var hovering = false
@@ -138,7 +146,8 @@ struct V1ComboBox: View {
       presented = true
     } label: {
       V1PopupLabel(
-        value: value.isEmpty ? "选择\(label)" : value, placeholder: value.isEmpty, size: size
+        value: value.isEmpty ? "选择\(label)" : value, placeholder: value.isEmpty, size: size,
+        warns: valueWarns
       )
       .modifier(V1FormSurface(focused: focused || presented, hovered: hovering))
     }
@@ -153,7 +162,7 @@ struct V1ComboBox: View {
     .popover(isPresented: $presented, arrowEdge: .bottom) {
       V1ComboOptions(
         label: label, value: value, suggestions: suggestions, details: details,
-        identifier: identifier
+        listsEmptyChoice: listsEmptyChoice, identifier: identifier
       ) {
         onSelect($0)
         presented = false
@@ -167,6 +176,7 @@ struct V1ComboOptions: View {
   let value: String
   let suggestions: [String]
   var details: [String: String] = [:]
+  var listsEmptyChoice = false
   let identifier: String
   var onSelect: (String) -> Void
   @State private var query = ""
@@ -220,12 +230,16 @@ struct V1ComboOptions: View {
       }
       // 列表按内容收放（最多 side-w 高再滚动），输入新名字时弹层跟着变矮，不留一块空白。
       .frame(height: min(listHeight, Tokens.V1.Size.sideWidth))
-      Divider()
-      Button(name.isEmpty ? "新建\(label)…" : "新建「\(name)」") { onSelect(name) }
-        .buttonStyle(.v1Quiet)
-        .disabled(name.isEmpty || suggestions.contains(name))
-        .runtimeAccessibilityIdentifier("\(identifier).create")
-      if !value.isEmpty {
+      let showsCreate = !listsEmptyChoice || !name.isEmpty
+      let showsClear = !listsEmptyChoice && !value.isEmpty
+      if showsCreate || showsClear { Divider() }
+      if showsCreate {
+        Button(name.isEmpty ? "新建\(label)…" : "新建「\(name)」") { onSelect(name) }
+          .buttonStyle(.v1Quiet)
+          .disabled(name.isEmpty || suggestions.contains(name))
+          .runtimeAccessibilityIdentifier("\(identifier).create")
+      }
+      if showsClear {
         Button("清除\(label)") { onSelect("") }.buttonStyle(.v1Quiet)
           .runtimeAccessibilityIdentifier("\(identifier).clear")
       }

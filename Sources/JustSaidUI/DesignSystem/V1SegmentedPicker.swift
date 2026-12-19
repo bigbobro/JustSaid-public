@@ -4,7 +4,7 @@ import SwiftUI
 ///
 /// 不用系统的 `.pickerStyle(.segmented)`:那个的选中段填系统强调色(本机是蓝),
 /// 与 V1 的墨绿不一致,而且设计系统里这个控件本来就不是着色填充——
-/// 轨是 paper-3,选中段是一枚 raised 的浮起胶囊加 1 点细边,文字用 ink,
+/// 轨是 paper-3,选中段是一枚 segment-selected 的浮起块加 1 点细边,文字用 ink,
 /// 未选中用 ink-2。全部取值自 `Tokens.V1`,不在这里造数值。
 public struct V1SegmentedPicker<Value: Hashable>: View {
   public struct Option {
@@ -96,7 +96,7 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
         .background {
           if selected {
             RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs)
-              .fill(style == .accentFill ? Tokens.V1.Color.accent : Tokens.V1.Color.raised)
+              .fill(selectedFill)
               .overlay(
                 RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs)
                   .strokeBorder(selectedEdge, lineWidth: selectedEdgeWidth)
@@ -126,6 +126,15 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
     case .standard: return Tokens.V1.Color.ink
     case .accentFill: return Tokens.V1.Color.accentInk
     case .accentOutline: return Tokens.V1.Color.accent
+    }
+  }
+
+  /// 标准样式用 `segment-selected`：深色下比 paper-3 轨道亮一档，看得出哪格选中（ui-polish D-08）。
+  private var selectedFill: Color {
+    switch style {
+    case .standard: return Tokens.V1.Color.segmentSelected
+    case .accentFill: return Tokens.V1.Color.accent
+    case .accentOutline: return Tokens.V1.Color.raised
     }
   }
 

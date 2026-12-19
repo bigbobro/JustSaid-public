@@ -15,6 +15,7 @@ public struct TranscriptDocumentView: View {
   let speakerFilters: Set<String>
   let searchQuery: String
   let speakers: [String]
+  let nameableLabels: [String]?
   let onSelectSpeaker: (String) -> Void
   let onOverride: (TranscriptSpeechLine, String?) -> Void
   let onRequestNewName: (TranscriptSpeechLine) -> Void
@@ -50,6 +51,7 @@ public struct TranscriptDocumentView: View {
     speakerFilters: Set<String>? = nil,
     searchQuery: String = "",
     speakers: [String],
+    nameableLabels: [String]? = nil,
     onSelectSpeaker: @escaping (String) -> Void,
     onOverride: @escaping (TranscriptSpeechLine, String?) -> Void,
     onRequestNewName: @escaping (TranscriptSpeechLine) -> Void,
@@ -80,6 +82,7 @@ public struct TranscriptDocumentView: View {
     self.onViewportAnchor = onViewportAnchor
     self.searchQuery = searchQuery
     self.speakers = speakers
+    self.nameableLabels = nameableLabels
     self.onSelectSpeaker = onSelectSpeaker
     self.onOverride = onOverride
     self.onRequestNewName = onRequestNewName
@@ -122,8 +125,10 @@ public struct TranscriptDocumentView: View {
       } else {
         TranscriptTextView(
           rows: visibleRows,
+          unfilteredRows: rows,
           recognitionFlagIndexes: recognitionFlagIndexes,
           speakers: speakers,
+          nameableLabels: nameableLabels,
           isSpeakerFiltered: !speakerFilters.isEmpty,
           bodyFontSize: textScale.size(Tokens.FontSize.body),
           excludedRanges: excludedRanges,

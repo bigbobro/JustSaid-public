@@ -27,9 +27,18 @@ public struct SystemSecurityItemAccess: SecurityItemAccess {
   /// 注入最底层调用，验证时仍走同一进程的交互门。
   public init(backend: any SecurityItemAccess) { self.backend = backend }
 
+  // 仅通知进程交互已空闲，不携带账户、凭证或结果。非交互探测不发，避免自触发。
+  static let interactionEnded = Notification.Name("JustSaid.Security.interactionEnded")
+
   private func withInteractiveAccess(_ access: () -> OSStatus) -> OSStatus {
     Self.activeInteractiveCalls.withLock { $0 += 1 }
-    defer { Self.activeInteractiveCalls.withLock { $0 -= 1 } }
+    defer {
+      let idle = Self.activeInteractiveCalls.withLock { count in
+        count -= 1
+        return count == 0
+      }
+      if idle { NotificationCenter.default.post(name: Self.interactionEnded, object: nil) }
+    }
     return access()
   }
 

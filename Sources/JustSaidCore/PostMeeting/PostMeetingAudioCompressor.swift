@@ -31,7 +31,7 @@ enum PostMeetingAudioCompressorError: LocalizedError {
   }
 }
 
-enum PostMeetingAudioCompressor {
+package enum PostMeetingAudioCompressor {
   private static let sampleRate = 16_000
   private static let bitRate = 32_000
 
@@ -41,8 +41,13 @@ enum PostMeetingAudioCompressor {
     try await asset.loadTracks(withMediaType: .audio).first
   }
 
-  static func hasReadableAudioTrack(at url: URL) async -> Bool {
+  static func hasCompressibleTrack(at url: URL) async -> Bool {
     (try? await firstAudioTrack(of: AVURLAsset(url: url))) != nil
+  }
+
+  /// 会后本机准入沿用原入口，与表单共用文件解码器。上传副本仍按上面的压缩前置条件判断。
+  package static func hasReadableAudioTrack(at url: URL) async -> Bool {
+    ImportAudioReader.canRead(file: url)
   }
 
   static func makeUploadCopy(of sourceURL: URL) async throws -> URL {

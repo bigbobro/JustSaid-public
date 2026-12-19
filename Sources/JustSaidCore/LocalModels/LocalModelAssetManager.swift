@@ -104,6 +104,18 @@ public final class LocalModelAssetManager: ObservableObject {
     capabilityStates[capabilityID]
   }
 
+  /// 只读开会当下的快照。正在安装或移除时，旧的 ready 不能用来开新流。
+  public func speakerDiarizationPlan(enabled: Bool) -> SpeakerDiarizationPlan? {
+    let id = LocalModelKnownIDs.speakerDiarization
+    guard enabled, removal?.capabilityID != id, capabilityStates[id]?.isReady == true,
+      let asset = catalog?.assets(forCapabilityID: id).first
+    else { return nil }
+    if case .running(let running, _) = preparation, running == id { return nil }
+    return SpeakerDiarizationPlan(
+      directory: modelsRoot.appendingPathComponent(asset.directoryName, isDirectory: true),
+      assetRevision: asset.revision)
+  }
+
   /// 开会时定本场要不要走 Pro(PR-08):不等、不检查,只看开关、本场会中引擎与 Pro 模型的本机快照。
   /// `liveProviderID` 是绑定里会中速记的 providerID(「自动」已解析)。
   public func liveProPlan(proModeEnabled: Bool, liveProviderID: String?) -> LiveProPlan {
@@ -379,7 +391,7 @@ public final class LocalModelAssetManager: ObservableObject {
   }
 
   /// 收起某项能力上一次准备失败的说明,回到空闲。设置里「Pro 模式」一行在下一次切换开关或离开页面时调用
-  /// (设计系统 README「Pro 模式」:失败说明在下一次切换或离开页面时消失)。别的能力的失败与进行中的作业不动。
+  /// (docs/features/live-pro-mode/prd.md:失败说明在下一次切换或离开页面时消失)。别的能力的失败与进行中的作业不动。
   public func dismissPreparationFailure(capabilityID: String) {
     if case .failed(let failed, _, _, _) = preparation, failed == capabilityID {
       preparation = .idle

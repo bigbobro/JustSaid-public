@@ -115,7 +115,7 @@ extension MainWorkspaceView {
         Button("返回继续录", role: .cancel) {}
       } message: {
         Text(
-          "不封口的话，从 \(openChatRange.map { TranscriptAnchor(seconds: $0.start).timecode } ?? "标记处") 起到会议结束的内容都不会进纪要。"
+          "不封口的话，从 \(openChatRange.map { MeetingClock.label(seconds: $0.start) } ?? "标记处") 起到会议结束的内容都不会进纪要。"
         )
       }
       .alert(item: issueBinding) { issue in
@@ -151,7 +151,7 @@ extension MainWorkspaceView {
   var endMeetingChoiceMessage: String {
     let discard = "废弃会删除本场的录音、速记和补充记录，无法恢复。"
     guard let range = openChatRange else { return discard }
-    let from = TranscriptAnchor(seconds: range.start).timecode
+    let from = MeetingClock.label(seconds: range.start)
     return "从 \(from) 开始的那段闲聊还没结束。" + discard
   }
 

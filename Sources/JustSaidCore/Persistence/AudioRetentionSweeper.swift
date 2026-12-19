@@ -11,6 +11,22 @@ public struct AudioRetentionSweepResult: Sendable, Equatable {
   }
 }
 
+public struct AudioRetentionChange: Sendable {
+  public let policy: AudioRetentionPolicy
+  public let cutoff: Date?
+  fileprivate let previous: AudioRetentionPolicy
+  fileprivate let generation: UUID
+}
+
+extension AudioRetentionPolicy {
+  fileprivate func cutoff(at now: Date, calendar: Calendar) -> Date? {
+    guard let dayCount,
+      let date = calendar.date(byAdding: .day, value: -dayCount, to: now)
+    else { return nil }
+    return calendar.startOfDay(for: date)
+  }
+}
+
 /// 按用户档位删除超期且有完整转写会议的顶层 m4a,以及 1.2.1 生成的回声副本录音(功能已下线,
 /// 旧会议里的副本只剩这里会清)。
 /// 不删文本或副本报告,不递归清理用户文件,不碰会议库外目录。
@@ -32,6 +48,20 @@ public struct AudioRetentionSweeper {
     policy: AudioRetentionPolicy,
     now: Date = Date()
   ) throws -> AudioRetentionSweepResult {
+    try scan(store: MeetingStore(rootDirectory: meetingsRoot, fileManager: fileManager),
+      diagnosticsRoot: diagnosticsRoot, policy: policy, now: now)
+  }
+
+  @discardableResult
+  fileprivate func scan(
+    store: MeetingStore, diagnosticsRoot: URL, policy: AudioRetentionPolicy, now: Date,
+    limit: Date? = nil, policyLock: NSLock? = nil, isCurrent: () -> Bool = { true }
+  ) throws -> AudioRetentionSweepResult {
+    let listing = store.meetingListing()
+    // 目录离线或全部不可读时，连诊断目录也不能创建。空库可以正常完成。
+    if !listing.complete && listing.records.isEmpty && policyLock != nil {
+      throw CocoaError(.fileReadUnknown)
+    }
     let ledger = DiagnosticEventLedger(rootDirectory: diagnosticsRoot)
     ledger.append(
       event: "retention.start",
@@ -44,7 +74,7 @@ public struct AudioRetentionSweeper {
         outcome: "started"
       )
     )
-    guard let dayCount = policy.dayCount else {
+    guard let rolling = policy.cutoff(at: now, calendar: calendar) else {
       ledger.append(
         event: "retention.finish",
         source: "AudioRetentionSweeper",
@@ -60,11 +90,11 @@ public struct AudioRetentionSweeper {
       return AudioRetentionSweepResult()
     }
 
-    let store = MeetingStore(rootDirectory: meetingsRoot, fileManager: fileManager)
-    let today = calendar.startOfDay(for: now)
+    let cutoff = min(rolling, limit ?? rolling)
     var result = AudioRetentionSweepResult()
-
-    for record in store.listMeetings() {
+    var superseded = false
+    for record in listing.records {
+      if superseded { break }
       // 每场一个池:循环跑在一个 GCD work item 里,不包池的话 Foundation 临时对象要等整轮扫完才释放
       // (票 long-meeting-perf/05:99 场超期会议攒到 1.2 GB 峰值)。
       try autoreleasepool {
@@ -74,15 +104,13 @@ public struct AudioRetentionSweeper {
         let decision = Result<String?, Error> {
           try store.synchronized(afterUnlock: { afterDecisionUnlock?(paths) }) {
             guard let metadata = try? store.read(from: paths) else { return "会议资料不可读" }
-            let meetingDay = calendar.startOfDay(for: metadata.startedAt)
-            guard let expiry = calendar.date(byAdding: .day, value: dayCount, to: meetingDay),
-              expiry < today
-            else { return "未超期" }
-
+            guard metadata.startedAt < cutoff else { return "未超期" }
             if metadata.status == .recording || metadata.status == .processing {
               return metadata.status.rawValue
             }
             if store.hasAudioReadLease(for: metadata.id) { return "读录音租约" }
+            // 重启后自动重排尚未取得进程内租约时，同样保护待处理的导入母带。
+            if metadata.localOfflinePending != nil { return "localOffline" }
             let transcript = try? store.transcriptSnapshot(at: paths, metadata: metadata)
             // 本轮已发布且仅纪要失败时，旧任务号仍在账本中，已经无需母带。
             if let recovery = PostMeetingRecoveryBinding(metadata: metadata),
@@ -101,6 +129,12 @@ public struct AudioRetentionSweeper {
 
             let audioFiles = try topLevelM4AFiles(in: paths.directory)
               + echoReductionAudioFiles(in: MeetingRecord(paths: paths, metadata: metadata))
+            policyLock?.lock()
+            defer { policyLock?.unlock() }
+            guard isCurrent() else {
+              superseded = true
+              return "保留期已变化"
+            }
             for file in audioFiles {
               try fileManager.removeItem(at: file)
               let relativePath = String(file.path.dropFirst(paths.directory.path.count + 1))
@@ -237,6 +271,7 @@ public final class AudioRetentionScheduler: @unchecked Sendable {
   private struct PendingSweep {
     var configuration: Configuration
     var force: Bool
+    var generation: UUID
   }
 
   private let queue = DispatchQueue(label: "com.justsaid.audio-retention", qos: .utility)
@@ -252,6 +287,39 @@ public final class AudioRetentionScheduler: @unchecked Sendable {
   private var nextTimerGeneration: UInt64 = 0
   private var timer: Timer?
   private var installedTimerGeneration: UInt64?
+
+  // 策略属于应用，离线时也能换档。只在逐场删除前短暂持锁，不持锁读库。
+  private var policyGeneration = UUID()
+  var generation: UUID { configurationLock.withLock { policyGeneration } }
+
+  public func change(to policy: AudioRetentionPolicy, now: Date = Date()) -> AudioRetentionChange {
+    configurationLock.withLock {
+      AudioRetentionChange(policy: policy, cutoff: policy.cutoff(at: now, calendar: .current),
+        previous: .current(), generation: policyGeneration)
+    }
+  }
+
+  public func apply(_ change: AudioRetentionChange, meetingsRoot: URL, diagnosticsRoot: URL) {
+    configurationLock.withLock {
+      guard change.generation == policyGeneration, change.previous == AudioRetentionPolicy.current(),
+        change.previous != change.policy else { return }
+      let generation = UUID()
+      policyGeneration = generation
+      AudioRetentionPolicy.save(change.policy)
+      UserDefaults.standard.removeObject(forKey: Self.lastSweepDefaultsKey)
+      guard let cutoff = change.cutoff else { return }
+      queue.async {
+        self.run(store: MeetingStore(rootDirectory: meetingsRoot), diagnosticsRoot: diagnosticsRoot,
+          defaults: .standard, policy: change.policy, generation: generation, limit: cutoff)
+      }
+    }
+  }
+
+  #if DEBUG
+  func waitForPendingSweeps() async {
+    await withCheckedContinuation { continuation in queue.async { continuation.resume() } }
+  }
+  #endif
 
   public func start(
     meetingsRoot: URL = MeetingStore.defaultRootDirectory(),
@@ -270,7 +338,7 @@ public final class AudioRetentionScheduler: @unchecked Sendable {
     nextTimerGeneration += 1
     let generation = nextTimerGeneration
     timerConfigurations[generation] = configuration
-    pendingSweeps.append(PendingSweep(configuration: configuration, force: true))
+    pendingSweeps.append(PendingSweep(configuration: configuration, force: true, generation: policyGeneration))
     queue.async {
       self.sweepNextPending()
     }
@@ -293,7 +361,7 @@ public final class AudioRetentionScheduler: @unchecked Sendable {
   private func enqueueTimerSweep(generation: UInt64) {
     configurationLock.lock()
     if let configuration = timerConfigurations[generation] {
-      pendingSweeps.append(PendingSweep(configuration: configuration, force: false))
+      pendingSweeps.append(PendingSweep(configuration: configuration, force: false, generation: policyGeneration))
       queue.async {
         self.sweepNextPending()
       }
@@ -320,7 +388,7 @@ public final class AudioRetentionScheduler: @unchecked Sendable {
       meetingsRoot: pending.configuration.meetingsRoot,
       diagnosticsRoot: pending.configuration.diagnosticsRoot,
       defaults: pending.configuration.defaults,
-      force: pending.force
+      force: pending.force, acceptedGeneration: pending.generation
     )
   }
 
@@ -329,23 +397,36 @@ public final class AudioRetentionScheduler: @unchecked Sendable {
     diagnosticsRoot: URL,
     defaults: UserDefaults,
     force: Bool,
-    now: Date = Date()
+    now: Date = Date(), acceptedGeneration: UUID? = nil
   ) {
-    let policy = AudioRetentionPolicy.current(in: defaults)
+    let (policy, generation) = configurationLock.withLock {
+      (AudioRetentionPolicy.current(in: defaults), policyGeneration)
+    }
+    if let acceptedGeneration, acceptedGeneration != generation { return }
     guard policy != .never else { return }
     if !force, let last = defaults.object(forKey: Self.lastSweepDefaultsKey) as? Date,
       now.timeIntervalSince(last) < 24 * 60 * 60
     {
       return
     }
+    run(store: MeetingStore(rootDirectory: meetingsRoot), diagnosticsRoot: diagnosticsRoot, defaults: defaults,
+      policy: policy, generation: generation, now: now)
+  }
+
+  func run(
+    store: MeetingStore, diagnosticsRoot: URL, defaults: UserDefaults,
+    policy: AudioRetentionPolicy, generation: UUID, limit: Date? = nil,
+    now: Date = Date(), sweeper: AudioRetentionSweeper = AudioRetentionSweeper()
+  ) {
+    func isCurrent() -> Bool {
+      policyGeneration == generation && AudioRetentionPolicy.current(in: defaults) == policy
+    }
     do {
-      _ = try AudioRetentionSweeper().sweep(
-        meetingsRoot: meetingsRoot,
-        diagnosticsRoot: diagnosticsRoot,
-        policy: policy,
-        now: now
-      )
-      defaults.set(now, forKey: Self.lastSweepDefaultsKey)
+      try sweeper.scan(store: store, diagnosticsRoot: diagnosticsRoot,
+        policy: policy, now: now, limit: limit, policyLock: configurationLock, isCurrent: isCurrent)
+      configurationLock.withLock {
+        if isCurrent() { defaults.set(now, forKey: Self.lastSweepDefaultsKey) }
+      }
     } catch {
       Logger(subsystem: "com.justsaid.app", category: "AudioRetention")
         .error("音频保留期扫描失败: \(error.localizedDescription, privacy: .public)")

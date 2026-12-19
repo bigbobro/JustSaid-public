@@ -21,6 +21,10 @@ public enum MeetingQAWebSearch: Equatable, Sendable {
     pattern: "(?<![a-z0-9_])(?:\(englishKeywords.joined(separator: "|")))(?![a-z0-9_])")
 
   public init(question: String, enabled: Bool, client: any LLMClient) {
+    self.init(question: question, enabled: enabled, supportsWebSearch: client.supportsWebSearch)
+  }
+
+  package init(question: String, enabled: Bool, supportsWebSearch: Bool) {
     let text = question.lowercased()
     guard Self.keywords.contains(where: { text.contains($0) })
       || Self.englishPattern.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil
@@ -30,7 +34,7 @@ public enum MeetingQAWebSearch: Equatable, Sendable {
     }
     if !enabled {
       self = .fallback(.off)
-    } else if !client.supportsWebSearch {
+    } else if !supportsWebSearch {
       self = .fallback(.unsupported)
     } else {
       self = .attached

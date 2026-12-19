@@ -9,15 +9,21 @@ import SwiftUI
 /// 控制轨宽度**、不带卡片外壳（整宽带 + 底部细线），高度由 `Tokens.Layout.nowStageHeight` 定。
 ///
 /// **点名高亮画整行**（V10 / R3）：`.callout` 片段原先只给行内文字上琥珀底，一屏里
-/// 是个几毫米的色块；被点到名字是这一屏唯一需要抢注意力的事，整行琥珀底+描边才够。
+/// 是个几毫米的色块；被点到名字是这一屏唯一需要抢注意力的事，所以画整行。「被点名」全应用
+/// 只用 `color-call` 一种颜色：整行 `color-call-soft` 底、不描边（ui-polish A-09）。
 ///
 /// **本区不放「标记」入口**（08-10）：它和右栏补充记录区的按钮调的是同一个
 /// `NotesController.beginMark()`，同一屏两颗同名按钮属于重复入口。唯一入口连同
 /// ⌥⌘M 一起收在 `NotesPaneView` 的「标记重点」上。
 struct NowPaneView: View {
+  @Environment(\.liveReferenceNames) private var names
+  private func display(_ value: String) -> String {
+    MeetingTranscriptSnapshot.renderSpeakerReferences(value, names: names)
+  }
+
   let state: SummaryNowState
   /// G4(08-15):会话是否活跃(启动中/录制/停止)。false 时空态换「未在录制」语义,
-  /// 新鲜度指示器只报时不告警;默认 true = 既有调用点行为不变。
+  /// 隐藏总结新鲜度，保留已有话题与要点。
   /// 08-19:空态不再自带「开始记录」按钮——驾驶舱唯一入口在顶栏。
   var isSessionLive = true
   /// 整场暂停中(主动或合盖,manual-pause 票 06):不画「X 正在发言」、不显示新鲜度
@@ -54,7 +60,11 @@ struct NowPaneView: View {
     }
     .padding(.horizontal, Tokens.Spacing.xxl)
     .padding(.vertical, Tokens.Spacing.smd)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    // 没有话题也没有要点时不撑高：舞台按头行加空态那一行排（ui-polish A-12）。
+    .frame(
+      maxWidth: .infinity, maxHeight: state.hasCurrentContent ? .infinity : nil,
+      alignment: .topLeading
+    )
     .background(NowPaneBackground())
     .accessibilityElement(children: .contain)
   }
@@ -63,7 +73,7 @@ struct NowPaneView: View {
     ScrollView {
       VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
         // 舞台标题按整宽带的层级放大(原右栏 12.5 在整宽下读起来像小标签)。
-        Text(context.topicTitle)
+        Text(display(context.topicTitle))
           .font(.system(size: textScale.size(Tokens.FontSize.stageTitle), weight: .semibold))
           .foregroundStyle(Tokens.Color.ink)
           .fixedSize(horizontal: false, vertical: true)
@@ -71,8 +81,8 @@ struct NowPaneView: View {
           HStack(spacing: Tokens.Spacing.xxs) {
             BreathingDots()
             Text(
-              context.speakingAbout.map { "\(speaker) 正在就\($0)发言" }
-                ?? "\(speaker) 正在发言"
+              context.speakingAbout.map { "\(display(speaker)) 正在就\(display($0))发言" }
+                ?? "\(display(speaker)) 正在发言"
             )
             .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
             .foregroundStyle(Tokens.Color.ink2)
@@ -97,6 +107,8 @@ struct NowPaneView: View {
     state.lines.filter(\.isCallout) + state.lines.filter { !$0.isCallout }
   }
 
+  private var showsFreshness: Bool { isSessionLive && !isPaused && state.hasCurrentContent }
+
   private var header: some View {
     HStack(spacing: Tokens.Spacing.xsm) {
       // 这颗点不呼吸,会中、暂停、散会都一样(Shaobo 2026-12-09 定「不跳，保持以前的样子」:
@@ -111,9 +123,7 @@ struct NowPaneView: View {
         .font(.system(size: Tokens.FontSize.bodyMinimum, weight: .bold))
         .foregroundStyle(Tokens.Color.acDeep)
       Spacer()
-      // G4:告警(琥珀点+「更新较慢」)只在会话活跃时进入;空闲态没有「总结覆盖进度」
-      // 这回事,指示器照常报时但永不转告警语气。
-      if !isPaused {
+      if showsFreshness {
         FreshnessIndicator(
           coveredUntilLabel: state.coveredUntilLabel,
           updatedAt: state.updatedAt,
@@ -123,8 +133,8 @@ struct NowPaneView: View {
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
-      isPaused || state.coveredUntilLabel.isEmpty
-        ? "当前正在聊，" : "当前正在聊，覆盖至 \(state.coveredUntilLabel)")
+      !showsFreshness || state.coveredUntilLabel.isEmpty
+        ? "当前正在聊，" : "当前正在聊，已整理到 \(state.coveredUntilLabel)")
   }
 
   private var emptyState: some View {
@@ -133,15 +143,13 @@ struct NowPaneView: View {
         Spacer(minLength: 0)
         if isPaused {
           // 整场暂停中空态不写字(票 06):「正在听…」不成立,也不换成「未在录制」。
-          EmptyView()
+          // 位置照留(隐藏):舞台不随暂停变矮,点名名字区也不会顶出舞台、压到顶栏
+          // (#501 评审;实测暂停且空时舞台只剩 49 点,名字区 51.5 点)。
+          listeningLine.hidden()
         } else if isSessionLive {
-          VStack(spacing: Tokens.Spacing.xs) {
-            Text("正在听…有内容后会出现第一个话题")
-              .font(.system(size: textScale.size(Tokens.FontSize.body)))
-              .foregroundStyle(Tokens.Color.ink3)
-            ShimmerLine(widthFraction: 0.7)
-              .frame(maxWidth: 220)
-          }
+          // 只留一行「正在听…」：「有内容后会出现第一个话题」由整理区说，舞台不重复；
+          // 舞台空着时按这一行的高度排，不占定高（ui-polish A-12）。
+          listeningLine.runtimeAccessibilityIdentifier("cockpit.now.listening")
         } else {
           // G4(08-15):非录制态不装「在听」——直说未在录制。
           // 08-19 撤掉这里的「开始记录」按钮:舞台升格到顶栏正下方后,它与顶栏那颗
@@ -159,17 +167,25 @@ struct NowPaneView: View {
         Spacer(minLength: 0)
       }
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .frame(maxWidth: .infinity)
+  }
+
+  private var listeningLine: some View {
+    Text("正在听…")
+      .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
+      .foregroundStyle(Tokens.V1.Color.ink3)
+      .padding(.vertical, Tokens.V1.Space.xs)
   }
 
   /// 「按不动又占着位」的空钮才不渲染(红线 6 的同一口径:结构不存在,不退化成占位)。
-  /// 判据是两条的或:**会话活跃**——录制中锚点会反复有无,按显隐会让舞台底部一直跳,
-  /// 那种情况下禁用态才是对的;**或已经有锚点**——散会后人还留在舱里时,内容与锚点
-  /// 都还在,这颗钮照样点得动,不能连它一起收掉。
-  /// 只有「没在录 + 没锚点」这一种组合下它是纯死钮,那时整条不存在。
+  /// 判据是两条的或:**已经有锚点**——散会后人还留在舱里时,内容与锚点都还在,
+  /// 这颗钮照样点得动;**或会中舞台上有内容**——录制中锚点会反复有无,按显隐会让
+  /// 头行一直跳,那种情况下禁用态才是对的。
+  /// 舞台空着又没锚点时它是纯死钮,不画,有没有点名都一样:右下角的名字区会压在这颗
+  /// 灰按钮上(ui-polish 第二轮 U7)。头行定高,收起它不改舞台高度。
   @ViewBuilder
   private var actions: some View {
-    if isSessionLive || state.sourceAnchorSeconds != nil {
+    if state.sourceAnchorSeconds != nil || (isSessionLive && state.hasCurrentContent) {
       liveActions
     }
   }
@@ -193,19 +209,29 @@ struct NowPaneView: View {
   }
 }
 
+extension SummaryRichText {
+  func renderingSpeakers(_ names: [String: String]) -> Self {
+    Self(runs: runs.map {
+      SummaryTextRun(MeetingTranscriptSnapshot.renderSpeakerReferences($0.text, names: names), style: $0.style)
+    })
+  }
+}
+
 private struct NowLineRow: View {
+  @Environment(\.liveReferenceNames) private var names
   let line: SummaryNowLine
   let fontSize: CGFloat
 
   private var isCallout: Bool { line.isCallout }
 
   var body: some View {
-    HStack(alignment: isCallout ? .center : .top, spacing: Tokens.Spacing.xsm) {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
       Circle()
-        .fill(isCallout ? Tokens.Color.warn : Tokens.Color.acLine)
+        .fill(isCallout ? Tokens.V1.Color.call : Tokens.Color.acLine)
         .frame(width: 5, height: 5)
-        .padding(.top, isCallout ? 0 : Tokens.Spacing.xs)
-      RichText(line.text)
+        .firstLineBullet(fontSize: fontSize)
+      // 点名片段的字也用 `color-call`，不再是琥珀（ui-polish A-09）。
+      Text(line.text.renderingSpeakers(names).attributedString(calloutForeground: Tokens.V1.Color.call))
         .font(.system(size: fontSize, weight: isCallout ? .medium : .regular))
         .foregroundStyle(Tokens.Color.nowBody)
         .fixedSize(horizontal: false, vertical: true)
@@ -213,16 +239,11 @@ private struct NowLineRow: View {
         Spacer(minLength: 0)
       }
     }
-    .padding(.horizontal, isCallout ? Tokens.Spacing.smd : 0)
-    .padding(.vertical, isCallout ? Tokens.Spacing.xsm : 0)
+    .padding(.horizontal, isCallout ? Tokens.V1.Space.sm : 0)
+    .padding(.vertical, isCallout ? Tokens.V1.Space.xs : 0)
     .background {
       if isCallout {
-        RoundedRectangle(cornerRadius: Tokens.Radius.widget)
-          .fill(Tokens.V1.Color.callSoft)
-          .overlay(
-            RoundedRectangle(cornerRadius: Tokens.Radius.widget)
-              .stroke(Tokens.Color.amberLine, lineWidth: 1)
-          )
+        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md).fill(Tokens.V1.Color.callSoft)
       }
     }
     .runtimeAccessibilityIdentifier(
@@ -238,6 +259,8 @@ private struct NowLineRow: View {
 /// 只有真的开始落后（>90s）时才换成告警语气抢一次注意力。
 /// 2026-07-31 文案改判:「落后 N 秒」被读成"总结比现场慢 N 秒",实义是"距上次刷新 N 秒"
 /// (安静期没有新内容也会涨),改说「更新于 N 秒前」——数字没变,话说对了。
+/// 2026-12-16「覆盖至 16:58」改「已整理到 16:58」(ui-polish A-05):「覆盖至」跟轨上计时
+/// 放在一起像钟点。时间本来就是会议计时、和轨上同一个格式(`ElapsedTime.shortLabel` 同一算法)。
 public enum SummaryFreshness {
   /// 报数粒度：滞后秒数向下取整到 5 的倍数，同时也是刷新节拍。
   public static let granularity = 5
@@ -258,7 +281,7 @@ public enum SummaryFreshness {
   /// G4(08-15):`allowsStaleAlert = false` 时只报时不告警——非录制态没有
   /// 「总结覆盖进度」,stale>90s 也不许换成告警语气抢注意力。
   public static func label(coveredUntil: String, lag: Int, allowsStaleAlert: Bool) -> String {
-    let prefix = "覆盖至 \(coveredUntil) · "
+    let prefix = "已整理到 \(coveredUntil) · "
     if allowsStaleAlert && isStale(lag: lag) {
       return prefix + "更新较慢"
     }
@@ -280,9 +303,9 @@ private struct FreshnessIndicator: View {
       context in
       let lag = max(0, Int(context.date.timeIntervalSince(updatedAt)))
       let stale = allowsStaleAlert && SummaryFreshness.isStale(lag: lag)
-      HStack(spacing: Tokens.Spacing.xs) {
+      HStack(spacing: Tokens.V1.Space.xs) {
         Circle()
-          .fill(stale ? Tokens.Color.warn : Tokens.Color.ac)
+          .fill(stale ? Tokens.V1.Color.warn : Tokens.V1.Color.accent)
           .frame(width: 5, height: 5)
         Text(
           SummaryFreshness.label(
@@ -291,8 +314,8 @@ private struct FreshnessIndicator: View {
             allowsStaleAlert: allowsStaleAlert
           )
         )
-        .font(.system(size: Tokens.FontSize.secondary, design: .monospaced))
-        .foregroundStyle(Tokens.Color.ink3)
+        .font(Tokens.V1.Text.meta.font.monospacedDigit())
+        .foregroundStyle(Tokens.V1.Color.ink3)
       }
     }
   }

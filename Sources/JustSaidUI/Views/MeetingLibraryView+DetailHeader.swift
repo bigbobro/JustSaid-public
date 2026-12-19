@@ -36,6 +36,9 @@ extension MeetingLibraryView {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
       HStack(spacing: Tokens.V1.Space.sm) {
         meetingBackButton
+          // 图标按钮 28 宽、箭头居中:往左让出按钮与字形之差的一半,箭头的视觉左缘
+          // 和下面元信息行、提示行落在同一条 `space-lg` 竖线上(ui-polish B-14)。
+          .padding(.leading, -(Tokens.V1.Size.control - Tokens.V1.Text.label.size) / 2)
         EditableMeetingTitle(
           id: item.id, title: item.title, focus: $focusedMeetingTitleID,
           onCommit: { model.rename(item, to: $0) }
@@ -55,7 +58,8 @@ extension MeetingLibraryView {
       // 左边是这场会什么时候、多久、怎么来的,一道细线之后是它属于谁。
       // 「·」是同类项之间的分隔,标签是另一类东西,所以不用「·」接下去。
       HStack(spacing: Tokens.V1.Space.xs) {
-        Text(item.compactStartedLabel)
+        // 和首页、待办来源同一种写法(ui-polish E-10)。
+        Text(ChineseDateText.dayAndTime(item.startedAt))
         Text("·")
         Text(item.compactDurationLabel)
         Text("·")
@@ -89,30 +93,48 @@ extension MeetingLibraryView {
       if model.shouldShowPipelineStrip(for: item) {
         pipelineStrip(item)
       }
-      if model.postMeetingStage(for: item).isRunning {
-        HStack(spacing: Tokens.V1.Space.xs) {
+      if let local = model.localOfflineProgress(for: item) {
+        localOfflineProgressRow(item, local)
+      } else if model.postMeetingStage(for: item).isRunning {
+        headerProgressRow {
           ProgressView().controlSize(.small)
           Text(model.transcriptionStatusLabel(for: item))
-          Spacer()
           if let requestIDSuffix = model.livePostMeetingRequestIDSuffix(for: item) {
             Text("任务 …\(requestIDSuffix)")
               .font(Tokens.V1.Text.timecode.font)
               .foregroundStyle(Tokens.V1.Color.ink3)
               .textSelection(.enabled)
+              .padding(.leading, Tokens.V1.Space.md - Tokens.V1.Space.xs)
               .runtimeAccessibilityIdentifier("library.live-request-id")
           }
         }
-        .font(Tokens.V1.Text.body.font)
-        .padding(Tokens.V1.Space.sm)
-        .background(Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
-        .runtimeAccessibilityIdentifier("meeting.processing")
+      } else if item.status == .processing || item.status == .recording {
+        // 盘上是处理中或录制中、协调者还没接上实时阶段(如散会后的短暂空档):主按钮不画,
+        // 这一行说出当前状态，页头不会一行都没有(ui-polish T5 评审)。
+        headerProgressRow {
+          if item.status == .processing {
+            ProgressView().controlSize(.small)
+          } else {
+            Image(systemName: "record.circle").foregroundStyle(Tokens.V1.Color.ink3)
+          }
+          Text(item.status == .processing ? "转写中" : "录制中")
+        }
       }
-      if let advice = model.postMeetingFailureAdvice(for: item) {
+      if let notice = model.localOfflineNotice(for: item) {
+        // I14、I15:已经发生的事，只说一句;下一步是右上角的「本机转写」，这一行不再放按钮。
+        NoticeShell(
+          level: .hint, systemImage: "info.circle", text: notice,
+          detail: model.localOfflineFailureDetail(for: item)
+        ) { EmptyView() }
+          .runtimeAccessibilityIdentifier("meeting.offline-transcription.notice")
+      } else if let advice = model.postMeetingFailureAdvice(for: item) {
         postMeetingFailureNotice(item, advice: advice)
+      } else if let recovery = model.pendingRecoveryNotice(for: item) {
+        // B-12:待恢复时说发生了什么;下一步就是顶栏主按钮，这一行不放按钮。
+        NoticeShell(level: .hint, systemImage: "info.circle", text: recovery) { EmptyView() }
+          .runtimeAccessibilityIdentifier("meeting.pending-recovery.notice")
       }
-      if let block = model.transcriptionActions(for: item).primary?.block,
-        block == .audioDeleted || block.exit != nil
-      {
+      if let block = model.transcriptionBlock(for: item) {
         TranscriptionBlockedNotice(block: block)
       }
       if model.isCleaningRemoteAudio(for: item) {
@@ -120,8 +142,10 @@ extension MeetingLibraryView {
       } else if let notice = item.remoteAudioCleanupNotice {
         remoteAudioCleanupNotice(item, notice: notice)
       }
-      if !item.inMeetingFailures.isEmpty || !item.captureGapSummary.recovered.isEmpty {
-        inMeetingFailureNotice(item)
+      let failures = foldsSummaryHistory(item)
+        ? item.inMeetingFailures.filter { $0.kind != .liveSummary } : item.inMeetingFailures
+      if !failures.isEmpty || !item.captureGapSummary.recovered.isEmpty {
+        inMeetingFailureNotice(item, failures: failures)
       }
       if let note = item.sourceGoneNote {
         sourceGoneNotice(note)
@@ -134,6 +158,40 @@ extension MeetingLibraryView {
     }
     .padding(.horizontal, Tokens.V1.Space.lg)
     .padding(.vertical, Tokens.V1.Space.sm)
+  }
+
+  /// 导入录音的本机转写进度一行(I10–I12):排队、等开会结束不转圈;「取消」跟在字后面。
+  private func localOfflineProgressRow(_ item: MeetingLibraryItem, _ progress: LocalOfflineProgress) -> some View {
+    headerProgressRow {
+      if case .running = progress {
+        ProgressView().controlSize(.small)
+      } else {
+        Image(systemName: "clock").foregroundStyle(Tokens.V1.Color.ink3)
+      }
+      Text(model.localOfflineProgressText(progress))
+        .runtimeAccessibilityIdentifier("meeting.offline-transcription.progress")
+      Button("取消") { model.cancelLocalOffline(for: item) }
+        .buttonStyle(.v1Outline)
+        .padding(.leading, Tokens.V1.Space.md - Tokens.V1.Space.xs)
+        .runtimeAccessibilityIdentifier("meeting.offline-transcription.cancel")
+    }
+  }
+
+  /// 页头的进度行:和中性提示条同一个形状(`paper-2` 底、`radius-md`、整条最宽 `notice-max-w`),
+  /// 只是前面是转圈或时钟而不是图标;按钮和任务号跟在字后面，不推到行尾(ui-polish B-10)。
+  private func headerProgressRow<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      content()
+    }
+    .font(Tokens.V1.Text.body.font)
+    .foregroundStyle(Tokens.V1.Color.ink)
+    .padding(.horizontal, Tokens.V1.Space.sm)
+    .padding(.vertical, Tokens.V1.Space.xs)
+    .frame(minHeight: Tokens.V1.Size.control + Tokens.V1.Space.xs, alignment: .leading)
+    .frame(maxWidth: Tokens.V1.Size.noticeMaxWidth, alignment: .leading)
+    .background(Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .runtimeAccessibilityIdentifier("meeting.processing")
   }
 
   func meetingActionDialogs<Content: View>(_ content: Content) -> some View {
@@ -151,9 +209,11 @@ extension MeetingLibraryView {
       Button(MinutesGenerationScope.chineseOnly.actionTitle(usesChatGPTPlan: minutesUsesChatGPTPlan)) {
         startMinutesGeneration(for: target, scope: .chineseOnly)
       }
+      .disabled(!model.canGenerateMinutes(for: target))
       Button(MinutesGenerationScope.bilingual.actionTitle(usesChatGPTPlan: minutesUsesChatGPTPlan)) {
         startMinutesGeneration(for: target, scope: .bilingual)
       }
+      .disabled(!model.canGenerateMinutes(for: target))
       Button("取消", role: .cancel) {}
     } message: { _ in
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
@@ -192,19 +252,26 @@ extension MeetingLibraryView {
             transcriptionExitButton(exit)
           }
         }
-        Button("重新生成纪要…") { model.pendingMinutesGeneration = item }
+        Button("重新生成纪要…") { model.requestMinutes(for: item) }
           .disabled(!model.canGenerateMinutes(for: item) || model.minutesGenerationStage(for: item).isRunning)
         Divider()
-        Button(model.tab == .transcript ? "复制整理后全文" : "复制当前页全文") {
-          guard let text = model.textForCopy(for: item, tab: model.tab) else { return }
-          NSPasteboard.general.clearContents()
-          if NSPasteboard.general.setString(text, forType: .string) {
-            model.reportCopySuccess(model.tab == .transcript ? "已复制整理后全文" : "已复制当前页全文")
+        if model.tab == .onePage {
+          // 「这场会」复制的是眼前所选的那一版纪要正文,先看预览(05 出口),不再拼一页纸。
+          Button("复制本版纪要…") { requestSelectedMinutesOutput(item) }
+            .disabled(model.selectedMinutesOutput(for: item) == nil)
+            .runtimeAccessibilityIdentifier("library.copy-minutes.overflow")
+        } else {
+          Button(model.tab == .transcript ? "复制整理后全文" : "复制当前页全文") {
+            guard let text = model.textForCopy(for: item, tab: model.tab) else { return }
+            NSPasteboard.general.clearContents()
+            if NSPasteboard.general.setString(text, forType: .string) {
+              model.reportCopySuccess(model.tab == .transcript ? "已复制整理后全文" : "已复制当前页全文")
+            }
           }
+          .disabled(model.document(for: item, tab: model.tab).body == nil)
+          .help(model.tab == .transcript ? "复制整份应用人名和排除规则的转写，不受当前搜索或只看范围限制" : "复制当前页全文")
+          .runtimeAccessibilityIdentifier("library.copy-transcript")
         }
-        .disabled(model.document(for: item, tab: model.tab).body == nil)
-        .help(model.tab == .transcript ? "复制整份应用人名和排除规则的转写，不受当前搜索或只看范围限制" : "复制当前页全文")
-        .runtimeAccessibilityIdentifier("library.copy-transcript")
         Button("在 Finder 中显示") {
           NSWorkspace.shared.activateFileViewerSelecting([item.paths.directory])
         }
@@ -215,12 +282,7 @@ extension MeetingLibraryView {
         // 「复制行动清单」同理:右栏现在跟着页签走(2026-09-20),
         // 在完整转写和会中记录上根本没有那一栏,这条路就断了。
         // ⋯ 是「对这场会做什么」的常驻入口,两条带走的路都收在这里。
-        Button("复制行动清单") {
-          guard let text = model.actionItemsCopyText(for: item) else { return }
-          if NSPasteboard.general.setString(text, forType: .string) {
-            model.reportCopySuccess("已复制 \(model.actionItemCount(for: item)) 条")
-          }
-        }
+        Button("复制行动清单…") { requestActionsOutput(item) }
         .disabled(model.actionItemsCopyText(for: item) == nil)
         .runtimeAccessibilityIdentifier("library.copy-actions.overflow")
         exportMeetingPackageMenu(item)
@@ -234,6 +296,9 @@ extension MeetingLibraryView {
       .fixedSize()
       .accessibilityLabel("更多会议操作")
       .runtimeAccessibilityIdentifier("library.more")
+      .popover(item: $processingInfoMeeting) { meeting in
+        MeetingProcessingInfoView(item: meeting)
+      }
       headerPrimaryAction(item, state, actions)
     }
     .font(Tokens.V1.Text.label.font)
@@ -263,7 +328,10 @@ extension MeetingLibraryView {
   private func headerPrimaryAction(
     _ item: MeetingLibraryItem, _ state: MeetingPipelineState, _ actions: TranscriptionActions
   ) -> some View {
-    if let primary = actions.primary {
+    if model.isTranscriptionBusy(for: item) {
+      // 处理中、录制中不画转写主按钮:进度行已经说了(ui-polish B-13)。
+      EmptyView()
+    } else if let primary = actions.primary {
       // 转写这一步还没完成(含待恢复任务):主按钮由单场投影决定。
       Button(primary.action.primaryTitle) { model.request(primary, for: item) }
         .buttonStyle(.v1Primary)
@@ -278,7 +346,7 @@ extension MeetingLibraryView {
       case .generateMinutes, .regenerateMinutes:
         // 上一次生成失败,这确实还是「还差一件事」,不是重做。
         Button(state.nextAction == .generateMinutes ? "生成纪要" : "重新生成纪要") {
-          model.pendingMinutesGeneration = item
+          model.requestMinutes(for: item)
         }
         .buttonStyle(.v1Primary)
         .disabled(!model.canGenerateMinutes(for: item))
@@ -320,7 +388,8 @@ extension MeetingLibraryView {
       .accessibilityHidden(true)
   }
 
-  @ViewBuilder
+  /// 一格:README「状态字形」那四个字形(勾、环、感叹号、短横),字形 `color-ink-3`、字不上色
+  /// (ui-polish B-09)。原来只靠 4 点圆点和字的颜色分「没做、完成、失败」,含义只在悬停里。
   private func pipelineStep(
     label: String,
     key: String,
@@ -328,16 +397,13 @@ extension MeetingLibraryView {
     help: String?
   ) -> some View {
     HStack(spacing: Tokens.V1.Space.s3xs) {
-      if progress == .inProgress {
-        BreathingDots()
-      } else {
-        Circle()
-          .fill(pipelineColor(progress))
-          .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
-      }
+      Image(systemName: pipelineGlyph(progress).systemImage)
+        .font(.system(size: Tokens.V1.Text.meta.size))
+        .foregroundStyle(Tokens.V1.Color.ink3)
+        .accessibilityHidden(true)
       Text(label)
-        .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
-        .foregroundStyle(pipelineColor(progress))
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(label):\(pipelineStateLabel(progress))")
@@ -345,12 +411,12 @@ extension MeetingLibraryView {
     .runtimeAccessibilityIdentifier("library.detail.pipeline.\(key)-\(progress.rawValue)")
   }
 
-  private func pipelineColor(_ progress: MeetingArtifactProgress) -> Color {
+  private func pipelineGlyph(_ progress: MeetingArtifactProgress) -> StatusGlyph.State {
     switch progress {
-    case .completed: return Tokens.V1.Color.ok
-    case .inProgress: return Tokens.V1.Color.accent
-    case .failed: return Tokens.V1.Color.warn
-    case .notStarted: return Tokens.V1.Color.ink3
+    case .completed: return .done
+    case .inProgress: return .running
+    case .failed: return .attention
+    case .notStarted: return .none
     }
   }
 
@@ -363,14 +429,20 @@ extension MeetingLibraryView {
     }
   }
 
-  /// 会中出过的问题(2026-10-08):会中提示散会就没了,这里留一行中性提示,
-  /// 右端就是「导出本场诊断包」。见设计系统 README「提示」。
-  /// 中断后已恢复的采集中断(2026-12-07)也记在这一行,不再挂警示色的部分录音标记。
-  func inMeetingFailureNotice(_ item: MeetingLibraryItem) -> some View {
-    let parts =
-      item.inMeetingFailures.map { record in
-        "\(record.title) ×\(record.count)" + (record.causeText.map { "（\($0)）" } ?? "")
-      } + item.captureGapSummary.recoveredNotes
+  /// 旧成功稿不能遮住当前失败。其他诊断和录音中断仍留在原位。
+  func foldsSummaryHistory(_ item: MeetingLibraryItem) -> Bool {
+    guard item.inMeetingFailures.contains(where: { $0.kind == .liveSummary }),
+      item.status == .completed, item.hasChineseMinutes, !item.hasPartialArtifact,
+      !model.hasFailedArtifacts(for: item), !model.hasTranscriptionHeaderRow(for: item)
+    else { return false }
+    let pipeline = model.pipelineState(for: item)
+    return pipeline.transcription == .completed && pipeline.minutes == .completed
+  }
+
+  private func inMeetingFailureNotice(
+    _ item: MeetingLibraryItem, failures: [InMeetingFailureRecord]
+  ) -> some View {
+    let parts = failures.map(\.historyDescription) + item.captureGapSummary.recoveredNotes
     return NoticeShell(
       level: .hint, systemImage: "clock.arrow.circlepath",
       text: "会中出过问题：" + parts.joined(separator: "；")
@@ -412,15 +484,24 @@ extension MeetingLibraryView {
   func remoteAudioCleanupNotice(
     _ item: MeetingLibraryItem, notice: RemoteAudioCleanupNotice
   ) -> some View {
-    let storageAvailable = model.isRemoteCleanupStorageAvailable
+    let storageAvailable = model.postMeetingTasks.hasRemoteCleanupResolver
+      && transcriptionSettings.cleanupStorageAvailable == true
     let action = notice.action(storageAvailable: storageAvailable)
-    let text = notice.text(storageAvailable: storageAvailable)
+    let pending = notice.reason == .willRetry && transcriptionSettings.cleanupStorageAvailable == nil
+    let text = pending ? notice.text : notice.text(storageAvailable: storageAvailable)
     let actionTitle = notice.actionTitle(storageAvailable: storageAvailable)
-    let probeKey =
-      notice.reason == .willRetry && !storageAvailable
-      ? "storage-unavailable"
-      : notice.reason.probeKey
-    return NoticeShell(level: .hint, systemImage: "icloud", text: text) {
+    let probeKey: String
+    if pending {
+      probeKey = "credentials-unconfirmed"
+    } else if notice.reason == .willRetry && !storageAvailable {
+      probeKey = "storage-unavailable"
+    } else {
+      probeKey = notice.reason.probeKey
+    }
+    return NoticeShell(
+      level: .hint, systemImage: "icloud", text: text,
+      detail: pending && !transcriptionSettings.checkingStorageCredentials ? "暂时无法确认凭证" : nil
+    ) {
       switch action {
       case .retryNow:
         Button(actionTitle) {
@@ -429,6 +510,15 @@ extension MeetingLibraryView {
         .buttonStyle(.v1Outline)
         .disabled(!model.canRetryRemoteAudioCleanup(for: item))
         .runtimeAccessibilityIdentifier("library.remote-cleanup.retry")
+      case .openSettings where pending:
+        if transcriptionSettings.checkingStorageCredentials {
+          ProgressView().controlSize(.small)
+        } else {
+          Button("重新检查") { recheckCloudTranscription?() }
+            .buttonStyle(.v1Outline)
+            .disabled(recheckCloudTranscription == nil)
+            .runtimeAccessibilityIdentifier("library.remote-cleanup.recheck")
+        }
       case .openSettings:
         Button(actionTitle) { openStorageSettings?() }
           .buttonStyle(.v1Outline)
@@ -446,42 +536,50 @@ extension MeetingLibraryView {
 
   /// 会后处理失败(B2,2026-10-08):一行写原因,描边「重新精转…」,安静「处理建议」展开
   /// 几步处理办法与原始失败文字(带 logid,可选中复制)。见设计系统 README「提示」。
+  /// 走 `NoticeShell`(ui-polish E-05);云端精转失败而原转写仍可用时降为中性级(B-11)。
   func postMeetingFailureNotice(
     _ item: MeetingLibraryItem, advice: PostMeetingFailureAdvice
   ) -> some View {
     let expanded = expandedFailureAdviceID == item.id
-    // 失败行的描边按钮是这场此刻真正能做的转写动作(主按钮或 ⋯ 里第一项,同一份投影)。
+    // 本轮已发布后补纪要时设置失效，不能把转写菜单里的按全长计费动作当作重试。
     let actions = model.transcriptionActions(for: item)
-    let retry = actions.primary ?? actions.menu.first
-    return VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      HStack(spacing: Tokens.V1.Space.xs) {
-        Image(systemName: "exclamationmark.triangle")
-        // M27:云端升级失败而原转写仍可用,不说「转写失败」。
-        Text(
-          model.isCloudUpgradeFailureWithUsableTranscript(item)
-            ? "云端精转失败，原转写仍可用。" : "会后处理未完成 · \(advice.message)"
-        )
-          .fixedSize(horizontal: false, vertical: true)
-          .runtimeAccessibilityIdentifier(
-            model.isCloudUpgradeFailureWithUsableTranscript(item)
-              ? "meeting.failure.cloud-upgrade-usable" : "meeting.failure.text")
-        Spacer(minLength: Tokens.V1.Space.xs)
-        if let retry {
-          Button(retry.needsBillingConfirmation ? retry.action.menuTitle : retry.action.primaryTitle) {
-            model.request(retry, for: item)
+    let needsMinutes = advice.settingsChanged && item.hasPublishedCurrentCloudRun
+    // M27:云端升级失败而原转写仍可用,不说「转写失败」,也不用警示级。
+    let usable = model.isCloudUpgradeFailureWithUsableTranscript(item)
+    let level: NoticeLevel = usable ? .hint : .warn
+    return VStack(alignment: .leading, spacing: .zero) {
+      NoticeShell(
+        level: level, systemImage: usable ? "info.circle" : "exclamationmark.triangle",
+        text: advice.settingsChanged ? advice.message
+          : usable ? "云端精转失败，原转写仍可用。" : "会后处理未完成 · \(advice.message)"
+      ) {
+        HStack(spacing: Tokens.V1.Space.xs) {
+          if needsMinutes {
+            Button(item.hasFormalMinutes ? "重新生成纪要" : "生成纪要") {
+              model.requestMinutes(for: item)
+            }
+            .buttonStyle(.v1Outline)
+            .disabled(!model.canGenerateMinutes(for: item))
+            .fixedSize()
+            .runtimeAccessibilityIdentifier("meeting.failure.minutes")
+          } else if let retry = actions.primary ?? actions.menu.first {
+            Button(retry.needsBillingConfirmation ? retry.action.menuTitle : retry.action.primaryTitle) {
+              model.request(retry, for: item)
+            }
+            .buttonStyle(.v1Outline)
+            .disabled(!model.canStart(retry, for: item))
+            .runtimeAccessibilityIdentifier("meeting.failure.retry")
           }
-          .buttonStyle(.v1Outline)
-          .disabled(!model.canStart(retry, for: item))
-          .runtimeAccessibilityIdentifier("meeting.failure.retry")
+          Button(expanded ? "收起建议" : "处理建议") {
+            expandedFailureAdviceID = expanded ? nil : item.id
+          }
+          .buttonStyle(.v1Quiet)
+          .runtimeAccessibilityIdentifier("meeting.failure.advice")
         }
-        Button(expanded ? "收起建议" : "处理建议") {
-          expandedFailureAdviceID = expanded ? nil : item.id
-        }
-        .buttonStyle(.v1Quiet)
-        .runtimeAccessibilityIdentifier("meeting.failure.advice")
       }
-      .foregroundStyle(Tokens.V1.Color.warn)
+      .runtimeAccessibilityIdentifier(usable ? "meeting.failure.cloud-upgrade-usable" : "meeting.failure.text")
       if expanded {
+        // 展开的办法写在同一块底色里,不另起一条。
         VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
           ForEach(advice.steps, id: \.self) {
             Text($0).fixedSize(horizontal: false, vertical: true)
@@ -494,13 +592,16 @@ extension MeetingLibraryView {
               .fixedSize(horizontal: false, vertical: true)
           }
         }
+        .font(Tokens.V1.Text.body.font)
         .foregroundStyle(Tokens.V1.Color.ink)
+        .padding(.horizontal, Tokens.V1.Space.sm)
+        .padding(.bottom, Tokens.V1.Space.sm)
         .runtimeAccessibilityIdentifier("meeting.failure.advice.steps")
       }
     }
-    .font(Tokens.V1.Text.body.font)
-    .padding(Tokens.V1.Space.sm)
-    .background(Tokens.V1.Color.warnSoft, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+    .frame(maxWidth: Tokens.V1.Size.noticeMaxWidth, alignment: .leading)
+    .background(level.background, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+    .frame(maxWidth: .infinity, alignment: .leading)
     .runtimeAccessibilityIdentifier("library.failure-reason")
   }
 }
@@ -508,7 +609,6 @@ extension MeetingLibraryView {
 /// 模型事实只从这场会的用量快照读取，不以当前设置补齐历史空值。
 public struct MeetingProcessingInfoView: View {
   private let item: MeetingLibraryItem
-  @Environment(\.dismiss) private var dismiss
 
   public init(item: MeetingLibraryItem) { self.item = item }
 
@@ -521,22 +621,16 @@ public struct MeetingProcessingInfoView: View {
         .fixedSize(horizontal: false, vertical: true)
       // 会中速记(Pro 模式 PR-10):只读本场散会时写下的记录,之后改开关、重新精转都不变。
       modelRow("会中速记", value: item.liveTranscriberDisplayName, id: "library.live-asr-model")
-      modelRow("转写模型", value: item.transcriptModelDisplayName, id: "library.asr-model")
-      modelRow("纪要模型", value: item.minutesLLMModelName, id: "library.minutes-model")
-      HStack {
-        Spacer()
-        Button("完成") { dismiss() }
-          .buttonStyle(.v1Outline)
-          .keyboardShortcut(.defaultAction)
-      }
+      modelRow("转写", value: item.transcriptModelDisplayName, id: "library.asr-model")
+      modelRow("纪要", value: item.minutesLLMModelName, id: "library.minutes-model")
     }
     .padding(Tokens.V1.Space.lg)
     .frame(
-      idealWidth: Tokens.V1.Size.settingsForm, maxWidth: Tokens.V1.Size.settingsForm,
+      idealWidth: Tokens.V1.Size.sideWidth, maxWidth: Tokens.V1.Size.sideWidth,
       alignment: .leading
     )
     .foregroundStyle(Tokens.V1.Color.ink)
-    .background(Tokens.V1.Color.paper)
+    .background(Tokens.V1.Color.raised)
     .runtimeAccessibilityIdentifier("library.processing-info")
   }
 
@@ -580,5 +674,11 @@ extension EnvironmentValues {
   public var openStorageSettings: (@MainActor @Sendable () -> Void)? {
     get { self[OpenStorageSettingsKey.self] }
     set { self[OpenStorageSettingsKey.self] = newValue }
+  }
+}
+
+extension InMeetingFailureRecord {
+  var historyDescription: String {
+    "\(title) ×\(count)" + (causeText.map { "（\($0)）" } ?? "")
   }
 }

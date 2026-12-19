@@ -78,7 +78,7 @@ extension MainWorkspaceView {
       )
       exclusionError = nil
     } catch {
-      exclusionError = "排除标记没能保存：\(error.localizedDescription)"
+      exclusionError = "闲聊范围没存上：\(trimmedFailureReason(error.localizedDescription))"
     }
     reloadExclusionState()
   }

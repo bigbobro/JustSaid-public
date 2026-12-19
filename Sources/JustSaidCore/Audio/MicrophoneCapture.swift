@@ -282,7 +282,7 @@ public final class AVCaptureMicrophoneSampleProcessor: @unchecked Sendable {
     }
   }
 
-  private let writer: IncrementalM4AWriter
+  private let writer: IncrementalM4AWriter?
   private let downmixer: PCMStereoDownmixer?
   private let initialSelectedChannels: [UInt32]?
   private let initialPreferredChannels: [UInt32]?
@@ -317,7 +317,7 @@ public final class AVCaptureMicrophoneSampleProcessor: @unchecked Sendable {
   }
 
   init(
-    outputURL: URL,
+    outputURL: URL?,
     inputFormat: AVAudioFormat,
     preferredChannels: [UInt32]?,
     bufferHandler: AudioPCMBufferHandler?,
@@ -333,11 +333,12 @@ public final class AVCaptureMicrophoneSampleProcessor: @unchecked Sendable {
     )
     outputFormat = downmixer?.outputFormat ?? inputFormat
     initialSelectedChannels = downmixer?.selectedChannels
-    writer = try IncrementalM4AWriter(
-      outputURL: outputURL,
-      inputFormat: outputFormat,
-      lossStatsBox: lossStatsBox
-    )
+    if let outputURL {
+      writer = try IncrementalM4AWriter(
+        outputURL: outputURL, inputFormat: outputFormat, lossStatsBox: lossStatsBox)
+    } else {
+      writer = nil
+    }
     self.bufferHandler = bufferHandler
     self.lossStatsBox = lossStatsBox
     self.pauseGate = pauseGate
@@ -475,7 +476,7 @@ public final class AVCaptureMicrophoneSampleProcessor: @unchecked Sendable {
 
     var writeError: Error?
     do {
-      try writer.append(bufferToWrite, at: captureTime)
+      try writer?.append(bufferToWrite, at: captureTime)
     } catch {
       writeError = error
     }
@@ -532,7 +533,7 @@ public final class AVCaptureMicrophoneSampleProcessor: @unchecked Sendable {
 
   public func finish() async throws {
     await processingQueue.finishAcceptingAndDrain()
-    try await writer.finish()
+    try await writer?.finish()
   }
 
   func drainAcceptedForRouteChange() {
@@ -542,7 +543,7 @@ public final class AVCaptureMicrophoneSampleProcessor: @unchecked Sendable {
   public func cancel() {
     processingQueue.cancel()
     pendingIncomingLock.withLock { pendingIncoming.removeAll() }
-    writer.cancel()
+    writer?.cancel()
   }
 
   static func copyPCMBuffer(_ buffer: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
@@ -810,7 +811,7 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
   private var isRunning = false
   private var tapInstalled = false
   /// rebuild 重走路由决策所需的开录参数;stop 时清空。
-  private var startConfiguration: (outputURL: URL, bufferHandler: AudioPCMBufferHandler?)?
+  private var startConfiguration: (outputURL: URL?, bufferHandler: AudioPCMBufferHandler?)?
 
   public override convenience init() {
     self.init(
@@ -911,12 +912,33 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
     bufferHandler: AudioPCMBufferHandler? = nil,
     onStartStage: MicrophoneStartStageObserver? = nil
   ) async throws -> MicrophoneInputBinding {
+    try await beginCapture(target: target, outputURL: outputURL, sessionEpochHostTime: sessionEpochHostTime,
+      bufferHandler: bufferHandler, onStartStage: onStartStage)
+  }
+
+// 只返回采集路由实际确认过的设备。正在启动或已经撤销时没有绑定。
+var confirmedReadingDevice: MicrophoneInputDevice? {
+  startGenerationLock.withLock { confirmedBinding?.device }
+}
+
+  // 只有主动朗读允许省略母带。会议入口仍然必须指定文件。
+  func startInMemory(target: MicrophoneInputTarget?, handler: @escaping AudioPCMBufferHandler) async throws {
+    try Task.checkCancellation()
+    _ = try await beginCapture(target: target, outputURL: nil, sessionEpochHostTime: AudioCaptureClock.nowHostTime(),
+      bufferHandler: handler, onStartStage: nil)
+  }
+
+  private func beginCapture(
+    target: MicrophoneInputTarget?, outputURL: URL?, sessionEpochHostTime: UInt64,
+    bufferHandler: AudioPCMBufferHandler?, onStartStage: MicrophoneStartStageObserver?
+  ) async throws -> MicrophoneInputBinding {
     let generation = beginStartGeneration()
     try await requestPermission()
     guard isCurrentStartGeneration(generation) else {
       throw CancellationError()
     }
 
+    let target = try target ?? AudioInputDeviceMonitor.automaticTarget()
     return try await withCheckedThrowingContinuation { continuation in
       captureQueue.async { [self] in
         // 子阶段完成语义:queueEntry 在任何守卫之前上报——
@@ -1239,7 +1261,7 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
 
   private func startOnCaptureQueue(
     target: MicrophoneInputTarget, expectedGeneration: UInt64,
-    outputURL: URL,
+    outputURL: URL?,
     sessionEpochHostTime: UInt64,
     bufferHandler: AudioPCMBufferHandler?,
     onStartStage: MicrophoneStartStageObserver?
@@ -1274,7 +1296,7 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
   /// rebuild 传入既有 processor(writer/降混/统计不动),start 传 nil 新建。
   private func startPreferredRouteOnCaptureQueue(
     target: MicrophoneInputTarget, expectedGeneration: UInt64,
-    outputURL: URL,
+    outputURL: URL?,
     sessionEpochHostTime: UInt64,
     bufferHandler: AudioPCMBufferHandler?,
     reusingProcessor: AVCaptureMicrophoneSampleProcessor?,
@@ -1438,7 +1460,7 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
 
   private func startVPIOOnCaptureQueue(
     input: ResolvedInput, expectedGeneration: UInt64,
-    outputURL: URL,
+    outputURL: URL?,
     sessionEpochHostTime: UInt64,
     bufferHandler: AudioPCMBufferHandler?,
     reusingProcessor: AVCaptureMicrophoneSampleProcessor? = nil,
@@ -1601,7 +1623,7 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
 
   private func startAVCaptureSessionOnCaptureQueue(
     input resolved: ResolvedInput, expectedGeneration: UInt64,
-    outputURL: URL,
+    outputURL: URL?,
     sessionEpochHostTime: UInt64,
     bufferHandler: AudioPCMBufferHandler?,
     reusingProcessor: AVCaptureMicrophoneSampleProcessor? = nil,

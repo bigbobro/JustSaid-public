@@ -5,19 +5,28 @@ import JustSaidCore
 /// A Sendable seam around the expensive meeting-library disk scan.  Production uses `live`;
 /// verification can wrap it with deterministic suspension without teaching the UI about files.
 public struct MeetingLibrarySnapshotLoader: Sendable {
-  private let operation: @Sendable (MeetingStore) async -> [MeetingLibraryItem]
+  typealias Snapshot = (items: [MeetingLibraryItem], complete: Bool)
+  private let operation: @Sendable (MeetingStore) async -> Snapshot
+
+  private init(snapshot: @escaping @Sendable (MeetingStore) async -> Snapshot) {
+    operation = snapshot
+  }
 
   public init(
     operation: @escaping @Sendable (MeetingStore) async -> [MeetingLibraryItem]
   ) {
-    self.operation = operation
+    self.operation = { (await operation($0), false) }
   }
 
   public func load(from store: MeetingStore) async -> [MeetingLibraryItem] {
+    await operation(store).items
+  }
+
+  func loadSnapshot(from store: MeetingStore) async -> Snapshot {
     await operation(store)
   }
 
-  public static let live = MeetingLibrarySnapshotLoader { store in
+  public static let live = MeetingLibrarySnapshotLoader(snapshot: { store in
     let worker = Task.detached(priority: .userInitiated) {
       MeetingLibraryDiskSnapshot.makeItems(from: store)
     }
@@ -26,7 +35,7 @@ public struct MeetingLibrarySnapshotLoader: Sendable {
     } onCancel: {
       worker.cancel()
     }
-  }
+  })
 }
 
 /// The full detail payload is deliberately independent from the list snapshot.  A large transcript
@@ -59,8 +68,8 @@ public struct MeetingArtifactSnapshotLoader: Sendable {
 }
 
 private enum MeetingLibraryDiskSnapshot {
-  /// 处理信息「转写模型」:正文是已验证会中速记时写 M22(2026-12-10 定稿),其余照旧取最近一笔 batchASR 用量。
-  /// 来源记录说是会中速记的会议才读正文核指纹,其余会议不为这一行多读盘。
+  /// 处理信息「转写模型」:按已验证的本地来源取本场模型，其余取最近一笔 batchASR 用量。
+  /// 来源记录说是本地转写的会议才读正文核指纹,其余会议不为这一行多读盘。
   private static func transcriptModelDisplayName(
     _ record: MeetingRecord, snapshot: MeetingTranscriptSnapshot?
   ) -> String? {
@@ -70,13 +79,19 @@ private enum MeetingLibraryDiskSnapshot {
       return (["会中速记", snapshot.metadata.liveTranscriberDisplayName] as [String?])
         .compactMap { $0 }.joined(separator: " · ")
     }
+    if let snapshot, snapshot.verifiedSource == .localOffline {
+      // I16:「本机 · 〈本场模型汇总〉」，格式照 M22。
+      return (["本机", snapshot.metadata.transcriptSource?.model] as [String?])
+        .compactMap { $0 }.joined(separator: " · ")
+    }
     return record.metadata.latestBatchASRModelDisplayName
   }
 
-  static func makeItems(from store: MeetingStore) -> [MeetingLibraryItem] {
+  static func makeItems(from store: MeetingStore) -> MeetingLibrarySnapshotLoader.Snapshot {
     var items: [MeetingLibraryItem] = []
-    for record in store.listMeetings() {
-      guard !Task.isCancelled else { return [] }
+    let listing = store.meetingListing()
+    for record in listing.records {
+      guard !Task.isCancelled else { return ([], false) }
       let paths = record.paths
       let microphoneOK = isNonEmptyFile(paths.microphoneAudio)
       let systemOK = isNonEmptyFile(paths.systemAudio)
@@ -89,12 +104,13 @@ private enum MeetingLibraryDiskSnapshot {
       let hasTranscript = isNonEmptyFile(paths.transcript)
       let recovery = PostMeetingRecoveryBinding(metadata: record.metadata)
       let sourceKind = record.metadata.transcriptSource?.kind
-      // 只有来源记录说是会中速记、或有待恢复任务的会议才读正文核指纹,其余不为这一步多读盘。
-      let snapshot = sourceKind == TranscriptSource.liveTranscript || recovery != nil
+      // 只有来源记录说是本地转写、或有待恢复任务的会议才读正文核指纹,其余不为这一步多读盘。
+      let local = sourceKind == TranscriptSource.liveTranscript || sourceKind == TranscriptSource.localOffline
+      let snapshot = local || recovery != nil
         ? try? store.readTranscriptSnapshot(at: paths) : nil
       let transcriptSource: VerifiedTranscriptSource =
         if !hasTranscript { .noTranscript }
-        else if sourceKind == TranscriptSource.liveTranscript { snapshot?.verifiedSource ?? .uncertain }
+        else if local { snapshot?.verifiedSource ?? .uncertain }
         else if sourceKind == TranscriptSource.cloudBatch { .cloudBatch }
         else { .uncertain }
       var item =
@@ -158,9 +174,14 @@ private enum MeetingLibraryDiskSnapshot {
       item.hasPublishedCurrentCloudRun = (snapshot?.hasPublishedCurrentCloudRun ?? false)
         || record.metadata.legacyRunFailedAfterTranscript
       item.lastRunWasLiveTranscript = record.metadata.startedFromLiveTranscript
+      item.lastRunWasLocalOffline = record.metadata.postMeetingStageHistory?.first.map {
+        $0.stage == "processingStarted" && $0.detail == TranscriptSource.localOffline
+      } == true
+      item.localOfflineNeedsManualRetry = record.metadata.localOfflineNeedsManualRetry
+      item.localOfflineNoWords = record.metadata.localOfflineNoWords == true
       items.append(item)
     }
-    return items
+    return (items, listing.complete)
   }
 
   static func isNonEmptyFile(_ url: URL) -> Bool {
@@ -241,25 +262,6 @@ enum MeetingArtifactProjection {
       openQuestions: [],
       skeleton: nil
     )
-  }
-
-  static func participants(
-    transcript: String?,
-    names: [String: String],
-    overrides: [String: String]
-  ) -> [String] {
-    guard let transcript else { return [] }
-    let rows = TranscriptSpeakerNaming.rows(
-      in: transcript,
-      names: names,
-      overrides: overrides
-    )
-    var seen: Set<String> = []
-    var participants: [String] = []
-    for case .speech(let line) in rows where seen.insert(line.speaker).inserted {
-      participants.append(line.speaker)
-    }
-    return participants
   }
 
   private static func legacyOutline(from markdown: String) -> [String] {
@@ -359,11 +361,7 @@ private enum MeetingLibraryExportWorker {
       guard let document = MeetingArtifactProjection.onePager(from: artifacts) else {
         throw MeetingPackageExportError.missingMinutes
       }
-      let participants = MeetingArtifactProjection.participants(
-        transcript: artifacts.transcript,
-        names: snapshot.transcript.metadata.speakerNames ?? [:],
-        overrides: snapshot.transcript.metadata.speakerOverrides ?? [:]
-      )
+      let participants = TranscriptSpeakerNaming.displaySpeakers(in: artifacts.transcript ?? "")
       let output = try MeetingPackageExporter().export(
         title: request.title,
         startedAt: request.startedAt,

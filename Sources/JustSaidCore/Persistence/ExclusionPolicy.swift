@@ -67,10 +67,23 @@ public struct ExclusionPolicy: Equatable, Sendable {
     return normalizedRanges.contains { $0.contains(time) }
   }
 
+  /// 有没有整人排除。整轨录音没法按人裁，回听据此收窄到单句。
+  public var excludesSpeakers: Bool { !excludedSpeakerLabels.isEmpty }
+
   public func isExcluded(speakerLabel: String) -> Bool {
     excludedSpeakerLabels.contains(
       speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
     )
+  }
+
+  /// 这段发言会不会被转写出口删掉：时间段（无行键的记录）、行键或整人排除，与 `filterTranscript` 同一判据。
+  public func isExcluded(line: TranscriptSpeechLine) -> Bool {
+    let excludedByTime =
+      TranscriptAnchor(timecode: line.timestamp).seconds.map { time in
+        transcriptTimeRanges.contains { $0.contains(time) }
+      } ?? false
+    return excludedByTime || transcriptLineKeys.contains(line.overrideKey)
+      || isExcluded(speakerLabel: line.originalSpeaker)
   }
 
   /// 只删能由固定行格式确定归属的发言；普通行与解析失败的行逐字保留。
@@ -103,19 +116,10 @@ public struct ExclusionPolicy: Equatable, Sendable {
     }
 
     for (index, (rawLine, row)) in zip(rawLines, rows).enumerated() {
-      if case .speech(let line) = row {
-        let seconds = TranscriptAnchor(timecode: line.timestamp).seconds
-        let excludedByTime =
-          seconds.map { time in
-            transcriptTimeRanges.contains { $0.contains(time) }
-          } ?? false
-        if excludedByTime || transcriptLineKeys.contains(line.overrideKey)
-          || isExcluded(speakerLabel: line.originalSpeaker)
-        {
-          omittedStart = omittedStart ?? line.timestamp
-          omittedEnd = line.timestamp
-          continue
-        }
+      if case .speech(let line) = row, isExcluded(line: line) {
+        omittedStart = omittedStart ?? line.timestamp
+        omittedEnd = line.timestamp
+        continue
       }
 
       if omittedStart != nil {
@@ -150,6 +154,16 @@ public struct ExclusionPolicy: Equatable, Sendable {
       }
     }
     return TranscriptSpeakerNaming.applyingNames(names, overrides: remapped, to: filtered.text)
+  }
+
+  /// 发给模型的转写(local-voiceprint-naming 票 01):先删排除段,不套称呼;
+  /// 单段更正换成 `TranscriptSpeakerNaming.modelOverrideLabels` 给的会内编号。
+  func filterTranscriptForModel(_ content: String, labelsByLine: [String: String]) -> String {
+    filterTranscriptApplyingNames(
+      content,
+      names: [:],
+      overrides: labelsByLine
+    )
   }
 
   /// 章节视图只按可靠锚点删除；无锚点要点保守保留，整块时间完全命中时才删。

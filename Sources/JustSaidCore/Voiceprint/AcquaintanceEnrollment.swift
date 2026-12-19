@@ -1,0 +1,373 @@
+import Foundation
+
+extension VoiceprintExtractor {
+  package static func installed() throws -> VoiceprintExtractor {
+    try VoiceprintExtractor(modelsRoot: LocalModelAssetManager.defaultModelsRoot(),
+      catalog: LocalModelAssetCatalogLoader.loadFromBundle(.main).get())
+  }
+}
+
+/// 用户勾选后冻结本次试听的来源。只允许从核对过的本机编号登记。
+package struct AcquaintanceEnrollment: Sendable {
+  package let paths: MeetingPaths
+  package let meetingID: UUID
+  package let fingerprint: String
+  package let label: String
+  package private(set) var ranges: [Range<Double>]
+  package let date: Date
+  let timelineURL: URL
+  let timelineDigest: String
+  let inputDigest: String
+  let generation: Int
+  let audio: LocalOfflineAudio
+
+  @concurrent package static func prepare(
+    paths: MeetingPaths, meetingID: UUID, fingerprint: String, label: String,
+    meetings: MeetingStore, snapshot: VoiceprintSnapshot
+  ) async throws -> Self {
+    try Task.checkCancellation()
+    let lease = try meetings.acquireAudioReadLease(at: paths)
+    defer { lease.release() }
+    let transcript = try meetings.readTranscriptSnapshot(at: paths)
+    guard transcript.metadata.id == meetingID, transcript.transcriptFingerprint == fingerprint,
+      transcript.verifiedSource == .liveTranscript || transcript.verifiedSource == .localOffline
+    else { throw VoiceprintStore.Error.stale }
+    let live = transcript.verifiedSource == .liveTranscript
+    guard (transcript.metadata.importedRecording == true) == !live else { throw VoiceprintStore.Error.stale }
+    let url = live ? paths.liveSpeakers : paths.localSpeakers
+    let data = try Data(contentsOf: url)
+    let prepared = try LiveTranscriptRoute.prepare(
+      Data(contentsOf: live ? paths.liveTranscript : paths.localTranscript), speakers: data)
+    let timeline = try JSONDecoder().decode(SpeakerTimeline.self, from: data)
+    guard prepared.speakerFallback == nil, prepared.publication.content == transcript.transcript,
+      prepared.publication.segments.contains(where: { $0.source == .others && $0.speaker == label }),
+      let number = timeline.numbers.first(where: { "发言人 \($0.number)" == label })?.number
+    else { throw VoiceprintStore.Error.stale }
+    let rules = VoiceprintQuality.uncalibratedV1
+    let windows = timeline.voiceprintWindows(edge: rules.edgeSeconds, length: rules.clipSeconds, from: 0)
+    let ranges = VoiceprintWindow.previews(for: number, in: windows).map(\.seconds)
+    guard !ranges.isEmpty, let audio = await LocalOfflineAudio.probe(at: paths) else { throw VoiceprintStore.Error.insufficient }
+    return Self(paths: paths, meetingID: meetingID, fingerprint: fingerprint, label: label,
+      ranges: ranges, date: transcript.metadata.startedAt, timelineURL: url,
+      timelineDigest: MinutesFingerprint.hex(of: data), inputDigest: prepared.fingerprint,
+      generation: snapshot.generation,
+      audio: audio)
+  }
+
+  /// 试听可选，用户确认是同一人后才调用。nil 明确表示新建，绝不按昵称自动追加。
+  @concurrent package func confirm(
+    nickname: String, addingTo id: UUID?, meetings: MeetingStore,
+    store: VoiceprintStore, engine: VoiceprintExtractor
+  ) async throws -> UUID {
+    let lease = try meetings.acquireAudioReadLease(at: paths)
+    defer { lease.release() }
+    try await store.withCurrentGeneration(generation) {
+      try validateEnrollment(meetings: meetings, addingTo: id)
+    }
+    let meeting = try await VoiceprintEnrollment.confirmedMeeting(meetingID: meetingID,
+      date: date, track: .system, ranges: ranges, file: paths.systemAudio, engine: engine)
+    return try await store.saveAcquaintance(meeting, nickname: nickname, addingTo: id,
+      source: self, meetings: meetings)
+  }
+}
+
+extension VoiceprintStore {
+  func saveAcquaintance(
+    _ meeting: VoiceprintMeeting, nickname: String, addingTo id: UUID?,
+    source: AcquaintanceEnrollment, meetings: MeetingStore
+  ) throws -> UUID {
+    let current = try snapshot()
+    guard current.generation == source.generation else { throw Error.stale }
+    if let id {
+      guard let target = current.profiles.first(where: { $0.id == id }),
+        !target.isSelf, target.nickname == nickname, target.compatible, !target.deletionPending
+      else { throw Error.invalid }
+      try VoiceprintQuality.uncalibratedV1.checkConsistency(
+        target.meetings.map(\.vector) + [meeting.vector])
+    }
+    return try meetings.synchronized {
+      try source.validateEnrollment(meetings: meetings, addingTo: id)
+      return try register([meeting], nickname: nickname, isSelf: false, replacing: id,
+        append: id != nil, generation: source.generation)
+    }
+  }
+}
+
+extension AcquaintanceEnrollment {
+  // 试听、提取、提交核对同一版输入。正文相同也不代表时间戳和分人文件相同。
+  fileprivate func validateEnrollment(meetings: MeetingStore, addingTo id: UUID?) throws {
+    let state = try reviewState(meetings)
+    guard !state.excluded, !state.boundToSelf, id.map({ !state.rejected.contains($0) }) ?? true
+    else { throw VoiceprintStore.Error.stale }
+  }
+
+  fileprivate struct ReviewState {
+    var excluded: Bool
+    let boundToSelf: Bool
+    var manual: Bool
+    var rejected: Set<UUID>
+
+  var blocked: VoiceprintReference.Status? {
+    if excluded { return .excluded }
+    if boundToSelf || manual { return .manual }
+    return rejected.isEmpty ? nil : .rejected
+  }
+  }
+
+  /// 查询、试听、登记与（试用）采纳共用。`names` 由调用方在写锁内传入时用它，免得读到旧值。
+  fileprivate func reviewState(_ meetings: MeetingStore, names locked: LocalSpeakerNames? = nil)
+    throws -> ReviewState
+  {
+    try Task.checkCancellation()
+    return try meetings.synchronized {
+      let raw = try meetings.readTranscriptSnapshot(at: paths)
+      let live = timelineURL == paths.liveSpeakers
+      guard raw.metadata.id == meetingID, raw.transcriptFingerprint == fingerprint,
+        raw.verifiedSource == (live ? .liveTranscript : .localOffline),
+        (raw.metadata.importedRecording == true) == !live, let text = raw.transcript,
+        audio.matches(paths),
+        try MinutesFingerprint.hex(of: Data(contentsOf: timelineURL)) == timelineDigest,
+        try MinutesFingerprint.hex(of: Data(contentsOf: live ? paths.liveTranscript : paths.localTranscript)) == inputDigest
+      else { throw VoiceprintStore.Error.stale }
+      let names = try locked ?? meetings.readLocalNames(at: paths, expectedMeetingID: meetingID,
+        expectedFingerprint: fingerprint)
+      return Self.labelState(raw: raw, text: text, names: names, label: label, windows: ranges)
+    }
+  }
+
+  /// 编号这一层的状态：排除（含试听窗跨过的排除区间）、本人绑定、手填与单段更正、任一拒绝。
+  fileprivate static func labelState(
+    raw: MeetingTranscriptSnapshot, text: String, names: LocalSpeakerNames, label: String,
+    windows: [Range<Double>]
+  ) -> ReviewState {
+    let policy = ExclusionPolicy(metadata: raw.metadata)
+    let visible = Set(policy.filterTranscriptWithLineIndices(text).originalLineIndices.compactMap { $0 })
+    // 试听窗按声学时间线选取，可能跨过未命中任何转写行起点的排除区间。
+    let overlapsExclusion = windows.contains { range in
+      policy.normalizedRanges.contains { $0.lowerBound < range.upperBound && $0.upperBound >= range.lowerBound }
+    }
+    var state = ReviewState(excluded: overlapsExclusion || policy.isExcluded(speakerLabel: label),
+      boundToSelf: names.selfBindings[label] != nil,
+      manual: names.names[label] != nil || raw.metadata.speakerNames?[label] != nil,
+      rejected: names.rejectedLabels[label] ?? [])
+    var found = false
+    for case .speech(let line) in TranscriptSpeakerNaming.rows(in: text) where line.originalSpeaker == label {
+      found = true
+      if !visible.contains(line.index) { state.excluded = true }
+      let key = line.overrideKey
+      if names.corrections[key] != nil || raw.metadata.speakerOverrides?[key] != nil { state.manual = true }
+      state.rejected.formUnion(names.rejectedLines[key] ?? [])
+    }
+    // 编号已不在这份正文里，当作已排除，什么都不写。
+    if !found { state.excluded = true }
+    return state
+  }
+}
+
+package struct VoiceprintReference: Sendable {
+package enum Status: Sendable { case match, insufficient, conflict, manual, rejected, excluded, noProfiles, noSpeech }
+package let status: Status
+package let candidates: [(profileID: UUID, score: Float)]
+package let usable: Int
+package let total: Int
+/// 只有各段一致指向同一档案时才有：采纳只认这个 ID，不按排名或昵称反查。
+package var matched: UUID? = nil
+
+// 排名仅供显示。判定仍逐段走原规则，绝不拿平均值做匹配。
+static func rank(_ vectors: [[Float]], total: Int, profiles: [VoiceprintProfile]) throws -> Self {
+  guard !vectors.isEmpty else { return Self(status: .noSpeech, candidates: [], usable: 0, total: total) }
+  let verdict = VoiceprintRecognition.evaluate(vectors, profiles: profiles)
+  let status: Status = switch verdict {
+  case .match: .match
+  case .conflict: .conflict
+  case .insufficient: .insufficient
+  }
+  let matched: UUID? = if case .match(let id) = verdict { id } else { nil }
+  var scores: [(profileID: UUID, score: Float)] = []
+  for profile in profiles {
+    try Task.checkCancellation()
+    let values = try vectors.map { try VoiceprintFusion.cosine($0, profile.fused) }
+    scores.append((profile.id, values.reduce(0, +) / Float(values.count)))
+  }
+  scores.sort { $0.score > $1.score }
+  var shown = Array(scores.prefix(3))
+  // 匹配的档案必须在列出的几位里，详情里看得到它的分数。
+  if let matched, !shown.contains(where: { $0.profileID == matched }),
+    let entry = scores.first(where: { $0.profileID == matched }) {
+    shown[shown.count - 1] = entry
+  }
+  return Self(status: status, candidates: shown, usable: vectors.count, total: total, matched: matched)
+}
+}
+
+extension AcquaintanceEnrollment {
+package func playbackLease(meetings: MeetingStore) throws -> MeetingAudioReadLease {
+  let lease = try meetings.acquireAudioReadLease(at: paths)
+  try validateEnrollment(meetings: meetings, addingTo: nil)
+  return lease
+}
+
+private func samples(_ engine: VoiceprintExtractor) async throws -> [(range: Range<Double>, vector: [Float])] {
+  var result: [(Range<Double>, [Float])] = []
+  for range in ranges {
+    try Task.checkCancellation()
+    do {
+      result.append((range, try await engine.extract(file: paths.systemAudio, seconds: range)))
+    } catch let failure as VoiceprintFailure {
+      switch failure {
+      case .unavailable, .modelIntegrityFailed: throw failure
+      case .tooShort, .noSpeech, .clipped, .excessSilence, .inconsistent, .referenceOverlap: continue
+      }
+    }
+  }
+  try Task.checkCancellation()
+  return result
+}
+
+@concurrent package func screened(
+  meetings: MeetingStore, store: VoiceprintStore, engine: VoiceprintExtractor
+) async throws -> Self {
+  let lease = try playbackLease(meetings: meetings)
+  defer { lease.release() }
+  try await store.withCurrentGeneration(generation) {}
+  let valid = try await samples(engine)
+  guard !valid.isEmpty else { throw VoiceprintStore.Error.insufficient }
+  try VoiceprintQuality.uncalibratedV1.checkConsistency(valid.map(\.vector))
+  try await store.withCurrentGeneration(generation) {
+    try validateEnrollment(meetings: meetings, addingTo: nil)
+  }
+  var preview = self
+  preview.ranges = valid.map(\.range)
+  return preview
+}
+
+@concurrent package func reference(
+  meetings: MeetingStore, store: VoiceprintStore, engine: VoiceprintExtractor
+) async throws -> VoiceprintReference {
+  let lease = try meetings.acquireAudioReadLease(at: paths)
+  defer { lease.release() }
+  let library = try await store.snapshot()
+  guard library.generation == generation else { throw VoiceprintStore.Error.stale }
+  let profiles = library.active.filter { timelineURL == paths.localSpeakers || !$0.isSelf }
+  let state = try reviewState(meetings)
+  if let reason = state.blocked ?? (profiles.isEmpty ? .noProfiles : nil) {
+    return VoiceprintReference(status: reason, candidates: [], usable: 0, total: ranges.count)
+  }
+  let valid = try await samples(engine)
+  let result = try VoiceprintReference.rank(valid.map(\.vector), total: ranges.count, profiles: profiles)
+  return try await store.withCurrentGeneration(generation) {
+    guard try reviewState(meetings).blocked == nil else { throw VoiceprintStore.Error.stale }
+    return result
+  }
+}
+}
+
+extension VoiceprintStore {
+/// 本机试用：用户在人物核对里采纳声音参考。在档案库 actor 内按 ID 复核代次与启用，
+/// 再交给 `write` 在会议锁内复核并写入；档案改名、暂停或忘记插不进中间。
+package func adoptReference(
+  _ profileID: UUID, generation: Int,
+  write: @Sendable (VoiceprintProfile) throws -> MeetingMetadata
+) throws -> MeetingMetadata {
+  let current = try snapshot()
+  guard current.generation == generation,
+    let profile = current.active.first(where: { $0.id == profileID })
+  else { throw Error.stale }
+  return try write(profile)
+}
+}
+
+extension LocalSpeakerNames {
+/// 采纳写成明确命名：熟人写档案真实昵称，与手填同一处；本人只在导入稿写本人绑定。
+/// 昵称就是「我」的旧熟人不能写，免得被读成本人。
+fileprivate mutating func adopt(_ profile: VoiceprintProfile, label: String, imported: Bool) throws {
+  if profile.isSelf {
+    guard imported else { throw VoiceprintStore.Error.stale }
+    selfBindings[label] = profile.id
+  } else {
+    let nickname = profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !nickname.isEmpty, nickname != TranscriptSpeakerNaming.selfSpeakerLabel
+    else { throw VoiceprintStore.Error.invalid }
+    names[label] = nickname
+  }
+}
+}
+
+extension AcquaintanceEnrollment {
+/// 用查询时冻结的同一份上下文（时间线、原始输入、音频、试听窗）复核后写入。
+package func adopt(_ profileID: UUID, generation: Int, meetings: MeetingStore,
+  store: VoiceprintStore
+) async throws -> MeetingMetadata {
+  try await store.adoptReference(profileID, generation: generation) { profile in
+    try meetings.synchronized {
+      _ = try reviewState(meetings)
+      return try meetings.updateLocalNames(at: paths, expected: fingerprint, meetingID: meetingID) { entry in
+        guard try reviewState(meetings, names: entry).blocked == nil
+        else { throw VoiceprintStore.Error.stale }
+        try entry.adopt(profile, label: label, imported: timelineURL == paths.localSpeakers)
+      }
+    }
+  }
+}
+}
+
+extension MeetingStore {
+/// 没有查询上下文时（验证注入的比对结果）用同一套编号层复核，来源配对同查询。
+package func adoptVoiceprintProfile(
+  _ profile: VoiceprintProfile, label: String, meetingID: UUID, fingerprint: String,
+  paths: MeetingPaths
+) throws -> MeetingMetadata {
+  try synchronized {
+    let raw = try readTranscriptSnapshot(at: paths)
+    let imported = raw.metadata.importedRecording == true
+    guard raw.metadata.id == meetingID, raw.transcriptFingerprint == fingerprint,
+      raw.verifiedSource == (imported ? .localOffline : .liveTranscript),
+      let text = raw.transcript
+    else { throw VoiceprintStore.Error.stale }
+    return try updateLocalNames(at: paths, expected: fingerprint, meetingID: meetingID) { entry in
+      guard AcquaintanceEnrollment.labelState(raw: raw, text: text, names: entry, label: label,
+        windows: []).blocked == nil
+      else { throw VoiceprintStore.Error.stale }
+      try entry.adopt(profile, label: label, imported: imported)
+    }
+  }
+}
+
+/// 采纳文字认名建议：与手填同一字段。写锁内以当前保存的数据重判（票 06 表第 8、9、12、13、15 行）：
+/// 编号仍在本稿、没有手填名或本人绑定、自身各行没有单段更正（本地或旧 meeting.json）；
+/// 建议按原来源优先级与回落（同稿本机库 → 旧 speaker-suggestions.json → minutes.json）重新取，
+/// 交给 `isCandidate` 用界面同一套候选规则判定这条是否仍可采。自动署名与别号指入不阻断。
+package func adoptNamingSuggestion(
+  _ name: String, label: String, meetingID: UUID, fingerprint: String, paths: MeetingPaths,
+  isCandidate: (_ suggestions: [SpeakerNameSuggestion], _ speakerNames: [String: String],
+    _ dismissed: [String], _ excludedSpeakers: [String]) -> Bool
+) throws -> MeetingMetadata {
+  let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+  return try synchronized {
+    let raw = try readTranscriptSnapshot(at: paths)
+    guard !trimmed.isEmpty, raw.metadata.id == meetingID, raw.transcriptFingerprint == fingerprint,
+      let text = raw.transcript, raw.metadata.speakerNames?[label] == nil
+    else { throw MeetingStoreError.transcriptChanged }
+    let keys = TranscriptSpeakerNaming.rows(in: text).compactMap { row -> String? in
+      if case .speech(let line) = row, line.originalSpeaker == label { return line.overrideKey }
+      return nil
+    }
+    let legacy = raw.metadata.speakerOverrides ?? [:]
+    guard !keys.isEmpty, keys.allSatisfy({ legacy[$0] == nil })
+    else { throw MeetingStoreError.transcriptChanged }
+    return try updateLocalNames(at: paths, expected: fingerprint, meetingID: meetingID) { entry in
+      guard entry.names[label] == nil, entry.selfBindings[label] == nil,
+        keys.allSatisfy({ entry.corrections[$0] == nil })
+      else { throw MeetingStoreError.transcriptChanged }
+      // 与界面取数同源：本机库的建议优先，其余照旧回落；只读文件，不再取别的锁。
+      let display = entry.presentation(raw.metadata, transcript: text).metadata
+      let suggestions = SpeakerSuggestionsSidecar.resolvedSuggestions(paths: paths, local: entry.suggestions)
+      let excluded = raw.verifiedSource == .localOffline ? raw.metadata.excludedSpeakers ?? [] : []
+      guard isCandidate(suggestions, display.speakerNames ?? [:],
+        display.dismissedSpeakerSuggestions ?? [], excluded)
+      else { throw MeetingStoreError.transcriptChanged }
+      entry.names[label] = trimmed
+    }
+  }
+}
+}

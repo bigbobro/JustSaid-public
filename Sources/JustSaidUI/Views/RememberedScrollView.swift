@@ -13,14 +13,28 @@ private final class ScrollOffsetTracker {
 struct RememberedScrollOffsetModifier: ViewModifier {
   @Binding var offset: CGFloat
   var restoresOnAppear: Bool
+  var versionedDocument: Bool
+  /// 页面自己也要按 id 跳(「这场会」目录)时传进来,两边共用一个滚动位置。
+  var sharedPosition: Binding<ScrollPosition>?
 
-  @State private var position = ScrollPosition()
+  @State private var ownPosition = ScrollPosition()
+
+  private var position: Binding<ScrollPosition> { sharedPosition ?? $ownPosition }
   @State private var isTracking = false
   @State private var tracker = ScrollOffsetTracker()
 
   func body(content: Content) -> some View {
     content
-      .scrollPosition($position)
+      .scrollPosition(position)
+      .onScrollGeometryChange(for: Bool.self) { geometry in
+        versionedDocument && geometry.containerSize.height > 0
+          && geometry.contentSize.height > geometry.containerSize.height
+      } action: { _, scrollable in
+        // 历史正文刚挂载时还没有可滚范围，在此之前恢复会被夹回顶端。
+        if scrollable, offset > 0.5, tracker.latestOffset == nil {
+          position.wrappedValue.scrollTo(y: offset)
+        }
+      }
       .onScrollGeometryChange(for: CGFloat.self) { geometry in
         geometry.contentOffset.y
       } action: { _, y in
@@ -44,7 +58,7 @@ struct RememberedScrollOffsetModifier: ViewModifier {
       .onAppear {
         tracker.latestOffset = nil
         if restoresOnAppear, offset > 0.5 {
-          position.scrollTo(y: offset)
+          position.wrappedValue.scrollTo(y: offset)
         }
         Task { @MainActor in
           await Task.yield()
@@ -52,6 +66,7 @@ struct RememberedScrollOffsetModifier: ViewModifier {
         }
       }
       .onDisappear {
+        if versionedDocument, let latest = tracker.latestOffset { offset = latest }
         isTracking = false
         tracker.latestOffset = nil
       }
@@ -62,48 +77,116 @@ extension View {
   @ViewBuilder
   func rememberedScrollOffset(
     _ offset: Binding<CGFloat>?,
-    restoresOnAppear: Bool = true
+    restoresOnAppear: Bool = true,
+    position: Binding<ScrollPosition>? = nil,
+    versionedDocument: Bool = false
   ) -> some View {
     if let offset {
       modifier(
-        RememberedScrollOffsetModifier(offset: offset, restoresOnAppear: restoresOnAppear)
+        RememberedScrollOffsetModifier(
+          offset: offset, restoresOnAppear: restoresOnAppear, versionedDocument: versionedDocument,
+          sharedPosition: position)
       )
+    } else if let position {
+      scrollPosition(position)
     } else {
       self
     }
   }
 }
 
-/// A section anchor carries the following meeting identity; plain meeting IDs keep their old meaning.
+/// 普通 ID 是要完整露出的会议；手动滚动记的是物理顶行，恢复时不能再让出一行。
 enum LibraryListAnchor {
   static let sectionPrefix = "@section:"
+  static let viewportPrefix = "@viewport:"
+
+  static func prefix(_ anchor: String) -> String? {
+    if anchor.hasPrefix(sectionPrefix) { return sectionPrefix }
+    if anchor.hasPrefix(viewportPrefix) { return viewportPrefix }
+    return nil
+  }
+
   static func meetingID(_ anchor: String) -> String {
-    anchor.hasPrefix(sectionPrefix) ? String(anchor.dropFirst(sectionPrefix.count)) : anchor
+    guard let prefix = prefix(anchor) else { return anchor }
+    return String(anchor.dropFirst(prefix.count))
   }
 }
 
 /// List 不消费 ScrollView 的 scrollPosition / onScrollPhaseChange。
 /// 用它实际的 NSTableView 行位置保留锚点，只在手势结束或卸载时回写。
-struct RememberedListScrollPositionModifier: ViewModifier {
+struct RememberedListScrollPositionModifier<Header: View>: ViewModifier {
+  @State private var pinned: PinnedGroup?
+  private let header: (Int) -> Header
   @Binding var retainedID: String?
   let rowIDs: [String?]
+  let grouping: LibraryGrouping
 
-  init(_ retainedID: Binding<String?>, rowIDs: [String?]) {
+  init(
+    _ retainedID: Binding<String?>, rowIDs: [String?], grouping: LibraryGrouping,
+    @ViewBuilder header: @escaping (Int) -> Header
+  ) {
+    self.grouping = grouping
+    self.header = header
     _retainedID = retainedID
     self.rowIDs = rowIDs
   }
 
   func body(content: Content) -> some View {
-    content.background(
-      ListScrollAnchorBridge(retainedID: $retainedID, rowIDs: rowIDs)
-        .allowsHitTesting(false)
-    )
+    content
+      .background {
+        ListScrollAnchorBridge(
+          pinned: $pinned, retainedID: $retainedID, rowIDs: rowIDs, grouping: grouping)
+          .allowsHitTesting(false)
+      }
+      .overlay(alignment: .top) {
+        if let pinned, pinned.grouping == grouping {
+          header(pinned.index)
+            .padding(.horizontal, Tokens.V1.Space.xs)
+            .frame(height: Tokens.V1.Size.libraryRow)
+            .background(Tokens.V1.Color.paper)
+            .overlay { PinnedGroupInput(scroll: pinned.scroll) }
+            .offset(y: pinned.offset)
+            .accessibilityHidden(true)
+        }
+      }
+      .clipped()
   }
 }
 
+/// 吸顶条是列表的兄弟视图，滚轮沿默认响应链到不了列表。点击在此消化。
+private struct PinnedGroupInput: NSViewRepresentable {
+  weak var scroll: NSScrollView?
+
+  final class Surface: NSView {
+    weak var scroll: NSScrollView?
+
+    override func scrollWheel(with event: NSEvent) {
+      scroll?.scrollWheel(with: event)
+    }
+
+    override func mouseDown(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+  }
+
+  func makeNSView(context: Context) -> Surface { Surface() }
+
+  func updateNSView(_ view: Surface, context: Context) {
+    view.scroll = scroll
+  }
+}
+
+private struct PinnedGroup: Equatable {
+  weak var scroll: NSScrollView?
+  let grouping: LibraryGrouping
+  let index: Int
+  let offset: CGFloat
+}
+
 private struct ListScrollAnchorBridge: NSViewRepresentable {
+  @Binding var pinned: PinnedGroup?
   @Binding var retainedID: String?
   let rowIDs: [String?]
+  let grouping: LibraryGrouping
 
   func makeNSView(context: Context) -> ListScrollAnchorView {
     let view = ListScrollAnchorView()
@@ -112,7 +195,8 @@ private struct ListScrollAnchorBridge: NSViewRepresentable {
   }
 
   func updateNSView(_ view: ListScrollAnchorView, context: Context) {
-    view.configure(rowIDs: rowIDs, retainedID: $retainedID)
+    view.pinned = $pinned
+    view.configure(rowIDs: rowIDs, grouping: grouping, retainedID: $retainedID)
   }
 
   static func dismantleNSView(_ view: ListScrollAnchorView, coordinator: ()) {
@@ -122,6 +206,10 @@ private struct ListScrollAnchorBridge: NSViewRepresentable {
 
 @MainActor
 private final class ListScrollAnchorView: NSView {
+  var pinned: Binding<PinnedGroup?>?
+  private var grouping: LibraryGrouping = .none
+  private var groupIndices: [Int] = []
+  private var lastPinned: PinnedGroup?
   private weak var table: NSTableView?
   private weak var scroll: NSScrollView?
   private var rowIDs: [String?] = []
@@ -133,13 +221,23 @@ private final class ListScrollAnchorView: NSView {
   private var isLiveScrolling = false
   private var idleCommit: DispatchWorkItem?
 
-  func configure(rowIDs: [String?], retainedID: Binding<String?>) {
-    if self.rowIDs != rowIDs || requestedID != retainedID.wrappedValue {
+  func configure(rowIDs: [String?], grouping: LibraryGrouping, retainedID: Binding<String?>) {
+    let rowsChanged = self.grouping != grouping || self.rowIDs != rowIDs
+    self.grouping = grouping
+    if rowsChanged || requestedID != retainedID.wrappedValue {
       needsRestore = true
     }
     // 只在首次挂载或行未变时当场恢复：原地改动列表（同行数重排）时表格还没重载，
     // 当场按旧几何定位会错，交给下一轮主队列在重载之后恢复（#161 评审 S）。
-    let restoresInThisUpdate = self.rowIDs.isEmpty || self.rowIDs == rowIDs
+    let restoresInThisUpdate = self.rowIDs.isEmpty || !rowsChanged
+    if rowsChanged {
+      // nil 是普通组头行。仅在行序变化时建索引，滚动时直接按表格行号取组。
+      var group = -1
+      groupIndices = !rowIDs.isEmpty && rowIDs[0] == nil ? rowIDs.map { id in
+        if id == nil { group += 1 }
+        return group
+      } : []
+    }
     self.rowIDs = rowIDs
     self.retainedID = retainedID
     requestedID = retainedID.wrappedValue
@@ -199,7 +297,9 @@ private final class ListScrollAnchorView: NSView {
         ? rowIDs[...meetingRow].lastIndex(where: { $0 == nil }) ?? meetingRow : meetingRow
       let rect = table.rect(ofRow: row)
       let top = table.convert(rect.origin, to: scroll.documentView)
-      scroll.contentView.scroll(to: NSPoint(x: 0, y: top.y))
+      let showTarget = grouping != .none && LibraryListAnchor.prefix(requestedID) == nil
+      let inset = showTarget ? Tokens.V1.Size.libraryRow : 0
+      scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, top.y - inset)))
       scroll.reflectScrolledClipView(scroll.contentView)
     }
     trackPosition()
@@ -248,14 +348,36 @@ private final class ListScrollAnchorView: NSView {
     let visible = table.convert(scroll.contentView.bounds, from: scroll.contentView)
     let row = table.row(at: NSPoint(x: visible.midX, y: visible.minY + 1))
     guard row >= 0, row < rowIDs.count else { return }
+    updatePinnedGroup(row: row, visible: visible, table: table)
     hasTrackedPosition = true
     // Top means no restoration scroll on the next mount, so the first section title stays visible.
     if scroll.contentView.bounds.minY <= 0 {
       latestID = nil
     } else if let id = rowIDs[row] {
-      latestID = id
+      latestID = grouping == .none ? id : LibraryListAnchor.viewportPrefix + id
     } else {
       latestID = rowIDs[row...].compactMap { $0 }.first.map { LibraryListAnchor.sectionPrefix + $0 }
+    }
+  }
+
+  private func updatePinnedGroup(row: Int, visible: NSRect, table: NSTableView) {
+    var next: PinnedGroup?
+    if groupIndices.indices.contains(row),
+      rowIDs[row] != nil || visible.minY > table.rect(ofRow: row).minY
+    {
+      // 下一组的普通行从下方推走吸顶层；原组头恰在顶端时只显示原行。
+      var offset: CGFloat = 0
+      if row + 1 < rowIDs.count, rowIDs[row + 1] == nil {
+        offset = min(0, table.rect(ofRow: row + 1).minY - visible.minY - Tokens.V1.Size.libraryRow)
+      }
+      next = PinnedGroup(scroll: scroll, grouping: grouping, index: groupIndices[row], offset: offset)
+    }
+    guard next != lastPinned else { return }
+    lastPinned = next
+    // 恢复锚点也会在 updateNSView 内同步触发，避开当前 SwiftUI 更新。
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.lastPinned == next else { return }
+      self.pinned?.wrappedValue = next
     }
   }
 

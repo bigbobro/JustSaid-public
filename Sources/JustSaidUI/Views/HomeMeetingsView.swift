@@ -181,9 +181,11 @@ struct HomeMeetingsView: View {
       Button(MinutesGenerationScope.chineseOnly.actionTitle(usesChatGPTPlan: minutesUsesChatGPTPlan)) {
         model.generateMinutes(for: item, scope: .chineseOnly)
       }
+      .disabled(!model.canGenerateMinutes(for: item))
       Button(MinutesGenerationScope.bilingual.actionTitle(usesChatGPTPlan: minutesUsesChatGPTPlan)) {
         model.generateMinutes(for: item, scope: .bilingual)
       }
+      .disabled(!model.canGenerateMinutes(for: item))
       Button("取消", role: .cancel) {}
     } message: { _ in
       Text("一种语言一次模型调用。只按盘上的转写生成，不重新精转、不按录音时长计费。")
@@ -204,34 +206,49 @@ struct HomeMeetingsView: View {
     Text(text).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.warn)
   }
 
+  /// 一行:整行是一个入口,点开这场会(ui-polish A-08)。「操作」列只在有一步现在就能做时出描边按钮;
+  /// 做不了的行留空,原因写在会名下一行,不藏在悬停里。看详情、看进度都是点这一行,不再各挂一颗按钮。
   private func row(_ item: MeetingLibraryItem) -> some View {
     let state = model.pipelineState(for: item)
     let transcription = model.transcriptionActions(for: item).primary
+    let step = nextStep(item, state: state, transcription: transcription)
     return HStack(spacing: Tokens.V1.Space.sm) {
-      Button {
-        open(item)
-      } label: {
-        // 客户不占列:绝大多数会议没有客户,整列空着只会显得像填错位。
-        // 有客户时紧跟会名,没有就什么都不出现。
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-          Text(item.title).font(Tokens.V1.Text.body.font).lineLimit(1)
-          if let client = item.client, !client.isEmpty {
-            // 客户是一枚描边小标签(参考稿):和会名分得开,又不抢会名。不按客户换颜色。
-            Text(client)
-              .font(.system(size: Tokens.V1.Text.micro.size))
-              .foregroundStyle(Tokens.V1.Color.ink2)
-              .lineLimit(1)
-              .padding(.horizontal, Tokens.V1.Space.s2xs)
-              .padding(.vertical, Tokens.V1.Space.s3xs / 2)
-              .overlay(
-                RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs)
-                  .strokeBorder(Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-              )
-              .layoutPriority(-1)
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        Button {
+          open(item)
+        } label: {
+          // 客户不占列:绝大多数会议没有客户,整列空着只会显得像填错位。
+          // 有客户时紧跟会名,没有就什么都不出现。
+          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+            Text(item.title).font(Tokens.V1.Text.body.font).lineLimit(1)
+            if let client = item.client, !client.isEmpty {
+              // 客户是一枚描边小标签(参考稿):和会名分得开,又不抢会名。不按客户换颜色。
+              Text(client)
+                .font(.system(size: Tokens.V1.Text.micro.size))
+                .foregroundStyle(Tokens.V1.Color.ink2)
+                .lineLimit(1)
+                .padding(.horizontal, Tokens.V1.Space.s2xs)
+                .padding(.vertical, Tokens.V1.Space.s3xs / 2)
+                .overlay(
+                  RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs)
+                    .strokeBorder(Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+                )
+                .layoutPriority(-1)
+            }
           }
+          .frame(maxWidth: .infinity, alignment: .leading)
+        }.buttonStyle(.plain)
+        if case .blocked(let reason?) = step {
+          Text(reason)
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .help(reason)
+            .runtimeAccessibilityIdentifier("home.meeting.\(item.id).blocked")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-      }.buttonStyle(.plain)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
       // 时间是这一行第二要紧的信息,用 12 号等宽(会议库更密,仍是 11 号 timecode)。
       Text(ChineseDateText.dayAndTime(item.startedAt))
         .font(.system(size: Tokens.V1.Text.meta.size, design: .monospaced))
@@ -241,19 +258,12 @@ struct HomeMeetingsView: View {
       MeetingOutcomePill(MeetingOutcomePill.outcome(for: state))
       .frame(width: Tokens.V1.Size.homeColState, alignment: .leading)
       Group {
-        if state.nextAction != .none || state.hasFormalMinutes || transcription != nil
-          || state.transcription == .inProgress || state.minutes == .inProgress
-        {
-          let title = nextTitle(state, transcription: transcription)
-          let enabled = nextEnabled(item, state: state, transcription: transcription)
+        if case .action(let title) = step {
           Button(title) { next(item, state: state, transcription: transcription) }
             .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
-            .disabled(!enabled)
-            .help(transcription?.block?.text ?? model.minutesBlockedReason(for: item) ?? "")
-            // 按钮名和可用态进标识:后台检查读不到文字,靠它核对缺口没有把真实下一步盖掉
-            // (PR #381 评审:把「去确认」加回首页时没有检查变红)。
-            .runtimeAccessibilityIdentifier(
-              "home.meeting.\(item.id).next.\(title).\(enabled ? "on" : "off")")
+            // 按钮名进标识:后台检查读不到文字,靠它核对缺口没有把真实下一步盖掉
+            // (PR #381 评审:把「去确认」加回首页时没有检查变红)。只画可点的,所以总是 on。
+            .runtimeAccessibilityIdentifier("home.meeting.\(item.id).next.\(title).on")
         } else {
           Color.clear
         }
@@ -261,8 +271,14 @@ struct HomeMeetingsView: View {
       .frame(width: Tokens.V1.Size.homeColAction)
     }
     .padding(.horizontal, Tokens.V1.Space.xs)
-    .frame(height: Tokens.V1.Size.rowHome)
+    .padding(.vertical, Tokens.V1.Space.xs)
+    .frame(minHeight: Tokens.V1.Size.rowHome)
     .background(HomeRowHover())
+    // 整行可点:时间、状态、空白处都打开这场会(悬停已经把整行高亮了)。会名那颗按钮留着给
+    // 无障碍和键盘;行尾的下一步按钮自己接住点击,不会冒泡到这里。
+    .contentShape(Rectangle())
+    .onTapGesture { open(item) }
+    .accessibilityAction(named: "打开这场会") { open(item) }
     // 行尾原来常驻一枚「⋯」(owner 2026-09-21:「这个点有啥用呢?也没啥用啊」)。
     // 里面的重命名 / 删除 / 导出不是没用,是不该占一整列常驻:收进右键菜单——Mac 上
     // 对某一行的次要操作本来就在右键里,需要时在,不需要时不占地方。
@@ -279,44 +295,46 @@ struct HomeMeetingsView: View {
     .runtimeAccessibilityIdentifier("home.meeting.\(item.id)")
   }
 
-  /// 进行中、已有正式纪要时都是「查看」;转写这一步没完成时由单场投影给名字(票 07)。
-  private func nextEnabled(
+  private enum HomeRowStep: Equatable {
+    /// 现在就能做的下一步,按钮名。
+    case action(String)
+    /// 有下一步但现在做不了;原因有就写在会名下一行。
+    case blocked(String?)
+    /// 没有要做的(或要做的就是打开这场会):操作列留空,点行。
+    case none
+  }
+
+  /// 进行中、已有正式纪要时只是「看」,点行就到;转写这一步没完成时由单场投影给名字与可用态(票 07)。
+  private func nextStep(
     _ item: MeetingLibraryItem, state: MeetingPipelineState, transcription: TranscriptionActionOption?
-  ) -> Bool {
-    if isViewing(state) { return true }
-    if let transcription { return model.canStart(transcription, for: item) }
-    return state.nextAction == .none || model.canGenerateMinutes(for: item)
+  ) -> HomeRowStep {
+    if isViewing(state) { return .none }
+    if let transcription {
+      return model.canStart(transcription, for: item)
+        ? .action(transcription.action.primaryTitle)
+        : .blocked(transcription.block?.text ?? model.minutesBlockedReason(for: item))
+    }
+    switch state.nextAction {
+    case .generateMinutes, .regenerateMinutes:
+      return model.canGenerateMinutes(for: item)
+        ? .action("生成纪要") : .blocked(model.minutesBlockedReason(for: item))
+    case .retryTranscription, .none:
+      return .none
+    }
   }
 
   private func isViewing(_ state: MeetingPipelineState) -> Bool {
     state.transcription == .inProgress || state.minutes == .inProgress || state.hasFormalMinutes
   }
 
-  private func nextTitle(_ state: MeetingPipelineState, transcription: TranscriptionActionOption?) -> String {
-    if state.transcription == .inProgress || state.minutes == .inProgress { return "查看进度" }
-    // 点进去是这场会的详情,里面不止纪要:一页纸、纪要、完整转写、会中记录都在。
-    // 所以叫「查看详情」,不叫「查看纪要」。下面 .none 那支走的是同一个 open(item),
-    // 原来叫「查看会议」,同一个动作不留两个名字。
-    if state.hasFormalMinutes { return "查看详情" }
-    if let transcription { return transcription.action.primaryTitle }
-    switch state.nextAction {
-    case .generateMinutes, .regenerateMinutes: return "生成纪要"
-    case .retryTranscription, .none: return "查看详情"
-    }
-  }
-
   private func next(
     _ item: MeetingLibraryItem, state: MeetingPipelineState, transcription: TranscriptionActionOption?
   ) {
     HangSentinel.shared.note("home:next:\(transcription?.action.rawValue ?? state.nextAction.rawValue)")
-    if isViewing(state) {
-      open(item)
-    } else if let transcription {
+    if let transcription {
       model.request(transcription, for: item)
-    } else if state.nextAction == .generateMinutes || state.nextAction == .regenerateMinutes {
-      if model.canGenerateMinutes(for: item) { model.pendingMinutesGeneration = item }
     } else {
-      open(item)
+      model.requestMinutes(for: item)
     }
   }
 

@@ -2,6 +2,17 @@ import AppKit
 import JustSaidCore
 import SwiftUI
 
+private struct VoiceprintTrialBusyKey: EnvironmentKey {
+static let defaultValue = false
+}
+
+extension EnvironmentValues {
+var voiceprintTrialBusy: Bool {
+  get { self[VoiceprintTrialBusyKey.self] }
+  set { self[VoiceprintTrialBusyKey.self] = newValue }
+}
+}
+
 /// 会中工作台：三区布局（转写 / 常驻会中总结 / 笔记）+ 顶部工具栏 + 缩略置顶窗。
 /// 对 `Feed: SummaryFeed` 泛型——`JustSaidApp` 在唯一的构造点决定用
 /// `PreviewSummaryFeed`（当前）还是未来步骤 4 的真实引擎，界面代码无需改动。
@@ -15,7 +26,9 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   /// 设置全页交互验证沿用内存凭证摘要；生产默认仍走 Keychain。
   private let secretDigest: (any StoredSecretDigest)?
 
-  @StateObject private var notesController = NotesController()
+  /// 补充记录归应用级持有：关主窗不停录音，重开后列表和在途标记都要还在（repo-review-2026-12 票 02）。
+  /// 本视图只转交、不读它的发布值，列表由 `NotesPaneView` 观察。
+  private var notesController: NotesController { appCoordinator.notesController }
 
   /// 保留既有 Bool 兼容字段；App 冷启动仍复位为 false，固定模式只存在本窗口实例。
   @AppStorage("justsaid.transcriptExpanded") var isTranscriptExpanded = false
@@ -31,7 +44,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   @StateObject private var dictionaryPane: DictionaryPaneModel
   @State var isConfirmingDiscard = false
   @State var isShowingChapterDirectory = false
-  @State var isShowingLibraryOverflow = false
   @State var meetingTitleDraft = ""
   /// 开会前在首页入口卡上填的客户 / 项目(owner 2026-09-21 批的首页参考稿:开会前就知道
   /// 这场是谁的,原来只能进会议库事后补)。开会成功后写进这场的 meeting.json,随即清空。
@@ -78,7 +90,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   /// 筛选面板当前是否展开,供顶栏那颗开关显示按下态。
   @State var libraryFilterPanelShown = true
   @State var libraryImportAction: (() -> Void)?
-  @State var libraryReloadAction: (() -> Void)?
   @State var preparationSessionActive = false
   @State var preparationDismissed = false
   @State var preparationCapabilityID: String?
@@ -350,8 +361,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     .environment(
       \.postMeetingTranscriptionSettings,
       PostMeetingTranscriptionSettings(
-        mode: providerSettings.postMeetingTranscriptionMode,
-        cloud: providerSettings.cloudTranscriptionReadiness)
+        settings: providerSettings,
+        localModelsReady: modelAssetManager.startGate(forProviderID: LocalModelKnownIDs.qwenProvider) == .ready)
     )
     .environment(\.recheckCloudTranscription) { [providerSettings] in
       providerSettings.refreshCloudTranscriptionReadiness()
@@ -383,7 +394,10 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         displayEchoFilter.removeEcho(
           from: recordingSession.liveSegments
         ).segments
-      notesController.attachWriter(directory: directory)
+      // 补充记录的归属和 onAppear、相位监听同一套规则(票 02 规则表切换规则 4)。
+      notesController.sync(
+        phase: recordingSession.phase, directory: directory,
+        meetingID: recordingSession.currentMeetingID)
       reloadExclusionState()
     }
     // 录音起点由 Core 发布，界面只跟随：这样无论从主窗还是菜单栏开录，
@@ -418,6 +432,10 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       }
     }
     .onChange(of: recordingSession.phase) { _, phase in
+      // 准备中、开会失败、停止、废弃都按同一套规则定右栏;已确认结束的那一场保持收尾只读。
+      notesController.sync(
+        phase: phase, directory: recordingSession.currentMeetingDirectory,
+        meetingID: recordingSession.currentMeetingID)
       if phase == .recording {
         // 由会议检测提醒开始的记录（有来源 App）在后台开始：只把内容切到驾驶舱，不把主窗弹到前台。
         if recordingSession.sourceApp != nil {
@@ -447,6 +465,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       else { return }
       feed.reconcilePostMeetingRecovery(directory: directory, notice: notice)
     }
+    .task { await observeVoiceprintNames() }
     .onAppear {
       appCoordinator.registerRecordingSession(recordingSession)
       // 会中呈现(点名检测、摘要桥接、悬浮载体)只安装一次,主窗重建时是空操作。
@@ -482,15 +501,20 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       if recordingSession.startedAt != nil {
         bindNotesMeetingClock()
       }
-      if let directory = recordingSession.currentMeetingDirectory {
-        notesController.attachWriter(directory: directory)
+      // 补充记录只跟进行中的这一场(含整场暂停):同一场重开时是空操作;
+      // 主窗关着时散会或废弃,这里摘掉上一场的列表和写入者;主窗发起收尾以后才关窗的仍是收尾只读。
+      notesController.sync(
+        phase: recordingSession.phase, directory: recordingSession.currentMeetingDirectory,
+        meetingID: recordingSession.currentMeetingID)
+      if recordingSession.currentMeetingDirectory != nil {
         reloadExclusionState()
       }
       // 暂停态可能由快捷键路径错过 onChange,出现时补一次起点(无从追溯就用当下时刻,只影响时长显示)。
       if recordingSession.isMicrophonePaused, microphonePausedAt == nil {
         microphonePausedAt = Date()
       }
-      notesController.markDistillationHandler = { markID, start, end in
+      // 只捕获 feed:控制器归应用级持有,捕获整个视图会让关掉的主窗放不掉。
+      notesController.markDistillationHandler = { [summaryFeed] markID, start, end in
         try await summaryFeed.distillMark(id: markID, from: start, to: end)
       }
       // 本地模型检查只由 App 启动那一次负责:这里再发一次会让整包 1.2 GB 被并发重算两遍。
@@ -560,7 +584,9 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
           isPaused: recordingSession.sleepPause != nil,
           onJumpToTranscript: showTranscript
         )
-        .frame(height: Tokens.Layout.nowStageHeight)
+        .environment(\.liveReferenceNames, recordingSession.voiceprintReferences)
+        // 舞台空着（没有话题也没有要点）时按内容排，不占定高（ui-polish A-12）。
+        .frame(height: summaryFeed.now.hasCurrentContent ? Tokens.Layout.nowStageHeight : nil)
         .overlay {
           if let nameAlerts = appCoordinator.meetingPresence?.nameAlerts {
             NameAlertStageOverlay(session: nameAlerts)
@@ -574,7 +600,9 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
           feed: summaryFeed,
           notesController: notesController,
           scrollRequest: $scrollRequest,
-          onSaveSourceAsNote: { notesController.addSourceQuote($0) },
+          onSaveSourceAsNote: {
+            notesController.addSourceQuote($0, speakerLabels: recordingSession.liveSpeakerLabels)
+          },
           onJumpToTranscript: showTranscript,
           onExcludeBulletAnchor: canWriteExclusions ? { excludeBulletAnchor($0) } : nil,
           onExcludeTopicRange: canWriteExclusions ? { excludeTopicRange($0) } : nil,
@@ -583,6 +611,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
           isPaused: recordingSession.sleepPause != nil,
           transcriptPresentation: $transcriptPresentation,
           transcriptSegments: displaySegments,
+          transcriptSpeakerLabels: recordingSession.liveSpeakerLabels,
           transcriptExcludedRanges: exclusionRanges,
           transcriptSleepPauses: recordingSession.sleepPauses,
           onMarkChatFrom: canWriteExclusions ? { markChatExcluded(from: $0) } : nil,
@@ -596,6 +625,11 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
             },
             onOpenMeeting: { appCoordinator.openLibrary(focus: $0) })
         )
+        // 溯源弹层的引文和转写一样写「发言人 N」(local-speaker-diarization 票 06)。
+        .environment(\.liveSpeakerLabels, recordingSession.liveSpeakerLabels)
+        .environment(\.liveReferenceNames, recordingSession.voiceprintReferences)
+        .environment(\.voiceprintSession, VoiceprintMode.current.includesAcquaintances ? recordingSession : nil)
+        .environment(\.liveTranscriptListening, isSessionLive && recordingSession.sleepPause == nil)
       }
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -663,7 +697,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         onMeetingsCountChange: { libraryMeetingCount = $0 },
         onChromeActionsReady: { importRecording, reload in
           libraryImportAction = importRecording
-          libraryReloadAction = reload
           appCoordinator.registerLibraryCommandHandlers(
             importRecording: importRecording, rescan: reload)
         },
@@ -678,6 +711,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         todoPage: appCoordinator.todoPage,
         onShowTodos: { appCoordinator.showTodos() }
       )
+      .environment(appCoordinator.meetingPageMemory)
+    .environment(\.voiceprintTrialBusy, recordingSession.phase.isBusy || modelAssetManager.isBusy)
       .id(appCoordinator.libraryRefreshGeneration)
     }
   }
@@ -848,21 +883,28 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     // 废弃之后整条控件消失,留在驾驶室就是一间空屋子。
     // 同步先走,再让删除在后台跑:人不该盯着删完才走。
     isDiscardingMeeting = true
+    // 确认废弃这一刻起补充记录就不再接收,不经过收尾只读(票 02 规则表切换规则 2)。
+    notesController.confirmDiscard(
+      directory: recordingSession.currentMeetingDirectory,
+      meetingID: recordingSession.currentMeetingID)
     appCoordinator.showHome()
     summaryFeed.abandon()
     Task {
       await recordingSession.discardCurrentMeeting()
-      // 票 25:废弃在等完备度落盘时相位已经是 idle,这期间可能已开了新的一场、
-      // 新目录的 onChange 已把补充记录接到新目录上。只有还没有新目录时才摘掉,
-      // 否则新会议的补充记录会写不进盘。
-      if recordingSession.currentMeetingDirectory == nil {
-        notesController.attachWriter(directory: nil)
-      }
+      // 票 25:废弃在等完备度落盘时相位已经是 idle,这期间可能已开了新的一场;
+      // 按当前相位和这一场的身份重定右栏,不摘掉新的一场。
+      notesController.sync(
+        phase: recordingSession.phase, directory: recordingSession.currentMeetingDirectory,
+        meetingID: recordingSession.currentMeetingID)
       isDiscardingMeeting = false
     }
   }
 
   func endMeeting() {
+    // 确认结束这一刻起右栏收尾只读,不等相位变化(票 02 规则表切换规则 2)。
+    notesController.beginClosing(
+      directory: recordingSession.currentMeetingDirectory,
+      meetingID: recordingSession.currentMeetingID)
     let sleepEndOrigin = appCoordinator.takeSleepEndOrigin()
     // 同步计数:醒来提问据此判断封口确认框是不是因为结束才收起的。
     appCoordinator.beginFinishingMeeting()
@@ -878,6 +920,9 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     guard recordingSession.phase == .recording, recordingSession.sleepPause != nil else { return }
     dismissMeetingConfirmations()
     if openChatRange != nil { closeChatExclusion() }
+    notesController.beginClosing(
+      directory: recordingSession.currentMeetingDirectory,
+      meetingID: recordingSession.currentMeetingID)
     appCoordinator.beginFinishingMeeting()
     await finishMeeting(sleepEndOrigin: .newMeeting, opensLibrary: false)
     appCoordinator.endFinishingMeeting()
@@ -889,18 +934,44 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   func finishMeeting(sleepEndOrigin: SleepPauseEndOrigin, opensLibrary: Bool) async {
     await recordingSession.stop(sleepEndOrigin: sleepEndOrigin)
     let completedDirectory = recordingSession.currentMeetingDirectory
-    summaryFeed.ingest(recordingSession.liveSegments)
+    let completedMeetingID = recordingSession.currentMeetingID
+    // 暂存的会后输入按路径存,同一路径以后可能属于下一场(票 14「暂存的会后输入归谁」)。
+    // 目录还在时固定标准化键(删掉以后 /private 前缀不再被折叠);stop 前后各读一次标识,变了才是本次暂存的。
+    let inputDirectory = completedDirectory?.standardizedFileURL
+    summaryFeed.ingest(recordingSession.liveSegments, speakerLabels: recordingSession.liveSpeakerLabels)
     let canRunPostMeeting = recordingSession.phase == .completed
+    let inputBefore = summaryFeed.pendingPostMeetingInputID(for: inputDirectory)
     summaryFeed.stop(runPostMeeting: false)
+    let inputAfter = summaryFeed.pendingPostMeetingInputID(for: inputDirectory)
+    let stashedInput = inputAfter != inputBefore ? inputAfter : nil
     guard canRunPostMeeting else {
-      summaryFeed.discardPostMeetingProcessing(for: completedDirectory)
+      if let stashedInput {
+        summaryFeed.discardPostMeetingProcessing(for: inputDirectory, stashedInput: stashedInput)
+      }
+      // 停止失败:这一场直接到空,不跳会议库。
+      notesController.concludeClosing(directory: completedDirectory, meetingID: completedMeetingID)
       return
     }
-    await notesController.flushPendingWrites()
-    summaryFeed.startPostMeetingProcessing(for: completedDirectory)
+    if let completedDirectory {
+      // 按这一场的身份等已接收的写入结束(下一场是否已开始都要等),右栏仍是这一场才清空。
+      await notesController.finishClosing(directory: completedDirectory, meetingID: completedMeetingID)
+    }
+    // 等补充记录落盘期间这一场可能已被删掉、同一路径又开了新的一场(票 14):
+    // 目录里 meeting.json 的身份仍是这一场才启动,且只消费本次暂存的那一份;
+    // 身份不符时只丢本次的那一份,路径上已是下一场的输入就不动。
+    if let completedDirectory, let completedMeetingID,
+      (try? MeetingIdentity.verify(directory: completedDirectory, expected: completedMeetingID)) != nil
+    {
+      summaryFeed.startPostMeetingProcessing(for: inputDirectory, stashedInput: stashedInput)
+    } else if let stashedInput {
+      summaryFeed.discardPostMeetingProcessing(for: inputDirectory, stashedInput: stashedInput)
+    }
     // 等补充记录落盘期间相位已是 completed,可能已经开了(或正在开)新的一场:
     // 那时当前目录已不是这场,留在新会议,不跳去上一场的会议库(agent-reliability 票 29)。
-    if opensLibrary, recordingSession.currentMeetingDirectory == completedDirectory {
+    // 只在当前会议仍是这一场(同一身份,不只是同一路径)时才跳。
+    if opensLibrary, recordingSession.currentMeetingDirectory == completedDirectory,
+      recordingSession.currentMeetingID == completedMeetingID
+    {
       appCoordinator.openLibrary(focus: completedDirectory)
     }
   }

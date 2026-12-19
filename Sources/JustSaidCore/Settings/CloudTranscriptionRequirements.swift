@@ -11,7 +11,7 @@ public enum CloudTranscriptionReadiness: Equatable, Sendable {
   case credentialsUnconfirmed
 }
 
-struct VolcengineBatchRequirements {
+struct VolcengineBatchRequirements: Equatable {
   let appID: String
   let resourceID: String
   let apiKeyAccounts: [String]

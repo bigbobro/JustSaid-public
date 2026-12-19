@@ -17,7 +17,7 @@ struct MeetingQAHost {
 }
 
 /// 右栏整栏页签「记录 / 问答」。「记录」就是原来的替你记与补充记录,原样传进来。
-/// 设计稿:`docs/design-system/screens/live-qa.html`,规格见设计系统 README「会中问答」。
+/// 规格见设计系统 README「会中问答」;上线后的样子以真实截图为准。
 struct MeetingQASidebar<Records: View>: View {
   let host: MeetingQAHost
   let segments: [TranscriptSegment]
@@ -81,14 +81,17 @@ struct MeetingQASidebar<Records: View>: View {
     .runtimeAccessibilityIdentifier("dashboard.meeting-qa.sidebar")
   }
 
+  @Environment(\.liveSpeakerLabels) private var speakerLabels
+
   private var snapshot: () -> MeetingQASnapshot {
+    let labels = speakerLabels
     let segments = segments
     let topics = topics
     let host = host
     return {
       MeetingQASnapshot(
         segments: segments, topics: topics, meetingDirectory: host.meetingDirectory,
-        meetingElapsed: host.meetingElapsed())
+        meetingElapsed: host.meetingElapsed(), speakerLabels: labels)
     }
   }
 
@@ -144,6 +147,7 @@ struct MeetingQASidebar<Records: View>: View {
 
 /// 问答页:线程(问题靠右的气泡、回答左侧通栏)+ 底部输入框。
 struct MeetingQAPaneView: View {
+  @Environment(\.liveReferenceNames) private var names
   @ObservedObject var controller: MeetingQAController
   let snapshot: () -> MeetingQASnapshot
   let host: MeetingQAHost
@@ -313,7 +317,7 @@ struct MeetingQAPaneView: View {
     case .answered(let answer):
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         if answer.citationMarks.isEmpty || answer.body.isEmpty {
-          answerText(answer.body.isEmpty ? "（模型没有给出正文）" : answer.body)
+          answerText(answer.body.isEmpty ? "模型没有给出正文" : answer.displayText(answer.body, names: names))
         } else {
           // 整段写完才画角标；流式写出时走上面的 `.answering`，不带角标。
           MeetingQACitedText(
@@ -401,9 +405,10 @@ struct MeetingQAPaneView: View {
         .buttonStyle(.plain)
         .help("打开这场会")
       case .generalKnowledge:
+        // 中性胶囊,同历史会议:它不是要你处理的警示(ui-polish A-19)。
         Text("通用知识")
           .modifier(
-            MeetingQAChip(background: Tokens.V1.Color.warnSoft, foreground: Tokens.V1.Color.warn))
+            MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2))
           .help("这一条不是会上说的")
       case .web(let citation):
         webChip(

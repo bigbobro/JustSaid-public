@@ -47,7 +47,11 @@ public struct MeetingArtifacts: Sendable {
   public let minutesEnglish: String?
   /// 被接受的中文正式纪要结构；旧会议、损坏 sidecar 或仅有速记版时为空。
   public let structuredMinutes: MeetingMinutesDocument?
-  /// 认名建议(08-20 naming-first):`speaker-suggestions.json` 优先(指纹匹配时),
+  /// 与正文同一次读取的原始字节摘要。不要重编码结构稿，旧稿解码可能补出新的 UUID。
+  package private(set) var minutesDigest: String?
+  package private(set) var englishDigest: String?
+  package private(set) var structureDigest: String?
+  /// 认名建议按指纹优先读本机库，再读旧 `speaker-suggestions.json`，
   /// 否则回落 `structuredMinutes.speakerSuggestions`;两源绝不合并。
   /// 结算逻辑收在 `SpeakerSuggestionsSidecar.resolvedSuggestions`,此处只是读取快照。
   public let speakerNamingSuggestions: [SpeakerNameSuggestion]
@@ -92,20 +96,25 @@ public struct MeetingArtifacts: Sendable {
     from paths: MeetingPaths,
     fileManager: FileManager = .default
   ) -> MeetingArtifacts {
-    let full = nonEmptyContents(of: paths.minutesFull, fileManager: fileManager)
-    let quick = nonEmptyContents(of: paths.minutes, fileManager: fileManager)
-    let structuredMinutes = readStructuredMinutes(
-      from: paths.minutesStructured,
-      fileManager: fileManager
-    )
-    return MeetingArtifacts(
+    func minutesText(_ url: URL) -> (text: String, digest: String)? {
+      guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .utf8),
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+      return (text, MinutesFingerprint.hex(of: data))
+    }
+    let full = minutesText(paths.minutesFull)
+    let chinese = full ?? minutesText(paths.minutes)
+    let english = minutesText(paths.minutesEnglish)
+    let structure = try? Data(contentsOf: paths.minutesStructured)
+    let structuredMinutes = structure.flatMap { try? StructuredArtifactCodec.decode(MeetingMinutesDocument.self, from: $0) }
+    var snapshot = MeetingArtifacts(
       // 历史会议仍可能有 minutes-full.md:读路径必须保留,否则旧纪要凭空消失。
-      minutes: full ?? quick,
+      minutes: chinese?.text,
       minutesIsSeparateFullVersion: full != nil,
-      minutesEnglish: nonEmptyContents(of: paths.minutesEnglish, fileManager: fileManager),
+      minutesEnglish: english?.text,
       structuredMinutes: structuredMinutes,
       speakerNamingSuggestions: SpeakerSuggestionsSidecar.resolvedSuggestions(
-        paths: paths
+        paths: paths, local: (try? MeetingStore(rootDirectory: paths.directory.deletingLastPathComponent())
+          .readNamedTranscript(at: paths))?.localSuggestions
       ) {
         structuredMinutes?.speakerSuggestions
       },
@@ -119,6 +128,10 @@ public struct MeetingArtifacts: Sendable {
       hasMicrophoneAudio: fileManager.fileExists(atPath: paths.microphoneAudio.path),
       hasSystemAudio: fileManager.fileExists(atPath: paths.systemAudio.path)
     )
+    snapshot.minutesDigest = chinese?.digest
+    snapshot.englishDigest = english?.digest
+    if let structure, structuredMinutes != nil { snapshot.structureDigest = MinutesFingerprint.hex(of: structure) }
+    return snapshot
   }
 
   /// 这场会议有没有精转稿,与 `read(from:).transcript != nil` 同一判据,只读 transcript.md。
@@ -141,22 +154,6 @@ public struct MeetingArtifacts: Sendable {
       return nil
     }
     return text
-  }
-
-  private static func readStructuredMinutes(
-    from url: URL,
-    fileManager: FileManager
-  ) -> MeetingMinutesDocument? {
-    guard
-      fileManager.fileExists(atPath: url.path),
-      let data = try? Data(contentsOf: url)
-    else {
-      return nil
-    }
-    return try? StructuredArtifactCodec.decode(
-      MeetingMinutesDocument.self,
-      from: data
-    )
   }
 
   private static func readSnapshots(

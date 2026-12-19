@@ -3,7 +3,7 @@
 > 日期:2026-09-04
 > 状态:已确定的发布策略（执行前仍须通过候选树扫描）
 > 用途:说明 private canonical repository 到独立 sanitized public repository 的可重复导出边界
-> Policy revision:2026-09-04.2
+> Policy revision:2026-12-14.1
 
 这不是当前仓库的可见性声明，也不是对历史提交的清洗。当前仓库继续作为 private
 canonical repository；公开仓库只接受导出脚本生成、扫描通过并由作者另行批准的候选树。
@@ -15,9 +15,13 @@ canonical repository；公开仓库只接受导出脚本生成、扫描通过并
 
 作者有权公开、无需改写即可复制的产品表面：
 
-- `Sources/**`；
+- `Sources/**`，含 FluidAudio 的九个本地源文件及来源说明；
 - `Package.resolved`、公开 Package manifest 模板；
-- `Support/` 中的通用配置、第三方和模型许可说明；
+- `Support/` 中的通用配置、第三方和模型许可说明。四份模型许可从
+  `Distribution/InternalBeta/LICENSES/` 逐文件映射到 `Support/ThirdPartyLicenses/`，
+  包括 `OpenMDW-1.1.txt`。CAM++ 的 iic 原卡标注 Apache 2.0，复用
+  `Qwen3-ASR-MODEL-LICENSE.txt` 的许可全文。清单只指向 sherpa-onnx 上游，权重不导出、不镜像。
+  再次导出直接读取公开路径；
 - 经过审查的通用脚本、公开低权限 GitHub Actions；
 - `.gitignore`、`.gitattributes`、`LICENSE` 和本文件。
 
@@ -69,6 +73,7 @@ canonical repository；公开仓库只接受导出脚本生成、扫描通过并
 - `.github/task-artifacts/**`、`.github/task1-trigger` 以及 `uihierarchy-*` 临时 workflow；
 - Task 1 source-export、materializer、payload、connector test artifact；
 - `Verification/**` 全树：验证夹具是测试资料，不是发布表面，因此整棵树不进入候选树；
+- fast32 权重、静音向量、模型归档和本地制包脚本；
 - 未完成许可审查的二进制、截图、录音、视频、压缩包、数据库和 crash/profiling 输出。
 
 ## 顶层导出表
@@ -85,7 +90,7 @@ canonical repository；公开仓库只接受导出脚本生成、扫描通过并
 | `README.md` / `README.en.md` / `CHANGELOG.md` | `PUBLIC_REWRITE` | 由公开模板生成 |
 | `example/` | `PRIVATE_ONLY` / `PUBLIC_EXCLUDE` | 不复制真实场景资料 |
 | `docs/specs/`、`docs/features/`、`docs/product/`、`docs/releases/`、`docs/archive/` | `PRIVATE_ONLY` / `PUBLIC_EXCLUDE` | 不复制工程规范、功能 PRD、产品文档、发版记录、归档任务、journal 或调研资料；`docs/` 下只有 `docs/publication/` 参与导出 |
-| `Distribution/` | `PUBLIC_EXCLUDE` | 当前内部分发资料不进入候选树 |
+| `Distribution/` | `PUBLIC_EXCLUDE` | 仅上面列出的许可副本改路径导出，其他内部分发资料不进入候选树 |
 
 ## 导出与验收规则
 

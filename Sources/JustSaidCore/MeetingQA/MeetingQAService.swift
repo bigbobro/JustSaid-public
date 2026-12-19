@@ -8,6 +8,7 @@ public struct MeetingQAQuestion: Sendable {
   public let askedAt: TimeInterval
   public let history: [MeetingQAExchange]
   public let segments: [TranscriptSegment]
+  let speakers: LivePromptSpeakers
   public let topics: [SummaryTopic]
   public let meetingPaths: MeetingPaths?
   public let allowsWebSearch: Bool
@@ -15,12 +16,13 @@ public struct MeetingQAQuestion: Sendable {
   public init(
     question: String, askedAt: TimeInterval, history: [MeetingQAExchange],
     segments: [TranscriptSegment], topics: [SummaryTopic], meetingPaths: MeetingPaths?,
-    allowsWebSearch: Bool = true
+    allowsWebSearch: Bool = true, speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:]
   ) {
     self.question = question
     self.askedAt = askedAt
     self.history = history
     self.segments = segments
+    self.speakers = LivePromptSpeakers(segments, labels: speakerLabels)
     self.topics = topics
     self.meetingPaths = meetingPaths
     self.allowsWebSearch = allowsWebSearch
@@ -46,6 +48,10 @@ public enum MeetingQAService {
   public static let requestTimeout: TimeInterval = 300
   public static let webFirstBodyTimeout: Duration = .seconds(60)
 
+  package static func isSettingsChange(_ error: Error) -> Bool {
+    error is PostMeetingSettingsChanged
+  }
+
   public static func ask(
     _ input: MeetingQAQuestion,
     client: any LLMClient,
@@ -58,13 +64,11 @@ public enum MeetingQAService {
     let context = await Task.detached(priority: .userInitiated) {
       MeetingQAContextBuilder.build(
         segments: input.segments, topics: input.topics, meetingPaths: input.meetingPaths,
-        store: store)
+        store: store, speakers: input.speakers)
     }.value
     try Task.checkCancellation()
-    let meetingHash =
-      input.meetingPaths
-      .flatMap { try? store.read(from: $0).id }
-      .map(MeetingDiagnosticsPackageExporter.meetingHash)
+    let metadata = input.meetingPaths.flatMap { try? store.read(from: $0) }
+    let meetingHash = metadata.map { MeetingDiagnosticsPackageExporter.meetingHash(for: $0.id) }
     let callContext = LLMCallDiagnosticContext(
       role: ProviderRole.liveSummaryLLM.rawValue, purpose: CloudUsageRecord.meetingQAPurpose,
       origin: "liveMeeting", meetingHash: meetingHash)
@@ -82,6 +86,12 @@ public enum MeetingQAService {
           context: context, history: input.history, question: input.question,
           askedAt: input.askedAt, allowsWebSearch: attached),
         allowsWebSearch: attached)
+      // 出站署名结构检查(票 01 S7):本场转写段逐段说话人等于该段应发编号;问题、历史、往期纪要等正文照发。
+      // 不通过这一问按失败处理,不改发其他版本。
+      try OutboundSpeakerCheck.verify(
+        transcript: context.renderedTranscript, in: request,
+        expected: context.transcriptSegments.map { OutboundSpeakerCheck.liveSpeaker($0, number: input.speakers.number(for: $0)) },
+        context: callContext, diagnostics: diagnostics)
       let options = LLMCallOptions(
         context: callContext, progressTimeout: progressTimeout,
         onStreamProgress: { progress in
@@ -93,7 +103,8 @@ public enum MeetingQAService {
         return try await completeWeb(
           request, options: options, client: client, firstBodyTimeout: webFirstBodyTimeout)
       }
-      return try await complete(request, options: options, client: client)
+      let admitted = try await LiveCallClient.admit(client)
+      return try await complete(request, options: options, client: admitted)
     }
 
     func writeTurn(_ answer: MeetingQAAnswer?, response: LLMResponse?, charge: Bool) {
@@ -101,6 +112,7 @@ public enum MeetingQAService {
       if charge {
         recordUsage(response, webAttached: attached, client: client, store: store, paths: paths)
       }
+      guard !Task.isCancelled else { return }
       try? MeetingQALog.append(
         .turn(
           askedAt: input.askedAt, question: input.question, answer: answer?.body ?? "",
@@ -125,6 +137,7 @@ public enum MeetingQAService {
         response = try await invoke(attached: false)
       }
     } catch {
+      if error is PostMeetingSettingsChanged { throw error }
       let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
       if attached || policy != .attached {
         recordWebDiagnostic(web, attached: attached, client: client, context: callContext, in: diagnostics)
@@ -167,25 +180,25 @@ public enum MeetingQAService {
     firstBodyTimeout: Duration
   ) async throws -> LLMResponse {
     let clock = ContinuousClock()
-    let deadline = clock.now + firstBodyTimeout
+    let admission = LiveCallDeadline()
     let wroteBody = Mutex(false)
-    var streamingOptions = options
-    streamingOptions.onStreamProgress = { progress in
-      guard case .writing(_, let accumulated) = progress,
-        !MeetingQAAnswerParser.streamingBody(accumulated, allowsWebSearch: true).isEmpty
-      else { return }
-      let accepted = wroteBody.withLock { wrote in
-        if clock.now < deadline { wrote = true }
-        return wrote
-      }
-      if accepted { try options.onStreamProgress?(progress) }
-    }
-    let observedOptions = streamingOptions
     return try await withThrowingTaskGroup(of: LLMResponse?.self) { group in
       defer { group.cancelAll() }
       group.addTask {
+        let (admitted, deadline) = try await admission.start(client, timeout: firstBodyTimeout)
+        var streamingOptions = options
+        streamingOptions.onStreamProgress = { progress in
+          guard case .writing(_, let accumulated) = progress,
+            !MeetingQAAnswerParser.streamingBody(accumulated, allowsWebSearch: true).isEmpty
+          else { return }
+          let accepted = wroteBody.withLock { wrote in
+            if clock.now < deadline { wrote = true }
+            return wrote
+          }
+          if accepted { try options.onStreamProgress?(progress) }
+        }
         do {
-          let result = try await complete(request, options: observedOptions, client: client)
+          let result = try await complete(request, options: streamingOptions, client: admitted)
           try Task.checkCancellation()
           if clock.now >= deadline, !wroteBody.withLock({ $0 }) {
             throw WebFallback(reason: .timedOut)
@@ -203,6 +216,7 @@ public enum MeetingQAService {
         }
       }
       group.addTask {
+        let deadline = try await admission.value()
         try await clock.sleep(until: deadline)
         if !wroteBody.withLock({ $0 }) { throw WebFallback(reason: .timedOut) }
         return nil
@@ -225,6 +239,9 @@ public enum MeetingQAService {
         && (plan.code == nil || ["invalid_value", "unsupported_value", "unknown_parameter"].contains(plan.code ?? ""))
       guard plan.kind == .unsupportedCapability || standardParamError else { return false }
       isWebParameter = plan.param.map(OpenAIResponses.namesWebSearchTool) ?? false
+    } else if providerID == ArkWebSearch.providerID, let transport = error as? HTTPTransportError {
+      status = transport.statusCode
+      isWebParameter = ArkWebSearch.rejectsOptions(transport)
     } else if providerID != "custom-openai-compatible", let transport = error as? HTTPTransportError {
       status = transport.statusCode
       let webParameters = ["tools", "enable_search", "search_options", "web_search", "web_search_options"]

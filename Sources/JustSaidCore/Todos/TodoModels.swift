@@ -151,6 +151,7 @@ public struct TodoSource: Codable, Equatable, Sendable, Identifiable {
   public var deadlineText: String?
   public var evidence: String?
   public var anchor: String?
+  public var transcriptFingerprint: String?
   public var minutesFingerprint: String?
   public var dueBasis: TodoDueBasis?
   public var legacyKey: String?
@@ -170,6 +171,7 @@ public struct TodoSource: Codable, Equatable, Sendable, Identifiable {
     deadlineText: String? = nil,
     evidence: String? = nil,
     anchor: String? = nil,
+    transcriptFingerprint: String? = nil,
     minutesFingerprint: String? = nil,
     dueBasis: TodoDueBasis? = nil,
     legacyKey: String? = nil,
@@ -188,6 +190,7 @@ public struct TodoSource: Codable, Equatable, Sendable, Identifiable {
     self.deadlineText = deadlineText
     self.evidence = evidence
     self.anchor = anchor
+    self.transcriptFingerprint = transcriptFingerprint
     self.minutesFingerprint = minutesFingerprint
     self.dueBasis = dueBasis
     self.legacyKey = legacyKey

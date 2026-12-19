@@ -1,5 +1,6 @@
 import CryptoKit
 import Darwin
+import FluidAudio
 import Foundation
 import OSLog
 
@@ -818,6 +819,26 @@ struct LocalModelInstallEngine: Sendable {
     for asset in assets {
       try Task.checkCancellation()
       try await install(asset: asset, capabilityID: capabilityID, progress: progress)
+    }
+
+    // 只有实际安装或修复才走到这里。目录已就位、逐文件复验和事务提交已完成。
+    // 仍在 prepare 的后台作业槽内，移除不会与加载交错。模型随本次调用释放。
+    if capabilityID == LocalModelKnownIDs.speakerDiarization, let asset = assets.first {
+      let directory = modelsRoot.appendingPathComponent(asset.directoryName, isDirectory: true)
+      let start = ContinuousClock.now
+      do {
+        _ = try await Nemotron3Models.load(
+          config: .fast32, directory: directory, computeUnits: .cpuAndNeuralEngine)
+        logger.notice(
+          "fast32 warmup installed=\(asset.directoryName, privacy: .public) elapsed=\(String(describing: start.duration(to: .now)), privacy: .public)"
+        )
+      } catch {
+        // 缓存预热失败不影响就绪状态。错误正文可能包含用户的绝对路径。
+        let failure = error as NSError
+        logger.error(
+          "fast32 warmup failed domain=\(failure.domain, privacy: .public) code=\(failure.code, privacy: .public)"
+        )
+      }
     }
   }
 

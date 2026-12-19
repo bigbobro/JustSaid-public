@@ -67,7 +67,8 @@ public struct LanguageMismatchBanner: View {
   /// 速记终稿已覆盖 ≥45 秒、可读字符(字母/数字/汉字)总量却不足 30,说明引擎几乎
   /// 听不懂进来的声音(语言选错/麦克风没进声),该提醒用户了。
   /// 静场不误报:没有终稿片段到达 45 秒就不判。
-  public static func detectLowOutput(segments: [TranscriptSegment]) -> Bool {
+  // 只读传入的片段，不继承 View 的主 actor 隔离，后台判定也不访问界面。
+  public nonisolated static func detectLowOutput(segments: [TranscriptSegment]) -> Bool {
     let finals = segments.filter(\.isFinal)
     guard finals.contains(where: { $0.t1 >= 45 }) else {
       return false
