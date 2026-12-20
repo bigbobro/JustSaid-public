@@ -23,7 +23,8 @@ private struct RuntimeAccessibilityMarker: NSViewRepresentable {
     view.identifier = NSUserInterfaceItemIdentifier(identifier)
     view.setAccessibilityElement(false)
     if let hitCount { view.setAccessibilityValue(hitCount) }
-    if let label { view.setAccessibilityLabel(label) }
+    // 每次都按当前值写：取消选中这类传 nil 的更新要清掉上一次的标签，否则探针读到过期的 "selected"。
+    view.setAccessibilityLabel(label)
   }
 }
 
@@ -136,14 +137,16 @@ public enum NoticeDensity: Sendable {
   case compact
 }
 
-/// 正文一律 `color-ink`，只有图标带级别色。整条封顶 `notice-max-w`，按钮跟在文字后面
-/// 隔 `space-md`，不推到行尾（ui-polish B-10、E-05）；打断级仍整宽。
+/// 正文一律 `color-ink`，只有图标带级别色。整条封顶 `notice-max-w`，打断级仍整宽。
+/// 按钮默认跟在文字后面隔 `space-md`（ui-polish B-10、E-05）。栏内可用 `actionsBelowText`
+/// 将操作移到正文下方，与正文左缘对齐。
 public struct NoticeShell<Trailing: View>: View {
   let level: NoticeLevel
   let systemImage: String
   let text: String
   let detail: String?
   let density: NoticeDensity
+  let actionsBelowText: Bool
   @ViewBuilder var trailing: () -> Trailing
 
   public init(
@@ -152,6 +155,7 @@ public struct NoticeShell<Trailing: View>: View {
     text: String,
     detail: String? = nil,
     density: NoticeDensity = .regular,
+    actionsBelowText: Bool = false,
     @ViewBuilder trailing: @escaping () -> Trailing
   ) {
     self.level = level
@@ -159,6 +163,7 @@ public struct NoticeShell<Trailing: View>: View {
     self.text = text
     self.detail = detail
     self.density = density
+    self.actionsBelowText = actionsBelowText
     self.trailing = trailing
   }
 
@@ -171,26 +176,37 @@ public struct NoticeShell<Trailing: View>: View {
     return isCompact ? Tokens.V1.Radius.sm : Tokens.V1.Radius.md
   }
 
+  @ViewBuilder private var message: some View {
+    Text(text)
+      .foregroundStyle(level.textColor)
+      .fixedSize(horizontal: false, vertical: true)
+    if let detail {
+      Text(detail)
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(level.textColor.opacity(0.7))
+        .fixedSize()
+    }
+  }
+
   public var body: some View {
-    HStack(spacing: rowSpacing) {
+    HStack(alignment: actionsBelowText ? .firstTextBaseline : .center, spacing: rowSpacing) {
       Image(systemName: systemImage)
         .font(.system(size: textStyle.size))
         .foregroundStyle(level.iconColor)
         .accessibilityHidden(true)
-      Text(text)
-        .foregroundStyle(level.textColor)
-        .fixedSize(horizontal: false, vertical: true)
-      if let detail {
-        Text(detail)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(level.textColor.opacity(0.7))
-          .fixedSize()
-      }
-      // 内边距加在按钮组外面:直接挂在多颗按钮上会每颗各加一份,按钮之间也成了 space-md。
-      // 字到第一颗 space-md,按钮之间仍是行内间距(收尾修补,#492 评审实测 12 变 16)。
-      if Trailing.self != EmptyView.self {
-        HStack(spacing: rowSpacing) { trailing() }
-          .padding(.leading, Tokens.V1.Space.md - rowSpacing)
+      if actionsBelowText {
+        VStack(alignment: .leading, spacing: rowSpacing) {
+          message
+          trailing()
+        }
+      } else {
+        message
+        // 内边距加在按钮组外面:直接挂在多颗按钮上会每颗各加一份,按钮之间也成了 space-md。
+        // 字到第一颗 space-md,按钮之间仍是行内间距(收尾修补,#492 评审实测 12 变 16)。
+        if Trailing.self != EmptyView.self {
+          HStack(spacing: rowSpacing) { trailing() }
+            .padding(.leading, Tokens.V1.Space.md - rowSpacing)
+        }
       }
     }
     .font(textStyle.font)

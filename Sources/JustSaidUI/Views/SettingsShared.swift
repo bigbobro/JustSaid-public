@@ -10,21 +10,21 @@ struct LabeledField<Content: View>: View {
   @ViewBuilder let content: () -> Content
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      HStack(spacing: Tokens.Spacing.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      HStack(spacing: Tokens.V1.Space.xs) {
         Text(label)
-          .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(Tokens.V1.Text.strong.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
         if let savedTrigger {
           SavedFlashLabel(trigger: savedTrigger)
         }
       }
       content()
         .textFieldStyle(.plain)
-        .font(.system(size: Tokens.FontSize.body))
-        .padding(.horizontal, Tokens.Spacing.xsm)
-        .padding(.vertical, Tokens.Spacing.xs)
-        .insetPanel()
+        .font(Tokens.V1.Text.body.font)
+        .padding(.horizontal, Tokens.V1.Space.xs)
+        .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlLg, alignment: .leading)
+        .modifier(V1FormSurface())
         .accessibilityLabel(label)
     }
   }
@@ -35,8 +35,8 @@ struct HintText: View {
 
   var body: some View {
     Label(text, systemImage: "exclamationmark.triangle.fill")
-      .font(.system(size: Tokens.FontSize.secondary))
-      .foregroundStyle(Tokens.Color.warn)
+      .font(Tokens.V1.Text.meta.font)
+      .foregroundStyle(Tokens.V1.Color.warn)
   }
 }
 
@@ -59,11 +59,11 @@ struct SavedFlashLabel: View {
 
   var body: some View {
     Label("已保存", systemImage: "checkmark.circle.fill")
-      .font(.system(size: Tokens.FontSize.caption))
-      .foregroundStyle(Tokens.Color.ac)
+      .font(Tokens.V1.Text.micro.font)
+      .foregroundStyle(Tokens.V1.Color.accent)
       // 用 opacity 而不是条件插入:提示出现/消失不会把这一行的高度顶来顶去。
       .opacity(isVisible ? 1 : 0)
-      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.revealIn), value: isVisible)
+      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base), value: isVisible)
       .accessibilityHidden(!isVisible)
       .onChange(of: trigger) { _, _ in
         isVisible = true
@@ -162,36 +162,40 @@ struct SecretRow: View {
   @State private var saveError: String?
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      Text(label)
-        .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-        .foregroundStyle(Tokens.Color.ink3)
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        Text(label)
+          .font(Tokens.V1.Text.strong.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
 
-      if summary == .loading {
-        ProgressView().controlSize(.small)
-      } else if isSaved && !isEditing {
-        HStack(spacing: Tokens.Spacing.sm) {
-          Label("已保存 ····\(summary.suffix ?? "")", systemImage: "checkmark.shield.fill")
-            .font(.system(size: Tokens.FontSize.uiEmphasis))
-            .foregroundStyle(Tokens.Color.ac)
-          Button("更改") {
-            saveError = nil
-            isEditing = true
+        Spacer(minLength: Tokens.V1.Space.xs)
+        if summary == .loading {
+          ProgressView().controlSize(.small)
+        } else if isSaved && !isEditing {
+          HStack(spacing: Tokens.V1.Space.sm) {
+            Label("已保存 ····\(summary.suffix ?? "")", systemImage: "checkmark.shield.fill")
+              .font(Tokens.V1.Text.label.font)
+              .foregroundStyle(Tokens.V1.Color.accent)
+            Button("更改") {
+              saveError = nil
+              isEditing = true
+            }
+            .buttonStyle(.plain)
+            .font(Tokens.V1.Text.strong.font)
+            .foregroundStyle(Tokens.V1.Color.accent)
+            .runtimeAccessibilityIdentifier(identifierPrefix.map { "\($0).change" } ?? "")
           }
-          .buttonStyle(.textAction)
-          .font(.system(size: Tokens.FontSize.ui))
-          .foregroundStyle(Tokens.Color.ink3)
-          .runtimeAccessibilityIdentifier(identifierPrefix.map { "\($0).change" } ?? "")
         }
-      } else {
+      }
+      if summary != .loading && (!isSaved || isEditing) {
         if summary == .unconfirmed { HintText(text: "暂时无法确认凭证") }
-        HStack(spacing: Tokens.Spacing.xs) {
+        HStack(spacing: Tokens.V1.Space.xs) {
           SecureField("粘贴密钥", text: $draft)
             .focused($isKeyFocused)
             .textFieldStyle(.plain)
-            .padding(.horizontal, Tokens.Spacing.xsm)
-            .padding(.vertical, Tokens.Spacing.xs)
-            .insetPanel()
+            .padding(.horizontal, Tokens.V1.Space.xs)
+            .padding(.vertical, Tokens.V1.Space.xs)
+            .modifier(V1FormSurface())
             .accessibilityLabel(label)
           Button("保存") {
             guard !saving else { return }
@@ -222,8 +226,8 @@ struct SecretRow: View {
               saveError = nil
             }
             .buttonStyle(.textAction)
-            .font(.system(size: Tokens.FontSize.ui))
-            .foregroundStyle(Tokens.Color.ink3)
+            .font(Tokens.V1.Text.label.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
             .runtimeAccessibilityIdentifier("settings.secret.cancel")
           }
         }
@@ -320,8 +324,8 @@ public struct ConnectionTestRow: View {
   }
 
   public var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
-      HStack(spacing: Tokens.Spacing.xsm) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      HStack(spacing: Tokens.V1.Space.xs) {
         Button(state.isRunning ? "测试中…" : "测试连接") {
           action?()
         }
@@ -346,20 +350,20 @@ public struct ConnectionTestRow: View {
           ? "正在检查对象存储连接…最多等 15 秒。"
           : "正在发一条最短的英文问句，等模型回话…最多等 30 秒。"
       )
-      .font(.system(size: Tokens.FontSize.ui))
-      .foregroundStyle(Tokens.Color.ink3)
+      .font(Tokens.V1.Text.label.font)
+      .foregroundStyle(Tokens.V1.Color.ink3)
     case .succeeded(let latency, let preview):
-      HStack(alignment: .top, spacing: Tokens.Spacing.xxs) {
+      HStack(alignment: .top, spacing: Tokens.V1.Space.s2xs) {
         Image(systemName: "checkmark.circle.fill")
-          .font(.system(size: Tokens.FontSize.ui))
-          .foregroundStyle(Tokens.Color.ac)
-        VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
+          .font(Tokens.V1.Text.label.font)
+          .foregroundStyle(Tokens.V1.Color.accent)
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
           Text(kind == .storage ? "连接成功" : "连接成功 · \(latency) ms")
-            .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-            .foregroundStyle(Tokens.Color.acDeep)
+            .font(Tokens.V1.Text.strong.font)
+            .foregroundStyle(Tokens.V1.Color.accent)
           Text(kind == .storage ? preview : "仅验证短请求，不代表长输入、推理或纪要格式已验证。模型回话：\(preview)")
-            .font(.system(size: Tokens.FontSize.secondary))
-            .foregroundStyle(Tokens.Color.ink3)
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
             .fixedSize(horizontal: false, vertical: true)
         }
       }
@@ -367,16 +371,16 @@ public struct ConnectionTestRow: View {
     case .recovery(let advice):
       LLMRecoveryNotice(advice: advice)
     case .failed(let message):
-      HStack(alignment: .top, spacing: Tokens.Spacing.xxs) {
+      HStack(alignment: .top, spacing: Tokens.V1.Space.s2xs) {
         Image(systemName: "exclamationmark.triangle.fill")
-          .font(.system(size: Tokens.FontSize.ui))
+          .font(Tokens.V1.Text.label.font)
         // 旧描述沿用；新 LLM 失败只显示安全投影。
         Text(message)
-          .font(.system(size: Tokens.FontSize.secondary))
+          .font(Tokens.V1.Text.meta.font)
           .fixedSize(horizontal: false, vertical: true)
           .textSelection(.enabled)
       }
-      .foregroundStyle(Tokens.Color.warn)
+      .foregroundStyle(Tokens.V1.Color.warn)
       .accessibilityElement(children: .combine)
     }
   }

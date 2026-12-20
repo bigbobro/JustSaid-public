@@ -3814,7 +3814,7 @@ extension PostMeetingPipeline {
               }],
               "roots":[{"title":"...","detail":"...","children":[],"anchor":"HH:MM:SS"}],
               "nodes":[{"id":"n1","title":"...","detail":"...","anchor":"HH:MM:SS"}],
-              "edges":[{"from":"n1","to":"n2","label":"条件或关系","feedback":false}]
+              "edges":[{"from":"n1","to":"n2","label":"条件或关系","feedback":false,"anchor":"HH:MM:SS"}]
             }]
           }
         }
@@ -4331,7 +4331,7 @@ extension PostMeetingPipeline {
           content: normalizedText($0.content)
         )
       },
-      skeleton: normalizedSkeleton(wire.skeleton),
+      skeleton: normalizedSkeleton(wire.skeleton, transcript: extraction.harvestTranscript),
       unknownProperNouns: normalizedHarvestCandidates(
         wire.unknownProperNouns,
         extraction: extraction
@@ -4449,7 +4449,7 @@ extension PostMeetingPipeline {
   }
 
   fileprivate static func normalizedSkeleton(
-    _ wire: SkeletonResponseWire?
+    _ wire: SkeletonResponseWire?, transcript: String
   ) -> MeetingSkeleton? {
     guard let wire else { return nil }
     // `LossyResponse` 两层吞错本身也是信息:整个 blocks 数组解不出、或单块解不出,
@@ -4462,9 +4462,15 @@ extension PostMeetingPipeline {
         "skeleton viz malformedBlocks kind=element dropped=\(wire.undecodableBlockCount, privacy: .public)"
       )
     }
+    lazy var speechStarts = Set(
+      TranscriptSpeakerNaming.rows(in: transcript).compactMap { row -> TimeInterval? in
+        guard case .speech(let line) = row else { return nil }
+        return TranscriptAnchor(timecode: line.timestamp).seconds
+      })
     var blocks: [SummaryVisualization] = []
     for block in wire.blocks {
-      let normalization = SummaryVisualizationNormalizer.make(block)
+      let normalization = SummaryVisualizationNormalizer.make(
+        block, speechStarts: block.flowNodes == nil ? nil : speechStarts)
       for diagnostic in normalization.diagnostics {
         logger.notice("skeleton viz \(diagnostic.summary, privacy: .public)")
       }

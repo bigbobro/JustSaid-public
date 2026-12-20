@@ -32,67 +32,40 @@ extension MeetingLibraryView {
     }
   }
 
-  func detailHeader(_ item: MeetingLibraryItem) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-      HStack(spacing: Tokens.V1.Space.sm) {
+  func detailToolbar(_ item: MeetingLibraryItem, inlineChapters: Bool) -> some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: Tokens.V1.Space.xs) {
         meetingBackButton
-          // 图标按钮 28 宽、箭头居中:往左让出按钮与字形之差的一半,箭头的视觉左缘
-          // 和下面元信息行、提示行落在同一条 `space-lg` 竖线上(ui-polish B-14)。
-          .padding(.leading, -(Tokens.V1.Size.control - Tokens.V1.Text.label.size) / 2)
-        EditableMeetingTitle(
-          id: item.id, title: item.title, focus: $focusedMeetingTitleID,
-          onCommit: { model.rename(item, to: $0) }
-        )
-        .id(item.id)
-        .frame(maxWidth: Tokens.V1.Size.meetingTitleMaxWidth, alignment: .leading)
-        .help(item.title)
-        // 这里原来还挂一颗只读的客户胶囊。它和下面那枚可编辑的客户标签是同一个值,
-        // 而标题有最大宽度,于是它既重复又飘在顶栏正中(owner 2026-09-20 圈了这一处)。
-        // 留可编辑的那一枚,删这一枚。
-        Spacer(minLength: Tokens.V1.Space.xs)
+        tabBar(item, inlineChapters: inlineChapters)
         headerNextActions(item)
       }
-      .frame(minHeight: Tokens.V1.Size.barHeight)
-      // 一条会议身份信息原来被切成三截:时间事实一行、流水线条一行、归属标签一行,
-      // 三行各占一条,谁也没说清(owner 2026-09-20「排列不好看」)。合成一行——
-      // 左边是这场会什么时候、多久、怎么来的,一道细线之后是它属于谁。
-      // 「·」是同类项之间的分隔,标签是另一类东西,所以不用「·」接下去。
-      HStack(spacing: Tokens.V1.Space.xs) {
-        // 和首页、待办来源同一种写法(ui-polish E-10)。
-        Text(ChineseDateText.dayAndTime(item.startedAt))
-        Text("·")
-        Text(item.compactDurationLabel)
-        Text("·")
-        // 部分录音胶囊 2026-12-09 去掉(capture-source-exit 票 04 第二轮):缺口不露在外层,
-        // 只在完整转写里缺口发生处插一行。
-        Text(item.isImportedRecording ? "导入录音" : "本机录制")
-        Divider().frame(height: Tokens.V1.Text.meta.size)
-        let directory = todoPage?.tagDirectory ?? model.tagDirectory
-        EditableTagChip(
-          kind: .client,
-          value: item.client, directory: directory,
-          onCommit: { model.selectTag(.client, value: $0, of: item, directory: directory) }
-        )
-        EditableTagChip(
-          kind: .project,
-          value: item.project, client: item.client ?? "", directory: directory,
-          onCommit: { model.selectTag(.project, value: $0, of: item, directory: directory) }
-        )
-        if let tagError = model.tagError {
-          Text(tagError)
-            .font(.system(size: Tokens.V1.Text.meta.size))
-            .foregroundStyle(Tokens.V1.Color.warn)
-            .runtimeAccessibilityIdentifier("library.detail.tag.error")
+      VStack(spacing: .zero) {
+        HStack {
+          meetingBackButton
+          Spacer(minLength: .zero)
+          headerNextActions(item)
         }
-        Spacer(minLength: .zero)
+        .frame(minHeight: Tokens.V1.Size.barHeight)
+        tabBar(item, inlineChapters: inlineChapters)
       }
-      .font(Tokens.V1.Text.meta.font)
-      .foregroundStyle(Tokens.V1.Color.ink3)
+    }
+    .reservingRailToggle()
+    .padding(.horizontal, Tokens.V1.Space.md)
+    .frame(minHeight: Tokens.V1.Size.barHeight)
+    .overlay(alignment: .bottom) {
+      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+    }
+  }
+
+  func detailHeader(_ item: MeetingLibraryItem) -> some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      EditableMeetingTitle(
+        id: item.id, title: item.title, focus: $focusedMeetingTitleID,
+        onCommit: { model.rename(item, to: $0) }
+      )
       .id(item.id)
-      .runtimeAccessibilityIdentifier("library.metadata-row")
-      if model.shouldShowPipelineStrip(for: item) {
-        pipelineStrip(item)
-      }
+      .help(item.title)
+      meetingMetadata(item)
       if let local = model.localOfflineProgress(for: item) {
         localOfflineProgressRow(item, local)
       } else if model.postMeetingStage(for: item).isRunning {
@@ -156,8 +129,61 @@ extension MeetingLibraryView {
           .foregroundStyle(Tokens.V1.Color.warn)
       }
     }
-    .padding(.horizontal, Tokens.V1.Space.lg)
-    .padding(.vertical, Tokens.V1.Space.sm)
+  }
+
+  /// 日期、时长和来源保持一组。长标签移到下一行，转写和纪要状态不拆字。
+  private func meetingMetadata(_ item: MeetingLibraryItem) -> some View {
+    let facts = HStack(spacing: Tokens.V1.Space.xs) {
+      Text(ChineseDateText.dayAndTime(item.startedAt))
+      Text("·").accessibilityHidden(true)
+      Text(item.compactDurationLabel)
+      Text("·").accessibilityHidden(true)
+      Text(item.isImportedRecording ? "导入录音" : "本机录制")
+    }
+    .fixedSize()
+    let tags = HStack(spacing: Tokens.V1.Space.s2xs) {
+      let directory = todoPage?.tagDirectory ?? model.tagDirectory
+      EditableTagChip(
+        kind: .client,
+        value: item.client, directory: directory,
+        onCommit: { model.selectTag(.client, value: $0, of: item, directory: directory) }
+      )
+      EditableTagChip(
+        kind: .project,
+        value: item.project, client: item.client ?? "", directory: directory,
+        onCommit: { model.selectTag(.project, value: $0, of: item, directory: directory) }
+      )
+    }
+    let showsSteps = model.shouldShowPipelineStrip(for: item)
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: Tokens.V1.Space.xs) {
+          facts
+          if showsSteps {
+            Divider().frame(height: Tokens.V1.Space.md)
+            pipelineStrip(item).fixedSize()
+          }
+          Spacer(minLength: .zero)
+          tags.fixedSize()
+        }
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          facts
+          HStack(spacing: Tokens.V1.Space.xs) {
+            if showsSteps { pipelineStrip(item).fixedSize() }
+            tags
+          }
+        }
+      }
+      if let tagError = model.tagError {
+        Text(tagError)
+          .foregroundStyle(Tokens.V1.Color.warn)
+          .runtimeAccessibilityIdentifier("library.detail.tag.error")
+      }
+    }
+    .font(Tokens.V1.Text.meta.font)
+    .foregroundStyle(Tokens.V1.Color.ink3)
+    .id(item.id)
+    .runtimeAccessibilityIdentifier("library.metadata-row")
   }
 
   /// 导入录音的本机转写进度一行(I10–I12):排队、等开会结束不转圈;「取消」跟在字后面。
@@ -226,22 +252,32 @@ extension MeetingLibraryView {
     }
   }
 
-  /// 右上角只放两样:一颗 ⋯ 收全部低频与重做入口,外加一颗**只在真有事要做时才出现**的主按钮。
-  ///
-  /// 原来「生成纪要」是钉死的主按钮,等于假设你每次打开都要生成纪要;已经有纪要的场次
-  /// 点开还杵着一颗主按钮(owner 2026-09-20:「已经有纪要的时候我就不会去生成纪要」)。
-  /// 显性按钮的含义只有一个——**这场会还差一件事,点它就做掉**;全齐了就不该有按钮。
-  /// 这条和 F2 v3 第 5 条(列表行「有下一步动作就是按钮,否则一枚状态字形」)同源,
-  /// 两边共用同一个 `pipelineState.nextAction`,不各说各话。
-  ///
+  /// 页内工具之后只放下一步和更多。受阻时在菜单里保留原因和处理入口。
   private func headerNextActions(_ item: MeetingLibraryItem) -> some View {
     let state = model.pipelineState(for: item)
     let actions = model.transcriptionActions(for: item)
     let cleaningRemoteAudio = model.isCleaningRemoteAudio(for: item)
+    let busy = model.isTranscriptionBusy(for: item)
+    let primary = busy ? nil : actions.primary
+    let minutesAction = busy || primary != nil ? MeetingPipelineState.NextAction.none : state.nextAction
+    let showsMinutesButton = minutesAction == .generateMinutes || minutesAction == .regenerateMinutes
+    let offersMinutes = !showsMinutesButton && (state.hasFormalMinutes || model.canGenerateMinutes(for: item))
+    let menu = actions.menu.filter { $0.action != primary?.action || !model.canStart($0, for: item) }
     return HStack(spacing: Tokens.V1.Space.xs) {
+      if let primary {
+        transcriptionButton(primary, for: item)
+      } else if showsMinutesButton {
+        Button(minutesAction == .generateMinutes ? "生成纪要" : "重新生成纪要") {
+          model.requestMinutes(for: item)
+        }
+        .buttonStyle(.v1Primary)
+        .disabled(!model.canGenerateMinutes(for: item))
+        .help(model.minutesBlockedReason(for: item) ?? "")
+        .runtimeAccessibilityIdentifier("library.generate-minutes")
+      }
       Menu {
         // 转写动作全部来自单场投影(票 07),与首页、会议库状态浮层同一份。
-        ForEach(actions.menu, id: \.action) { option in
+        ForEach(menu, id: \.action) { option in
           Button(menuTitle(option, cleaningRemoteAudio: cleaningRemoteAudio)) {
             model.request(option, for: item)
           }
@@ -252,15 +288,14 @@ extension MeetingLibraryView {
             transcriptionExitButton(exit)
           }
         }
-        Button("重新生成纪要…") { model.requestMinutes(for: item) }
+        if offersMinutes {
+          Button(state.hasFormalMinutes || state.minutes == .failed ? "重新生成纪要…" : "生成纪要…") {
+            model.requestMinutes(for: item)
+          }
           .disabled(!model.canGenerateMinutes(for: item) || model.minutesGenerationStage(for: item).isRunning)
-        Divider()
-        if model.tab == .onePage {
-          // 「这场会」复制的是眼前所选的那一版纪要正文,先看预览(05 出口),不再拼一页纸。
-          Button("复制本版纪要…") { requestSelectedMinutesOutput(item) }
-            .disabled(model.selectedMinutesOutput(for: item) == nil)
-            .runtimeAccessibilityIdentifier("library.copy-minutes.overflow")
-        } else {
+        }
+        if !menu.isEmpty || offersMinutes { Divider() }
+        if model.tab != .onePage {
           Button(model.tab == .transcript ? "复制整理后全文" : "复制当前页全文") {
             guard let text = model.textForCopy(for: item, tab: model.tab) else { return }
             NSPasteboard.general.clearContents()
@@ -272,26 +307,21 @@ extension MeetingLibraryView {
           .help(model.tab == .transcript ? "复制整份应用人名和排除规则的转写，不受当前搜索或只看范围限制" : "复制当前页全文")
           .runtimeAccessibilityIdentifier("library.copy-transcript")
         }
+        Button("复制行动清单…") { requestActionsOutput(item) }
+          .disabled(model.actionItemsCopyText(for: item) == nil)
+          .runtimeAccessibilityIdentifier("library.copy-actions.overflow")
+        exportMeetingPackageMenu(item)
         Button("在 Finder 中显示") {
           NSWorkspace.shared.activateFileViewerSelecting([item.paths.directory])
         }
-        // 「导出会议包」在右栏底也有一份,但右栏在**没有待办、也没有未决**时整栏不画
-        // (owner 定的「空栏不画」),认名面板打开时右栏又被整个替换——两种情况下
-        // 导出就够不着了。我删页脚时漏了这条路,台账写的「同样常驻可达」不成立。
-        // 右上角这颗 ⋯ 本来就是「对这场会做什么」,把它并进来,不动右栏的规矩。
-        // 「复制行动清单」同理:右栏现在跟着页签走(2026-09-20),
-        // 在完整转写和会中记录上根本没有那一栏,这条路就断了。
-        // ⋯ 是「对这场会做什么」的常驻入口,两条带走的路都收在这里。
-        Button("复制行动清单…") { requestActionsOutput(item) }
-        .disabled(model.actionItemsCopyText(for: item) == nil)
-        .runtimeAccessibilityIdentifier("library.copy-actions.overflow")
-        exportMeetingPackageMenu(item)
-        exportMeetingDiagnosticsMenu(item)
         Divider()
+        exportMeetingDiagnosticsMenu(item)
         Button("处理信息…") { processingInfoMeeting = item }
           .runtimeAccessibilityIdentifier("library.processing-info.open")
-      } label: { Image(systemName: "ellipsis") }
-      .menuStyle(.borderlessButton)
+      } label: { Image(systemName: "ellipsis").imageScale(.large) }
+      .menuStyle(.button)
+      .buttonStyle(.v1Icon)
+      .help("更多会议操作")
       .menuIndicator(.hidden)
       .fixedSize()
       .accessibilityLabel("更多会议操作")
@@ -299,7 +329,6 @@ extension MeetingLibraryView {
       .popover(item: $processingInfoMeeting) { meeting in
         MeetingProcessingInfoView(item: meeting)
       }
-      headerPrimaryAction(item, state, actions)
     }
     .font(Tokens.V1.Text.label.font)
   }
@@ -324,38 +353,15 @@ extension MeetingLibraryView {
     }
   }
 
-  @ViewBuilder
-  private func headerPrimaryAction(
-    _ item: MeetingLibraryItem, _ state: MeetingPipelineState, _ actions: TranscriptionActions
-  ) -> some View {
-    if model.isTranscriptionBusy(for: item) {
-      // 处理中、录制中不画转写主按钮:进度行已经说了(ui-polish B-13)。
-      EmptyView()
-    } else if let primary = actions.primary {
-      // 转写这一步还没完成(含待恢复任务):主按钮由单场投影决定。
-      Button(primary.action.primaryTitle) { model.request(primary, for: item) }
-        .buttonStyle(.v1Primary)
-        .disabled(!model.canStart(primary, for: item))
-        .help(
-          model.isCleaningRemoteAudio(for: item)
-            ? "正在清理云端临时录音，完成后即可重新精转" : primary.block?.text ?? ""
-        )
-        .runtimeAccessibilityIdentifier("library.transcription-primary.\(primary.probeKey)")
-    } else {
-      switch state.nextAction {
-      case .generateMinutes, .regenerateMinutes:
-        // 上一次生成失败,这确实还是「还差一件事」,不是重做。
-        Button(state.nextAction == .generateMinutes ? "生成纪要" : "重新生成纪要") {
-          model.requestMinutes(for: item)
-        }
-        .buttonStyle(.v1Primary)
-        .disabled(!model.canGenerateMinutes(for: item))
-        .help(model.minutesBlockedReason(for: item) ?? "")
-        .runtimeAccessibilityIdentifier("library.generate-minutes")
-      case .retryTranscription, .none:
-        EmptyView()
-      }
-    }
+  private func transcriptionButton(_ primary: TranscriptionActionOption, for item: MeetingLibraryItem) -> some View {
+    Button(primary.action.primaryTitle) { model.request(primary, for: item) }
+      .buttonStyle(.v1Primary)
+      .disabled(!model.canStart(primary, for: item))
+      .help(
+        model.isCleaningRemoteAudio(for: item)
+          ? "正在清理云端临时录音，完成后即可重新精转" : primary.block?.text ?? ""
+      )
+      .runtimeAccessibilityIdentifier("library.transcription-primary.\(primary.probeKey)")
   }
 
   func pipelineStrip(_ item: MeetingLibraryItem) -> some View {
@@ -376,7 +382,6 @@ extension MeetingLibraryView {
       )
       // 完整性那一格 2026-12-09 去掉(capture-source-exit 票 04 第二轮):带只说精转和纪要。
     }
-    .padding(.top, Tokens.V1.Space.s3xs)
     .accessibilityElement(children: .contain)
     .runtimeAccessibilityIdentifier("library.detail.pipeline")
   }
@@ -576,6 +581,7 @@ extension MeetingLibraryView {
           .buttonStyle(.v1Quiet)
           .runtimeAccessibilityIdentifier("meeting.failure.advice")
         }
+        .fixedSize()
       }
       .runtimeAccessibilityIdentifier(usable ? "meeting.failure.cloud-upgrade-usable" : "meeting.failure.text")
       if expanded {

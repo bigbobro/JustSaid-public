@@ -43,18 +43,31 @@ public struct CompactOverlayView: View {
           .transition(.opacity)
           .runtimeAccessibilityIdentifier("compact.name-alert")
       }
-      // 暂停是常驻状态,即使点名出现也保留恢复入口。整场暂停排在麦克风暂停之上。
+      // 整场暂停时两路都停。继续记录后，按保留的麦克风状态显示恢复入口。
       if let title = model.recordingPauseTitle {
         recordingPausedStrip(title).transition(.opacity)
+      } else if model.isMicrophonePaused {
+        microphonePausedStrip.transition(.opacity)
       }
-      if model.isMicrophonePaused { microphonePausedStrip.transition(.opacity) }
       if let text = model.actionConfirmation { receiptStrip(text).transition(.opacity) }
-      header
-      summaryContent
+      ViewThatFits(in: .vertical) {
+        VStack(alignment: .leading, spacing: 0) {
+          header.frame(height: Tokens.V1.Size.controlLg)
+          summaryContent
+        }
+        if model.isContentGeometryHeld {
+          // 按住时弹出点名，剩余高度可能只有一行。保留完整头行，不露出半个字。
+          header.frame(height: Tokens.V1.Text.label.lineHeight)
+          Color.clear.frame(height: 0)
+        }
+      }
+      .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+      .clipped()
+      .layoutPriority(-1)
       footer
     }
     .frame(width: Tokens.V1.Size.overlayWidth, alignment: .topLeading)
-    // 按住时面板几何冻结:先压摘要,不足时再裁非交互头部,操作始终留在窗内。
+    // 面板过渡和按住期间只收缩阅读区，操作始终留在窗内。
     .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
     .background(Tokens.V1.Color.raised)
     .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
@@ -99,11 +112,21 @@ public struct CompactOverlayView: View {
       .accessibilityHidden(true)
       // 还没有内容时的「正在听…」在整场暂停中不成立:不写字,只留暂停字形和停住的计时。
       if !(model.lines.isEmpty && model.recordingPauseTitle != nil) {
-        Text(model.lines.isEmpty ? "正在听…" : (model.topicTitle.map { "当前正在聊 · \($0)" } ?? "当前正在聊"))
-          .font(Tokens.V1.Text.micro.font)
-          .foregroundStyle(Tokens.V1.Color.ink2)
+        HStack(spacing: Tokens.V1.Space.s2xs) {
+          if !model.lines.isEmpty, let title = model.topicTitle {
+            Text("当前正在聊 ·").fixedSize()
+            Text(title).font(Tokens.V1.Text.label.font).help(title)
+          } else {
+            Text(model.lines.isEmpty ? "正在听…" : "当前正在聊")
+          }
+        }
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink2)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityElement(children: .combine)
+      } else {
+        Spacer(minLength: 0)
       }
-      Spacer(minLength: Tokens.V1.Space.xs)
       Group {
         if model.lines.isEmpty {
           TimelineView(.animation(minimumInterval: 1, paused: !isActive)) { context in
@@ -118,54 +141,58 @@ public struct CompactOverlayView: View {
       }
       .font(Tokens.V1.Text.meta.font)
       .monospacedDigit()
+      .fixedSize()
       .foregroundStyle(Tokens.V1.Color.ink3)
     }
     .lineLimit(1)
-    .frame(
-      minHeight: model.isContentGeometryHeld ? 0 : Tokens.V1.Size.controlLg,
-      idealHeight: Tokens.V1.Size.controlLg, maxHeight: Tokens.V1.Size.controlLg
-    )
-    .clipped()
-    .layoutPriority(-1)
     .runtimeAccessibilityIdentifier("compact.header")
     .padding(.leading, Tokens.V1.Space.md)
     .padding(.trailing, Self.closeZoneWidth)
   }
 
-  private var bodyFont: Font { .system(size: textScale.size(Tokens.V1.Text.body.size)) }
-
   private var summaryContent: some View {
-    Group {
+    let minimum = Tokens.V1.Size.overlaySummaryMinHeight
+    let height = textScale.size(
+      model.lines.isEmpty ? minimum : max(minimum, Tokens.V1.Text.body.lineHeight * 3))
+    return Group {
       if model.lines.isEmpty {
         // 还没有内容时同舞台只说「正在听…」,那一句在头行;这里不再预告成形时间(ui-polish A-12)。
         Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else if model.lines.count == 1 {
+        summaryLines(lastLineLimit: 3)
       } else {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-          ForEach(Array(model.lines.enumerated()), id: \.element.id) { index, line in
-            HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-              Text("•").foregroundStyle(Tokens.V1.Color.ink4).accessibilityHidden(true)
-              RichText(line.text)
-                .foregroundStyle(Tokens.V1.Color.ink2)
-                .lineLimit(model.lines.count == 1 ? 3 : (index == 0 ? 2 : 1))
-                .truncationMode(.tail)
-                .runtimeAccessibilityIdentifier("compact.content.text")
-            }
-            .font(bodyFont)
-          }
+        // 两条共用三行。按实际字宽排版，首条只需一行时第二条也能展开到两行。
+        ViewThatFits(in: .vertical) {
+          summaryLines(lastLineLimit: 2)
+          summaryLines(lastLineLimit: 1)
         }
       }
     }
     .frame(maxWidth: .infinity, alignment: .topLeading)
-    .frame(
-      minHeight: model.isContentGeometryHeld
-        ? 0 : textScale.size(Tokens.V1.Size.overlaySummaryMinHeight),
-      idealHeight: textScale.size(Tokens.V1.Size.overlaySummaryMinHeight),
-      maxHeight: textScale.size(Tokens.V1.Size.overlaySummaryMinHeight), alignment: .topLeading
-    )
+    .frame(height: height, alignment: .topLeading)
     .clipped()
-    .layoutPriority(-2)
     .padding(.horizontal, Tokens.V1.Space.md)
     .runtimeAccessibilityIdentifier("compact.content")
+  }
+
+  private func summaryLines(lastLineLimit: Int) -> some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      ForEach(Array(model.lines.enumerated()), id: \.element.id) { index, line in
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+          Text("•")
+            .frame(width: Tokens.V1.Space.xs)
+            .foregroundStyle(Tokens.V1.Color.ink4)
+            .accessibilityHidden(true)
+          RichText(line.text)
+            .foregroundStyle(Tokens.V1.Color.content)
+            .lineLimit(index == model.lines.count - 1 ? lastLineLimit : 2)
+            .truncationMode(.tail)
+            .runtimeAccessibilityIdentifier("compact.content.text")
+        }
+      }
+    }
+    .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+    .fixedSize(horizontal: false, vertical: true)
   }
 
   private var footer: some View {
@@ -258,18 +285,16 @@ public struct CompactOverlayView: View {
   }
 
   private func receiptStrip(_ text: String) -> some View {
-    HStack(spacing: Tokens.V1.Space.sm) {
+    HStack(spacing: Tokens.V1.Space.xs) {
       Image(systemName: "text.bubble").accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-        Text("热键回执").font(Tokens.V1.Text.meta.font)
-        Text(text).font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.ink)
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
+      Text("热键回执")
+      Text(text).font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.ink)
     }
+    .font(Tokens.V1.Text.meta.font)
+    .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlLg, alignment: .leading)
     .foregroundStyle(Tokens.V1.Color.ink2)
     .padding(.leading, Tokens.V1.Space.md)
     .padding(.trailing, Self.closeZoneWidth)
-    .padding(.vertical, Tokens.V1.Space.sm)
     .background(Tokens.V1.Color.paper2)
     .runtimeAccessibilityIdentifier("compact.action-confirmation")
   }

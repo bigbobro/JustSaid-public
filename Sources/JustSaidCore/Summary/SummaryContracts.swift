@@ -155,6 +155,14 @@ public enum SummaryEvidenceMark: String, Codable, Equatable, Sendable {
   case confirmed
   case toVerify
   case corrected
+
+  var text: String {
+    switch self {
+    case .confirmed: return "已确认"
+    case .toVerify: return "待核"
+    case .corrected: return "已修正"
+    }
+  }
 }
 
 /// D1 的五种视觉标注；`toVerify` 是同一套数据在一页纸里的 `[待核]` 状态。
@@ -645,6 +653,9 @@ public struct SummaryFlowNode: Identifiable, Codable, Equatable, Sendable {
   public let detail: String?
   public let anchor: TranscriptAnchor?
   public let evidence: SummaryEvidenceMark?
+  /// 架构归属和流程判断是语义，不是模型指定的坐标或形状。
+  public let group: String?
+  public let decision: Bool?
 
   public init(
     id: UUID = UUID(),
@@ -652,7 +663,9 @@ public struct SummaryFlowNode: Identifiable, Codable, Equatable, Sendable {
     title: String,
     detail: String? = nil,
     anchor: TranscriptAnchor? = nil,
-    evidence: SummaryEvidenceMark? = nil
+    evidence: SummaryEvidenceMark? = nil,
+    group: String? = nil,
+    decision: Bool? = nil
   ) {
     self.id = id
     self.nodeID = nodeID
@@ -660,6 +673,27 @@ public struct SummaryFlowNode: Identifiable, Codable, Equatable, Sendable {
     self.detail = detail
     self.anchor = anchor
     self.evidence = evidence
+    self.group = group
+    self.decision = decision
+  }
+}
+
+/// 当前路径的上一次改口。确认时保留改口的时间，不能用确认时间覆盖它。
+public struct SummaryFlowRevision: Codable, Equatable, Sendable {
+  public let previousTarget: String
+  public let previousAnchor: TranscriptAnchor
+  public let revisedAt: TranscriptAnchor
+}
+
+public enum SummaryFlowStatus: String, Codable, Sendable {
+  case proposed
+  case confirmed
+
+  public var label: String {
+    switch self {
+    case .proposed: return "提议"
+    case .confirmed: return "已确认"
+    }
   }
 }
 
@@ -673,19 +707,35 @@ public struct SummaryFlowEdge: Identifiable, Codable, Equatable, Sendable {
   public let to: String
   public let label: String?
   public let feedbackMarked: Bool
+  public let anchor: TranscriptAnchor?
+  public let status: SummaryFlowStatus?
+  public let revision: SummaryFlowRevision?
 
   public init(
     id: UUID = UUID(),
     from: String,
     to: String,
     label: String? = nil,
-    feedbackMarked: Bool = false
+    feedbackMarked: Bool = false,
+    anchor: TranscriptAnchor? = nil,
+    status: SummaryFlowStatus? = nil,
+    revision: SummaryFlowRevision? = nil
   ) {
     self.id = id
     self.from = from
     self.to = to
     self.label = label
     self.feedbackMarked = feedbackMarked
+    self.anchor = anchor
+    self.status = status
+    self.revision = revision
+  }
+
+  /// 普通表格和导出共用，降级后仍能区分提议、确认和更正。
+  var relationText: String {
+    let relation = [label, status?.label].compactMap { $0 }.joined(separator: " · ")
+    guard let revision else { return relation }
+    return relation + "（\(revision.previousAnchor.timecode) 原为\(revision.previousTarget)，\(revision.revisedAt.timecode) 改口）"
   }
 }
 
@@ -696,9 +746,7 @@ public enum SummaryVisualization: Identifiable, Codable, Equatable, Sendable {
   case tree(title: String, roots: [SummaryTreeNode])
   case nums(title: String, items: [SummaryNumberItem])
   case chain(title: String, items: [SummaryChainItem])
-  /// 第七种：唯一节点 + 显式有向边。表达六原语画不出的分支后汇合、多对多共享
-  /// 依赖与反馈回路。画不出来时归一化层已经把它降级成 `.table` 三列边表，
-  /// 所以 UI 拿到 `.flow` 就意味着这张图通过了全部契约校验。
+  /// 唯一节点与有向关系。只有已知分层且流向未定的架构允许没有边。
   case flow(title: String, nodes: [SummaryFlowNode], edges: [SummaryFlowEdge])
 
   public var id: String {
@@ -915,6 +963,31 @@ public struct SummaryNowState: Equatable, Sendable {
   public static let empty = SummaryNowState(coveredUntilLabel: "--:--", lines: [])
 }
 
+/// 一轮已接受的快小结。窗口由真实输入界定，整轮只提供一个原话入口。
+/// 用当轮的结果保留历史措辞，不把模型给出的展示时码反解为发言时间。
+public struct LiveSummaryMoment: Identifiable, Equatable, Sendable {
+  public let id: UUID
+  public let state: SummaryNowState
+  public let sourceStarts: [TimeInterval]
+
+  public init(id: UUID = UUID(), state: SummaryNowState, sourceStarts: [TimeInterval]) {
+    self.id = id
+    self.state = state
+    self.sourceStarts = sourceStarts
+  }
+
+  /// 模型只给到整秒。只接受本轮输入中真实存在的起点，缺少精确引用就回到覆盖范围内的末句。
+  public var transcriptAnchor: TimeInterval? {
+    let end = state.coveredUntil ?? .infinity
+    let starts = sourceStarts.filter { $0.isFinite && $0 >= 0 && $0 <= end }
+    for line in (state.context?.recentLines ?? []).reversed() {
+      if let seconds = line.anchor?.seconds,
+        let match = starts.last(where: { floor($0) == floor(seconds) }) { return match }
+    }
+    return starts.last ?? sourceStarts.first
+  }
+}
+
 /// 降级说的是**哪一路**。会中总结的快慢两条 lane 完全独立，把它们 OR 成一个布尔，
 /// 健康的一路就会被连坐（08-10 实测：慢通道已把话题推进到 07:35，横幅仍在喊
 /// 「最后更新 00:32」——那是快通道自己的时间戳）。
@@ -928,7 +1001,7 @@ public enum SummaryDegradationSource: String, Equatable, Sendable {
 
   public var displayName: String {
     switch self {
-    case .liveNow: return "「当前正在聊」"
+    case .liveNow: return "实时小结"
     case .organizer: return "话题整理"
     case .postMeeting: return "会后处理"
     }
@@ -1212,6 +1285,10 @@ public enum SummaryFeedError: LocalizedError, Sendable {
 public protocol SummaryFeed: ObservableObject {
   var topics: [SummaryTopic] { get }
   var now: SummaryNowState { get }
+  /// 按生成顺序保存，含最后一次有效快小结。
+  var liveMoments: [LiveSummaryMoment] { get }
+  /// 只取已经发布到界面的慢通道覆盖点，不能用快小结的时间替代。
+  var organizedThrough: TimeInterval? { get }
   var engineStatus: SummaryEngineStatus { get }
   var postMeetingNotice: String? { get }
   var postMeetingStage: PostMeetingStage { get }
@@ -1265,6 +1342,8 @@ extension SummaryFeed {
   public func ingest(_ segments: [TranscriptSegment], speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel]) {
     ingest(segments)
   }
+  public var liveMoments: [LiveSummaryMoment] { [] }
+  public var organizedThrough: TimeInterval? { nil }
   public var postMeetingNotice: String? { nil }
   public var postMeetingStage: PostMeetingStage { .none }
   public var postMeetingDirectory: URL? { nil }

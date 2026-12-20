@@ -59,6 +59,9 @@ public struct ChannelEditorView: View {
   @State private var pickerSource: [String]?  // nil 关闭，空数组只整理已有模型。
   @State private var modelsHint: String?
   @State private var saveError: String?
+  @State private var confirmingDeletion = false
+  @State private var choices: [ProviderSelectionSlot: String] = [:]
+  @AppStorage(MeetingQASettings.defaultsKey) private var qaEnabled = false
   @State private var submitting = false
   @State private var presentation: UUID?
 
@@ -236,6 +239,7 @@ public struct ChannelEditorView: View {
     }
     // 目标变了(和上一次草稿比):两把密钥草稿清空,在途和已显示的测试、拉取结果作废。
     .onChange(of: draftTarget) {
+      choices.removeAll()
       apiKeyDraft = ""
       accessTokenDraft = ""
       resetProbeResults()
@@ -260,24 +264,35 @@ public struct ChannelEditorView: View {
   }
 
   private var editor: some View {
-    SettingsSheetShell(persistedChannel == nil ? "新建渠道" : "编辑渠道") {
-      // 外壳四边留 16;右边再让 8,行尾的「添加」不被浮动滚动条压住(合计 24,同改版前)。
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-        LabeledField(label: "渠道名称") {
-          TextField("如「公司 DeepSeek 网关」", text: $name)
-        }
-        .runtimeAccessibilityIdentifier("settings.channel.editor.name")
-
-        LabeledField(label: "服务商") {
-          Picker("", selection: providerSelection) {
-            ForEach(ConnectionManagedProviderPresentation.descriptors(in: registry)) { provider in
-              Text(provider.displayName).tag(provider.id)
-            }
+    SettingsSheetShell(persistedChannel == nil ? "新建渠道" : "编辑渠道",
+      fitsContent: true, onClose: { dismiss() }) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+        HStack(alignment: .top, spacing: Tokens.V1.Space.md) {
+          LabeledField(label: "渠道名称") {
+            TextField("如「公司 DeepSeek 网关」", text: $name)
           }
-          .labelsHidden()
-          .runtimeAccessibilityIdentifier("settings.channel.editor.provider.control")
+          .runtimeAccessibilityIdentifier("settings.channel.editor.name")
+
+          LabeledField(label: "服务商") {
+            Picker("", selection: providerSelection) {
+              ForEach(ConnectionManagedProviderPresentation.descriptors(in: registry)) { provider in
+                Text(provider.displayName).tag(provider.id)
+              }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .trailing) {
+              Image(systemName: "chevron.down")
+                .font(Tokens.V1.Text.micro.font)
+                .foregroundStyle(Tokens.V1.Color.ink3)
+                .allowsHitTesting(false)
+            }
+            .runtimeAccessibilityIdentifier("settings.channel.editor.provider.control")
+          }
+          .runtimeAccessibilityIdentifier("settings.channel.editor.provider")
         }
-        .runtimeAccessibilityIdentifier("settings.channel.editor.provider")
 
         if showsBaseURL {
           LabeledField(label: "接口地址") {
@@ -298,15 +313,18 @@ public struct ChannelEditorView: View {
           }
         }
 
+        credentialSection
         capabilitySection
+        if let channel = persistedChannel, !isRetargeted {
+          assignmentSection(channel)
+        }
 
         if supportsLLM && !isChatGPTAccount {
           modelListSection
         }
 
-        credentialSection
-
         if supportsLLM {
+          Divider()
           ConnectionTestRow(
             state: connectionState,
             action: canProbe ? { runConnectionTest() } : nil
@@ -319,8 +337,18 @@ public struct ChannelEditorView: View {
             .fixedSize(horizontal: false, vertical: true)
         }
       }
-      .padding(.trailing, Tokens.V1.Space.xs)
     } footer: {
+      if let channel = persistedChannel {
+        Button("删除渠道", role: .destructive) { confirmingDeletion = true }
+          .buttonStyle(.v1DestructiveText)
+          .disabled(!settingsStore.channelReferences(id: channel.id).isEmpty)
+          .runtimeAccessibilityIdentifier("settings.channel.editor.delete")
+          .confirmationDialog("删除渠道？", isPresented: $confirmingDeletion, titleVisibility: .visible) {
+            Button("删除", role: .destructive) { deleteChannel(channel) }
+            Button("取消", role: .cancel) {}
+          } message: { Text(verbatim: channel.name) }
+      }
+      Spacer(minLength: Tokens.V1.Space.sm)
       Button("取消") { dismiss() }
         .buttonStyle(.v1Quiet)
         .keyboardShortcut(.cancelAction)
@@ -347,23 +375,64 @@ public struct ChannelEditorView: View {
       })
   }
 
-  /// 正在用这个渠道的阶段:强引用(快慢总结、纪要、转写等)加会中问答的有效选择
-  /// (单独选用或跟随慢路都算)。问答在 store 里仍是可回落的弱引用,这里只为置灰和悬停。
-  private func channelUsers(_ channel: ProviderChannel) -> [ProviderSelectionSlot] {
-    var users = settingsStore.channelReferences(id: channel.id)
-    if settingsStore.selection(for: LLMLane.meetingQA)?.channelID == channel.id {
-      users.append(.meetingQA)
+  private func deleteChannel(_ channel: ProviderChannel) {
+    guard !submitting, !settingsStore.savingCredentials else { return }
+    let owner = presentation
+    submitting = true
+    resetProbeResults()
+    Task { @MainActor in
+      defer { submitting = false }
+      do {
+        try settingsStore.requireCurrent(channel)
+        try await settingsStore.deleteChannel(id: channel.id)
+        if presentation == owner { dismiss() }
+      } catch {
+        if presentation == owner { saveError = error.localizedDescription }
+      }
     }
-    return users
+  }
+
+  /// 跟随只影响预览，不把慢总结草稿写成问答的独立分配。
+  private func draftChoice(for slot: ProviderSelectionSlot) -> String? {
+    if slot == .meetingQA, settingsStore.configuration.meetingQASelection == nil {
+      return choices[.meetingQA] ?? choices[.slowSummary]
+    }
+    return choices[slot]
+  }
+
+  @ViewBuilder private func assignmentSection(_ channel: ProviderChannel) -> some View {
+    let uses = settingsStore.displayedUses(of: channel.id, includingQA: qaEnabled)
+    if !uses.isEmpty {
+      Divider()
+      Text("当前分配").font(Tokens.V1.Text.strong.font)
+      VStack(spacing: Tokens.V1.Space.xs) {
+        ForEach(uses, id: \.self) { slot in
+          HStack {
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+              Text(slot.displayName).font(Tokens.V1.Text.label.font)
+              if choices[slot] == nil, let source = settingsStore.follows(slot) {
+                Text(source).font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
+              }
+            }
+            Spacer()
+            ChannelAssignmentPicker(channel: probeChannel, slot: slot, registry: registry,
+              store: settingsStore, draft: Binding(
+                get: { draftChoice(for: slot) }, set: { choices[slot] = $0 }),
+              onError: { saveError = $0 })
+              .frame(width: Tokens.V1.Size.meetingRecapTextMinWidth, alignment: .trailing)
+          }
+        }
+      }
+    }
   }
 
   /// 能力角色勾选:只列这家服务商声明支持的角色。正在被某个阶段使用的角色不能取消勾选,
   /// 悬停说是谁在用(ui-polish D-13),不再等到保存时才由 store 报能力不匹配。
   @ViewBuilder
   private var capabilitySection: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      Text("用于")
-        .font(Tokens.V1.Text.micro.font)
+    HStack(spacing: Tokens.V1.Space.md) {
+      Text("可用范围")
+        .font(Tokens.V1.Text.label.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
       let candidates = descriptor?.supportedRoles ?? []
       if candidates.isEmpty {
@@ -371,11 +440,11 @@ public struct ChannelEditorView: View {
           .font(Tokens.V1.Text.micro.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
       } else {
-        let references = persistedChannel.map(channelUsers) ?? []
+        let references = persistedChannel.map { settingsStore.displayedUses(of: $0.id, includingQA: true) } ?? []
         ForEach(candidates.sorted(by: { $0.rawValue < $1.rawValue })) { role in
           let users = references.filter { $0.role == role }.map(\.displayName)
           let inUse = !users.isEmpty && supportedRoles.contains(role)
-          Toggle(role.displayName, isOn: roleToggle(role))
+          Toggle(inUse ? "\(role.displayName)（使用中）" : role.displayName, isOn: roleToggle(role))
             .toggleStyle(.checkbox)
             .font(Tokens.V1.Text.meta.font)
             .disabled(inUse)
@@ -397,44 +466,44 @@ public struct ChannelEditorView: View {
   /// 空列表 = 不约束,角色卡里自由填写;非空 = 角色只能从这里挑。
   @ViewBuilder
   private var modelListSection: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
-      HStack(spacing: Tokens.Spacing.xs) {
-        Text("可用模型列表")
-          .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink3)
-        Button(modelRequest != nil ? "拉取中…" : "从网关拉取") {
-          fetchModels()
-        }
-        .buttonStyle(.v1Quiet)
-        .disabled(modelRequest != nil || !canProbe)
-        .runtimeAccessibilityIdentifier("settings.channel.editor.fetch-models")
-      }
-
-      if !availableModels.isEmpty {
-        HStack(spacing: Tokens.V1.Space.xs) {
-          Button("管理已选（\(availableModels.count)）") {
+    Divider()
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        Text("可用模型 · \(availableModels.count)").font(Tokens.V1.Text.strong.font)
+        Spacer()
+        if !availableModels.isEmpty {
+          Button("管理已选") {
             invalidateModels()
             pickerSource = []
           }
-          .buttonStyle(.v1Outline)
+          .buttonStyle(.plain)
+          .font(Tokens.V1.Text.strong.font)
+          .foregroundStyle(Tokens.V1.Color.accent)
           .runtimeAccessibilityIdentifier("settings.channel.editor.manage")
-          Text(verbatim: availableModels.prefix(3).joined(separator: "、"))
-            .font(Tokens.V1.Text.body.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-            .lineLimit(1)
-            .truncationMode(.middle)
         }
+        Button { fetchModels() } label: {
+          Label(modelRequest != nil ? "拉取中…" : "从网关拉取", systemImage: "arrow.clockwise")
+        }
+        .buttonStyle(.v1Outline)
+        .disabled(modelRequest != nil || !canProbe)
+        .runtimeAccessibilityIdentifier("settings.channel.editor.fetch-models")
+      }
+      if !availableModels.isEmpty {
+        Text(verbatim: availableModels.prefix(3).joined(separator: "  ·  "))
+          .font(Tokens.V1.Text.label.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .lineLimit(1).truncationMode(.middle)
       }
 
-      HStack(spacing: Tokens.Spacing.xs) {
+      HStack(spacing: Tokens.V1.Space.xs) {
         TextField("手动添加模型名（注意大小写）", text: $newModelDraft)
           .focused($isModelFocused)
           .runtimeAccessibilityIdentifier("settings.channel.editor.manual")
           .textFieldStyle(.plain)
-          .padding(.horizontal, Tokens.Spacing.xsm)
-          .padding(.vertical, Tokens.Spacing.xs)
-          .insetPanel()
-          .font(.system(size: Tokens.FontSize.uiEmphasis))
+          .padding(.horizontal, Tokens.V1.Space.xs)
+          .padding(.vertical, Tokens.V1.Space.xs)
+          .modifier(V1FormSurface(focused: isModelFocused))
+          .font(Tokens.V1.Text.label.font)
           .onSubmit {
             addModelDraft()
           }
@@ -442,15 +511,15 @@ public struct ChannelEditorView: View {
           addModelDraft()
         }
         .buttonStyle(.textAction)
-        .font(.system(size: Tokens.FontSize.ui))
+        .font(Tokens.V1.Text.label.font)
         .runtimeAccessibilityIdentifier("settings.channel.editor.add")
         .disabled(newModelDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       }
       if let modelsHint {
         Text(modelsHint)
           .runtimeAccessibilityIdentifier("settings.channel.editor.models-hint")
-          .font(.system(size: Tokens.FontSize.secondary))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
       }
     }
@@ -472,8 +541,8 @@ public struct ChannelEditorView: View {
       }
     } else if isLocalEngine {
       Label("本地引擎无需 API 密钥", systemImage: "lock.shield")
-        .font(.system(size: Tokens.FontSize.ui))
-        .foregroundStyle(Tokens.Color.ink3)
+        .font(Tokens.V1.Text.label.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
     } else if usesDraftSecretFields {
       // 新建或改了目标:密钥是草稿,按右下「保存」时和配置一起写进钥匙串;没有单独的「保存」。
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
@@ -624,12 +693,19 @@ public struct ChannelEditorView: View {
     // ChatGPT 的模型来自账户目录，不用打开表单时的旧目录覆盖它。
     draft.availableModels = isChatGPTAccount ? (persisted?.availableModels ?? []) : availableModels
     let secrets = secretDrafts
+    let assignments = choices
+    guard assignments[.meetingQA] == nil || qaEnabled else {
+      saveError = "用途或可用模型有变化，请重新选择。"
+      return
+    }
     if secrets.isEmpty {
       // 只改配置不等钥匙串，保存返回时即可重开并读到新模型列表。
       do {
         if let persisted {
           try settingsStore.requireCurrent(persisted)
-          try settingsStore.updateChannel(draft)
+          if draft != persisted || !assignments.isEmpty {
+            try settingsStore.updateChannel(draft, choices: assignments)
+          }
         } else {
           let created = try settingsStore.createChannel(
             id: draft.id, name: draft.name, providerID: draft.providerID,
@@ -651,8 +727,9 @@ public struct ChannelEditorView: View {
     Task { @MainActor in
       defer { submitting = false }
       do {
+        if let persisted { try settingsStore.requireCurrent(persisted) }
         _ = try await settingsStore.saveChannelDraft(
-          draft, creating: persisted == nil, secrets: secrets)
+          draft, creating: persisted == nil, secrets: secrets, choices: assignments)
         guard owner == presentation else { return }
         dismiss()
       } catch {
@@ -781,14 +858,12 @@ private struct ModelPickerView: View {
     let visible = picker.visible
     VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       HStack {
-        Text("选择模型").font(Tokens.V1.Text.heading.font)
+        Text("选择模型").font(Tokens.V1.Text.title.font)
         Spacer()
         Text("已选 \(picker.selected.count) / \(picker.candidates.count)")
           .font(Tokens.V1.Text.meta.font)
       }
-      TextField("搜索模型", text: $picker.search)
-        .textFieldStyle(.roundedBorder)
-        .runtimeAccessibilityIdentifier("settings.channel.editor.search")
+      V1TextField(placeholder: "搜索模型", text: $picker.search, identifier: "settings.channel.editor.search")
       HStack(spacing: Tokens.V1.Space.xs) {
         Button(picker.search.isEmpty ? "全选" : "全选搜索结果") {
           picker.selected.formUnion(visible)

@@ -13,7 +13,7 @@ extension MeetingLibraryView {
         DegradedBanner(text: deletionError)
       }
       HStack(spacing: Tokens.V1.Space.xs) {
-        Text("分组").font(Tokens.V1.Text.meta.font)
+        Text("分组").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
         // 四档:不分 / 按天 / 按客户 / 按项目(owner 2026-09-20)。
         V1SegmentedPicker(
           "会议分组", selection: $model.grouping,
@@ -21,9 +21,8 @@ extension MeetingLibraryView {
         )
         .runtimeAccessibilityIdentifier("library.group.toggle")
         // 搜索提到这一行:原来它独占一行,分组一行、胶囊一行、搜索一行,三行里两行是空的。
-        librarySearchRow
-          .frame(maxWidth: Tokens.V1.Size.sideWidth)
         Spacer(minLength: Tokens.V1.Space.xs)
+        librarySearchRow
       }
       .padding(.horizontal, Tokens.V1.Space.lg)
       .frame(height: Tokens.V1.Size.barHeight)
@@ -191,16 +190,13 @@ extension MeetingLibraryView {
 
   private var libraryColumnHeader: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
-      Text("时间").frame(width: Tokens.V1.Size.libraryColTime, alignment: .leading)
-      Text("时长").frame(width: Tokens.V1.Size.libraryColDuration, alignment: .leading)
-        .padding(.trailing, Tokens.V1.Space.md - Tokens.V1.Space.xs)
       Text("会议").frame(maxWidth: .infinity, alignment: .leading)
       Text("客户").frame(width: Tokens.V1.Size.libraryColClient, alignment: .leading)
       Text("项目").frame(width: Tokens.V1.Size.libraryColProject, alignment: .leading)
+      Text("时间").frame(width: Tokens.V1.Size.libraryColTime, alignment: .leading)
+      Text("时长").frame(width: Tokens.V1.Size.libraryColDuration, alignment: .leading)
       Text("状态").frame(width: Tokens.V1.Size.libraryColOutcome, alignment: .trailing)
     }
-    // 表头按设计系统 .thead:11 半粗 + ink3 + 一条下边线。
-    // 原来用 meta(12 常规)且没有分隔线,和下面的数据行同一个视觉重量,读者看不出这是表头。
     .font(Tokens.V1.Text.micro.font)
     .foregroundStyle(Tokens.V1.Color.ink3)
     // macOS plain List retains an 8pt native row inset even with zero listRowInsets.
@@ -272,27 +268,25 @@ extension MeetingLibraryView {
     )
   }
 
-  /// 分组节头(08-17 R-b;ui-polish B-02):按天、按客户、按项目同一写法——
-  /// `type-micro` ink-3 加「N 场」,不用墨青(像链接);下沿一条细线。
+  /// 原生列表与吸顶覆盖层共用同一行，四周留出纸面以分清相邻日期。
   private func libraryGroupHeader(_ title: String, count: Int) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
       Text(title)
+        .font(Tokens.V1.Text.strong.font)
+        .foregroundStyle(Tokens.V1.Color.content)
         .lineLimit(1)
         .truncationMode(.tail)
       Text("\(count) 场")
+        .font(Tokens.V1.Text.meta.font.monospacedDigit())
+        .foregroundStyle(Tokens.V1.Color.ink3)
         .fixedSize(horizontal: true, vertical: false)
-      Spacer(minLength: .zero)
+      Spacer(minLength: 0)
     }
-    .font(Tokens.V1.Text.micro.font)
-    .foregroundStyle(Tokens.V1.Color.ink3)
-    // 节头行同样带 List 那 8 点原生内距，和表头、行的左缘对齐用 md。
-    .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.vertical, Tokens.V1.Space.xs)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-    .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule)
-        .frame(height: Tokens.V1.Size.controlRuleWidth)
-    }
+    .padding(.horizontal, Tokens.V1.Space.xs)
+    .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlLg, alignment: .leading)
+    .background(Tokens.V1.Color.panel, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+    .padding(.horizontal, Tokens.V1.Space.xs)
+    .frame(height: Tokens.V1.Size.libraryRow)
     .accessibilityElement(children: .combine)
     .runtimeAccessibilityIdentifier("library.group.header")
   }
@@ -337,36 +331,22 @@ private struct LibraryMeetingRowButton: View {
         .accessibilityAction(named: "打开") { onOpen() }
         .runtimeAccessibilityIdentifier("library.row.select")
       HStack(spacing: Tokens.V1.Space.xs) {
-        Text(ChineseDateText.time(item.startedAt))
-          .font(Tokens.V1.Text.timecode.font)
-          .frame(width: Tokens.V1.Size.libraryColTime, alignment: .leading)
-          .allowsHitTesting(false)
-        // 时长单独成列(owner 2026-09-20 选的 B 案):原来它吊在会名底下的副行里,
-        // 和左边的开始时间同为「x:xx」,读者分不出哪个是时间点哪个是时长。
-        Text(item.compactDurationLabel)
-          .font(Tokens.V1.Text.meta.font)
-          .monospacedDigit()
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .lineLimit(1)
-          // 左对齐、紧跟开始时间，和会名之间留 space-md(ui-polish B-03):原来右对齐，
-          // 时长离开始时间远、贴着会名，读成「35m示例周会」。
-          .frame(width: Tokens.V1.Size.libraryColDuration, alignment: .leading)
-          .padding(.trailing, Tokens.V1.Space.md - Tokens.V1.Space.xs)
-          .allowsHitTesting(false)
-          .runtimeAccessibilityIdentifier("library.row.duration")
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-          Text(item.title)
-            .font(isSelected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.body.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
-            .lineLimit(1)
-          // 时长已移到独立列;这里只留真正的例外标记,没有例外时整行只有一行会名。
-          // 部分录音标签 2026-12-09 去掉(capture-source-exit 票 04 第二轮):缺口不露在外层。
-          if item.isImportedRecording {
-            HStack(spacing: Tokens.V1.Space.xs) {
-              Text("导入录音")
-            }
+        HStack(spacing: Tokens.V1.Space.sm) {
+          Image(systemName: item.isImportedRecording ? "square.and.arrow.up" : "waveform")
             .font(Tokens.V1.Text.meta.font)
-            .lineLimit(1)
+            .frame(width: Tokens.V1.Space.md)
+            .accessibilityHidden(true)
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+            Text(item.title)
+              .font(Tokens.V1.Text.body.font)
+              .fontWeight(isSelected ? Tokens.V1.Text.strong.weight : Tokens.V1.Text.body.weight)
+              .foregroundStyle(Tokens.V1.Color.ink)
+              .lineLimit(1)
+            if item.isImportedRecording {
+              Text("导入录音")
+                .font(Tokens.V1.Text.meta.font)
+                .lineLimit(1)
+            }
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -392,7 +372,6 @@ private struct LibraryMeetingRowButton: View {
         .allowsHitTesting(false)
         // 项目列:与客户并列的第二个标签维度。筛选面板与分组都已经按它分,
         // 列表里却没有它,槽位空着(owner 2026-09-20 框出)。
-        // 列宽只够五个汉字,更长的截成前四个字加省略号(owner 2026-09-21「前 4 个字或前 5 个字」)。
         Group {
           if let project = item.project {
             Text(project).runtimeAccessibilityIdentifier("library.row.project-chip")
@@ -404,6 +383,16 @@ private struct LibraryMeetingRowButton: View {
         .truncationMode(.tail)
         .frame(width: Tokens.V1.Size.libraryColProject, alignment: .leading)
         .allowsHitTesting(false)
+        Text(ChineseDateText.time(item.startedAt))
+          .font(Tokens.V1.Text.timecode.font)
+          .frame(width: Tokens.V1.Size.libraryColTime, alignment: .leading)
+          .allowsHitTesting(false)
+        Text(item.compactDurationLabel)
+          .font(Tokens.V1.Text.meta.font.monospacedDigit())
+          .lineLimit(1)
+          .frame(width: Tokens.V1.Size.libraryColDuration, alignment: .leading)
+          .allowsHitTesting(false)
+          .runtimeAccessibilityIdentifier("library.row.duration")
         // 三列过程收敛成一列结论(owner 2026-09-20)。点它仍然弹补做浮层,
         // 哪一步缺、要做什么在浮层里说;列表只回答「这场会好了没有」。
         outcomeButton
@@ -412,7 +401,9 @@ private struct LibraryMeetingRowButton: View {
       .padding(.horizontal, Tokens.V1.Space.md)
     }
     .frame(height: Tokens.V1.Size.libraryRow)
-    .background(isSelected ? Tokens.V1.Color.paper2 : (isHovering ? Tokens.V1.Color.scrim : .clear))
+    .background(
+      isSelected ? Tokens.V1.Color.accentSoft : (isHovering ? Tokens.V1.Color.scrim : .clear),
+      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
     .overlay(alignment: .bottom) {
       Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
     }

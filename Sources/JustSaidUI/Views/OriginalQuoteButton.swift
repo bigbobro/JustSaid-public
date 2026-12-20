@@ -34,7 +34,7 @@ struct OriginalQuoteButton: View {
 
   /// 内嵌时平时透明（仍可点、可获焦），悬停、获焦或弹层开着时显出。
   private var foreground: Color {
-    guard let inlineReveal else { return Tokens.Color.acDeep }
+    guard let inlineReveal else { return Tokens.V1.Color.accent }
     return inlineReveal || isFocused || isPresented ? Tokens.V1.Color.accent : .clear
   }
 
@@ -47,7 +47,7 @@ struct OriginalQuoteButton: View {
         Text("原话").foregroundStyle(foreground).contentShape(Rectangle())
       }
         .buttonStyle(.textAction)
-        .font(inlineReveal == nil ? .system(size: Tokens.FontSize.ui, weight: .semibold) : RecapReading.quoteFont)
+        .font(inlineReveal == nil ? Tokens.V1.Text.strong.font : RecapReading.quoteFont)
         .focused($isFocused)
         .accessibilityHint("看这条在完整转写里的原话，可以回听")
         .runtimeAccessibilityIdentifier("original-quote.button")
@@ -67,17 +67,18 @@ struct OriginalQuotePopover: View {
   @ObservedObject var playback: OriginalQuotePlayback
   let dismiss: () -> Void
 
+  @Environment(\.meetingClockUsesHours) private var usesHours
   @State private var spots: [OriginalQuoteSpot] = []
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.smd) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
       ForEach(Array(zip(sources.indices, spots)), id: \.0) { index, spot in
         if index > 0 { Divider() }
         section(sources[index], spot)
       }
     }
-    .padding(Tokens.Spacing.smd)
-    .frame(width: Tokens.Layout.sourcePopoverWidth)
+    .padding(Tokens.V1.Space.md)
+    .frame(width: Tokens.V1.Size.sideWidth)
     .runtimeAccessibilityIdentifier("original-quote.popover")
     .onAppear {
       let timeline = context.timeline()
@@ -85,27 +86,33 @@ struct OriginalQuotePopover: View {
     }
   }
 
+  private func timeLabel(_ raw: String) -> String {
+    // 两段式旧标签保留原文，不把累计分钟改写成小时。
+    guard raw.split(separator: ":", omittingEmptySubsequences: false).count == 3 else { return raw }
+    return MeetingClock.label(timecode: raw, usesHours: usesHours)
+  }
+
   @ViewBuilder
   private func section(_ source: OriginalQuoteSource, _ spot: OriginalQuoteSpot) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xsm) {
-      HStack(spacing: Tokens.Spacing.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
         Text(Self.title(source.role, isWithdrawn: isWithdrawn))
-          .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink)
-        Text(MeetingClock.label(source.anchor))
-          .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(Tokens.V1.Text.strong.font)
+          .foregroundStyle(Tokens.V1.Color.ink)
+        Text(timeLabel(source.anchor.timecode))
+          .font(Tokens.V1.Text.timecode.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
       }
       if case .revision(let originalText) = source.role {
         Text("原写法：\(originalText)")
-          .font(.system(size: Tokens.FontSize.bodyMinimum))
-          .foregroundStyle(Tokens.Color.inkBody)
+          .font(.system(size: Tokens.V1.Text.body.size))
+          .foregroundStyle(Tokens.V1.Color.content)
       }
       switch spot {
       case .unlocatable:
         Text("这个时间不在录音范围内，没法定位，待核")
-          .font(.system(size: Tokens.FontSize.bodyMinimum))
-          .foregroundStyle(Tokens.Color.warn)
+          .font(.system(size: Tokens.V1.Text.body.size))
+          .foregroundStyle(Tokens.V1.Color.warn)
           .runtimeAccessibilityIdentifier("original-quote.unlocatable")
       case .located(let location):
         located(location)
@@ -117,30 +124,31 @@ struct OriginalQuotePopover: View {
   private func located(_ location: OriginalQuoteLocation) -> some View {
     if location.isExcluded {
       Text("这段已排除，不显示原话")
-        .font(.system(size: Tokens.FontSize.bodyMinimum))
-        .foregroundStyle(Tokens.Color.ink3)
+        .font(.system(size: Tokens.V1.Text.body.size))
+        .foregroundStyle(Tokens.V1.Color.ink3)
     } else {
       ForEach(location.excerpt, id: \.overrideKey) { line in
-        OriginalQuoteLine(line: line, isHit: line.overrideKey == location.lineKey)
+        OriginalQuoteLine(
+          line: line, timeLabel: timeLabel(line.timestamp), isHit: line.overrideKey == location.lineKey)
       }
     }
     let key = OriginalQuotePlaybackKey(
       meeting: context.paths.directory.standardizedFileURL.path, seconds: location.seconds)
     if case .failed(key, let message) = playback.state {
       Text(message)
-        .font(.system(size: Tokens.FontSize.bodyMinimum))
-        .foregroundStyle(Tokens.Color.ink3)
+        .font(.system(size: Tokens.V1.Text.body.size))
+        .foregroundStyle(Tokens.V1.Color.ink3)
     }
-    HStack(spacing: Tokens.Spacing.md) {
+    HStack(spacing: Tokens.V1.Space.md) {
       if !location.isExcluded {
         if !location.canListen {
           Text("这句没法单独回听，只能看转写")
-            .font(.system(size: Tokens.FontSize.bodyMinimum))
-            .foregroundStyle(Tokens.Color.ink3)
+            .font(.system(size: Tokens.V1.Text.body.size))
+            .foregroundStyle(Tokens.V1.Color.ink3)
         } else if !OriginalQuotePlayback.hasRecording(context.paths) {
           Text("没有录音，只能看转写")
-            .font(.system(size: Tokens.FontSize.bodyMinimum))
-            .foregroundStyle(Tokens.Color.ink3)
+            .font(.system(size: Tokens.V1.Text.body.size))
+            .foregroundStyle(Tokens.V1.Color.ink3)
         } else if playback.state == .playing(key) || playback.state == .loading(key) {
           Button("停止") { playback.stop() }
             .runtimeAccessibilityIdentifier("original-quote.listen-stop")
@@ -158,8 +166,8 @@ struct OriginalQuotePopover: View {
       .runtimeAccessibilityIdentifier("original-quote.open-transcript")
     }
     .buttonStyle(.textAction)
-    .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-    .foregroundStyle(Tokens.Color.acDeep)
+    .font(Tokens.V1.Text.strong.font)
+    .foregroundStyle(Tokens.V1.Color.accent)
   }
 
   static func title(_ role: OriginalQuoteSource.Role, isWithdrawn: Bool) -> String {
@@ -176,22 +184,23 @@ struct OriginalQuotePopover: View {
 
 private struct OriginalQuoteLine: View {
   let line: TranscriptSpeechLine
+  let timeLabel: String
   let isHit: Bool
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-      HStack(spacing: Tokens.Spacing.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
         Text(line.speaker)
-          .font(.system(size: Tokens.FontSize.secondary, weight: .bold))
-          .foregroundStyle(line.isMe ? Tokens.Color.me : Tokens.Color.others)
-        Text(line.timestamp)
-          .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(.system(size: Tokens.V1.Text.meta.size, weight: .bold))
+          .foregroundStyle(line.isMe ? Tokens.V1.Color.me : Tokens.V1.Color.ink2)
+        Text(timeLabel)
+          .font(Tokens.V1.Text.timecode.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
       }
       Text(line.text)
-        .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum), weight: isHit ? .semibold : .regular))
-        .foregroundStyle(isHit ? Tokens.Color.ink : Tokens.Color.inkBody)
+        .font(.system(size: textScale.size(Tokens.V1.Text.body.size), weight: isHit ? .semibold : .regular))
+        .foregroundStyle(isHit ? Tokens.V1.Color.ink : Tokens.V1.Color.content)
     }
     .accessibilityElement(children: .combine)
   }

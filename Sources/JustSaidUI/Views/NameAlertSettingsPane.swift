@@ -29,13 +29,10 @@ struct NameAlertSettingsPane: View {
         remindGroup
         displayGroup
           .disabled(!remindersEnabled)
-          .opacity(remindersEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
         styleGroup
           .disabled(!remindersEnabled)
-          .opacity(remindersEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
         aliasGroup
           .disabled(!remindersEnabled)
-          .opacity(remindersEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
       }
     }
     .runtimeAccessibilityIdentifier("settings.name-alerts")
@@ -70,7 +67,6 @@ struct NameAlertSettingsPane: View {
         .runtimeAccessibilityIdentifier("settings.name-alerts.sound")
       }
       .disabled(!remindersEnabled)
-      .opacity(remindersEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
       if !remindersEnabled {
         SettingsFormNote(
           "暂停期间不弹出、不发声，录制中仍在本机识别；恢复后不补发已识别的点名。")
@@ -101,7 +97,7 @@ struct NameAlertSettingsPane: View {
             .runtimeAccessibilityIdentifier("settings.name-alerts.alias-add")
         }
       }
-      .padding(Tokens.V1.Space.md)
+      .padding(.vertical, Tokens.V1.Space.xs)
       if !hasValidAliases {
         SettingsFormNote("还没有有效的名字或昵称，添加后才会提醒", tone: .warn)
           .runtimeAccessibilityIdentifier("settings.name-alerts.needs-aliases")
@@ -176,7 +172,7 @@ struct NameAlertSettingsPane: View {
           previewCard(.strong)
         }
       }
-      .padding(Tokens.V1.Space.md)
+      .padding(.vertical, Tokens.V1.Space.xs)
       .runtimeAccessibilityIdentifier("settings.name-alerts.previews")
       .runtimeAccessibilityIdentifier("settings.name-alerts.reminder-style")
     }
@@ -202,6 +198,7 @@ struct NameAlertSettingsPane: View {
           Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
             .font(Tokens.V1.Text.heading.font)
             .foregroundStyle(isCurrent ? Tokens.V1.Color.accent : Tokens.V1.Color.controlRule)
+            .opacity(remindersEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
         }
         Text(style == .quiet ? "在现有界面中高亮提醒。" : "屏幕顶部显示一颗提醒胶囊。")
           .font(Tokens.V1.Text.meta.font)
@@ -215,6 +212,7 @@ struct NameAlertSettingsPane: View {
             .runtimeAccessibilityIdentifier("settings.name-alerts.screen-share-warning")
         }
         previewScene(style)
+          .opacity(remindersEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
           .padding(.top, Tokens.V1.Space.sm)
       }
       .padding(Tokens.V1.Space.md)
@@ -291,6 +289,7 @@ private struct NameAlertPreviewButtonStyle: ButtonStyle {
             .strokeBorder(
               isSelected ? Tokens.V1.Color.accent : Tokens.V1.Color.rule,
               lineWidth: isSelected ? Tokens.V1.Size.focusWidth : Tokens.V1.Size.controlRuleWidth)
+            .opacity(isEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
         }
         .opacity(configuration.isPressed ? Tokens.V1.Feedback.pressedOpacity : 1)
         .onHover { isHovering = $0 }

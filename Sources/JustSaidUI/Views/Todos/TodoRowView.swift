@@ -24,8 +24,8 @@ struct TodoRowView: View {
   }
 
   var body: some View {
-    HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
-      completeButton.padding(.top, Tokens.V1.Space.s2xs)
+    HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
+      completeButton
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
           TodoHighlightedText(text: model.displayTitle(item), query: model.query)
@@ -34,7 +34,7 @@ struct TodoRowView: View {
             .strikethrough(item.status == .done)
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: Tokens.V1.Space.lg, alignment: .leading)
             .focusable()
             .focused($rowFocused)
             .onKeyPress(.return) {
@@ -69,19 +69,16 @@ struct TodoRowView: View {
         }
       }
     }
-    .padding(.vertical, Tokens.V1.Space.sm)
+    .padding(.vertical, Tokens.V1.Space.xs)
     .padding(.horizontal, Tokens.V1.Space.xs)
     .background(
-      selected ? Tokens.V1.Color.paper3 : (hovering ? Tokens.V1.Color.paper2 : .clear),
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+      selected ? Tokens.V1.Color.accentSoft : (hovering ? Tokens.V1.Color.paper2 : .clear),
+      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
     )
-    .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-    }
     .opacity(placeholder ? 0 : (confirming ? Tokens.V1.Feedback.disabledOpacity : 1))
     .overlay {
       if placeholder {
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+        RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
           .strokeBorder(
             Tokens.V1.Color.controlRule,
             style: StrokeStyle(
@@ -146,9 +143,10 @@ struct TodoRowView: View {
       model.toggleComplete(item.id)
     } label: {
       Image(systemName: item.status == .done ? "checkmark.circle.fill" : "circle")
-        .font(.system(size: Tokens.V1.Size.checkBox))
+        .font(.system(size: Tokens.V1.Text.title.size))
         .foregroundStyle(item.status == .done ? Tokens.V1.Color.ink3 : Tokens.V1.Color.controlRule)
-        .frame(width: Tokens.V1.Size.checkBox, height: Tokens.V1.Size.checkBox)
+        .frame(width: Tokens.V1.Space.lg, height: Tokens.V1.Space.lg)
+        .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .disabled(!model.canMutate || item.removedAt != nil)

@@ -211,7 +211,7 @@ struct JustSaidApp: App {
         startupStorageFailure = providerSettings.storageHealthFailureMessage
       }
       // 窗最小 1040×640（ui-spec §2）：低于此转写区自动折叠让位。
-      .frame(minWidth: 1_040, minHeight: 640)
+      .modifier(WorkspaceMinimumSize())
       .alert(
         "对象存储不可用",
         isPresented: Binding(
@@ -231,8 +231,7 @@ struct JustSaidApp: App {
       }
     }
     .defaultSize(width: 1320, height: 780)
-    // 2026-09-20 owner:独立标题栏横在整个应用上面太难看。内容顶到 y=0,
-    // 图标轨与页面都从最上面开始,系统红绿灯浮在轨的顶端空位上,轨宽由 V1 令牌留足余量。
+    // 顶栏和系统窗口按钮共享首行，页名与侧栏一起让位。
     .windowStyle(.hiddenTitleBar)
     // 设置的唯一入口路径(2026-08-20 批4 容器收敛):此前 Settings scene 固定
     // frame 760×680 会裁长词表,且与 gear/轨按钮凑成 ⌘, 三注册。现在 ⌘, 唯一
@@ -275,10 +274,41 @@ private struct FullSizeContentWindowConfigurator: NSViewRepresentable {
     override func viewDidMoveToWindow() {
       super.viewDidMoveToWindow()
       guard let window else { return }
-      window.styleMask.insert(.fullSizeContentView)
-      window.titlebarAppearsTransparent = true
-      window.titleVisibility = .hidden
+      // 宿主可能在 AppKit 的首次 setFrame 中挂载。等这次布局结束再设置，
+      // 否则 AppKit 会用旧的内容区高度覆盖整窗布局。
+      DispatchQueue.main.async { [weak self, weak window] in
+        guard let self, let window, self.window === window else { return }
+        let frame = window.frame
+        window.styleMask.insert(.fullSizeContentView)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.toolbarStyle = .unified
+        // 让系统排布窗口按钮。图文工具栏会另占一行，遮住自绘页头。
+        let toolbar = window.toolbar ?? NSToolbar(identifier: "JustSaid.Workspace")
+        toolbar.displayMode = .iconOnly
+        toolbar.showsBaselineSeparator = false
+        if window.toolbar == nil { window.toolbar = toolbar }
+        if !window.styleMask.contains(.fullScreen), frame != window.frame {
+          window.setFrame(frame, display: false)
+        }
+      }
     }
+  }
+}
+
+/// AppKit 把安全区加在 SwiftUI 的最小内容高度之外。只读系统顶边，
+/// 确保工具栏可见、隐藏及系统高度变化时，约束的都是整个窗口。
+private struct WorkspaceMinimumSize: ViewModifier {
+  // 首次接入时 AppKit 还在把原生标题栏换成统一工具栏。此时先不锁定高度，
+  // 避免恢复最小窗口时把旧标题栏也算进去。
+  @State private var titlebarHeight: CGFloat?
+
+  func body(content: Content) -> some View {
+    content
+      .frame(minWidth: 1_040, minHeight: titlebarHeight.map { max(0, 640 - $0) })
+      .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: {
+        if $0 > 0 || titlebarHeight != nil { titlebarHeight = $0 }
+      }
   }
 }
 

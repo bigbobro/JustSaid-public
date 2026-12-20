@@ -110,6 +110,7 @@ public struct ProviderSettingsView: View {
   let onDone: (() -> Void)?
 
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var localSection: SettingsSection = .general
   /// 工作台持有本次运行的设置分区，有它时读写它;
   /// 没有时(截图装置等)退回本地状态。
@@ -176,10 +177,8 @@ public struct ProviderSettingsView: View {
   }
 
   public var body: some View {
-    // 顶栏只标页名；分段切换与三段表单沿同一居中列。
     VStack(spacing: .zero) {
-      pageBar
-      sectionTabs
+      WorkspaceTopBar("设置").overlay { sectionTabs }
       Group {
         switch section {
         case .providers:
@@ -215,26 +214,14 @@ public struct ProviderSettingsView: View {
   }
 
   private var sectionTabs: some View {
-    GeometryReader { geometry in
-      V1SegmentedPicker(
-        "设置分区", selection: Binding(get: { section }, set: { section = $0 }),
-        options: SettingsSection.allCases.map { candidate in
-          .init(candidate, candidate.title)
-        }, fills: true, segmentHeight: Tokens.V1.Size.controlLg - Tokens.V1.Space.s2xs
-      )
-      .frame(width: Tokens.V1.Size.settingsForm)
-      .runtimeAccessibilityIdentifier("settings.tabs")
-      .runtimeAccessibilityIdentifier("settings.tabs.selected.\(section.rawValue)")
-      .padding(
-        .horizontal,
-        SettingsPageGeometry.inset(for: geometry.size.width, fullWidth: false))
-    }
-    .frame(height: Tokens.V1.Size.controlLg)
-    .padding(.vertical, Tokens.V1.Space.md)
-  }
-
-  private var pageBar: some View {
-    WorkspaceTopBar("设置") { EmptyView() }
+    V1SegmentedPicker(
+      "设置分区", selection: Binding(get: { section }, set: { section = $0 }),
+      options: SettingsSection.allCases.map { .init($0, $0.title) },
+      segmentHeight: Tokens.V1.Size.control
+    )
+    .fixedSize()
+    .runtimeAccessibilityIdentifier("settings.tabs")
+    .runtimeAccessibilityIdentifier("settings.tabs.selected.\(section.rawValue)")
   }
 
   private var providerPane: some View {
@@ -275,9 +262,23 @@ public struct ProviderSettingsView: View {
             }
             .id(lane)
           }
+          if meetingQAEnabled {
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+              recoveryContextNotice(for: .meetingQA)
+              ChannelRoleCard(
+                role: .liveSummaryLLM, lane: .meetingQA, registry: registry, settingsStore: settingsStore,
+                secretDigest: secretDigest
+              ) {
+                MeetingQAWebSearchSettingsRow()
+              }
+            }
+            .id(LLMLane.meetingQA)
+          }
           PostMeetingTranscriptionSettingsGroup(settingsStore: settingsStore) { anchor in
             // 目标那一行滚到视口中间,一眼看得到(紧挨在下面的组用 .top 几乎不动)。
-            withAnimation { proxy.scrollTo(anchor, anchor: .center) }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base)) {
+              proxy.scrollTo(anchor, anchor: .center)
+            }
           }
           ChannelRoleCard(
             role: .batchASR, registry: registry, settingsStore: settingsStore,
@@ -300,20 +301,12 @@ public struct ProviderSettingsView: View {
             )
           }
           .id(LLMLane.minutes)
-          if meetingQAEnabled {
-            VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
-              recoveryContextNotice(for: .meetingQA)
-              ChannelRoleCard(
-                role: .liveSummaryLLM, lane: .meetingQA, registry: registry, settingsStore: settingsStore,
-                secretDigest: secretDigest
-              ) {
-                MeetingQAWebSearchSettingsRow()
-              }
-            }
-            .id(LLMLane.meetingQA)
-          }
+
         }
       }
+      .environment(\.openSettingsChannel, { channel in
+        channelEditorRequest = ChannelEditorRequest(channel: channel)
+      })
       .onChange(of: recoveryDestination) { _, destination in
         if let lane = destination?.lane { proxy.scrollTo(lane, anchor: .top) }
       }
@@ -370,6 +363,7 @@ struct ChannelEditorRequest: Identifiable {
 /// 默认方式只决定散会时自动走哪条路;选会中速记时下面的渠道卡和对象存储照常可配(单场升级要用)。
 /// 就绪只读 `ProviderSettingsStore` 的非交互缓存,「重新检查」才重读一次。
 struct PostMeetingTranscriptionSettingsGroup: View {
+  @Environment(\.settingsContents) private var contents
   @ObservedObject var settingsStore: ProviderSettingsStore
   /// 缺项时「去配置」:滚到缺的那一行(对象存储那一行,或「会后精转」组的渠道行),参数是滚动锚点。
   var onConfigure: ((String) -> Void)? = nil
@@ -401,7 +395,8 @@ struct PostMeetingTranscriptionSettingsGroup: View {
 
   var body: some View {
     SettingsFormGroup("会后转写") {
-      SettingsFormRow("默认方式", isFirst: true) {
+      SettingsFormRow("默认方式", labelDetail: mode == .liveTranscript
+        ? "在本机生成转写，不上传录音。" : "上传录音重新转写，按时长收费。", isFirst: true) {
         // 存的值不认识时照实写出实际生效的方式(落到会中速记),下面一行警示请你重选(ui-polish D-10)。
         V1Dropdown(
           value: Self.title(mode),
@@ -414,11 +409,6 @@ struct PostMeetingTranscriptionSettingsGroup: View {
         .frame(width: Tokens.V1.Size.settingsModelField)
         .runtimeAccessibilityIdentifier("settings.post-meeting-mode.\(mode.rawValue)")
       }
-      // 说明在上、警示在下(ui-polish D-09)。
-      SettingsFormNote(
-        mode == .liveTranscript ? "在本机生成转写，不上传录音。" : "上传录音重新转写，按时长收费。"
-      )
-      .runtimeAccessibilityIdentifier("settings.post-meeting-mode.note")
       if needsSelection {
         SettingsFormNote("原来的选择已不可用，请重新选。", tone: .warn)
           .runtimeAccessibilityIdentifier("settings.post-meeting-mode.needs-selection")
@@ -432,9 +422,12 @@ struct PostMeetingTranscriptionSettingsGroup: View {
             tone: .warn
           ) {
             if let onConfigure {
-              Button("去配置") { onConfigure(configureAnchor) }
-                .buttonStyle(.v1Outline)
-                .runtimeAccessibilityIdentifier("settings.post-meeting-mode.configure")
+              Button("去配置") {
+                contents?.select(ProviderRole.batchASR.displayName)
+                onConfigure(configureAnchor)
+              }
+              .buttonStyle(.v1Outline)
+              .runtimeAccessibilityIdentifier("settings.post-meeting-mode.configure")
             }
           }
           .runtimeAccessibilityIdentifier("settings.post-meeting-mode.missing")

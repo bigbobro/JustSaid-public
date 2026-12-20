@@ -31,10 +31,10 @@ struct EditableMeetingTitle: View {
 
   var body: some View {
     HStack(spacing: Tokens.V1.Space.s2xs) {
-      TextField("会议名称", text: $draft)
+      TextField("会议名称", text: $draft, axis: .vertical)
         .textFieldStyle(.plain)
-        .lineLimit(1)
-        .font(.system(size: Tokens.V1.Text.barTitle.size, weight: .semibold))
+        .lineLimit(1...2)
+        .font(Tokens.V1.Text.hero.font)
         .foregroundStyle(Tokens.V1.Color.ink)
         .focused(focus, equals: id)
         .onSubmit { commit() }
@@ -58,7 +58,8 @@ struct EditableMeetingTitle: View {
     }
     .background(
       RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-        .fill(isHovering || isFocused ? Tokens.V1.Color.paper2 : Color.clear)
+        .fill(isFocused ? Tokens.V1.Color.paper2 : Color.clear)
+        .padding(-Tokens.V1.Space.s2xs)
     )
     .contentShape(Rectangle())
     .onHover { isHovering = $0 }

@@ -1,12 +1,27 @@
 import JustSaidCore
 import SwiftUI
 
-/// 舞台以下的左整理区与定宽右栏。quick 覆盖底沿，pinned 替换左侧话题历史，
-/// 收起时只显示最新一行预览；录音与总结生命周期仍由 MainWorkspaceView 持有。
+/// 同场投影只取一份。右侧在切换转写、章节与回看时保持原有身份。
 struct SummaryPaneView<Feed: SummaryFeed>: View {
   @ObservedObject var feed: Feed
+  var nameAlerts: NameAlertSession? = nil
   @ObservedObject var notesController: NotesController
   @Binding var scrollRequest: UUID?
+  // 草稿留在同一扇窗口。切页和散会都不自动提交，下一场只能由用户明确提交。
+  @State private var pendingNote = ""
+
+  private var noteDraft: Binding<String> {
+    let owner = notesController.owner
+    return Binding(
+      get: { owner == notesController.owner ? pendingNote : "" },
+      set: { text in
+        // 已经卸载的旧输入框可能延迟回写，不能替新的一场改草稿。
+        guard let owner, owner == notesController.owner, notesController.canAcceptNotes else { return }
+        pendingNote = text
+      }
+    )
+  }
+
   let onSaveSourceAsNote: (SummarySourceReference) -> Void
   let onJumpToTranscript: (TimeInterval) -> Void
   /// 排除入口透传(08-14):整理区 bullet/话题块右键;nil = 不出菜单。
@@ -43,12 +58,22 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
       transcriptSleepPauses: transcriptSleepPauses,
       onMarkChatFrom: onMarkChatFrom,
       onRemoveExclusion: onRemoveExclusion,
-      organizerHeader: { SummaryDegradedBanner(status: feed.engineStatus, onRetry: feed.retry) },
+      organizerHeader: {
+        SummaryDegradedBanner(status: feed.engineStatus, onRetry: feed.retry)
+        if let nameAlerts {
+          NameAlertStageOverlay(session: nameAlerts)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      },
       organizer: { organizer },
       sidebar: { sidebar }
     )
     // 整理区、替你记、补充记录一场会一种计时写法(ui-polish A-05):整场话题到了一小时都写 h:mm:ss。
-    .environment(\.meetingClockUsesHours, TopicTimeRangeDisplay.usesHours(feed.topics.map(\.timeRangeLabel)))
+    .environment(
+      \.meetingClockUsesHours,
+      (transcriptSegments.last?.t1 ?? 0) >= 3_600
+        || TopicTimeRangeDisplay.usesHours(feed.topics.map(\.timeRangeLabel)))
+
   }
 
   /// 会中问答开着时右栏顶部多一行「记录 / 问答」页签;关着时原样。
@@ -59,65 +84,63 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
         host: host,
         segments: transcriptSegments,
         topics: feed.topics,
+        excludedRanges: transcriptExcludedRanges,
         actionItemCount: feed.actionItems.count,
         onJumpToTranscript: onJumpToTranscript
       ) { recordsSidebar }
-      .frame(width: Tokens.Layout.dashboardSidebarWidth)
-      .background(Tokens.Color.bg)
     } else {
       recordsSidebar
-        .frame(width: Tokens.Layout.dashboardSidebarWidth)
-        .background(Tokens.Color.bg)
     }
   }
 
-  /// 右栏(定宽 332):替你记 + 补充记录两块吃满舞台以下的高度。
-  /// 「当前正在聊」08-19 升格成整宽舞台后从这里撤走,右栏不再三分高度。
   private var recordsSidebar: some View {
-    // 两组平铺在纸面上,中间一条细线(README「板块隔离」:右栏两组之间用细线),不再各套一张卡。
-    VStack(spacing: 0) {
-      ActionItemsPaneView(
-        items: feed.actionItems,
-        onJumpToTranscript: onJumpToTranscript
-      )
-      .frame(minHeight: 128, maxHeight: .infinity)
-      .runtimeAccessibilityIdentifier("dashboard.actions")
-
+    VStack(spacing: Tokens.V1.Space.md) {
       NotesPaneView(
-        controller: notesController,
-        onJumpToTranscript: onJumpToTranscript
+        controller: notesController, draft: noteDraft, onJumpToTranscript: onJumpToTranscript
       )
-      .frame(minHeight: 180, maxHeight: .infinity)
-      .padding(.top, Tokens.V1.Space.xs)
-      .overlay(alignment: .top) {
-        Rectangle()
-          .fill(Tokens.V1.Color.rule)
-          .frame(height: Tokens.V1.Size.controlRuleWidth)
-      }
+      .frame(minHeight: Tokens.V1.Size.liveNotesMinHeight,
+             maxHeight: notesController.items.isEmpty && notesController.persistenceWarning == nil
+               ? Tokens.V1.Size.liveNotesMinHeight : .infinity,
+             alignment: .topLeading)
       .runtimeAccessibilityIdentifier("dashboard.notes")
+      ActionItemsPaneView(items: feed.actionItems, onJumpToTranscript: onJumpToTranscript)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .runtimeAccessibilityIdentifier("dashboard.actions")
     }
     .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.bottom, Tokens.V1.Space.sm)
+    .padding(.vertical, Tokens.V1.Space.sm)
   }
 
-  @ViewBuilder
   private var organizer: some View {
-    VStack(spacing: 0) {
-      if feed.topics.isEmpty {
-        EmptySummaryState(isSessionLive: isSessionLive, isPaused: isPaused)
-      } else {
-        HistoryPaneView(
-          topics: feed.topics,
-          engineStatus: feed.engineStatus,
-          scrollRequest: $scrollRequest,
-          onSaveSourceAsNote: onSaveSourceAsNote,
-          onJumpToTranscript: onJumpToTranscript,
-          onExcludeBulletAnchor: onExcludeBulletAnchor,
-          onExcludeTopicRange: onExcludeTopicRange
-        )
-        .environment(\.notesEntryAvailability, notesController.availability)
-        .environment(\.notesEntryOwner, notesController.owner)
-      }
+    HistoryPaneView(
+      topics: feed.topics,
+      engineStatus: feed.engineStatus,
+      current: feed.now,
+      moments: feed.liveMoments,
+      organizedThrough: feed.organizedThrough,
+      isSessionLive: isSessionLive, isPaused: isPaused,
+      scrollRequest: $scrollRequest,
+      onSaveSourceAsNote: onSaveSourceAsNote,
+      onJumpToTranscript: onJumpToTranscript,
+      onExcludeBulletAnchor: onExcludeBulletAnchor,
+      onExcludeTopicRange: onExcludeTopicRange
+    )
+    .environment(\.notesEntryAvailability, notesController.availability)
+    .environment(\.notesEntryOwner, notesController.owner)
+    .environment(\.diagramHistory, diagramHistory)
+  }
+
+  private var diagramHistory: DiagramHistorySource? {
+    // 主窗始终提供这份录音会话读口。问答是否启用只影响侧栏。
+    guard isSessionLive, !isPaused, let read = meetingQA?.focusSource else { return nil }
+    return DiagramHistorySource(excludedRanges: transcriptExcludedRanges) {
+      [weak feed, weak notesController] graph in
+      guard let live = read(), notesController?.owner == .meeting(live.meetingID),
+        let topics = feed?.topics else { return nil }
+      // makeView 不持有话题。按完整节点与边（含 UUID）找唯一归属，不能按标题跨话题猜。
+      let owners = topics.filter { $0.visualizations.contains(graph) }
+      guard owners.count == 1 else { return nil }
+      return (owners[0].id, live)
     }
   }
 }
@@ -178,53 +201,5 @@ struct SummaryDegradedBanner: View {
       identifiers.append("dashboard.summary-degraded.escalated")
     }
     return identifiers
-  }
-}
-
-/// 空态分两态(G4,08-15):
-/// - 会话活跃(录制中首话题前):「正在听…」+ shimmer,**原样保留**——它是录制态的正确空态;
-/// - 非录制(idle/completed/failed):什么都不在录,界面不许装成「在听但出问题了」,
-///   换「未在录制」语义并说明开始后这里会出现什么。
-///
-/// 08-19 撤掉空态里的「开始记录」按钮:G4 当初给舞台与整理区各摆了一颗,加上顶栏
-/// 那颗一共三处;舞台升格到顶栏正下方后前两颗与顶栏贴脸,与 08-10「唯一入口」原则冲突。
-/// 现在驾驶舱内「开始记录」只在顶栏 `primaryActionButton` 一处,空态只留文案。
-private struct EmptySummaryState: View {
-  var isSessionLive = true
-  /// 整场暂停中什么都不写:「正在听…」不成立,「未在录制」也不对(提示条已写「录音已暂停」)。
-  var isPaused = false
-  /// 空态文案跟随会议内容缩放(2026-08-20 修):整理区这几行原先写死 12.5,
-  /// 而舞台/替你记/补充记录的同类空态都走 `textScale.size` ——同一次 A+ 下去
-  /// 别处变大、只有整理区不动,用户实测发现的正是这处不一致。
-  @Environment(\.textScale) private var textScale
-
-  var body: some View {
-    VStack(spacing: Tokens.Spacing.sm) {
-      Spacer()
-      if isPaused {
-        EmptyView()
-      } else if isSessionLive {
-        Text("正在听…有内容后会出现第一个话题")
-          .font(.system(size: textScale.size(Tokens.FontSize.body)))
-          .foregroundStyle(Tokens.Color.ink3)
-        VStack(spacing: Tokens.Spacing.xs) {
-          ShimmerLine(widthFraction: 0.7)
-          ShimmerLine(widthFraction: 0.5)
-        }
-        .frame(maxWidth: 260)
-      } else {
-        // 08-19 同款撤按钮:驾驶舱内「开始记录」只留顶栏那一颗唯一入口。
-        Text("未在录制")
-          .font(.system(size: textScale.size(Tokens.FontSize.body), weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink2)
-        Text("开始后，话题与要点会实时整理在这里")
-          .font(.system(size: textScale.size(Tokens.FontSize.body)))
-          .foregroundStyle(Tokens.Color.ink3)
-          .runtimeAccessibilityIdentifier("dashboard.organizer.empty-copy")
-      }
-      Spacer()
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Tokens.V1.Color.paper)
   }
 }

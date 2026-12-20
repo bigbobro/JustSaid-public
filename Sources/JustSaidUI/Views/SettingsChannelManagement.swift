@@ -1,204 +1,299 @@
-import AppKit
 import JustSaidCore
 import SwiftUI
 
-// 2026-08-20 批4 拆分:自 ProviderSettingsView.swift 机械迁出,零行为变更。
-// 2026-09-20 批4:卡片换成设计稿的渠道表(`settings-models.html` 的 `.fgrp-resource`)。
-// MARK: - 渠道
+private struct OpenChannelKey: EnvironmentKey {
+  static let defaultValue: (@MainActor (ProviderChannel) -> Void)? = nil
+}
 
-/// 渠道表:全部渠道一行一个。地址/凭证/模型列表只在这里维护,
-/// 四个角色组只做选择——同一份连接信息全app只有这一处真相。
-///
-/// 「新建渠道」挂在这张表的组头右端(`settings.channel.create`),全屏只此一处。
-/// 原来放在分区标题行「模型与服务」右边——那一行管整个分区,渠道只是其中一组
-/// (owner 2026-09-21:「为什么会建在标题栏这个位置?渠道就在这里添加就好了」)。
+extension EnvironmentValues {
+  var openSettingsChannel: (@MainActor (ProviderChannel) -> Void)? {
+    get { self[OpenChannelKey.self] }
+    set { self[OpenChannelKey.self] = newValue }
+  }
+}
+
+extension ProviderSettingsStore {
+  /// 同名、同一主机的多个连接也必须能区分。序号按配置顺序显示，不改用户命名。
+  func connectionTitle(_ channel: ProviderChannel) -> String {
+    let peers = configuration.channels.filter { $0.name == channel.name }
+    guard peers.count > 1, let index = peers.firstIndex(where: { $0.id == channel.id }) else {
+      return channel.name
+    }
+    return "\(channel.name)（\(index + 1)）"
+  }
+
+  /// 问答可跟随慢总结，不属于阻止删除的强引用。
+  func displayedUses(of id: String, includingQA: Bool) -> [ProviderSelectionSlot] {
+    let order: [ProviderSelectionSlot] = [
+      .liveTranscriber, .fastSummary, .slowSummary, .meetingQA, .batchASR, .minutes,
+    ]
+    return order.filter {
+      ($0 != .meetingQA || includingQA) && assignment($0)?.channelID == id
+    }
+  }
+
+  func follows(_ slot: ProviderSelectionSlot) -> String? {
+    if slot == .meetingQA && configuration.meetingQASelection == nil { return "跟随慢总结" }
+    if slot == .slowSummary && configuration.slowSummarySelection == nil { return "跟随快总结" }
+    return nil
+  }
+
+  func assignment(_ slot: ProviderSelectionSlot) -> RoleChannelSelection? {
+    if let lane = slot.lane { return selection(for: lane) }
+    return selection(for: slot.role)
+  }
+
+  func applyChoice(_ value: String, slot: ProviderSelectionSlot, channelID: String,
+    resource: Bool) throws
+  {
+    guard assignment(slot)?.channelID == channelID,
+      configuration.channel(id: channelID)?.supportedRoles.contains(slot.role) == true
+    else { throw CancellationError() }
+    if resource {
+      var current = binding(for: .batchASR)
+      current.asrResourceID = value
+      update(current)
+    } else if let lane = slot.lane {
+      try selectModel(value, for: lane)
+    } else {
+      try selectModel(value, for: slot.role)
+    }
+  }
+}
+
+/// 表中直接生效，详情弹层只写草稿。版本号始终写在精转选择里。
+struct ChannelAssignmentPicker: View {
+  let channel: ProviderChannel
+  let slot: ProviderSelectionSlot
+  let registry: ProviderRegistry
+  @ObservedObject var store: ProviderSettingsStore
+  var draft: Binding<String?>?
+  var onError: (String?) -> Void
+
+  private var resource: Bool {
+    slot == .batchASR && registry.provider(id: channel.providerID, for: slot.role)?.asrVendorKind == .volcengine
+  }
+
+  private var options: [String] {
+    resource ? ["volc.seedasr.auc", "volc.bigasr.auc"] : channel.availableModels
+  }
+
+  private func label(_ value: String) -> String {
+    if resource {
+      switch value {
+      case "volc.seedasr.auc": return "2.0 · 质量优先"
+      case "volc.bigasr.auc": return "1.0 · 额度充裕"
+      default: return value
+      }
+    }
+    return channel.modelDisplayNames?[value] ?? value
+  }
+
+  private func select(_ value: String) {
+    if let draft { draft.wrappedValue = value; return }
+    do {
+      try store.applyChoice(value, slot: slot, channelID: channel.id, resource: resource)
+      onError(nil)
+    } catch {
+      onError(error.localizedDescription)
+    }
+  }
+
+  var body: some View {
+    let selection = store.assignment(slot)
+    let value = draft?.wrappedValue ?? (resource ? selection?.selectedASRResourceID : selection?.model) ?? ""
+    let missing = value.isEmpty || (!options.isEmpty && !options.contains(value))
+    let title = value.isEmpty ? "未选择" : label(value) + (missing ? "（已不可用）" : "")
+    let identifier = "settings.assignment.\(channel.id).\(slot.rawValue)"
+    if !channel.supportedRoles.contains(slot.role) {
+      Text("不支持此用途").foregroundStyle(Tokens.V1.Color.warn)
+    } else if options.isEmpty {
+      Text(verbatim: channel.providerID == ChatGPTPlanContract.providerID ? "暂无模型目录" : title)
+        .lineLimit(1).truncationMode(.middle).help(title)
+        .foregroundStyle(missing ? Tokens.V1.Color.warn : Tokens.V1.Color.ink2)
+    } else if draft != nil {
+      V1Dropdown(value: title, identifier: identifier) { choices(value) }
+    } else {
+      Menu {
+        choices(value)
+      } label: {
+        HStack(spacing: Tokens.V1.Space.s2xs) {
+          Text(verbatim: title)
+            .lineLimit(1).truncationMode(.middle)
+            .foregroundStyle(missing ? Tokens.V1.Color.warn : Tokens.V1.Color.ink)
+          Image(systemName: "chevron.down").font(Tokens.V1.Text.micro.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+        }
+        .frame(minHeight: Tokens.V1.Size.control)
+        .contentShape(Rectangle())
+      }
+      .menuStyle(.button).menuIndicator(.hidden).buttonStyle(.plain)
+      .hoverRowBackground(cornerRadius: Tokens.V1.Radius.sm)
+      .help(title)
+      .accessibilityLabel("\(slot.displayName)，\(title)")
+      .runtimeAccessibilityIdentifier(identifier)
+    }
+  }
+
+  @ViewBuilder private func choices(_ current: String) -> some View {
+    ForEach(options, id: \.self) { value in
+      Button { select(value) } label: {
+        if value == current {
+          Label(label(value), systemImage: "checkmark")
+        } else {
+          Text(verbatim: label(value))
+        }
+      }
+    }
+  }
+}
+
 struct ChannelManagementCard: View {
   let registry: ProviderRegistry
   @ObservedObject var settingsStore: ProviderSettingsStore
   let secretDigest: any StoredSecretDigest
   let onEdit: (ProviderChannel) -> Void
   let onCreate: () -> Void
-
-  // 菜单只提出删除请求；确认后仍由 store 检查是否被角色引用。
-  @State private var deletionCandidate: ProviderChannel?
-  @State private var deletionError: String?
+  @AppStorage(MeetingQASettings.defaultsKey) private var qaEnabled = false
+  @State private var selectionError: String?
 
   private var channels: [ProviderChannel] {
     ConnectionManagedProviderPresentation.channels(
-      in: settingsStore.configuration.channels,
-      registry: registry
-    )
+      in: settingsStore.configuration.channels, registry: registry)
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      SettingsFormGroup(
-        "渠道", hint: "先建渠道，再为会议各阶段选择服务。"
-      ) {
-        if channels.isEmpty {
-          // 空盒子不画:没有渠道时这一行就是这张表的全部内容。
-          SettingsFormRow(labelWidth: .fit, isFirst: true) {
-            V1EmptyState(inline: "还没有渠道，点「新建渠道」添加。")
-          } content: {
-            EmptyView()
-          }
+    SettingsFormGroup("渠道") {
+      if channels.isEmpty {
+        V1EmptyState(inline: "还没有渠道，点「新建渠道」添加。")
+      } else {
+        HStack(spacing: Tokens.V1.Space.sm) {
+          Text("渠道名称").frame(width: Tokens.V1.Size.settingsModelField, alignment: .leading)
+          Text("当前用途").frame(width: Tokens.V1.Size.settingsLabel, alignment: .leading)
+          Text("当前模型 / 版本")
+          Spacer(minLength: .zero)
         }
-        ForEach(Array(channels.enumerated()), id: \.element.id) { index, channel in
-          channelRow(channel, isFirst: index == .zero)
+        .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+        .padding(.horizontal, Tokens.V1.Space.sm)
+        .frame(height: Tokens.V1.Size.control)
+        .background(Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+        ForEach(channels) { channel in
+          channelRow(channel)
+          Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
         }
-      } accessory: {
-        Button(action: onCreate) {
-          Label("新建渠道", systemImage: "plus")
-        }
+      }
+      if let selectionError { SettingsFormNote(selectionError, tone: .warn) }
+      if let migrationFailure = settingsStore.migrationFailureMessage {
+        SettingsFormNote("旧配置迁移失败，已保留原始数据：\(migrationFailure)", tone: .warn)
+      }
+    } accessory: {
+      Button(action: onCreate) { Label("新建渠道", systemImage: "plus") }
         .buttonStyle(.v1Outline)
         .runtimeAccessibilityIdentifier("settings.channel.create")
-      }
-      // 两条只在出事时才存在的提示,放在盒子外面——盒子里是表,表里只有渠道。
-      if let deletionError {
-        HintText(text: deletionError)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      if let migrationFailure = settingsStore.migrationFailureMessage {
-        HintText(text: "旧配置迁移失败，已保留原始数据：\(migrationFailure)")
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
-    .confirmationDialog(
-      "删除渠道？",
-      isPresented: Binding(
-        get: { deletionCandidate != nil },
-        set: { if !$0 { deletionCandidate = nil } }
-      ),
-      titleVisibility: .visible, presenting: deletionCandidate
-    ) { channel in
-      Button("删除", role: .destructive) {
-        Task { @MainActor in
-          do {
-            try await settingsStore.deleteChannel(id: channel.id)
-            deletionError = nil
-          } catch {
-            deletionError = error.localizedDescription
-          }
-        }
-        deletionCandidate = nil
-      }
-      Button("取消", role: .cancel) { deletionCandidate = nil }
-    } message: { channel in
-      let descriptor = registry.providers.first { $0.id == channel.providerID }
-      let vendor = sharesName(channel) ? vendorName(channel, descriptor: descriptor) : nil
-      Text([channel.name, vendor].compactMap { $0 }.joined(separator: " · "))
     }
     .runtimeAccessibilityIdentifier("settings.channels")
-    .runtimeAccessibilityIdentifier(
-      deletionCandidate == nil
-        ? "settings.channel.deletion.closed" : "settings.channel.deletion.pending")
   }
 
-  /// 每个渠道三行（ui-polish D-12）：类型标签加名称；谁在用它（没被用到就不写）；
-  /// 主机名 · 密钥尾号。编辑和删除靠右；详情仍来自真实配置。
-  @ViewBuilder
-  private func channelRow(_ channel: ProviderChannel, isFirst: Bool) -> some View {
-    let descriptor = registry.providers.first { $0.id == channel.providerID }
+  private func channelRow(_ channel: ProviderChannel) -> some View {
+    let uses = settingsStore.displayedUses(of: channel.id, includingQA: qaEnabled)
     let purposes = ProviderChannelPurpose.labels(for: channel.supportedRoles)
-    let references = settingsStore.channelReferences(id: channel.id)
-    let host = ProviderEffectiveSummary.host(from: channel.baseURL)
-    let vendor = vendorLabel(channel, descriptor: descriptor, host: host)
-    SettingsFormRow(labelWidth: .fit, isFirst: isFirst) {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        HStack(alignment: .center, spacing: Tokens.V1.Space.xs) {
-          ForEach(purposes) { purpose in
-            RecapTypeTag(label: purpose.kind == .asr ? "语音识别" : "大模型")
-              .runtimeAccessibilityIdentifier(
-                "settings.channel.purpose.\(channel.id).\(purpose.kind.rawValue)")
-          }
-          Text(channel.name)
-            .font(Tokens.V1.Text.body.font)
+    let account = channel.providerID == ChatGPTPlanContract.providerID
+    let title = settingsStore.connectionTitle(channel)
+    return HStack(spacing: Tokens.V1.Space.sm) {
+      HStack(spacing: Tokens.V1.Space.sm) {
+        Image(systemName: account ? "bubble.left.and.bubble.right" :
+          (purposes.first?.kind == .asr ? "waveform" : "square.3.layers.3d"))
+          .font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink2)
+          .frame(width: Tokens.V1.Size.controlLg, height: Tokens.V1.Size.controlLg)
+          .background(Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          Text(verbatim: title).font(Tokens.V1.Text.strong.font)
             .foregroundStyle(Tokens.V1.Color.ink)
-            .lineLimit(1)
+            .lineLimit(1).truncationMode(.middle).help(title)
+          HStack(spacing: Tokens.V1.Space.s2xs) {
+            ForEach(purposes) { purpose in
+              Text(purpose.kind == .asr ? "语音识别" : "大模型")
+                .runtimeAccessibilityIdentifier("settings.channel.purpose.\(channel.id).\(purpose.kind.rawValue)")
+            }
+            Text("·")
+            credential(channel, account: account)
+          }
         }
-        if !references.isEmpty {
-          Text("用于 \(references.map(\.displayName).joined(separator: "、"))")
-            .font(Tokens.V1.Text.body.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-            .fixedSize(horizontal: false, vertical: true)
+        .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+      }
+      .frame(width: Tokens.V1.Size.settingsModelField, alignment: .leading)
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        if uses.isEmpty {
+          Text("未分配").foregroundStyle(Tokens.V1.Color.ink3)
         }
+        ForEach(uses, id: \.self) { slot in
+          HStack(spacing: Tokens.V1.Space.sm) {
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+              Text(slot.displayName).foregroundStyle(Tokens.V1.Color.ink2)
+              if let source = settingsStore.follows(slot) {
+                Text(source).font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
+              }
+            }
+            .frame(width: Tokens.V1.Size.settingsLabel, alignment: .leading)
+            ChannelAssignmentPicker(channel: channel, slot: slot, registry: registry,
+              store: settingsStore, onError: { selectionError = $0 })
+          }
+        }
+      }
+      .font(Tokens.V1.Text.label.font)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      Button { onEdit(channel) } label: {
         HStack(spacing: Tokens.V1.Space.s2xs) {
-          let parts = [vendor, host].compactMap { $0 }.filter { !$0.isEmpty }
-          if !parts.isEmpty {
-            Text(parts.joined(separator: " · "))
-              .lineLimit(1)
-              .truncationMode(.middle)
-          }
-          if Self.hasCredential(descriptor) {
-            if !parts.isEmpty { Text("·") }
-            credential(channel, descriptor: descriptor)
-          }
+          Text("详情")
+          Image(systemName: "chevron.right").font(Tokens.V1.Text.micro.font)
         }
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.accent)
+        .frame(minHeight: Tokens.V1.Size.control)
       }
-    } content: {
-      Button("编辑") {
-        deletionCandidate = nil
-        deletionError = nil
-        onEdit(channel)
-      }
-      .buttonStyle(.v1Outline)
+      .fixedSize().buttonStyle(.plain)
+      .accessibilityLabel("\(title)详情")
       .runtimeAccessibilityIdentifier("settings.channel.edit.\(channel.id)")
-      Menu {
-        Button("删除", role: .destructive) {
-          deletionError = nil
-          deletionCandidate = channel
-        }
-        .foregroundStyle(Tokens.V1.Color.danger)
-      } label: {
-        Image(systemName: "ellipsis")
-          .frame(width: Tokens.V1.Space.sm)
-      }
-      .menuStyle(.button).menuIndicator(.hidden)
-      .buttonStyle(.v1Outline)
-      .accessibilityLabel("\(channel.name)选项")
-      .runtimeAccessibilityIdentifier("settings.channel.menu.\(channel.id)")
     }
+    .padding(Tokens.V1.Space.sm)
     .runtimeAccessibilityIdentifier("settings.channel.row.\(channel.id)")
   }
 
-  /// 第三行通常只写主机名。没有主机名，或另有渠道同名时，再写服务商名，免得几行长得一样
-  /// （如两个都叫「备用」、都没填地址的语音识别渠道）。服务商名和渠道名一样时不重复。
-  private func vendorLabel(
-    _ channel: ProviderChannel, descriptor: ProviderDescriptor?, host: String
-  ) -> String? {
-    guard host.isEmpty || sharesName(channel) else { return nil }
-    return vendorName(channel, descriptor: descriptor)
-  }
-
-  private func vendorName(_ channel: ProviderChannel, descriptor: ProviderDescriptor?) -> String? {
-    let vendor = descriptor?.displayName ?? channel.providerID
-    return vendor == channel.name ? nil : vendor
-  }
-
-  private func sharesName(_ channel: ProviderChannel) -> Bool {
-    channels.contains { $0.id != channel.id && $0.name == channel.name }
-  }
-
-  /// 第三行的凭证部分：账户登录、密钥尾号或没存密钥；不要密钥的渠道不写。
-  private static func hasCredential(_ descriptor: ProviderDescriptor?) -> Bool {
-    descriptor?.authentication == .chatGPTAccount || descriptor?.requiresAPIKey == true
-  }
-
-  @ViewBuilder
-  private func credential(_ channel: ProviderChannel, descriptor: ProviderDescriptor?) -> some View {
-    if descriptor?.authentication == .chatGPTAccount {
-      Text("ChatGPT 账户")
+  @ViewBuilder private func credential(_ channel: ProviderChannel, account: Bool) -> some View {
+    if account {
+      if let service = settingsStore.chatGPTPlan {
+        ChannelAccountState(service: service, id: channel.id)
+      } else {
+        Text("账户状态未知")
+      }
     } else {
       let key = secretDigest.summary(slot: .apiKey, forChannel: channel)
       if key == .loading {
-        ProgressView().controlSize(.small)
+        Text("检查中…")
       } else if key == .unconfirmed {
-        Text("暂时无法确认凭证")
+        Text("凭证待确认").foregroundStyle(Tokens.V1.Color.warn)
+      } else if let suffix = key.suffix {
+        Text("已存密钥").help("末四位 \(suffix)")
+      } else if !channel.appID.isEmpty {
+        Text("旧版鉴权")
       } else {
-        SettingsKeyBadge(suffix: key.suffix).fixedSize()
+        Text("未填密钥").foregroundStyle(Tokens.V1.Color.warn)
       }
+    }
+  }
+}
+
+private struct ChannelAccountState: View {
+  @ObservedObject var service: ChatGPTPlanService
+  let id: String
+
+  var body: some View {
+    switch service.snapshots[id]?.state {
+    case .ready?: Text("已登录")
+    case .signedInWithoutPlan?: Text("未开启用量")
+    case .reauthRequired?: Text("需重新登录").foregroundStyle(Tokens.V1.Color.warn)
+    case .cleanupPending?: Text("待清理授权").foregroundStyle(Tokens.V1.Color.warn)
+    case .signedOut?: Text("未登录")
+    case nil: Text("账户状态未知")
     }
   }
 }

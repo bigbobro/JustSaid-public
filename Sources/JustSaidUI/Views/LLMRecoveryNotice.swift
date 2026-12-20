@@ -112,22 +112,39 @@ private struct RecoveryNoticeContents: View {
   }
   private var settings: String { services?.safeSettings ?? "设置快照不可用；未读取密钥。" }
 
+  private var isMeetingQA: Bool { advice.context.feature == .meetingQA }
+
+  @ViewBuilder
+  private func actions<Content: View>(@ViewBuilder _ buttons: () -> Content) -> some View {
+    if isMeetingQA {
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: Tokens.V1.Space.xs, content: buttons).fixedSize()
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs, content: buttons)
+      }
+    } else {
+      buttons()
+    }
+  }
+
   public var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       NoticeShell(
         level: .warn, systemImage: "exclamationmark.triangle",
         text:
-          "\(affectedArea ?? advice.context.feature.title) · \(recovering ?? advice.message)"
+          "\(affectedArea ?? advice.context.feature.title) · \(recovering ?? advice.message)",
+        density: isMeetingQA ? .compact : .regular, actionsBelowText: isMeetingQA
       ) {
-        if recovering == nil, advice.action != .retry || retry != nil {
-          Button(advice.actionTitle) { perform(advice.action) }
-            .buttonStyle(.v1Outline)
-            .disabled(diagnostics.isExporting || (advice.action == .retry && retryDisabled))
-            .runtimeAccessibilityIdentifier("recovery.primary.\(advice.action.rawValue)")
+        actions {
+          if recovering == nil, advice.action != .retry || retry != nil {
+            Button(advice.actionTitle) { perform(advice.action) }
+              .buttonStyle(.v1Outline)
+              .disabled(diagnostics.isExporting || (advice.action == .retry && retryDisabled))
+              .runtimeAccessibilityIdentifier("recovery.primary.\(advice.action.rawValue)")
+          }
+          Button("查看详情") { showsDetails.toggle() }
+            .buttonStyle(.v1Quiet)
+            .runtimeAccessibilityIdentifier("recovery.details")
         }
-        Button("查看详情") { showsDetails.toggle() }
-          .buttonStyle(.v1Quiet)
-          .runtimeAccessibilityIdentifier("recovery.details")
       }
       if showsDetails {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
@@ -144,10 +161,12 @@ private struct RecoveryNoticeContents: View {
           }
           Text(supportText).textSelection(.enabled).font(Tokens.V1.Text.meta.font)
           HStack {
-            Button(copied ? "已复制" : advice.channelIssue ? "复制渠道排查信息" : "复制排查信息") { copy() }
-              .buttonStyle(.v1Outline).runtimeAccessibilityIdentifier("recovery.copy")
-            Button("导出诊断包") { perform(.exportDiagnostics) }.buttonStyle(.v1Quiet)
-              .disabled(diagnostics.isExporting)
+            actions {
+              Button(copied ? "已复制" : advice.channelIssue ? "复制渠道排查信息" : "复制排查信息") { copy() }
+                .buttonStyle(.v1Outline).runtimeAccessibilityIdentifier("recovery.copy")
+              Button("导出诊断包") { perform(.exportDiagnostics) }.buttonStyle(.v1Quiet)
+                .disabled(diagnostics.isExporting)
+            }
           }
         }
         .padding(Tokens.V1.Space.sm)
@@ -170,11 +189,13 @@ private struct RecoveryNoticeContents: View {
       if let failure = diagnostics.failure {
         Text(failure).foregroundStyle(Tokens.V1.Color.warn)
         HStack {
-          Button(diagnostics.canExportGlobal ? "导出全局诊断" : "重新选择保存位置") {
-            diagnostics.chooseDestination(
-              paths: diagnostics.canExportGlobal ? nil : paths, settings: settings, advice: advice)
-          }.buttonStyle(.v1Outline)
-          Button("复制排查信息") { copy() }.buttonStyle(.v1Quiet)
+          actions {
+            Button(diagnostics.canExportGlobal ? "导出全局诊断" : "重新选择保存位置") {
+              diagnostics.chooseDestination(
+                paths: diagnostics.canExportGlobal ? nil : paths, settings: settings, advice: advice)
+            }.buttonStyle(.v1Outline)
+            Button("复制排查信息") { copy() }.buttonStyle(.v1Quiet)
+          }
         }
       }
     }

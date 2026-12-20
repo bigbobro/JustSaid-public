@@ -63,6 +63,18 @@ public struct V1ButtonStyle: ButtonStyle {
       }
     }
 
+    private var feedback: Color {
+      guard isEnabled else { return .clear }
+      if configuration.isPressed {
+        guard isSolid else { return Tokens.V1.Color.paper3 }
+        // 保留实底和字色，避免按下时首页插画透过按钮。
+        let tint = kind == .entry ? Tokens.V1.Color.primary : foreground
+        return tint.opacity(1 - Tokens.V1.Feedback.pressedOpacity)
+      }
+      guard isHovering else { return .clear }
+      return isSolid ? foreground.opacity(Tokens.V1.Feedback.primaryHoverOpacity) : Tokens.V1.Color.scrim
+    }
+
     var body: some View {
       configuration.label
         .font(labelFont)
@@ -75,40 +87,26 @@ public struct V1ButtonStyle: ButtonStyle {
             .fill(background)
             .overlay {
               RoundedRectangle(cornerRadius: cornerRadius)
-                .fill(isSolid ? Tokens.V1.Color.onPrimary : Tokens.V1.Color.scrim)
-                .opacity(
-                  isEnabled && isHovering
-                    ? (isSolid ? Tokens.V1.Feedback.primaryHoverOpacity : 1) : 0)
+                .fill(feedback)
+                .animation(
+                  reduceMotion || !isEnabled || configuration.isPressed
+                    ? nil : .easeOut(duration: Tokens.V1.Motion.fast),
+                  value: feedback)
             }
-            .animation(
-              reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: isHovering)
         }
         .overlay {
-          // 焦点态换掉 outline 自己那条描边,不在外面再画一圈:两条同心描边就是
-          // owner 2026-09-20 说的「用这个绿色再包一层,好丑」。
-          // 另外四种按钮本来没有描边,焦点态什么都不画。凭空加一条边的代价是:
-          // isFocused 取的是最近的可聚焦祖先,按钮不在焦点链上时它跟着容器走,
-          // 于是一屏按钮会同时长边——上一轮那 27 个墨青方框正是这么来的。
-          // 系统「键盘导航」关着(本机默认)时按钮根本进不了焦点链,isFocused 报的是
-          // 外面那个可聚焦容器:在会议页正文里点一下,右栏底两颗按钮就同时换成墨青边
-          // (owner 2026-09-21 截图「好丑」)。只有键盘导航开着时这个值才是按钮自己的。
-          // 2026-11-11:安静、图标、警示文字三档原来在键盘焦点下什么都不画,开着键盘导航
-          // 用 Tab 走到它们时看不出焦点在哪(README「可访问性」登记过的缺口)。上面说的
-          // 「一屏按钮同时长边」已经被 isFullKeyboardAccessEnabled 这道闸挡住,所以这三档
-          // 也在自己的边界上画同一条 2 点焦点线;键盘导航关着时仍然什么都不画。
+          // 键盘导航关闭时 isFocused 可能来自整组控件的祖先，不能一起画焦点。
           let focused = isEnabled && isFocused && NSApplication.shared.isFullKeyboardAccessEnabled
           if kind == .outline || focused {
+            let focusColor = isSolid ? foreground : Tokens.V1.Color.focus
             RoundedRectangle(cornerRadius: cornerRadius)
+              .inset(by: isSolid ? Tokens.V1.Size.controlRuleWidth : 0)
               .strokeBorder(
-                focused ? Tokens.V1.Color.focus : Tokens.V1.Color.controlRule,
+                focused ? focusColor : Tokens.V1.Color.controlRule,
                 lineWidth: focused ? Tokens.V1.Size.focusWidth : Tokens.V1.Size.controlRuleWidth)
           }
         }
-        .opacity(
-          isEnabled
-            ? (configuration.isPressed ? Tokens.V1.Feedback.pressedOpacity : 1)
-            : Tokens.V1.Feedback.disabledOpacity
-        )
+        .opacity(isEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
         .contentShape(RoundedRectangle(cornerRadius: cornerRadius))
         .onHover { isHovering = $0 }
         .runtimeAccessibilityIdentifier("v1.button.\(kind.rawValue)")

@@ -88,7 +88,7 @@ public struct ChannelRoleCard<Extra: View>: View {
     selection.flatMap { settingsStore.configuration.channel(id: $0.channelID) }
   }
 
-  /// 选择悬空(半迁移)或尚未选择时退回出厂默认渠道做展示——绝不渲染一张空卡。
+  /// 缺少配置时保留默认描述符供本机引擎展示。LLM 选择器另行显示缺失状态。
   private var effectiveChannel: ProviderChannel {
     channel ?? registry.defaultChannel(for: role)
   }
@@ -101,7 +101,7 @@ public struct ChannelRoleCard<Extra: View>: View {
         listed.append(localTranscriberCandidate(for: descriptor))
       }
     }
-    guard !listed.contains(where: { $0.id == effectiveChannel.id }) else {
+    guard !role.isLLMRole, !listed.contains(where: { $0.id == effectiveChannel.id }) else {
       return listed
     }
     return [effectiveChannel] + listed
@@ -132,6 +132,10 @@ public struct ChannelRoleCard<Extra: View>: View {
     registry.provider(id: effectiveChannel.providerID, for: role)
   }
 
+  private var missingBatchChannel: Bool {
+    role == .batchASR && !settingsStore.hasAssignedBatchChannel
+  }
+
   private var isVolcengineASR: Bool {
     role == .batchASR && descriptor?.asrVendorKind == .volcengine
   }
@@ -146,37 +150,45 @@ public struct ChannelRoleCard<Extra: View>: View {
   }
 
   private var selectedModelLabel: String {
-    let model = modelPickerBinding.wrappedValue
-    guard isChatGPTChannel else { return modelLabel(model) }
+    let model = modelTextBinding.wrappedValue
     guard !model.isEmpty else { return "请选择模型" }
     return effectiveChannel.availableModels.contains(model)
       ? modelLabel(model) : "\(modelLabel(model))（已不可用）"
   }
 
-  private var subtitle: String {
-    switch role {
-    case .liveTranscriber:
-      return descriptor?.requiresAPIKey == false ? "在本机转写，无需密钥。" : "云端按量使用，转写会中对话。"
-    case .batchASR:
-      return "云端按量使用，重新整理整场转写。"
-    case .liveSummaryLLM:
-      let source = isChatGPTChannel ? "使用 ChatGPT 计划用量" : "云端按量使用"
-      switch lane {
-      case .slowSummary:
-        return "\(source)，约每 150 秒整理话题与待办。"
-      case .meetingQA:
-        return "\(source)，会中提问时才调用；没单独选过时跟随会中慢总结。"
-      default:
-        return "\(source)，约每 40 秒概括最近发言；标记与认名沿用此项。"
-      }
-    case .minutesLLM:
-      return (isChatGPTChannel ? "使用 ChatGPT 计划用量" : "云端按量使用") + "，与会中两路分别选择。"
+  @Environment(\.openSettingsChannel) private var openChannel
+  @State private var selectionError: String?
+
+  private var subtitle: String? {
+    switch lane {
+    case .slowSummary: return "约每 150 秒整理话题和待办，兼顾速度与归纳能力。"
+    case .meetingQA: return "回答提问，也会持续整理你添加的视角。建议选响应快的模型。"
+    case .fastSummary: return "约每 40 秒概括最近发言，标记和认名也用这个模型。"
+    case .minutes: return "会后整理纪要，可独立选择模型。"
+    case nil: return role == .batchASR ? "上传整场录音，按时长收费。" : nil
     }
+  }
+
+  private var channelDetail: String? {
+    if role == .liveTranscriber {
+      if isAutomaticSelection { return "本机转写，\(ChannelRoleCardConstants.automaticDetail)。" }
+      return descriptor?.requiresAPIKey == false ? "在本机转写，无需密钥。" : "云端按量使用"
+    }
+    guard channel != nil, role.isLLMRole else { return nil }
+    let source = isChatGPTChannel ? "使用 ChatGPT 计划用量" : "云端按量使用"
+    if lane == .meetingQA, settingsStore.configuration.meetingQASelection == nil {
+      return "\(source) · 跟随会中慢总结"
+    }
+    if lane == .slowSummary, settingsStore.configuration.slowSummarySelection == nil {
+      return "\(source) · 跟随会中快总结"
+    }
+    return source
   }
 
   public var body: some View {
     SettingsFormGroup(title, hint: subtitle) {
       channelRow
+      if let selectionError { SettingsFormNote(selectionError, tone: .warn) }
 
       // 「转写引擎」下一行「Pro 模式」(PR-10):只对「自动」与 Qwen3-ASR 画,换成别的引擎整行不画,
       // 开关记的选择不变。清单里没有 Pro 这项能力(清单不可用)也不画。
@@ -194,13 +206,17 @@ public struct ChannelRoleCard<Extra: View>: View {
           manager: modelAssetManager, settingsStore: settingsStore, isRecording: isRecording)
       }
 
-      if isVolcengineASR {
+      if missingBatchChannel {
+        SettingsFormRow("识别版本") {
+          Text("未选择").font(Tokens.V1.Text.label.font).foregroundStyle(Tokens.V1.Color.ink3)
+        }
+      } else if isVolcengineASR {
         asrResourceRow
       } else if role != .liveTranscriber || descriptor?.requiresAPIKey == true {
         modelRow
       }
 
-      if role.isLLMRole {
+      if role.isLLMRole, channel?.supportedRoles.contains(role) == true {
         reasoningRow
       }
 
@@ -209,12 +225,11 @@ public struct ChannelRoleCard<Extra: View>: View {
       }
 
       // 推理强度的提示是**后果**(选到中高档会中总结可能缺轮),不是解释,所以留着。
-      if role.isLLMRole, let hint = reasoningHint {
+      if role.isLLMRole, channel != nil, let hint = reasoningHint {
         SettingsFormNote(hint, tone: .warn)
       }
 
-      // 失效选择(渠道已删、渠道不再支持本角色、没填模型)照实说;卡面上仍退回默认渠道展示,
-      // 但运行时不会悄悄换成它。
+      // 缺失引用不能让出厂渠道看起来已经生效。
       if let selectionIssue {
         SettingsFormNote(selectionIssue, tone: .warn)
       }
@@ -227,7 +242,7 @@ public struct ChannelRoleCard<Extra: View>: View {
       // 和正上方三个下拉一字不差。它真正该守的是下拉里看不到的落差:密钥没填、凭证读不出、
       // 存的模型不在渠道列表里;没有落差就什么都不显示(设计系统:没有状态就什么都不显示)。
       // 选择失效时没有「生效中」的配置,不能拿兜底展示的渠道冒充。
-      if selectionIssue == nil, hasEffectiveGap {
+      if !missingBatchChannel, selectionIssue == nil, hasEffectiveGap {
         SettingsFormNote(
           ProviderEffectiveSummary.text(segments: effectiveSegments, savedAt: lastSavedAt),
           tone: .warn)
@@ -242,6 +257,34 @@ public struct ChannelRoleCard<Extra: View>: View {
         SettingsFormNote(detail, tone: connectionState.isFailure ? .warn : .meta)
           .runtimeAccessibilityIdentifier("settings.role-test-result.\(identifierKey)")
       }
+    } accessory: {
+      if let openChannel, let channel, let descriptor, descriptor.authentication != .none {
+        Button("渠道详情") { openChannel(channel) }
+          .buttonStyle(.plain)
+          .font(Tokens.V1.Text.strong.font)
+          .foregroundStyle(Tokens.V1.Color.accent)
+          .runtimeAccessibilityIdentifier("settings.role-detail.\(identifierKey)")
+      }
+      if role.isLLMRole || isVolcengineASR {
+        Button(connectionState.isRunning ? "测试中…" : "测试连接") {
+          if let connectionTestAction {
+            connectionTestAction()
+          } else if isVolcengineASR {
+            runBatchASRConnectionTest()
+          } else {
+            runRoleConnectionTest()
+          }
+        }
+        .buttonStyle(.v1Outline)
+        .disabled(
+          connectionState.isRunning || missingBatchChannel
+            || (role.isLLMRole && channel?.supportedRoles.contains(role) != true))
+        .runtimeAccessibilityIdentifier("settings.role-test.\(identifierKey)")
+        if connectionState.isRunning {
+          BreathingDots()
+        }
+      }
+
     }
     .runtimeAccessibilityIdentifier("settings.role-card.\(identifierKey)")
     .onDisappear {
@@ -256,8 +299,7 @@ public struct ChannelRoleCard<Extra: View>: View {
   }
 
   /// 渠道行。下拉只列**声明支持该角色**的渠道——能力不兼容的选项不该出现在界面上。
-  /// 两个 LLM 角色在同一行右边带「测试连接」(08-13 D3:纪要角色此前是遗漏不是设计——
-  /// ConnectionProbe 的 30 秒外层硬超时本来就为纪要角色的 600s 超时准备)。
+  /// 连接测试放在用途组头，复用对应角色与用途的探针。
   /// 会后精转选豆包时也有「测试连接」(2026-12-08):只发一次查询、不建任务不计费,
   /// 见 `BatchASRConnectionTest`;另有一个「怎么申请」。会中速记(本机引擎)没有测试入口。
   private var isAutomaticSelection: Bool {
@@ -268,11 +310,11 @@ public struct ChannelRoleCard<Extra: View>: View {
   private var channelRow: some View {
     SettingsFormRow(
       role == .liveTranscriber ? "转写引擎" : "渠道",
-      labelDetail: isAutomaticSelection ? ChannelRoleCardConstants.automaticDetail : nil,
+      labelDetail: channelDetail,
       isFirst: true
     ) {
       V1Dropdown(
-        value: isAutomaticSelection ? ChannelRoleCardConstants.automaticLabel : channelLabel(effectiveChannel),
+        value: isAutomaticSelection ? ChannelRoleCardConstants.automaticLabel : currentChannelLabel,
         identifier: "settings.channel-select.\(identifierKey)"
       ) {
         if role == .liveTranscriber {
@@ -286,25 +328,7 @@ public struct ChannelRoleCard<Extra: View>: View {
         }
       }
       .frame(width: Tokens.V1.Size.settingsModelField)
-      .help(isAutomaticSelection ? ChannelRoleCardConstants.automaticLabel : channelLabel(effectiveChannel))
-
-      if role.isLLMRole || isVolcengineASR {
-        Button(connectionState.isRunning ? "测试中…" : "测试连接") {
-          if let connectionTestAction {
-            connectionTestAction()
-          } else if isVolcengineASR {
-            runBatchASRConnectionTest()
-          } else {
-            runRoleConnectionTest()
-          }
-        }
-        .buttonStyle(.v1Outline)
-        .disabled(connectionState.isRunning)
-        .runtimeAccessibilityIdentifier("settings.role-test.\(identifierKey)")
-        if connectionState.isRunning {
-          BreathingDots()
-        }
-      }
+      .help(isAutomaticSelection ? ChannelRoleCardConstants.automaticLabel : currentChannelLabel)
 
       // 选的是豆包（火山引擎）时给一个申请教程入口，打开随包的本地 HTML。
       if isVolcengineASR {
@@ -322,7 +346,9 @@ public struct ChannelRoleCard<Extra: View>: View {
   @ViewBuilder
   private var modelRow: some View {
     SettingsFormRow("模型") {
-      if isChatGPTChannel, effectiveChannel.availableModels.isEmpty {
+      if role.isLLMRole && channel?.supportedRoles.contains(role) != true {
+        Text("请先选择渠道").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+      } else if isChatGPTChannel, effectiveChannel.availableModels.isEmpty {
         Text("先在渠道管理里用 ChatGPT 登录，获取模型目录")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
@@ -339,7 +365,7 @@ public struct ChannelRoleCard<Extra: View>: View {
           identifier: "settings.model-select.\(identifierKey)"
         ) {
           ForEach(effectiveChannel.availableModels, id: \.self) { model in
-            Button(modelLabel(model)) { modelPickerBinding.wrappedValue = model }
+            Button(modelLabel(model)) { modelTextBinding.wrappedValue = model }
           }
         }
         .frame(width: Tokens.V1.Size.settingsModelField)
@@ -386,15 +412,10 @@ public struct ChannelRoleCard<Extra: View>: View {
   /// 火山精转的模型版本是角色级资源选择,不进渠道模型列表。
   @ViewBuilder
   private var asrResourceRow: some View {
-    SettingsFormRow("模型版本") {
-      V1SegmentedPicker(
-        "模型版本", selection: asrResourceSelection,
-        options: [
-          .init("volc.seedasr.auc", "2.0 · 质量优先"),
-          .init("volc.bigasr.auc", "1.0 · 额度充裕"),
-        ]
-      )
-      .fixedSize()
+    SettingsFormRow("识别版本") {
+      ChannelAssignmentPicker(channel: effectiveChannel, slot: .batchASR,
+        registry: registry, store: settingsStore, onError: { selectionError = $0 })
+        .frame(width: Tokens.V1.Size.settingsModelField, alignment: .trailing)
     }
     .runtimeAccessibilityIdentifier("settings.model.\(role.rawValue)")
   }
@@ -478,11 +499,17 @@ public struct ChannelRoleCard<Extra: View>: View {
     return manager.snapshot(forCapabilityID: LocalModelKnownIDs.sensevoiceLive)?.isReady != true
   }
 
+  private var currentChannelLabel: String {
+    if missingBatchChannel { return selection == nil ? "请选择渠道" : "原渠道不可用" }
+    if role.isLLMRole && channel == nil { return selection == nil ? "请选择渠道" : "原渠道已删除" }
+    return channelLabel(effectiveChannel)
+  }
+
   private func channelLabel(_ candidate: ProviderChannel) -> String {
     if isChannelDisabled(candidate) {
       return "\(candidate.name)（请先在下方下载）"
     }
-    return candidate.name
+    return settingsStore.connectionTitle(candidate)
   }
 
   private var channelSelection: Binding<String> {
@@ -515,21 +542,6 @@ public struct ChannelRoleCard<Extra: View>: View {
     )
   }
 
-  private var modelPickerBinding: Binding<String> {
-    Binding(
-      get: {
-        let current = selection?.model ?? ""
-        if isChatGPTChannel { return current }
-        return effectiveChannel.availableModels.contains(current)
-          ? current
-          : (effectiveChannel.availableModels.first ?? "")
-      },
-      set: { newValue in
-        select(newValue)
-      }
-    )
-  }
-
   private var modelTextBinding: Binding<String> {
     Binding(
       get: { selection?.model ?? "" },
@@ -540,40 +552,33 @@ public struct ChannelRoleCard<Extra: View>: View {
   }
 
   private func selectChannel(_ channelID: String) {
-    if let lane {
-      try? settingsStore.selectChannel(channelID: channelID, for: lane)
-    } else {
-      try? settingsStore.selectChannel(channelID: channelID, for: role)
-    }
-  }
-
-  /// 模型改动要落到本卡的选择;选择还没建(极端的半迁移数据)先按当前渠道建一个再写。
-  private func select(_ model: String) {
-    if selection == nil {
-      selectChannel(effectiveChannel.id)
-    }
-    if let lane {
-      try? settingsStore.selectModel(model, for: lane)
-    } else {
-      try? settingsStore.selectModel(model, for: role)
-    }
-    lastSavedAt = Date()
-  }
-
-  private var asrResourceSelection: Binding<String> {
-    Binding(
-      get: { binding.selectedASRResourceID },
-      set: { [binding] newValue in
-        var updated = binding
-        updated.asrResourceID = newValue
-        settingsStore.update(updated)
-        lastSavedAt = Date()
+    do {
+      if let lane {
+        try settingsStore.selectChannel(channelID: channelID, for: lane)
+      } else {
+        try settingsStore.selectChannel(channelID: channelID, for: role)
       }
-    )
+      selectionError = nil
+    } catch {
+      selectionError = error.localizedDescription
+    }
   }
 
-  /// 显示的是「这次真会发出去的档」——用户存的档若超出当前渠道能力,
-  /// 界面就该照实显示降级后的结果,而不是显示一个发不出去的档。存的值不动。
+  private func select(_ model: String) {
+    if selection == nil { selectChannel(effectiveChannel.id) }
+    do {
+      if let lane {
+        try settingsStore.selectModel(model, for: lane)
+      } else {
+        try settingsStore.selectModel(model, for: role)
+      }
+      selectionError = nil
+      lastSavedAt = Date()
+    } catch {
+      selectionError = error.localizedDescription
+    }
+  }
+
   private var reasoningBinding: Binding<ReasoningEffortLevel> {
     Binding(
       get: { effectiveReasoning },

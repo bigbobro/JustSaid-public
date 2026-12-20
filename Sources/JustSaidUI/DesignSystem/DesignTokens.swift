@@ -195,22 +195,8 @@ enum Tokens {
   enum Layout {
     static let windowMinWidth: CGFloat = 1_040
     static let windowMinHeight: CGFloat = 640
-    /// 驾驶舱 A+C 混搭确定性布局(2026-08-19 契约,替代 07-31 左栏转写三栏):
-    /// AppShell 图标轨之外：定高此刻舞台 168 + 弹性整理区(≥520) + 定宽右栏 332 +
-    /// 定高转写细条 28;转写抽屉(240)是 overlay、不参与 flex,窗口最小宽因此
-    /// 收成单一档 920,不再随转写展开两档跳变。
-    /// 禁用 HSplitView 不变:它自记忆栏宽、不随窗口重排,三轮实测把右栏顶出窗外/
-    /// 内容居中裁边;定宽+弹性在任何窗宽下总和恒等于容器宽,溢出在数学上不可能。
-    /// 驾驶舱主区最小宽，图标轨在 AppShell 另计。
-    /// 旧的 920/1220 两档跳变随左栏转写一起撤销:抽屉是 overlay,展开不吃宽度。
+    /// 驾驶舱主区最小宽，图标轨在 AppShell 另计。转写展开只改变阅读列内的高度。
     static let cockpitMinWidth: CGFloat = 920
-    static let nowStageHeight: CGFloat = 168
-    static let transcriptStripHeight: CGFloat = 28
-    static let transcriptDrawerHeight: CGFloat = 240
-    static let dashboardSidebarWidth: CGFloat = 332
-    static let nowPaneMinFraction: CGFloat = 0.35
-    static let nowPaneIdealFraction: CGFloat = 0.40
-    static let nowPaneMaxFraction: CGFloat = 0.50
 
     /// 主窗工具栏高度。
     static let toolbarHeight: CGFloat = 42
@@ -243,7 +229,6 @@ enum Tokens {
     /// 会中悬浮纵向卡片(C)与独立强提醒卡宽度。高度按内容:名字区/暂停条出现才增高,
     /// 动态总结只在固定行数内更新,不改变面板几何。
     static let compactOverlayWidth: CGFloat = 408
-    static let sourcePopoverWidth: CGFloat = 322
     static let chapterDirectoryWidth: CGFloat = 300
   }
 }

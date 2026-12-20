@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct TodoPageView: View {
   @ObservedObject var model: TodoPageModel
+  @FocusState private var searchFocused: Bool
   var meetingStore: MeetingStore
   var deletedMeetings: TodoDeletedMeetingLedger
   var onOpenLibrary: () -> Void
@@ -112,7 +113,9 @@ public struct TodoPageView: View {
     HStack(spacing: Tokens.V1.Space.xs) {
       Image(systemName: "magnifyingglass").foregroundStyle(Tokens.V1.Color.ink3)
       TextField("搜索待办", text: $model.searchText)
-        .textFieldStyle(.plain).font(Tokens.V1.Text.body.font)
+        .textFieldStyle(.plain).font(Tokens.V1.Text.label.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .focused($searchFocused)
         .runtimeAccessibilityIdentifier("todos.search.field")
       if !model.searchText.isEmpty {
         Button {
@@ -125,9 +128,7 @@ public struct TodoPageView: View {
         .runtimeAccessibilityIdentifier("todos.search.clear")
       }
     }
-    .padding(.horizontal, Tokens.V1.Space.xs)
-    .frame(width: Tokens.V1.Size.panelWidth, height: Tokens.V1.Size.control)
-    .modifier(TodoFieldSurface())
+    .modifier(WorkspaceSearchField(focused: searchFocused))
     .runtimeAccessibilityIdentifier("todos.search")
   }
 
@@ -172,7 +173,7 @@ public struct TodoPageView: View {
         .help("展开侧栏").accessibilityLabel("展开侧栏")
         .runtimeAccessibilityIdentifier("todos.sidebar.toggle")
       }
-      Text(model.summaryText).font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
+      Text(model.summaryText).font(Tokens.V1.Text.title.font).foregroundStyle(Tokens.V1.Color.ink)
         .lineLimit(1).runtimeAccessibilityIdentifier("todos.heading")
       if !model.isSearching {
         Text("\(model.visibleItems.count)")
@@ -188,42 +189,27 @@ public struct TodoPageView: View {
         layoutPicker
       }
     }
-    .padding(.horizontal, Tokens.V1.Space.md)
+    .padding(.horizontal, Tokens.V1.Space.lg)
     .frame(height: Tokens.V1.Size.barHeight)
-    .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-    }
     .runtimeAccessibilityIdentifier("todos.middle-header")
   }
 
   private var layoutPicker: some View {
-    HStack(spacing: 0) {
-      ForEach(TodoLayout.allCases) { layout in
-        Button {
-          model.chooseLayout(layout)
-        } label: {
-          Image(systemName: layout == .list ? "line.3.horizontal" : "square.grid.2x2")
-            .foregroundStyle(
-              model.displayedLayout == layout ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3
-            )
-            .frame(width: Tokens.V1.Size.control, height: Tokens.V1.Size.controlSm)
-            .background(
-              model.displayedLayout == layout ? Tokens.V1.Color.raised : .clear,
-              in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs))
-        }
-        .buttonStyle(V1ButtonStyle.v1Icon.height(Tokens.V1.Size.controlSm))
-        .disabled(layout == .matrix && (model.scope == .done || model.isSearching))
-        .help(
-          layout == .matrix && model.scope == .done
-            ? TodoText.matrixDisabledReason
-            : (model.isSearching ? "搜索结果按未完成、已完成分组" : layout.title)
-        )
-        .accessibilityLabel(layout.title)
-        .runtimeAccessibilityIdentifier("todos.layout.\(layout.rawValue)")
+    V1SegmentedPicker(
+      "待办布局",
+      selection: Binding(get: { model.displayedLayout }, set: { model.chooseLayout($0) }),
+      options: TodoLayout.allCases.map {
+        .init($0, $0.title, systemImage: $0 == .list ? "list.bullet" : "square.grid.2x2")
+      },
+      segmentHeight: Tokens.V1.Space.lg,
+      optionIdentifier: { "todos.layout.\($0.rawValue)" },
+      optionEnabled: { $0 == .list || (model.scope != .done && !model.isSearching) },
+      optionHelp: { layout in
+        if layout == .matrix && model.scope == .done { return TodoText.matrixDisabledReason }
+        return model.isSearching ? "搜索结果按未完成、已完成分组" : layout.title
       }
-    }
-    .padding(.horizontal, Tokens.V1.Space.s3xs)
-    .background(Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+    )
+    .fixedSize()
   }
 
   private var inspector: some View {
@@ -234,12 +220,16 @@ public struct TodoPageView: View {
         TodoDetailView(model: model, itemID: id, onOpenSource: onOpenSource)
       }
     }
-    .frame(width: Tokens.V1.Size.todoDetailWidth)
-    .frame(maxHeight: .infinity)
-    .background(Tokens.V1.Color.raised)
-    .overlay(alignment: .leading) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.controlRuleWidth)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background(Tokens.V1.Color.panel)
+    .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel))
+    .overlay {
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel)
+        .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+        .allowsHitTesting(false)
     }
+    .padding([.trailing, .bottom], Tokens.V1.Space.sm)
+    .frame(width: Tokens.V1.Size.todoDetailWidth)
     .runtimeAccessibilityIdentifier("todos.inspector")
   }
 

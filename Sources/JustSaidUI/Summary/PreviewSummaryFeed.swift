@@ -15,6 +15,12 @@ public final class PreviewSummaryFeed: SummaryFeed {
   )
   @Published public private(set) var actionItems: [SummaryActionItem] = []
 
+  public var organizedThrough: TimeInterval? { topics.isEmpty ? nil : Self.elapsed(16, 57) }
+  public var liveMoments: [LiveSummaryMoment] {
+    guard now.hasCurrentContent else { return [] }
+    return Self.demoMoments
+  }
+
   private var demoTask: Task<Void, Never>?
   private var freshnessTask: Task<Void, Never>?
 
@@ -148,7 +154,7 @@ extension PreviewSummaryFeed {
   fileprivate static let demoTopics: [SummaryTopic] = [
     SummaryTopic(
       title: "开场与项目背景",
-      timeRangeLabel: "16:00 – 16:10",
+      timeRangeLabel: "00:00 – 10:00",
       bullets: [
         SummaryBullet(
           text: .plain("TE 数字化改造整体节奏;本次会议目标:对齐平台方案与现场实施方案")
@@ -157,7 +163,7 @@ extension PreviewSummaryFeed {
     ),
     SummaryTopic(
       title: "平台方案介绍与需求对齐",
-      timeRangeLabel: "16:10 – 16:35",
+      timeRangeLabel: "10:00 – 35:00",
       bullets: [
         SummaryBullet(
           text: SummaryRichText(runs: [
@@ -227,7 +233,7 @@ extension PreviewSummaryFeed {
     ),
     SummaryTopic(
       title: "Kavach 实施方案与讨论",
-      timeRangeLabel: "16:35 – 16:57",
+      timeRangeLabel: "35:00 – 57:00",
       bullets: [
         SummaryBullet(
           text: SummaryRichText(runs: [
@@ -365,8 +371,22 @@ extension PreviewSummaryFeed {
     ),
   ]
 
+  // 只供现有合成预览，使用同一组原话和相对时钟，演示回看与整理之间的切换。
+  private static let demoMoments: [LiveSummaryMoment] = {
+    var previous = demoTopics.flatMap(\.bullets).compactMap { bullet -> LiveSummaryMoment? in
+      guard let source = bullet.sourceRef, let end = source.lines.last?.timestamp else { return nil }
+      return LiveSummaryMoment(
+        state: SummaryNowState(
+          coveredUntilLabel: MeetingClock.label(seconds: end, usesHours: false),
+          coveredUntil: end, lines: [SummaryNowLine(text: bullet.text)]),
+        sourceStarts: source.lines.map(\.timestamp))
+    }
+    previous.append(LiveSummaryMoment(state: demoNow, sourceStarts: [elapsed(16, 58)]))
+    return previous
+  }()
+
   fileprivate static let demoNow = SummaryNowState(
-    coveredUntilLabel: "16:58",
+    coveredUntilLabel: "58:00",
     coveredUntil: elapsed(16, 58),
     lines: [
       SummaryNowLine(

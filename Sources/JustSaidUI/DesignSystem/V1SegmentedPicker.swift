@@ -10,10 +10,12 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
   public struct Option {
     public let value: Value
     public let title: String
+    let systemImage: String?
 
-    public init(_ value: Value, _ title: String) {
+    public init(_ value: Value, _ title: String, systemImage: String? = nil) {
       self.value = value
       self.title = title
+      self.systemImage = systemImage
     }
   }
 
@@ -29,6 +31,8 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
   private let optionEnabled: (Value) -> Bool
   private let optionHelp: (Value) -> String?
   @Environment(\.isEnabled) private var isEnabled
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var hovered: Value?
 
   /// 选中态的画法。`.standard` 是全应用默认(白块加细边)。首页入口卡浮在背景图上,
   /// 用另外两种,底座换成毛玻璃(owner 2026-09-21 参考稿):
@@ -75,13 +79,13 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
       // 每一格都按加粗后的字宽占位,看得见的字叠在上面:选中只换字重和颜色,不改布局。
       // 原来直接给字换字重,选中「Auto」比不选宽 1 点,整组跟着变宽,首页左边的
       // 「语言」标签一起挪(owner 2026-10-03,build 1169)。
-      Text(option.title)
+      segmentLabel(option)
         .font(.system(size: textSize, weight: .semibold))
         .lineLimit(1)
         .hidden()
         .accessibilityHidden(true)
         .overlay {
-          Text(option.title)
+          segmentLabel(option)
             .font(
               .system(
                 size: textSize,
@@ -95,30 +99,54 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
         .frame(height: segmentHeight)
         .background {
           if selected {
-            RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs)
+            RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm, style: .continuous)
               .fill(selectedFill)
               .overlay(
-                RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs)
+                RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm, style: .continuous)
                   .strokeBorder(selectedEdge, lineWidth: selectedEdgeWidth)
               )
+          } else if isEnabled, optionEnabled(option.value) {
+            let hovering = hovered == option.value
+            RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm, style: .continuous)
+              .fill(Tokens.V1.Color.paper2)
+              .opacity(hovering ? 1 : 0)
+              .animation(
+                reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: hovering)
           }
         }
-        .contentShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs))
+        .contentShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm, style: .continuous))
     }
     .buttonStyle(.plain)
     // 标签里有一份隐藏的占位字和一份看得见的字,无障碍名直接写死成选项名,只读一次。
     .accessibilityLabel(option.title)
     .disabled(!optionEnabled(option.value))
+    .onHover { inside in
+      if inside {
+        hovered = option.value
+      } else if hovered == option.value {
+        hovered = nil
+      }
+    }
     .modifier(SegmentHelp(text: optionHelp(option.value)))
     .accessibilityAddTraits(selected ? [.isSelected] : [])
     .modifier(SegmentRuntimeIdentifier(identifier: optionIdentifier(option.value)))
   }
 
-  /// 默认 28 高的分段用 12 号字;调高了的(首页 36 高,和输入框同高)用 13 号,
-  /// 和同一行的标签、输入框一个字号。
+  @ViewBuilder
+  private func segmentLabel(_ option: Option) -> some View {
+    if let symbol = option.systemImage {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        Image(systemName: symbol)
+        Text(option.title)
+      }
+    } else {
+      Text(option.title)
+    }
+  }
+
   private var textSize: CGFloat {
     segmentHeight > Tokens.V1.Size.control - Tokens.V1.Space.s2xs
-      ? Tokens.V1.Text.body.size : Tokens.V1.Text.meta.size
+      ? Tokens.V1.Text.label.size : Tokens.V1.Text.meta.size
   }
 
   private var selectedInk: Color {
@@ -183,10 +211,10 @@ private struct TrackSurface: ViewModifier {
 
   func body(content: Content) -> some View {
     if glass {
-      content.v1Glass(cornerRadius: Tokens.V1.Radius.sm)
+      content.v1Glass(cornerRadius: Tokens.V1.Radius.md)
     } else {
       content.background(
-        Tokens.V1.Color.paper3, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+        Tokens.V1.Color.paper3, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md, style: .continuous))
     }
   }
 }

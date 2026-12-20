@@ -28,7 +28,8 @@ https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
 
 - **Live transcription on your Mac.** Your microphone and the system audio are transcribed side by side with Qwen3-ASR running locally. Live transcription never uploads audio.
 - **Knows who is talking.** Optional on-device speaker separation labels different remote speakers as 发言人 1, 发言人 2 (Speaker 1, Speaker 2).
-- **Notes that organise themselves.** The discussion builds into a living document grouped by topic. When the content fits, a topic gets a table, a timeline, key numbers or a hierarchy.
+- **Follow a discussion as it unfolds.** Read a quick recap of the last few minutes, review conclusions so far or revisit earlier topics. Notes can include tables, timelines, key figures, architecture diagrams and flowcharts.
+- **Track a question (experimental).** Enable 会中问答 (Live Q&A) in Settings → 通用 (General). Add a question under 视角 (Focus) in the right sidebar or choose 设为视角 after an answer. Once you confirm, Focus reviews this meeting from the start and follows new remarks. Pause at any time or revisit the results under 会中记录 → 我的视角 after the meeting.
 - **Covered when someone calls your name.** If someone says your name, a floating window alerts you and shows what the conversation is about.
 - **Promises don't get lost.** Commitments and to-dos mentioned in the meeting are captured with owner and deadline, then land in My To-dos, where you can sort them on an Eisenhower matrix.
 - **Reminds you when a call starts.** When a meeting app starts a call, a prompt appears at the top of the screen; one click starts recording. Recordings started this way capture only that meeting app's audio by default.
@@ -77,7 +78,8 @@ No cloud accounts or keys are bundled. Live transcription and the post-meeting t
 | Post-meeting transcript | Nothing; the default 用会中速记 (Use live transcript) builds it on your Mac. Only 云端精转 (Cloud transcription) needs the next row |
 | Cloud transcription (optional) | Credentials for Volcengine Doubao recording-file recognition, plus your own Cloudflare R2 bucket for temporary audio transfer |
 | Fast and slow live summaries | An OpenAI-compatible chat model service (API endpoint, model name, API key), or sign in with your ChatGPT subscription |
-| Minutes | Same as above; all three can share one channel or each use their own channel, model and reasoning level |
+| Minutes | Same as above. Choose a channel, model and reasoning level for each role. |
+| Live Q&A and Focus (optional) | Both use the Q&A model. It follows the slow summary model by default and can be configured separately. |
 
 **Using your ChatGPT subscription:** in 模型与服务, click 新建渠道 (New Channel), choose ChatGPT 计划用量 (ChatGPT plan usage) as the provider, click 保存 (Save) at the bottom right, then click Continue with ChatGPT to sign in in your browser and pick a model for each role. Summaries and minutes count against your ChatGPT plan; cloud transcription still uses the recognition service above.
 
@@ -94,6 +96,8 @@ If you use cloud transcription, step-by-step guides (in Chinese) for Doubao reco
 | Echo cancellation | Your Mac | Applied live and again after the meeting; the original recording is kept |
 | Meeting files | Your Mac, `~/JustSaid/meetings` | Audio, transcripts, minutes and notes, one folder per meeting; back up or delete freely |
 | Live summaries and minutes | Your model service or ChatGPT | Transcript text is sent |
+| Live Q&A (optional) | Your Q&A model | Questions can draw on this transcript, recent exchanges and eligible past minutes. Supported services can search the web when explicitly asked. |
+| Focus (optional) | The same Q&A model | Once you confirm, the model receives your question, transcript excerpts from this meeting and earlier findings in batches. Focus does not search the web. Catching up can incur charges even during silence. Records stay in the local meeting folder and are excluded from meeting packages exported by the app. |
 | Cloud transcription (optional) | Your R2 bucket and recognition service | The recording is uploaded temporarily and JustSaid deletes the transfer copy when recognition ends. If transcription is interrupted, the copy is deleted once its read link expires, about a day later. If deletion fails, the meeting still completes, the meeting page shows a notice, and the app retries at launch, after you save storage settings and periodically while running. The R2 guide shows how to add a 3-day lifecycle rule to the bucket as a backstop |
 | API keys and ChatGPT sign-in | Your Mac's keychain | Stored separately |
 | Update checks | This repository's public update feed | No meeting content or system information is sent |
@@ -110,7 +114,7 @@ Recordings started from a meeting prompt capture only that meeting app's system 
 - **On-device voice recognition (experimental).** Download the voice model under 模型与服务 → 会中速记. Read a sentence in 声纹管理 to enroll yourself for imported recordings. You can also enroll other speakers during transcript review. Automatic names can be wrong. You can correct them, pause recognition or remove a profile.
 - **Three meeting tabs.** 这场会 (This meeting) shows the key points and minutes on one page, where you can tick off to-dos and jump back to the quote; 完整转写 (Full transcript) is for checking speakers; 会中记录 (Live record) keeps the live notes next to your own notes.
 - **Meeting library.** Chronological, with full-text search, client and project grouping, and meeting package export.
-- **Import recordings.** Drop existing audio or video files (mp3, m4a, wav and more) on the home screen's import box, choose on-device or cloud transcription, then generate minutes.
+- **Import recordings.** Drop existing audio or video files (mp3, m4a, wav and more) anywhere in the main area of the home screen, choose on-device or cloud transcription, then generate minutes.
 - **My To-dos.** Add items by hand or confirm candidates from a meeting; filter by smart views (today, overdue, incomplete) or by client and project, and switch between a list and the four-quadrant matrix.
 - **Glossary.** Keep names and their variants for better transcription and minutes. New terms found while writing minutes wait in a review box until you merge, add or ignore them.
 

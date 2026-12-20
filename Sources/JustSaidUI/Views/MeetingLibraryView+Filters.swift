@@ -19,7 +19,7 @@ extension MeetingLibraryView {
             Image(systemName: "sidebar.left")
           }
           .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
-          .help("收起侧栏").accessibilityLabel("收起侧栏")
+          .help("收起筛选").accessibilityLabel("收起筛选")
           .runtimeAccessibilityIdentifier("library.filters.collapse")
         }
         filterSectionTitle("状态")
@@ -99,10 +99,10 @@ extension MeetingLibraryView {
     .runtimeAccessibilityIdentifier("library.filters.panel")
   }
 
-  /// 分区标题,对应设计系统 `.gh`:11 半粗 + ink-3,上方留 16。
+  /// 组名与数量用同一档辅助文字。
   private func filterSectionTitle(_ text: String) -> some View {
     Text(text)
-      .font(Tokens.V1.Text.micro.font)
+      .font(Tokens.V1.Text.meta.font)
       .foregroundStyle(Tokens.V1.Color.ink3)
       .padding(.top, Tokens.V1.Space.md)
       .padding(.bottom, Tokens.V1.Space.s2xs)
@@ -122,11 +122,10 @@ extension MeetingLibraryView {
       HStack(spacing: Tokens.V1.Space.xs) {
         V1CheckboxMark(isOn: isOn.wrappedValue)
         Text(title)
-          .font(Tokens.V1.Text.meta.font)
           .lineLimit(1)
         Spacer(minLength: Tokens.V1.Space.xs)
         Text("\(count)")
-          .font(Tokens.V1.Text.micro.font)
+          .font(Tokens.V1.Text.meta.font)
           .monospacedDigit()
       }
     }
@@ -144,30 +143,35 @@ extension MeetingLibraryView {
 
   var libraryFilterChips: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
-      if model.effectiveQueueFilter != .all {
-        filterChip(model.effectiveQueueFilter.title) { model.queueFilter = .all }
+      ScrollView(.horizontal) {
+        HStack(spacing: Tokens.V1.Space.xs) {
+          if model.effectiveQueueFilter != .all {
+            filterChip(model.effectiveQueueFilter.title) { model.queueFilter = .all }
+          }
+          ForEach(model.filterSelection.clients.sorted(), id: \.self) { client in
+            filterChip("客户：\(client)") { model.filterSelection.clients.remove(client) }
+          }
+          ForEach(model.filterSelection.projects.sorted(), id: \.self) { project in
+            filterChip("项目：\(project)") { model.filterSelection.projects.remove(project) }
+          }
+          if model.filterSelection.period != "全部" {
+            filterChip("时间：\(model.filterSelection.period)") { model.filterSelection.period = "全部" }
+          }
+          if let imported = model.filterSelection.source {
+            filterChip(imported ? "导入录音" : "本机录制") { model.filterSelection.source = nil }
+          }
+          if searchMeetingFilter != nil {
+            filterChip("只看这场") { searchMeetingFilter = nil }
+          }
+        }
       }
-      ForEach(model.filterSelection.clients.sorted(), id: \.self) { client in
-        filterChip("客户：\(client)") { model.filterSelection.clients.remove(client) }
-      }
-      ForEach(model.filterSelection.projects.sorted(), id: \.self) { project in
-        filterChip("项目：\(project)") { model.filterSelection.projects.remove(project) }
-      }
-      if model.filterSelection.period != "全部" {
-        filterChip("时间：\(model.filterSelection.period)") { model.filterSelection.period = "全部" }
-      }
-      if let imported = model.filterSelection.source {
-        filterChip(imported ? "导入录音" : "本机录制") { model.filterSelection.source = nil }
-      }
-      if searchMeetingFilter != nil {
-        filterChip("只看这场") { searchMeetingFilter = nil }
-      }
-      if model.filterSelection != LibraryFilterSelection() || model.queueFilter != .all || searchMeetingFilter != nil {
+      .scrollBounceBehavior(.basedOnSize)
+      if hasActiveFilters {
         Button("清除筛选") { clearLibraryFilters() }
-        .buttonStyle(.v1Quiet)
-        .runtimeAccessibilityIdentifier("library.filters.clear")
+          .buttonStyle(.v1Quiet)
+          .fixedSize()
+          .runtimeAccessibilityIdentifier("library.filters.clear")
       }
-      Spacer(minLength: .zero)
     }
     // 设计稿 .chips:固定高 40、左右 24、下边线。原来只有左右内距,
     // 结果和上面的分组行贴在一起(owner 2026-09-20 指出)。
@@ -197,6 +201,6 @@ extension MeetingLibraryView {
       }
     }
     .buttonStyle(.v1Quiet)
-    .background(Tokens.V1.Color.accentSoft, in: Capsule())
+    .background(Tokens.V1.Color.paper2, in: Capsule())
   }
 }

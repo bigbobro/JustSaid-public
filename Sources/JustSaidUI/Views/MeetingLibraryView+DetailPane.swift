@@ -10,171 +10,24 @@ extension MeetingLibraryView {
   @ViewBuilder
   var detail: some View {
     if let selected = model.selectedItem {
-      VStack(alignment: .leading, spacing: 0) {
-        detailHeader(selected)
-        // 来源定位失败、读取失败:走 `NoticeShell`,和页头的提示行同一左缘(ui-polish E-05)。
-        if let failure = model.sourceJumpFailure {
-          NoticeShell(level: .warn, systemImage: "exclamationmark.triangle", text: failure) {
-            Button("重新定位", action: model.retrySourceJump)
-              .buttonStyle(.v1Outline)
-              .runtimeAccessibilityIdentifier("todos.source.retry")
-          }
-          .runtimeAccessibilityIdentifier("todos.source.failure")
-          .padding(.horizontal, Tokens.V1.Space.lg)
-          .padding(.bottom, Tokens.V1.Space.xs)
-        }
-        if model.hasFailedArtifacts(for: selected) {
-          NoticeShell(
-            level: .warn, systemImage: "exclamationmark.triangle", text: "未能读取这场会议。请返回会议库重新扫描。"
-          ) {
-            Button("重新扫描") { model.reload() }.buttonStyle(.v1Outline)
-          }
-          .runtimeAccessibilityIdentifier("meeting.read-failure")
-          .padding(.horizontal, Tokens.V1.Space.lg)
-          .padding(.bottom, Tokens.V1.Space.xs)
-        }
-        Divider()
-        minutesGenerationBanner(selected)
-        tabBar(selected)
-        Divider()
-        // 左读右做(owner 2026-09-20 选定方向 B):页签以下分成两栏,
-        // 左边连续读,右边常驻「要你做的事」。原来「复制行动清单」「导出会议包」
-        // 蹲在页脚,四个角都有东西(owner「太乱了」);现在动作只剩两处:
-        // 右上角(对这场会做什么)与右栏底(带走)。
-        ZStack {
-        HStack(alignment: .top, spacing: .zero) {
+      GeometryReader { viewport in
+        // 只读取父视口。先为正文和两侧留白保留空间，再分配可收缩的章节栏。
+        let room = viewport.size.width - Tokens.V1.Size.meetingReadingMinWidth - 2 * Tokens.V1.Space.xl
+        let chapters = transcriptChapters(for: selected, room: room)
         VStack(alignment: .leading, spacing: .zero) {
-        if model.tab == .transcript {
-          // 认名收进工具行那颗按钮弹出的面板,不再常驻首屏。它是一次性任务,
-          // 原来却占掉四行:输入框一行、常驻说明一行、认名建议两行,而这一页的活
-          // 是「找那句话」(owner 2026-09-20 走查完整转写)。
-          transcriptFilterRow(selected)
-        }
-        MeetingPlaybackHeader(transcript: model.tab == .transcript)
-        // 读取中只盖正文:搜索行留在上面照常可用,被盖住的部分不可点、不可获焦、读屏也不念。
-        let isLoadingArtifacts = model.isArtifactsLoading(for: selected)
-        VStack(alignment: .leading, spacing: .zero) {
-        if model.tab == .onePage {
-          meetingPage(selected)
-        } else if model.tab == .transcript,
-          model.hasContent(for: selected, tab: .transcript)
-        {
-          let presentation = model.transcriptPresentation(for: selected)
-                let batchItem = model.transcriptBatchItem
-                let batchIntentID = model.transcriptBatchIntentID
-                let contextRevision = model.transcriptContextRevision
-                let isCurrentContext = {
-                  model.isCurrentTranscriptUIContext(for: selected, revision: contextRevision)
-                }
-          TranscriptDocumentView(
-            rows: presentation.rows,
-            recognitionFlagIndexes: presentation.recognitionFlagIndexes,
-            speakerFilters: model.speakerFilters,
-            searchQuery: transcriptSearchQuery,
-            speakers: presentation.displaySpeakers,
-            nameableLabels: presentation.speakerLabels,
-            onSelectSpeaker: { model.toggleSpeakerFilter($0) },
-            onOverride: { line, name in
-                    guard isCurrentContext() else { return }
-              model.setSpeakerOverride(name, for: line, of: selected, selectedLabel: true)
-            },
-                  onRequestNewName: { line in
-                    guard isCurrentContext() else { return }
-                    model.requestSpeakerOverride(for: line, of: selected)
-                  },
-            excludedRanges: selected.excludedRanges,
-            excludedSpeakers: selected.excludedSpeakers,
-            sleepPauses: selected.sleepPauses,
-            captureGapNotes: selected.transcriptGapNotes,
-                  onExcludeLine: { line in
-                    guard isCurrentContext() else { return }
-                    model.excludeTranscriptLine(line, of: selected)
-                  },
-                  onRemoveExclusion: { id in
-                    guard isCurrentContext() else { return }
-                    model.removeExclusion(id: id, of: selected)
-                  },
-            onSetSpeakerExcluded: { label, excluded in
-                    guard isCurrentContext() else { return }
-              model.setSpeakerExcluded(label, excluded: excluded, of: selected)
-            },
-            // 点正文里的名字 → 右栏认名面板;⌥点仍是「只看此人」。
-                  onRequestNamingLine: { line in
-                    guard isCurrentContext() else { return }
-                    model.beginSpeakerReview(line.originalSpeaker, at: line, of: selected)
-                    showsSpeakerNaming = true
-                  },
-                  isBatchSelecting: model.isTranscriptBatchSelecting,
-                  onCancelBatch: model.cancelTranscriptBatch,
-                  onViewportLine: model.recordTranscriptViewport,
-            onToggleSpeakerHighlight: { model.toggleSpeakerHighlight($0) },
-            highlightedSpeaker: model.speakerHighlight,
-            selection: $model.transcriptSelection,
-            onExcludeRange: { first, last in
-                    guard isCurrentContext() else { return }
-                    if let batchItem {
-                      guard let batchIntentID else { return }
-                      model.applyTranscriptBatch(
-                        from: first, to: last, of: batchItem, intentID: batchIntentID)
-                    } else {
-                      model.excludeTranscriptRange(from: first, to: last, of: selected)
-                    }
-            },
-            scrollOffset: tabScrollBinding(for: .transcript),
-            onViewportAnchor: { model.transcriptViewportSeconds = $0 },
-            // 读取期间挂载的是空正文，等真实内容到达再让 TextKit 消费定位。
-            jumpRequest: isLoadingArtifacts && model.transcriptJumpRequest?.isLibrarySearchHit == true
-              ? .constant(nil) : $model.transcriptJumpRequest
-          )
-          .environment(\.meetingClockUsesHours, (selected.endedAt.map(selected.recordedDuration(until:)) ?? 0) >= 3_600)
-          // Esc 先退搜索,再沿用 0.7 的“清选段 → 清高亮”顺序。
-          // 输入框内的 Esc 在字段级先行消费。
-          .onExitCommand {
-            handleLibraryExitCommand()
+          detailToolbar(selected, inlineChapters: !chapters.isEmpty)
+          // 右侧补充记录只收窄阅读列的右缘。补回左侧原有留白，最多补一个栏宽，
+          // 超宽窗口仍由 readingColumn 居中。只读父视口，正文不参与计算。
+          let margin = max(.zero, (viewport.size.width - ReadingColumn.width) / 2 - Tokens.V1.Space.xl)
+          let inset = model.tab == .inMeeting ? min(margin, Tokens.V1.Size.meetingRailWidth) : .zero
+          HStack(alignment: .top, spacing: .zero) {
+            detailColumn(selected)
+            detailRail(selected, chapters: chapters, room: room)
           }
-        } else if model.tab == .inMeeting {
-          inMeetingPage(selected)
-        } else {
-          MeetingDocumentView(
-            document: model.document(for: selected, tab: model.tab),
-            scrollOffset: tabScrollBinding(for: model.tab)
-          )
-        }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .disabled(isLoadingArtifacts)
-        .accessibilityHidden(isLoadingArtifacts)
-        .overlay {
-          if isLoadingArtifacts {
-            VStack(spacing: Tokens.V1.Space.xs) {
-              ProgressView()
-              Text("正在读取会议内容…")
-                .font(Tokens.V1.Text.meta.font)
-                .foregroundStyle(Tokens.V1.Color.ink3)
-            }
-            .padding(Tokens.V1.Space.md)
-            .background(
-              RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
-                .fill(Tokens.V1.Color.raised)
-            )
-            .runtimeAccessibilityIdentifier("library.loading-detail-content")
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Tokens.V1.Color.paper)
-          }
-        }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        // 右栏跟着页签走(owner 2026-09-20 走查:「右侧栏不会跟着转到转写这里,
-        // 转写这里就变成了一个长的,直接跳下去了,这个体验又不一致」)。
-        // 原来不论在哪一页,右栏都是「我要做什么」——在完整转写和会中记录上,
-        // 那一栏跟你当下在做的事没有关系,只是占着位置。
-        //
-        // 这场会 → 处理表单;完整转写 → 认名(按需);会中记录 → 补充记录。
-        detailRail(selected)
+          .padding(.leading, inset)
         }
         .onChange(of: selected.id, initial: true) { _, _ in syncCandidates(selected) }
         .onChange(of: model.artifactLoadRevision) { _, _ in syncCandidates(selected) }
-        }
       }
       // 「原话」的回听只挂这一次：换会、离开详情页、同场改排除都停（03）。
       .originalQuotePlayback(model: model, item: selected)
@@ -218,6 +71,150 @@ extension MeetingLibraryView {
     }
   }
 
+  /// 页头和正文共用右栏以外的空间。读取遮罩只覆盖正文，搜索和页头仍可用。
+  private func detailColumn(_ selected: MeetingLibraryItem) -> some View {
+    let isLoadingArtifacts = model.isArtifactsLoading(for: selected)
+    return VStack(alignment: .leading, spacing: .zero) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+        detailHeader(selected)
+        if let failure = model.sourceJumpFailure {
+          NoticeShell(level: .warn, systemImage: "exclamationmark.triangle", text: failure) {
+            Button("重新定位", action: model.retrySourceJump)
+              .buttonStyle(.v1Outline)
+              .runtimeAccessibilityIdentifier("todos.source.retry")
+          }
+          .runtimeAccessibilityIdentifier("todos.source.failure")
+        }
+        if model.hasFailedArtifacts(for: selected) {
+          NoticeShell(
+            level: .warn, systemImage: "exclamationmark.triangle", text: "未能读取这场会议。请返回会议库重新扫描。"
+          ) {
+            Button("重新扫描") { model.reload() }.buttonStyle(.v1Outline)
+          }
+          .runtimeAccessibilityIdentifier("meeting.read-failure")
+        }
+        minutesGenerationBanner(selected)
+      }
+      .readingColumn()
+      .padding(.vertical, Tokens.V1.Space.sm)
+      Divider().readingColumn()
+      if model.tab == .transcript {
+        transcriptFilterRow(selected)
+      }
+      MeetingPlaybackHeader(transcript: model.tab == .transcript)
+      VStack(alignment: .leading, spacing: .zero) {
+        if model.tab == .onePage {
+          meetingPage(selected)
+        } else if model.tab == .transcript,
+          model.hasContent(for: selected, tab: .transcript)
+        {
+          let presentation = model.transcriptPresentation(for: selected)
+          let batchItem = model.transcriptBatchItem
+          let batchIntentID = model.transcriptBatchIntentID
+          let contextRevision = model.transcriptContextRevision
+          let isCurrentContext = {
+            model.isCurrentTranscriptUIContext(for: selected, revision: contextRevision)
+          }
+          TranscriptDocumentView(
+            rows: presentation.rows,
+            recognitionFlagIndexes: presentation.recognitionFlagIndexes,
+            speakerFilters: model.speakerFilters,
+            searchQuery: transcriptSearchQuery,
+            speakers: presentation.displaySpeakers,
+            nameableLabels: presentation.speakerLabels,
+            onSelectSpeaker: { model.toggleSpeakerFilter($0) },
+            onOverride: { line, name in
+              guard isCurrentContext() else { return }
+              model.setSpeakerOverride(name, for: line, of: selected, selectedLabel: true)
+            },
+            onRequestNewName: { line in
+              guard isCurrentContext() else { return }
+              model.requestSpeakerOverride(for: line, of: selected)
+            },
+            excludedRanges: selected.excludedRanges,
+            excludedSpeakers: selected.excludedSpeakers,
+            sleepPauses: selected.sleepPauses,
+            captureGapNotes: selected.transcriptGapNotes,
+            onExcludeLine: { line in
+              guard isCurrentContext() else { return }
+              model.excludeTranscriptLine(line, of: selected)
+            },
+            onRemoveExclusion: { id in
+              guard isCurrentContext() else { return }
+              model.removeExclusion(id: id, of: selected)
+            },
+            onSetSpeakerExcluded: { label, excluded in
+              guard isCurrentContext() else { return }
+              model.setSpeakerExcluded(label, excluded: excluded, of: selected)
+            },
+            // 点正文里的名字 → 右栏认名面板;⌥点仍是「只看此人」。
+            onRequestNamingLine: { line in
+              guard isCurrentContext() else { return }
+              model.beginSpeakerReview(line.originalSpeaker, at: line, of: selected)
+              showsSpeakerNaming = true
+            },
+            isBatchSelecting: model.isTranscriptBatchSelecting,
+            onCancelBatch: model.cancelTranscriptBatch,
+            onViewportLine: model.recordTranscriptViewport,
+            onToggleSpeakerHighlight: { model.toggleSpeakerHighlight($0) },
+            highlightedSpeaker: model.speakerHighlight,
+            selection: $model.transcriptSelection,
+            onExcludeRange: { first, last in
+              guard isCurrentContext() else { return }
+              if let batchItem {
+                guard let batchIntentID else { return }
+                model.applyTranscriptBatch(
+                  from: first, to: last, of: batchItem, intentID: batchIntentID)
+              } else {
+                model.excludeTranscriptRange(from: first, to: last, of: selected)
+              }
+            },
+            scrollOffset: tabScrollBinding(for: .transcript),
+            onViewportAnchor: { model.transcriptViewportSeconds = $0 },
+            // 读取期间挂载的是空正文，等真实内容到达再让 TextKit 消费定位。
+            jumpRequest: isLoadingArtifacts && model.transcriptJumpRequest?.isLibrarySearchHit == true
+              ? .constant(nil) : $model.transcriptJumpRequest
+          )
+          // Esc 先退搜索,再沿用 0.7 的“清选段 → 清高亮”顺序。
+          // 输入框内的 Esc 在字段级先行消费。
+          .onExitCommand {
+            handleLibraryExitCommand()
+          }
+        } else if model.tab == .inMeeting {
+          inMeetingPage(selected)
+        } else {
+          MeetingDocumentView(
+            document: model.document(for: selected, tab: model.tab),
+            scrollOffset: tabScrollBinding(for: model.tab)
+          )
+        }
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .environment(\.meetingClockUsesHours, (selected.endedAt.map(selected.recordedDuration(until:)) ?? 0) >= 3_600)
+      .disabled(isLoadingArtifacts)
+      .accessibilityHidden(isLoadingArtifacts)
+      .overlay {
+        if isLoadingArtifacts {
+          VStack(spacing: Tokens.V1.Space.xs) {
+            ProgressView()
+            Text("正在读取会议内容…")
+              .font(Tokens.V1.Text.meta.font)
+              .foregroundStyle(Tokens.V1.Color.ink3)
+          }
+          .padding(Tokens.V1.Space.md)
+          .background(
+            RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
+              .fill(Tokens.V1.Color.raised)
+          )
+          .runtimeAccessibilityIdentifier("library.loading-detail-content")
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(Tokens.V1.Color.paper)
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+  }
+
   /// 「这场会」(meeting-recap 票 02):最新中文版有结构时同页阅读;英文版、中文历史版本、
   /// 生成中草稿与没有结构的纪要只画所选正文,不混入最新结构、行动和待办候选。
   @ViewBuilder
@@ -258,6 +255,9 @@ extension MeetingLibraryView {
       // 内部核对工作台开着时整块交给正文 pane(它自带工作台),不被同页阅读挡住。
       if let reading, readsRecap {
         let key = meetingPageKey(for: item, block: .recap)
+        let previewKey = key.map {
+          MeetingPageMemory.Key(directory: $0.directory, edition: $0.edition, block: .actionPreview)
+        }
         let actions = RecapActionInput(
           recap: reading.recap, meetingID: item.meetingID, editable: true, references: reading.references)
         MeetingRecapPage(
@@ -268,6 +268,7 @@ extension MeetingLibraryView {
           durationSeconds: item.endedAt.map(item.recordedDuration(until:)),
           onJumpToTranscript: model.jumpToTranscript,
           scrollOffset: meetingPageMemory.offset(for: key),
+          actionPreviewOffset: meetingPageMemory.offset(for: previewKey),
           expanded: meetingPageMemory.expansion(for: key),
           quoteSource: reading.quoteRecap,
           actionInput: actions, todos: todoPage, actionOutputs: AnyView(actionOutputs(item)),
@@ -475,7 +476,7 @@ extension MeetingLibraryView {
     } label: {
       if showsIndicator {
         HStack(spacing: Tokens.V1.Space.s2xs) {
-          Text("导出会议包")
+          Label("导出会议包", systemImage: "square.and.arrow.up")
           Image(systemName: "chevron.down")
             .imageScale(.small)
             .accessibilityHidden(true)
@@ -592,11 +593,19 @@ extension MeetingLibraryView {
     return "排除态：\(parts.joined(separator: " · "))（灰显保留）"
   }
 
-  func selectPostMeetingChapter(_ topicID: UUID) {
-    guard let topic = model.selectedHistoryTopics.first(where: { $0.id == topicID }) else {
-      return
-    }
-    guard let seconds = ChapterNavigation.startSeconds(for: topic) else { return }
+  private func transcriptChapters(for item: MeetingLibraryItem, room: CGFloat) -> [SummaryTopic] {
+    guard model.tab == .transcript, !showsSpeakerNaming,
+      room >= Tokens.V1.Size.meetingTocWidth, model.hasContent(for: item, tab: .transcript)
+    else { return [] }
+    let topics = model.selectedHistoryTopics
+    return topics.contains { ChapterNavigation.startSeconds(for: $0) != nil } ? topics : []
+  }
+
+  // 旧 Markdown 留痕每次解析会生成新的话题 ID，直接使用所点章节的时间。
+  func selectPostMeetingChapter(_ topic: SummaryTopic, item: MeetingLibraryItem, revision: Int) {
+    guard model.isCurrentTranscriptUIContext(for: item, revision: revision),
+      !model.isTranscriptBatchSelecting, let seconds = ChapterNavigation.startSeconds(for: topic)
+    else { return }
     isShowingChapterDirectory = false
     closeTranscriptSearch()
     model.jumpToTranscript(seconds)
@@ -644,25 +653,24 @@ extension MeetingLibraryView {
   /// 右栏按页签分派。每一页的右栏只放**你在这一页会用到的东西**:
   ///
   /// - 这场会：清单随正文阅读，右栏只接手已打开的处理表单。
-  /// - 完整转写:认名——按需打开,不常驻。这一页的活是「找那句话」,
-  ///   平时整栏不画,正文占满,不做成一个跳到底的长条。
+  /// - 完整转写：有空间时并排展示章节，核对发言人时原位替换。
   /// - 会中记录:补充记录——左边是机器记的,右边是你写的,并排对着看。
   ///
   /// owner 2026-09-20 走查:「右侧栏不会跟着转到转写这里…这个体验又不一致」。
   @ViewBuilder
-  func detailRail(_ item: MeetingLibraryItem) -> some View {
+  func detailRail(_ item: MeetingLibraryItem, chapters: [SummaryTopic], room: CGFloat) -> some View {
     // 英文版、中文历史版本与生成中草稿只读所选正文:待办候选属于最新中文成功稿,不跟着挂在旁边。
     if let todoPage, model.canProcessActions(item), let detail = model.artifactCache[item.id] {
       let source = ActionNameSource(detail)
-      MeetingCandidateRailSwitch(
-        page: todoPage, meetingID: item.meetingID,
-        transcriptFingerprint: source.candidateFingerprint,
-        references: source.references, onJump: model.jumpToTranscript
-      ) {
-        normalDetailRail(item)
+      MeetingCandidateRailSwitch(page: todoPage, meetingID: item.meetingID) {
+        MeetingCandidateEditorRail(
+          model: todoPage, transcriptFingerprint: source.candidateFingerprint,
+          references: source.references, onJump: model.jumpToTranscript)
+      } normal: {
+        normalDetailRail(item, chapters: chapters, room: room)
       }
     } else {
-      normalDetailRail(item)
+      normalDetailRail(item, chapters: chapters, room: room)
     }
   }
 
@@ -673,13 +681,22 @@ extension MeetingLibraryView {
   }
 
   @ViewBuilder
-  func normalDetailRail(_ item: MeetingLibraryItem) -> some View {
+  func normalDetailRail(_ item: MeetingLibraryItem, chapters: [SummaryTopic], room: CGFloat) -> some View {
     switch model.tab {
     case .transcript:
       // 认名开着时正文保持原宽、可读可滚,一边扫正文一边填名
       // (owner 2026-09-20:「我认名一定是在下面看」)。
       if showsSpeakerNaming {
         speakerNamingRail(item)
+      } else if !chapters.isEmpty {
+        let revision = model.transcriptContextRevision
+        TranscriptChapterRail(
+          topics: chapters, width: min(room, Tokens.V1.Size.meetingRailWidth),
+          isSelecting: model.isTranscriptBatchSelecting
+        ) { topic in
+          selectPostMeetingChapter(topic, item: item, revision: revision)
+        }
+        .id(item.id)
       }
     case .inMeeting:
       inMeetingNotesRail(item)
@@ -699,7 +716,7 @@ extension MeetingLibraryView {
             .labelStyle(.titleAndIcon)
             .frame(maxWidth: .infinity)
         }
-        .buttonStyle(.v1Primary)
+        .buttonStyle(.v1Quiet)
         .disabled(model.actionItemsCopyText(for: item) == nil)
         .runtimeAccessibilityIdentifier("library.copy-actions")
         .help(model.actionItemsCopyDisabledHelp(for: item) ?? "复制这场会议的结构化行动清单")
@@ -773,7 +790,7 @@ struct RecapOutputRequest: Identifiable {
 /// 「这场会」的阅读记忆:只属于一场;按语言、实际版本与正文块分开记位置和展开态。
 @MainActor @Observable
 final class MeetingPageMemory {
-  enum Block { case recap, quickDraft, document }
+  enum Block { case recap, actionPreview, quickDraft, document }
   struct Key: Hashable {
     let directory: String
     let edition: MinutesEdition

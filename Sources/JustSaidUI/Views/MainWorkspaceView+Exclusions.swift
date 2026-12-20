@@ -22,8 +22,7 @@ extension MainWorkspaceView {
     ExclusionUI.openRange(in: exclusionRanges)
   }
 
-  /// 每次写入后与换场时重读。实时过滤由 `LiveSummaryFeed.ingest` 每轮自己读盘,
-  /// 这里的 @State 只服务呈现(灰显/细带/开关态),不需要更快。
+  /// 追标与撤销可发生在静默或暂停中，立即同步小结的依据，不能等下一句话。
   func reloadExclusionState() {
     guard
       let paths = currentMeetingPaths(),
@@ -33,7 +32,11 @@ extension MainWorkspaceView {
       appCoordinator.isChatExclusionOpen = false
       return
     }
-    exclusionRanges = metadata.excludedRanges ?? []
+    let ranges = metadata.excludedRanges ?? []
+    if exclusionRanges != ranges {
+      exclusionRanges = ranges
+      summaryFeed.ingest(recordingSession.liveSegments, speakerLabels: recordingSession.liveSpeakerLabels)
+    }
     appCoordinator.isChatExclusionOpen = openChatRange != nil
   }
 

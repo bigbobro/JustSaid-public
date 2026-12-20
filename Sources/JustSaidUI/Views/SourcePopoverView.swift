@@ -1,10 +1,7 @@
 import JustSaidCore
 import SwiftUI
 
-/// 溯源弹层内容（E1）：要点→转写片段。外层用系统原生 `.popover` 呈现——
-/// 因此没有沿用 `ui-final-v2.html` 里手绘的绝对定位浮层与关闭按钮（系统弹层自带
-/// 点击外部/Esc 关闭），内容排版仍按 tokens 对齐。
-/// public 与横幅同理：headless 验证弹不出 popover，只能把它单独摆进一页布局探针。
+/// 会中要点对应的原话。由系统弹层负责定位、点击外部和 Esc 关闭。
 public struct SourcePopoverView: View {
   let reference: SummarySourceReference
   let speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel]
@@ -12,6 +9,7 @@ public struct SourcePopoverView: View {
   let onJumpToTranscript: () -> Void
   /// 「存为补充记录」只给弹层打开时右栏所属的那一场(票 02 规则表「旧操作跨场」)。
   @Environment(\.voiceprintSession) private var voiceprint
+  @Environment(\.meetingClockUsesHours) private var usesHours
   @Environment(\.notesEntryAvailability) private var notesAvailability
   @Environment(\.notesEntryOwner) private var notesOwner
   @State private var ownerAtOpen: NotesController.Owner?
@@ -37,26 +35,25 @@ public struct SourcePopoverView: View {
   }
 
   public var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xsm) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       // 标题和「这场会」的原话弹层一样:「原话」加时间(ui-polish B-23)。
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Text("原话")
-          .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
+          .font(Tokens.V1.Text.heading.font)
           .foregroundStyle(Tokens.V1.Color.ink)
-        Text(reference.rangeLabel)
-          .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
+        Text(TopicTimeRangeDisplay.label(reference.rangeLabel, usesHours: usesHours))
+          .font(Tokens.V1.Text.timecode.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
       }
 
-      VStack(alignment: .leading, spacing: Tokens.Spacing.xsm) {
-        ForEach(reference.lines) { line in
-          QuotedLineRow(
-            line: line, speaker: SummaryQuoteSpeaker.name(for: line, labels: speakerLabels,
-              names: voiceprint?.liveVoiceprintNames ?? [:]))
-        }
+      ViewThatFits(in: .vertical) {
+        quotations.fixedSize(horizontal: false, vertical: true)
+        ScrollView { quotations }
       }
+      .frame(maxHeight: Tokens.V1.Size.liveTranscriptMaxHeight)
+      .fixedSize(horizontal: false, vertical: true)
 
-      Divider()
+      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
 
       HStack(spacing: Tokens.V1.Space.md) {
         if let onSaveAsNote {
@@ -84,11 +81,11 @@ public struct SourcePopoverView: View {
         .runtimeAccessibilityIdentifier("source.jump-transcript")
       }
       .buttonStyle(.textAction)
-      .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
+      .font(Tokens.V1.Text.strong.font)
       .foregroundStyle(Tokens.V1.Color.accent)
     }
-    .padding(Tokens.Spacing.smd)
-    .frame(width: Tokens.Layout.sourcePopoverWidth)
+    .padding(Tokens.V1.Space.md)
+    .frame(width: Tokens.V1.Size.sideWidth)
     .runtimeAccessibilityIdentifier("source-popover")
     .onAppear {
       guard !capturedOwner else { return }
@@ -96,12 +93,24 @@ public struct SourcePopoverView: View {
       capturedOwner = true
     }
   }
+
+  private var quotations: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      ForEach(reference.lines) { line in
+        QuotedLineRow(
+          line: line, speaker: SummaryQuoteSpeaker.name(for: line, labels: speakerLabels,
+            names: voiceprint?.liveVoiceprintNames ?? [:]))
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
 }
 
 private struct QuotedLineRow: View {
   let line: SummaryQuotedLine
   let speaker: String
   @Environment(\.textScale) private var textScale
+  @Environment(\.meetingClockUsesHours) private var usesHours
 
   private var speakerColor: Color {
     line.source == .me ? Tokens.V1.Color.me : Tokens.V1.Color.ink2
@@ -109,18 +118,19 @@ private struct QuotedLineRow: View {
 
   /// 引文行与「这场会」原话弹层(`OriginalQuoteLine`)同一画法:说话人加粗、时间 ink-3,不画小圆点。
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-      HStack(spacing: Tokens.Spacing.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Text(speaker)
-          .font(.system(size: Tokens.FontSize.secondary, weight: .bold))
+          .font(Tokens.V1.Text.strong.font)
           .foregroundStyle(speakerColor)
-        Text(ElapsedTime.shortLabel(line.timestamp))
-          .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
+        Text(MeetingClock.label(seconds: line.timestamp, usesHours: usesHours))
+          .font(Tokens.V1.Text.timecode.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
       }
       Text(line.text)
-        .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-        .foregroundStyle(Tokens.V1.Color.ink2)
+        .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+        .foregroundStyle(Tokens.V1.Color.content)
+        .fixedSize(horizontal: false, vertical: true)
     }
     .accessibilityElement(children: .combine)
   }

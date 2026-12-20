@@ -1,18 +1,6 @@
 import SwiftUI
 
-/// 壳里每一页的顶栏:页名在左、这一页的动作在右、底下一条分割线。
-///
-/// 2026-09-21 收口。此前三页各写各的,owner 走查时看出来了:
-///
-/// | 页 | 分割线 | 高度 |
-/// | --- | --- | --- |
-/// | 首页 | 栏**外**一个兄弟 Rectangle | 固定 52 |
-/// | 会议库 | 栏**内** overlay | 固定 52 |
-/// | 设置 | **没有** | `minHeight` + 垂直 padding,会超过 52 |
-///
-/// 线在栏内还是栏外,决定它是否被栏的背景盖住、是否跟着栏的横向 padding;
-/// `minHeight` 则让设置页的顶栏比另外两页高一点点——切页时那条横线会跳。
-/// 页名的字号本来就一致(`barTitle`),不一致的是这两样。
+/// 顶栏在固定高度内完成布局和底部分隔，切页时保持同一条基线。
 public struct WorkspaceTopBar<Trailing: View>: View {
   let title: String
   /// 页名右边那句小字:首页的日期、会议库的「N 场」。没有就不画。
@@ -44,8 +32,9 @@ public struct WorkspaceTopBar<Trailing: View>: View {
       Spacer(minLength: Tokens.V1.Space.sm)
       trailing()
     }
-    .padding(.horizontal, Tokens.V1.Space.md)
-    // 固定 52,不用 minHeight:切页时那条横线不能跳。
+    .reservingRailToggle()
+    .padding(.leading, Tokens.V1.Space.lg)
+    .padding(.trailing, Tokens.V1.Space.md)
     .frame(height: Tokens.V1.Size.barHeight)
     .background(Tokens.V1.Color.paper)
     // 线画在栏内底边:跟着栏的背景与横向范围走,三页才对得齐。
@@ -60,5 +49,25 @@ public struct WorkspaceTopBar<Trailing: View>: View {
 extension WorkspaceTopBar where Trailing == EmptyView {
   public init(_ title: String, detail: String? = nil) {
     self.init(title, detail: detail, trailing: { EmptyView() })
+  }
+}
+
+/// 首页、会议库与待办沿用各自的查询与焦点，只共享搜索框表面。
+struct WorkspaceSearchField: ViewModifier {
+  let focused: Bool
+
+  func body(content: Content) -> some View {
+    content
+      .foregroundStyle(Tokens.V1.Color.ink3)
+      .padding(.horizontal, Tokens.V1.Space.sm)
+      .frame(width: Tokens.V1.Size.searchFieldWidth, height: Tokens.V1.Size.control)
+      .background(Tokens.V1.Color.panel, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+      .overlay {
+        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+          .strokeBorder(
+            focused ? Tokens.V1.Color.focus : Tokens.V1.Color.rule,
+            lineWidth: focused ? Tokens.V1.Size.focusWidth : Tokens.V1.Size.controlRuleWidth)
+          .allowsHitTesting(false)
+      }
   }
 }

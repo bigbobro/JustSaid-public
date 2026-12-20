@@ -53,6 +53,7 @@ final class MeetingQAController: ObservableObject {
   @Published private(set) var hasPastMinutes = false
   /// 每一问取模型客户端的地方。验证程序换成离线桩,生产不改。
   var makeClient: ((ProviderSettingsStore) throws -> any LLMClient)?
+  let focus = MeetingFocusController()
   private var invalidated = false
   private var attempt: UInt64 = 0
 
@@ -140,6 +141,7 @@ final class MeetingQAController: ObservableObject {
 
   func cancel() {
     invalidated = true
+    focus.invalidate()
     task?.cancel()
     task = nil
   }
@@ -285,6 +287,10 @@ final class MeetingQAControllerRegistry {
     } else {
       pendingFocus = true
     }
+  }
+
+  func suspendPersonalViews() {
+    current?.focus.suspendAll()
   }
 
   func consumePendingFocus(into controller: MeetingQAController) {

@@ -49,14 +49,14 @@ extension MeetingLibraryView {
     {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         if isTranscriptSearchPresented {
-          HStack(spacing: Tokens.Spacing.xs) {
+          HStack(spacing: Tokens.V1.Space.s2xs) {
             Image(systemName: "magnifyingglass")
-              .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-              .foregroundStyle(Tokens.Color.ink4)
+              .font(.system(size: Tokens.V1.Text.label.size, weight: .semibold))
+              .foregroundStyle(Tokens.V1.Color.ink3)
               .accessibilityHidden(true)
             TextField("搜索完整转写", text: $transcriptSearchQuery)
               .textFieldStyle(.plain)
-              .font(.system(size: Tokens.FontSize.uiEmphasis))
+              .font(.system(size: Tokens.V1.Text.body.size))
               .focused($isTranscriptSearchFocused)
               .onKeyPress(.escape) {
                 closeTranscriptSearch()
@@ -74,22 +74,22 @@ extension MeetingLibraryView {
               closeTranscriptSearch()
             } label: {
               Image(systemName: "xmark")
-                .font(.system(size: Tokens.FontSize.micro, weight: .bold))
+                .font(.system(size: Tokens.V1.Text.micro.size, weight: .bold))
             }
             .buttonStyle(.iconHover)
             .accessibilityLabel("关闭转写搜索")
             .runtimeAccessibilityIdentifier("transcript.search.close")
           }
-          .padding(.horizontal, Tokens.Spacing.sm)
-          .padding(.vertical, Tokens.Spacing.xsm)
+          .padding(.horizontal, Tokens.V1.Space.sm)
+          .padding(.vertical, Tokens.V1.Space.xs)
           .background(
-            Tokens.Color.cardWash,
-            in: RoundedRectangle(cornerRadius: Tokens.Radius.widget)
+            Tokens.V1.Color.panel,
+            in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
           )
           .overlay(
-            RoundedRectangle(cornerRadius: Tokens.Radius.widget)
+            RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
               .stroke(
-                isTranscriptSearchFocused ? Tokens.Color.ac : Tokens.Color.line,
+                isTranscriptSearchFocused ? Tokens.V1.Color.accent : Tokens.V1.Color.rule,
                 lineWidth: 1
               )
           )
@@ -106,14 +106,14 @@ extension MeetingLibraryView {
         }
         if let exclusionError = model.exclusionError {
           Text(exclusionError)
-            .font(.system(size: Tokens.FontSize.secondary))
-            .foregroundStyle(Tokens.Color.warn)
+            .font(.system(size: Tokens.V1.Text.meta.size))
+            .foregroundStyle(Tokens.V1.Color.warn)
             .fixedSize(horizontal: false, vertical: true)
         }
         if let overrideError {
           Text(overrideError)
-            .font(.system(size: Tokens.FontSize.secondary))
-            .foregroundStyle(Tokens.Color.warn)
+            .font(.system(size: Tokens.V1.Text.meta.size))
+            .foregroundStyle(Tokens.V1.Color.warn)
             .fixedSize(horizontal: false, vertical: true)
         }
         // 高亮常驻条与「只看」同款纪律:隐蔽状态必须可见。两者互斥(model 里结算),

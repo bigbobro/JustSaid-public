@@ -438,6 +438,7 @@ struct RecapActionRow: View {
   var onReveal: (() -> Void)? = nil
 
   @Environment(\.recapActionQuote) private var quote
+  @Environment(\.textScale) private var textScale
   private var item: SummaryActionItem { entry.item }
   private var rowID: String { "recap.actions.\(place.key).\(entry.id)" }
 
@@ -447,7 +448,7 @@ struct RecapActionRow: View {
     RecapLine(
       reservesTagColumn: place != .list,
       text: Text(input.render(item.text))
-        .font(Tokens.V1.Text.body.font)
+        .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
         .foregroundStyle(place == .list ? Tokens.V1.Color.ink : Tokens.V1.Color.ink2),
       quote: quote.map { AnyView($0(item).runtimeAccessibilityIdentifier("\(rowID).quote")) },
       marks: marks,
@@ -539,6 +540,98 @@ struct RecapActionRow: View {
   }
 }
 
+/// 与正文使用同一版行动及候选快照。只给主操作，批量处理仍在正文。
+struct RecapActionPreview: View {
+  let input: RecapActionInput
+  let todos: TodoPageModel?
+  let scrollOffset: Binding<CGFloat>?
+  let openList: () -> Void
+  @State private var contentHeight: CGFloat?
+  @Environment(\.textScale) private var textScale
+  @Environment(\.recapActionQuote) private var quote
+
+  var body: some View {
+    RecapCandidateReader(todos: todos) { snapshot in
+      let board = input.board(snapshot)
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+        Button(action: openList) {
+          HStack(spacing: Tokens.V1.Space.xs) {
+            Text("行动清单").font(Tokens.V1.Text.strong.font)
+            Text("\(board.entries.count)").font(Tokens.V1.Text.meta.font)
+              .padding(.horizontal, Tokens.V1.Space.s2xs)
+              .background(Tokens.V1.Color.paper3, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs))
+            Spacer(minLength: .zero)
+            Image(systemName: "arrow.down").font(Tokens.V1.Text.meta.font)
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("定位到正文行动清单")
+        .runtimeAccessibilityIdentifier("recap.preview.open")
+        ScrollView {
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+            ForEach(board.entries) { entry in
+              if entry.id != board.entries.first?.id { Divider() }
+              let item = entry.item
+              VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+                HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+                  Text(RecapActionBoard.ownerText(item).map(input.render) ?? "负责人待确认")
+                    .font(Tokens.V1.Text.strong.font)
+                  Spacer(minLength: .zero)
+                  Text(item.deadline.map(input.render) ?? "时限未提及")
+                    .font(Tokens.V1.Text.meta.font)
+                    .foregroundStyle(item.deadline == nil ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+                }
+                Text(input.render(item.text))
+                  .readingText(Tokens.V1.Text.label, size: textScale.size(Tokens.V1.Text.label.size))
+                  .fixedSize(horizontal: false, vertical: true)
+                  .textSelection(.enabled)
+                if entry.ambiguous || item.evidence == .toVerify {
+                  Text("待核").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.warn)
+                }
+                HStack(spacing: Tokens.V1.Space.s2xs) {
+                  if let quote { quote(item) }
+                  Spacer(minLength: .zero)
+                  if board.interactive, let todos, case .pending(let pending) = entry.state, pending.addable {
+                    CandidatePrimaryButton(pending: pending, todos: todos)
+                      .buttonStyle(.v1Quiet)
+                      .disabled(board.locked)
+                      .runtimeAccessibilityIdentifier("recap.preview.add.\(entry.id)")
+                  } else if let status = RecapCandidateSide.stateText(entry.state) {
+                    Text(status.text).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+                  }
+                }
+              }
+            }
+          }
+        }
+        .rememberedScrollOffset(scrollOffset, versionedDocument: true)
+        .onScrollGeometryChange(for: CGFloat.self) { $0.contentSize.height } action: { _, height in
+          contentHeight = height > 0 ? height : nil
+        }
+        .frame(maxHeight: contentHeight)
+      }
+      .padding(.horizontal, Tokens.V1.Space.sm)
+      .padding(.vertical, Tokens.V1.Space.xs)
+    }
+  }
+}
+
+private struct CandidatePrimaryButton: View {
+  let pending: RecapPendingCandidate
+  let todos: TodoPageModel
+
+  var body: some View {
+    Button(pending.needsReview ? "核对" : (pending.quickAdd ? "加入待办" : "补全后加入")) {
+      if pending.needsReview || pending.quickAdd {
+        todos.beginCandidatePrimary(pending.id)
+      } else if todos.candidateSurface == .meeting {
+        todos.beginCandidateClean([pending.id])
+      }
+    }
+  }
+}
+
 /// 一行右侧：处理状态，处理时再给对应按钮。按钮全部走候选会话已有的动作。
 struct RecapCandidateSide: View {
   var state: RecapCandidateState
@@ -608,14 +701,7 @@ struct RecapCandidateSide: View {
             .buttonStyle(.v1Quiet)
             .runtimeAccessibilityIdentifier("recap.actions.edit.\(id.uuidString)")
         }
-        Button(pending.needsReview ? "核对" : (pending.quickAdd ? "加入待办" : "补全后加入")) {
-          // 有提示（编号冲突等）时 quickAdd 已关掉：一律打开表单，不走一键加入。
-          if pending.needsReview || pending.quickAdd {
-            todos.beginCandidatePrimary(id)
-          } else if todos.candidateSurface == .meeting {
-            todos.beginCandidateClean([id])
-          }
-        }
+        CandidatePrimaryButton(pending: pending, todos: todos)
         .buttonStyle(.v1Outline)
         .runtimeAccessibilityIdentifier(
           "recap.actions.\(pending.needsReview ? "review" : "add").\(id.uuidString)")

@@ -523,7 +523,9 @@ public enum SummaryMarkdownRenderer {
       // 只认 markdown 表格。换成 Mermaid 之后整段会掉进 `fallbackBullets` ——
       // 连 ``` 围栏都变成要点文本,恢复结果比今天(退成 `.table`)更差,而留痕
       // 又从不外发,拿不到 Mermaid 的好处。要改先写 Mermaid 解析器,那是另一单。
-      // 表本身与归一化层的降级形态**同一张**(从 / 关系 / 到),不另发明第二种投影。
+      if let evidence = flowEvidenceTable(nodes: nodes, edges: edges) {
+        return ["### \(TextAssetSanitizer.sanitize(title))", ""] + evidence
+      }
       let titleByID = Dictionary(
         nodes.map { ($0.nodeID, $0.title) },
         uniquingKeysWith: { first, _ in first }
@@ -544,6 +546,34 @@ public enum SummaryMarkdownRenderer {
       }
       return lines
     }
+  }
+
+  /// 一个表保住分组、原话和改口，兼容缺 sidecar 时仅识别首张表的旧恢复逻辑。
+  static func flowEvidenceTable(nodes: [SummaryFlowNode], edges: [SummaryFlowEdge]) -> [String]? {
+    guard nodes.contains(where: { $0.group != nil || $0.decision == true })
+      || edges.contains(where: { $0.anchor != nil || $0.status != nil || $0.revision != nil })
+    else { return nil }
+    func row(_ cells: [String]) -> String {
+      "| " + cells.map(sanitizedTableCell).joined(separator: " | ") + " |"
+    }
+    var lines = edges.isEmpty
+      ? ["| 组件 | 所属层 | 原话 |", "| --- | --- | --- |"]
+      : ["| 从 | 关系 | 到 | 原话 |", "| --- | --- | --- | --- |"]
+    let byID = Dictionary(nodes.map { ($0.nodeID, $0.title) }, uniquingKeysWith: { first, _ in first })
+    for node in nodes {
+      let detail = [node.title, node.detail, node.evidence?.text].compactMap { $0 }.joined(separator: "，")
+      var cells = [detail, node.group ?? "", node.anchor?.timecode ?? ""]
+      if !edges.isEmpty {
+        let role = node.group != nil ? "所属层" : (node.decision == true ? "判断" : "节点")
+        cells.insert(role, at: 1)
+      }
+      lines.append(row(cells))
+    }
+    for edge in edges {
+      lines.append(row([byID[edge.from] ?? edge.from, edge.relationText, byID[edge.to] ?? edge.to,
+        edge.anchor?.timecode ?? ""]))
+    }
+    return lines
   }
 
   private static func sanitizedTableCell(_ value: String) -> String {

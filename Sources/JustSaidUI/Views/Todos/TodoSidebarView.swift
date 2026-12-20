@@ -30,7 +30,7 @@ struct TodoSidebarView: View {
           // 一个客户都没有时组名也不画：只剩一个标题等于一块空栏（README「第二面板」）。
           if !model.clients.isEmpty {
             HStack {
-              Text("客户").font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
+              Text("客户").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
               Spacer()
               if model.selectedClient != nil {
                 Button("全部") { model.chooseClient(nil) }
@@ -115,7 +115,7 @@ struct TodoSidebarView: View {
         Spacer(minLength: Tokens.V1.Space.s2xs)
         // 计数为 0 不画；待补全、逾期有数时用提醒色（ui-polish C-19）。
         if count > 0 {
-          Text("\(count)").monospacedDigit().font(Tokens.V1.Text.micro.font)
+          Text("\(count)").monospacedDigit().font(Tokens.V1.Text.meta.font)
             .foregroundStyle(warnsCount ? AnyShapeStyle(Tokens.V1.Color.warn) : AnyShapeStyle(.foreground))
         }
       }

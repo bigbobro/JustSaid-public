@@ -6,7 +6,7 @@ import SwiftUI
 /// `docs/design-system/README.md`「表达方式(七种)」的徽标一行；英文代号只留在内部与导出
 /// (`SummaryVisualization.badgeLabel`)。
 enum SummaryWidgetKind {
-  case steps, table, timeline, tree, nums, chain, flow
+  case steps, table, timeline, tree, nums, chain, flow, architecture, workflow
 
   var badgeText: String {
     switch self {
@@ -17,11 +17,13 @@ enum SummaryWidgetKind {
     case .nums: return "数字"
     case .chain: return "因果"
     case .flow: return "流程"
+    case .architecture: return "架构图"
+    case .workflow: return "流程图"
     }
   }
 }
 
-/// E3 三类可视化部件的容器外壳（`.wg`/`.wgh`/`.wgb`）：标题 + 类型徽标 + 内容。
+/// 可视化部件共用标题、类型标签和上边界。
 struct SummaryWidgetContainer<Content: View>: View {
   let title: String
   let kind: SummaryWidgetKind
@@ -29,11 +31,12 @@ struct SummaryWidgetContainer<Content: View>: View {
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
-      HStack(spacing: Tokens.Spacing.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      HStack(spacing: Tokens.V1.Space.xs) {
         Text(title)
-          .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .semibold))
-          .foregroundStyle(Tokens.V1.Color.ink2)
+          .readingText(Tokens.V1.Text.heading, size: textScale.size(Tokens.V1.Text.heading.size))
+          .fixedSize(horizontal: false, vertical: true)
+          .foregroundStyle(Tokens.V1.Color.ink)
         // 部件类型是类型标签,和「这场会」行首那枚同一个组件(ui-polish E-06)。
         RecapTypeTag(label: kind.badgeText)
       }
@@ -60,6 +63,7 @@ struct StepsWidgetView: View {
   let title: String
   let items: [SummaryStepItem]
   var onJumpToTranscript: ((TimeInterval) -> Void)?
+  @Environment(\.textScale) private var textScale
 
   var body: some View {
     SummaryWidgetContainer(title: title, kind: .steps) {
@@ -81,7 +85,7 @@ struct StepsWidgetView: View {
   @ViewBuilder
   private func stepsTrack(expandsToFit: Bool) -> some View {
     if expandsToFit {
-      StepsHorizontalLayout(itemCount: items.count) {
+      StepsHorizontalLayout(itemCount: items.count, minimumCardWidth: 8 * textScale.size(Tokens.V1.Text.strong.size)) {
         stepsTrackContent(expandsToFit: true)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -110,7 +114,7 @@ struct StepsWidgetView: View {
     VStack(alignment: .leading, spacing: 0) {
       ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
         if index > 0 {
-          StepConnector(vertical: true)
+          StepConnector(vertical: true).padding(.leading, Tokens.V1.Space.sm)
         }
         StepBox(
           item: item,
@@ -127,13 +131,9 @@ struct StepsWidgetView: View {
 /// 首选项，普通 HStack 的无限宽 frame 会被误判为永远不适配；这个 Layout
 /// 在有限提案下直接把卡片分配到可用宽度，只有小于最小卡宽时才让外层选择纵向形态。
 private struct StepsHorizontalLayout: Layout {
-  private let itemCount: Int
-  private let minimumCardWidth: CGFloat = 112
-  private let connectorWidth: CGFloat = 17
-
-  init(itemCount: Int) {
-    self.itemCount = itemCount
-  }
+  let itemCount: Int
+  let minimumCardWidth: CGFloat
+  private let connectorWidth = Tokens.V1.Space.md
 
   func sizeThatFits(
     proposal: ProposedViewSize,
@@ -203,11 +203,11 @@ private struct StepBox: View {
     Group {
       if expandsToFit {
         cardContent
-          .frame(minWidth: 112, maxWidth: .infinity, alignment: .leading)
+          .frame(maxWidth: .infinity, alignment: .leading)
       } else {
         // 溢出轨道内使用确定宽度，正文才会在卡片内部换行，而不是按理想宽度测量后被截断。
         cardContent
-          .frame(width: 180, alignment: .leading)
+          .frame(width: 12 * textScale.size(Tokens.V1.Text.body.size), alignment: .leading)
       }
     }
     // 前置是前提条件,不是要处理的事:中性浅底,不用警示色(ui-polish A-11)。
@@ -215,32 +215,32 @@ private struct StepBox: View {
       item.isPrerequisite ? Tokens.V1.Color.paper2 : Tokens.V1.Color.raised
     )
     .overlay(
-      RoundedRectangle(cornerRadius: Tokens.Radius.control)
-        .stroke(Tokens.V1.Color.rule, lineWidth: 1)
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+        .stroke(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
     )
-    .clipShape(RoundedRectangle(cornerRadius: Tokens.Radius.control))
+    .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
       item.isPrerequisite ? "前置条件：\(item.title)，\(item.detail)" : "\(item.title)，\(item.detail)")
   }
 
   private var cardContent: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       Text(item.title)
-        .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .semibold))
+        .readingText(Tokens.V1.Text.strong, size: textScale.size(Tokens.V1.Text.strong.size))
         .foregroundStyle(Tokens.V1.Color.ink)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
       Text(item.detail)
-        .font(.system(size: textScale.size(Tokens.FontSize.caption)))
+        .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
         .foregroundStyle(Tokens.V1.Color.ink3)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .runtimeAccessibilityIdentifier("summary.widget.steps.body.\(item.id.uuidString)")
       EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
     }
-    .padding(.horizontal, Tokens.Spacing.xsm)
-    .padding(.vertical, Tokens.Spacing.xs)
+    .padding(.horizontal, Tokens.V1.Space.xs)
+    .padding(.vertical, Tokens.V1.Space.xs)
   }
 }
 
@@ -253,47 +253,11 @@ private struct StepConnector: View {
   }
 
   var body: some View {
-    Group {
-      if vertical {
-        VStack(spacing: 0) {
-          Rectangle()
-            .fill(Tokens.Color.ink4)
-            .frame(width: 1, height: 9)
-          Chevron()
-            .stroke(
-              Tokens.Color.ink4,
-              style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round)
-            )
-            .rotationEffect(.degrees(90))
-            .frame(width: 4, height: 4)
-        }
-        .frame(width: 4, height: 17)
-      } else {
-        HStack(spacing: 0) {
-          Rectangle()
-            .fill(Tokens.Color.ink4)
-            .frame(width: 9, height: 1)
-          Chevron()
-            .stroke(
-              Tokens.Color.ink4,
-              style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round)
-            )
-            .frame(width: 4, height: 4)
-        }
-        .frame(width: 17)
-      }
-    }
-    .accessibilityHidden(true)
-  }
-}
-
-private struct Chevron: Shape {
-  func path(in rect: CGRect) -> Path {
-    var path = Path()
-    path.move(to: CGPoint(x: 0, y: 0))
-    path.addLine(to: CGPoint(x: rect.width, y: rect.height / 2))
-    path.addLine(to: CGPoint(x: 0, y: rect.height))
-    return path
+    Image(systemName: vertical ? "arrow.down" : "arrow.right")
+      .font(Tokens.V1.Text.meta.font)
+      .foregroundStyle(Tokens.V1.Color.controlRule)
+      .frame(width: Tokens.V1.Space.md, height: Tokens.V1.Space.md)
+      .accessibilityHidden(true)
   }
 }
 
@@ -306,28 +270,28 @@ struct TableWidgetView: View {
 
   var body: some View {
     SummaryWidgetContainer(title: title, kind: .table) {
-      Grid(alignment: .leading, horizontalSpacing: 7, verticalSpacing: 0) {
+      Grid(alignment: .topLeading, horizontalSpacing: Tokens.V1.Space.sm, verticalSpacing: 0) {
         GridRow {
           ForEach(Array(table.headers.enumerated()), id: \.offset) { _, header in
             Text(header)
-              .font(.system(size: textScale.size(Tokens.FontSize.caption), weight: .semibold))
-              .foregroundStyle(Tokens.Color.ink3)
-              .padding(.vertical, Tokens.Spacing.xxs)
+              .readingText(Tokens.V1.Text.strong, size: textScale.size(Tokens.V1.Text.strong.size))
+              .foregroundStyle(Tokens.V1.Color.ink2)
+              .padding(.vertical, Tokens.V1.Space.s2xs)
           }
         }
         Divider().gridCellColumns(max(table.headers.count, 1))
         ForEach(table.rows) { row in
           GridRow {
             ForEach(Array(row.cells.enumerated()), id: \.offset) { index, cell in
-              VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
+              VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
                 RichText(cell)
-                  .font(.system(size: textScale.size(Tokens.FontSize.ui)))
-                  .foregroundStyle(Tokens.Color.ink2)
+                  .readingText(Tokens.V1.Text.body, size: textScale.size(Tokens.V1.Text.body.size))
+                  .foregroundStyle(Tokens.V1.Color.ink2)
                   .runtimeAccessibilityIdentifier(
                     "summary.widget.table.body.\(row.id.uuidString).\(index)"
                   )
                 if index == row.cells.count - 1 {
-                  HStack(spacing: Tokens.Spacing.xxs) {
+                  HStack(spacing: Tokens.V1.Space.s2xs) {
                     EvidenceBadge(mark: row.evidence)
                     // 末列本身就是「锚点」列时,单元格里已经写着 00:22:09,再追加一颗
                     // 同一时间的锚点按钮就是同一个时间戳写两遍
@@ -338,7 +302,7 @@ struct TableWidgetView: View {
                   }
                 }
               }
-              .padding(.vertical, Tokens.Spacing.xxs)
+              .padding(.vertical, Tokens.V1.Space.s2xs)
             }
           }
           Divider().gridCellColumns(max(table.headers.count, 1))
@@ -349,16 +313,13 @@ struct TableWidgetView: View {
 }
 
 /// timeline 部件：部件级里程碑时间线（与历史区自身的时间线是两回事）。
-/// ui-final-v2.html 未给出该类型的像素示例，样式按既有 token 语言（细轴 + 节点）延伸；
-/// 详见实施报告“待设计确认”。
 struct TimelineWidgetView: View {
   let title: String
   let items: [SummaryTimelineItem]
   var onJumpToTranscript: ((TimeInterval) -> Void)?
 
   /// 单行直接铺排的里程碑数上限（SHA-55）。超过就套横向滚动（与 steps/chain
-  /// 同款），列与脊线按内容理想宽度排布，不再被均分压扁。≤4 保持既有单行
-  /// 弹性脊线形态——裸列无宽度约束、脊线弹性拉伸都是旧数据像素的一部分。
+  /// 同款），列与脊线按内容理想宽度排布。短时间线放不下时转为纵向。
   private static let singleRowLimit = 4
 
   var body: some View {
@@ -390,7 +351,8 @@ struct TimelineWidgetView: View {
           TimelineSpineSegment()
         }
         TimelineColumn(
-          item: item, relation: relation(before: index), onJumpToTranscript: onJumpToTranscript)
+          item: item, relation: relation(before: index), connects: index + 1 < items.count,
+          onJumpToTranscript: onJumpToTranscript)
       }
     }
   }
@@ -411,10 +373,10 @@ struct TimelineWidgetView: View {
 private struct TimelineSpineSegment: View {
   var body: some View {
     Rectangle()
-      .fill(Tokens.Color.acLine)
+      .fill(Tokens.V1.Color.controlRule)
       .frame(minWidth: Tokens.V1.Space.md)
-      .frame(height: 1.5)
-      .padding(.top, Tokens.Spacing.xxs)
+      .frame(height: Tokens.V1.Size.controlRuleWidth)
+      .padding(.top, (Tokens.V1.Space.xs - Tokens.V1.Size.controlRuleWidth) / 2)
   }
 }
 
@@ -423,8 +385,9 @@ private struct TimelineColumn: View {
   let item: SummaryTimelineItem
   /// 上一个节点到这一个的说明,写在日期下一行(ui-polish A-07)。
   var relation: (text: String, identifier: String)? = nil
-  /// 纵排时整行宽,不再钉 180 列宽。
+  /// 纵排时整行宽，横排让时间线从当前标记延伸到下一项。
   var fillsWidth = false
+  var connects = false
   let onJumpToTranscript: ((TimeInterval) -> Void)?
   @Environment(\.textScale) private var textScale
 
@@ -438,31 +401,30 @@ private struct TimelineColumn: View {
     if fillsWidth {
       column.frame(maxWidth: .infinity, alignment: .leading)
     } else if isDeepened {
-      column.frame(width: 180, alignment: .leading)
+      column.frame(width: 12 * textScale.size(Tokens.V1.Text.body.size), alignment: .leading)
     } else {
       column
     }
   }
 
   private var column: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       // 区间条目把圆点换成同色同高的固定宽胶囊。宽度不与区间长短挂钩：
       // timeLabel/interval 是逐字原文（「Q3 内」这类），解析失败时条画多长都是撒谎。
-      if item.interval != nil {
-        RoundedRectangle(cornerRadius: 4)
-          .fill(Tokens.Color.ac)
-          .frame(width: 22, height: 8)
-      } else {
-        Circle()
-          .fill(Tokens.Color.ac)
-          .frame(width: 8, height: 8)
+      ZStack(alignment: .leading) {
+        if connects {
+          Rectangle().fill(Tokens.V1.Color.controlRule)
+            .frame(height: Tokens.V1.Size.controlRuleWidth)
+        }
+        Capsule().fill(Tokens.V1.Color.accent)
+          .frame(width: item.interval == nil ? Tokens.V1.Space.xs : Tokens.V1.Space.lg,
+            height: Tokens.V1.Space.xs)
       }
-      // 等宽槽位与 timeLabel 同规格（9.5 等宽、不走 textScale）：
-      // 等宽数字是定位信息不是正文。两者都给时 interval 在上、timeLabel 在下。
+      // 里程碑的日期和区间不跟随会议正文字号。
       if let interval = item.interval {
         Text(interval)
-          .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(Tokens.V1.Text.timecode.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
           // 定位信息也必须完整可见；列宽不足时在列内换行，不用尾部省略号隐藏原文。
           .fixedSize(horizontal: false, vertical: true)
           .help(interval)
@@ -471,21 +433,20 @@ private struct TimelineColumn: View {
           )
       }
       Text(item.timeLabel)
-        .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
-        .foregroundStyle(Tokens.Color.ink3)
+        .font(Tokens.V1.Text.timecode.font)
+        .foregroundStyle(Tokens.V1.Color.ink2)
         .fixedSize(horizontal: false, vertical: true)
         .help(item.timeLabel)
       if let relation {
-        // 与同列的说明文字同一字号:部件正文还在旧字阶上,按 `type-meta` 12 会比节点标题还大。
         Text(relation.text)
-          .font(.system(size: textScale.size(Tokens.FontSize.caption)))
+          .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
           .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
           .runtimeAccessibilityIdentifier(relation.identifier)
       }
       Text(item.title)
-        .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .medium))
-        .foregroundStyle(Tokens.Color.ink)
+        .readingText(Tokens.V1.Text.strong, size: textScale.size(Tokens.V1.Text.strong.size))
+        .foregroundStyle(Tokens.V1.Color.ink)
         .fixedSize(horizontal: false, vertical: true)
         .runtimeAccessibilityIdentifier(
           "summary.widget.timeline.body.\(item.id.uuidString)"
@@ -493,13 +454,13 @@ private struct TimelineColumn: View {
       // owner 独占一行、不并入 detail：结构化字段要在屏幕上留下自己的证据。
       // 也不做徽章——EvidenceBadge 的词汇是核验状态，owner 不是核验状态。
       if let owner = item.owner {
-        HStack(spacing: Tokens.Spacing.xxs) {
+        HStack(spacing: Tokens.V1.Space.s2xs) {
           Image(systemName: "person")
-            .font(.system(size: Tokens.FontSize.glyphSmall))
-            .foregroundStyle(Tokens.Color.ink2)
+            .font(Tokens.V1.Text.micro.font)
+            .foregroundStyle(Tokens.V1.Color.ink2)
           Text(owner)
-            .font(.system(size: textScale.size(Tokens.FontSize.caption), weight: .medium))
-            .foregroundStyle(Tokens.Color.ink2)
+            .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
+            .foregroundStyle(Tokens.V1.Color.ink2)
             .fixedSize(horizontal: false, vertical: true)
             .layoutPriority(1)
             .help(owner)
@@ -511,8 +472,8 @@ private struct TimelineColumn: View {
       if let detail = item.detail {
         // 详情在列内完整换行；sidecar 是持久化来源，不是隐藏 UI 正文的理由。
         Text(detail)
-          .font(.system(size: textScale.size(Tokens.FontSize.caption)))
-          .foregroundStyle(Tokens.Color.ink3)
+          .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
+          .foregroundStyle(Tokens.V1.Color.ink2)
           .fixedSize(horizontal: false, vertical: true)
           .help(detail)
           .runtimeAccessibilityIdentifier(
@@ -533,7 +494,7 @@ struct TreeWidgetView: View {
 
   var body: some View {
     SummaryWidgetContainer(title: title, kind: .tree) {
-      VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         ForEach(roots) { node in
           TreeNodeView(
             node: node,
@@ -553,34 +514,32 @@ private struct TreeNodeView: View {
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
-        RoundedRectangle(cornerRadius: 1.5)
-          .fill(depth == 0 ? Tokens.Color.ac : Tokens.Color.acLine)
-          .frame(width: 5, height: 5)
-          .padding(.top, Tokens.Spacing.xxs)
-        VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-          HStack(spacing: Tokens.Spacing.xxs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
+        Circle()
+          .fill(depth == 0 ? Tokens.V1.Color.accent : Tokens.V1.Color.controlRule)
+          .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
+          .padding(.top, (textScale.size(Tokens.V1.Text.strong.lineHeight) - Tokens.V1.Space.s2xs) / 2)
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          HStack(spacing: Tokens.V1.Space.s2xs) {
             Text(node.title)
-              .font(
-                .system(
-                  size: textScale.size(Tokens.FontSize.secondary),
-                  weight: depth == 0 ? .semibold : .medium)
-              )
-              .foregroundStyle(Tokens.Color.ink)
+              .readingText(depth == 0 ? Tokens.V1.Text.strong : Tokens.V1.Text.label,
+                size: textScale.size(Tokens.V1.Text.strong.size))
+              .fixedSize(horizontal: false, vertical: true)
+              .foregroundStyle(Tokens.V1.Color.ink)
             EvidenceBadge(mark: node.evidence)
             TranscriptAnchorButton(anchor: node.anchor, onJump: onJumpToTranscript)
           }
           if let detail = node.detail, !detail.isEmpty {
             Text(detail)
-              .font(.system(size: textScale.size(Tokens.FontSize.caption)))
-              .foregroundStyle(Tokens.Color.ink3)
+              .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
+              .foregroundStyle(Tokens.V1.Color.ink2)
               .runtimeAccessibilityIdentifier("summary.widget.tree.body.\(node.id.uuidString)")
           }
         }
       }
       if !node.children.isEmpty {
-        VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
           ForEach(node.children) { child in
             TreeNodeView(
               node: child,
@@ -589,88 +548,95 @@ private struct TreeNodeView: View {
             )
           }
         }
-        .padding(.leading, Tokens.Spacing.md)
+        .padding(.leading, Tokens.V1.Space.md)
         .overlay(alignment: .leading) {
-          Rectangle().fill(Tokens.Color.line).frame(width: 1)
+          Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.controlRuleWidth)
         }
       }
     }
   }
 }
 
-/// nums 原语：数字仍是字符串，并与语境、核验状态和原话锚点长在同一张卡里。
+/// nums 原语只排版原始字符串。合计、比例或单位必须由原话提供。
 struct NumbersWidgetView: View {
   let title: String
   let items: [SummaryNumberItem]
   var onJumpToTranscript: ((TimeInterval) -> Void)?
   @Environment(\.textScale) private var textScale
 
-  /// 单行均分的条目数上限（SHA-55）。超过就换成自适应网格换行，卡片保最低
-  /// 可读宽度，不再被均分压成逐字竖条。≤4 保持既有单行均分形态，
-  /// 历史会议像素不变。
-  private static let singleRowLimit = 4
-  /// 换行网格里每张卡的最小可读宽度（与 steps/chain 卡片 112–180 同一词汇，
-  /// 取距档位管的是 padding/spacing，卡片几何沿用本文件的既有字面量先例）。
-  private static let cardMinimumWidth: CGFloat = 120
+  private let gap = Tokens.V1.Space.lg
 
-  var body: some View {
-    SummaryWidgetContainer(title: title, kind: .nums) {
-      if items.count <= Self.singleRowLimit {
-        HStack(alignment: .top, spacing: Tokens.Spacing.xsm) {
-          ForEach(items) { item in
-            card(item)
-          }
-        }
-      } else {
-        LazyVGrid(
-          columns: [
-            GridItem(
-              .adaptive(minimum: Self.cardMinimumWidth),
-              spacing: Tokens.Spacing.xsm,
-              alignment: .top
-            )
-          ],
-          spacing: Tokens.Spacing.xsm
-        ) {
-          ForEach(items) { item in
-            card(item)
-          }
-        }
-      }
+  private var minimumWidth: CGFloat {
+    let baseline = 8 * textScale.size(Tokens.V1.Text.body.size)
+    guard (2...4).contains(items.count) else { return baseline }
+    let font = NSFont.monospacedDigitSystemFont(
+      ofSize: textScale.size(Tokens.V1.Text.title.size), weight: .semibold)
+    // 长金额或范围值给两行的列宽预算。实际内容始终允许继续折行。
+    return items.reduce(baseline) { width, item in
+      let measured = (item.value as NSString).size(withAttributes: [.font: font]).width
+      return max(width, ceil(measured / 2))
     }
   }
 
-  private func card(_ item: SummaryNumberItem) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-      // 「待核」不跟数字挤一行,放在下面的标记行(ui-polish A-17)。
-      Text(item.value)
-        .font(
-          .system(
-            size: textScale.size(Tokens.FontSize.displaySmall), weight: .bold, design: .rounded)
-        )
-        .foregroundStyle(Tokens.V1.Color.ink)
-        .fixedSize(horizontal: false, vertical: true)
-        .runtimeAccessibilityIdentifier("summary.widget.nums.body.\(item.id.uuidString)")
-      Text(item.label)
-        .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .semibold))
-        .foregroundStyle(Tokens.Color.ink2)
-      if let context = item.context, !context.isEmpty {
-        Text(context)
-          .font(.system(size: textScale.size(Tokens.FontSize.badge)))
-          .foregroundStyle(Tokens.V1.Color.ink3)
+  var body: some View {
+    SummaryWidgetContainer(title: title, kind: .nums) {
+      let minimum = minimumWidth
+      ViewThatFits(in: .horizontal) {
+        if items.count > 4 {
+          grid(columns: nil, minimum: minimum)
+        } else {
+          if items.count > 2 { grid(columns: items.count, minimum: minimum) }
+          if items.count >= 2 { grid(columns: 2, minimum: minimum) }
+          grid(columns: 1, minimum: minimum)
+        }
       }
-      EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
+      .fixedSize(horizontal: false, vertical: true)
+      // 每列左侧的细线都在列间留白内，首列的线落在组件外。
+      .clipped()
     }
-    // maxHeight 让同一网格行里带 context 的卡与不带的等高:只给 maxWidth 时
-    // 20 张卡的网格每行底缘参差约 14pt(走查 P-4,骨架溢出页实拍)。
-    // ≤4 条的单行分支走的是同一个 card(),单行内本来就等高,逐像素不变。
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-    .padding(Tokens.Spacing.xsm)
-    .background(Tokens.Color.card)
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.Radius.control).stroke(Tokens.Color.line, lineWidth: 1)
-    )
-    .clipShape(RoundedRectangle(cornerRadius: Tokens.Radius.control))
+  }
+
+  private func grid(columns: Int?, minimum: CGFloat) -> some View {
+    let count = columns ?? 1
+    let size: GridItem.Size = columns == nil ? .adaptive(minimum: minimum) : .flexible(minimum: 0)
+    let column = GridItem(size, spacing: gap, alignment: .topLeading)
+    let required = count > 1 ? CGFloat(count) * minimum + CGFloat(count - 1) * gap : nil
+    return LazyVGrid(columns: Array(repeating: column, count: count), spacing: Tokens.V1.Space.md) {
+      ForEach(items) { item in
+        measurement(item)
+          .overlay(alignment: .leading) {
+            Rectangle()
+              .fill(Tokens.V1.Color.rule)
+              .frame(width: Tokens.V1.Size.controlRuleWidth)
+              .offset(x: -gap / 2)
+          }
+      }
+    }
+    .frame(minWidth: required, idealWidth: required, maxWidth: .infinity)
+  }
+
+  private func measurement(_ item: SummaryNumberItem) -> some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        Text(item.label)
+          .readingText(Tokens.V1.Text.label, size: textScale.size(Tokens.V1.Text.label.size))
+          .foregroundStyle(Tokens.V1.Color.ink2)
+        Text(item.value)
+          .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
+          .monospacedDigit()
+          .foregroundStyle(Tokens.V1.Color.ink)
+          .runtimeAccessibilityIdentifier("summary.widget.nums.body.\(item.id.uuidString)")
+        if let context = item.context, !context.isEmpty {
+          Text(context)
+            .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
+            .foregroundStyle(Tokens.V1.Color.ink3)
+        }
+      }
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
+        .runtimeAccessibilityIdentifier("summary.widget.nums.source.\(item.id.uuidString)")
+    }
   }
 }
 
@@ -683,51 +649,57 @@ struct ChainWidgetView: View {
 
   var body: some View {
     SummaryWidgetContainer(title: title, kind: .chain) {
-      HorizontalOverflowViewport(identifier: "summary.widget.chain.overflow") {
-        HStack(alignment: .center, spacing: Tokens.Spacing.xs) {
-          ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-            VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-              HStack(spacing: Tokens.Spacing.xxs) {
-                Text(item.title)
-                  .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .semibold))
-                  .foregroundStyle(Tokens.Color.ink)
-                  .fixedSize(horizontal: false, vertical: true)
-                  .layoutPriority(1)
-              }
-              if let detail = item.detail, !detail.isEmpty {
-                Text(detail)
-                  .font(.system(size: textScale.size(Tokens.FontSize.caption)))
-                  .foregroundStyle(Tokens.Color.ink3)
-                  .fixedSize(horizontal: false, vertical: true)
-                  .runtimeAccessibilityIdentifier(
-                    "summary.widget.chain.body.\(item.id.uuidString)"
-                  )
-              }
-              EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
-            }
-            .padding(Tokens.Spacing.xsm)
-            .frame(width: 180, alignment: .leading)
-            .background(Tokens.Color.card)
-            .overlay(
-              RoundedRectangle(cornerRadius: Tokens.Radius.control).stroke(
-                Tokens.Color.line, lineWidth: 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: Tokens.Radius.control))
+      if items.count <= 4 {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: Tokens.V1.Space.xs) { track(vertical: false) }
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) { track(vertical: true) }
+        }
+      } else {
+        HorizontalOverflowViewport(identifier: "summary.widget.chain.overflow") {
+          HStack(spacing: Tokens.V1.Space.xs) { track(vertical: false) }
+        }
+      }
+    }
+  }
 
-            if index < items.count - 1 {
-              VStack(spacing: Tokens.Spacing.hairline) {
-                Text(item.relationToNext ?? "")
-                  .font(.system(size: textScale.size(Tokens.FontSize.glyphSmall)))
-                  .foregroundStyle(Tokens.Color.ink3)
-                  .frame(maxWidth: 96)
-                  .fixedSize(horizontal: false, vertical: true)
-                  .help(item.relationToNext ?? "")
-                  .runtimeAccessibilityIdentifier(
-                    "summary.widget.chain.relation.\(item.id.uuidString)"
-                  )
-                StepConnector()
-              }
-            }
+  private func track(vertical: Bool) -> some View {
+    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        Text(item.title)
+          .readingText(Tokens.V1.Text.strong, size: textScale.size(Tokens.V1.Text.strong.size))
+          .foregroundStyle(Tokens.V1.Color.ink)
+        if let detail = item.detail, !detail.isEmpty {
+          Text(detail)
+            .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
+            .foregroundStyle(Tokens.V1.Color.ink2)
+            .runtimeAccessibilityIdentifier("summary.widget.chain.body.\(item.id.uuidString)")
+        }
+        EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(Tokens.V1.Space.xs)
+      .frame(width: vertical ? nil : 12 * textScale.size(Tokens.V1.Text.body.size), alignment: .leading)
+      .fixedSize(horizontal: false, vertical: true)
+      .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+      .overlay {
+        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+          .stroke(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+      }
+      if index < items.count - 1 {
+        let relation = Text(item.relationToNext ?? "")
+          .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .fixedSize(horizontal: false, vertical: true)
+          .runtimeAccessibilityIdentifier("summary.widget.chain.relation.\(item.id.uuidString)")
+        if vertical {
+          HStack(spacing: Tokens.V1.Space.xs) {
+            StepConnector(vertical: true)
+            relation
+          }.padding(.leading, Tokens.V1.Space.sm)
+        } else {
+          VStack(spacing: Tokens.V1.Space.s3xs) {
+            relation.frame(maxWidth: 8 * textScale.size(Tokens.V1.Text.meta.size))
+            StepConnector()
           }
         }
       }
@@ -756,7 +728,7 @@ public enum FlowMetrics {
   public static let channelWidth: CGFloat = 14
   public static let gutterTopPad: CGFloat = 5
   public static let gutterBottomPad: CGFloat = 3
-  public static let labelFontSize: CGFloat = 8.5
+  public static let labelFontSize = Tokens.V1.Text.meta.size
   /// 标签与自己那条水平段之间、标签与下一条 lane 之间的呼吸。
   public static let labelLead: CGFloat = 2
   public static let labelTail: CGFloat = 2
@@ -767,8 +739,7 @@ public enum FlowMetrics {
   public static let strokeClearance: CGFloat = 1.5
   public static let boxClearance: CGFloat = 1
 
-  /// 标签行高。实测 8.5pt 系统字的 `ascender - descender` = 10.01，取整到 11
-  /// 留 1pt 余量；140% 档 11.9pt 同法得 15，所以沟高随 textScale 一起长。
+  /// 按实际缩放后的 meta 字阶计算标注行高，避免大字号仍使用原来的行距。
   public static func labelHeight(_ scaledSize: CGFloat) -> CGFloat {
     let font = NSFont.systemFont(ofSize: scaledSize)
     return ceil(font.ascender - font.descender + font.leading)
@@ -1161,12 +1132,8 @@ private struct FlowNodeRectsKey: PreferenceKey {
   }
 }
 
-/// flow 原语：唯一节点 + 显式有向边。自上而下分层，层 = 行。
-///
-/// 拿到 `.flow` 就意味着 Core 的契约校验已经过了 —— 画不出来的载荷在归一化层
-/// 就被降级成 `.table` 三列边表了，这里不做第二套降级判定。
-struct FlowWidgetView: View {
-  let title: String
+/// 未分组、无显式判断的多对多网络继续沿用原有最长路径分层和沟内避让。
+struct FlowNetworkPlot: View {
   let nodes: [SummaryFlowNode]
   let edges: [SummaryFlowEdge]
   var onJumpToTranscript: ((TimeInterval) -> Void)?
@@ -1182,7 +1149,7 @@ struct FlowWidgetView: View {
 
   var body: some View {
     let plan = plan
-    SummaryWidgetContainer(title: title, kind: .flow) {
+    Group {
       // 左通道预留在行区之外：通道数在布局阶段已知，先占宽再画行，
       // 边绘制层的坐标系因此能覆盖通道区。
       HStack(spacing: 0) {
@@ -1191,7 +1158,7 @@ struct FlowWidgetView: View {
         // 层间沟不是固定 24：沟里有几条要放标签的 lane，沟就有多高。
         VStack(spacing: 0) {
           ForEach(Array(plan.layers.enumerated()), id: \.offset) { layerIndex, layer in
-            HStack(alignment: .top, spacing: Tokens.Spacing.xsm) {
+            HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
               ForEach(layer, id: \.self) { id in
                 if let node = nodeByID[id] {
                   FlowNodeBoxView(node: node, onJumpToTranscript: onJumpToTranscript)
@@ -1265,12 +1232,12 @@ struct FlowWidgetView: View {
     for route in routes {
       context.stroke(
         route.path,
-        with: .color(Tokens.Color.ink4),
+        with: .color(Tokens.V1.Color.controlRule),
         style: route.dashed
           ? StrokeStyle(lineWidth: 1, dash: [4, 3]) : StrokeStyle(lineWidth: 1))
       context.stroke(
         route.arrow,
-        with: .color(Tokens.Color.ink4),
+        with: .color(Tokens.V1.Color.controlRule),
         style: StrokeStyle(lineWidth: 1, lineCap: .round, lineJoin: .round))
     }
     // 盒子按 nodes 声明序取，不迭代字典 —— 同一份 wire 连续两轮渲染必须给出
@@ -1385,8 +1352,7 @@ struct FlowWidgetView: View {
       track: .channel(x: 4, yAnchor: from.minY - 5))
   }
 
-  /// 标签放置：最不自由的先放，每条边逐个候选位试，取第一个不撞的；
-  /// 全都撞就取最轻的（绝不丢标签，也绝不把标签退回盒子底下）。
+  /// 先排位置受限的标签。找不到无碰撞位置时，保留在逐条明细中。
   private func placeLabels(
     context: GraphicsContext,
     routes: [FlowRoute],
@@ -1403,7 +1369,7 @@ struct FlowWidgetView: View {
     for route in ordered {
       let text = Text(route.label)
         .font(.system(size: textScale.size(FlowMetrics.labelFontSize)))
-        .foregroundStyle(Tokens.Color.ink3)
+        .foregroundStyle(Tokens.V1.Color.ink2)
       let resolved = context.resolve(text)
       let size = resolved.measure(in: CGSize(width: bounds.width, height: bounds.height))
       let candidates = route.track.candidates(size: size)
@@ -1421,8 +1387,11 @@ struct FlowWidgetView: View {
           bestCost = cost
         }
       }
-      context.draw(resolved, in: best)
-      registry.labels.append(best)
+      // 挤不下的标签在图下逐条读，不能遮住另一条线或节点。
+      if bestCost == 0 {
+        context.draw(resolved, in: best)
+        registry.labels.append(best)
+      }
     }
   }
 
@@ -1447,7 +1416,7 @@ struct FlowWidgetView: View {
   }
 }
 
-/// 节点盒：复用 StepBox 的视觉词汇（design §2.3）—— card 底、line 描边、圆角 7。
+/// 网络节点保留原有详情和核验状态。
 /// flow 盒宽下限更小，因此标题与 detail 都在盒内完整换行；不以省略号隐藏图中证据。
 private struct FlowNodeBoxView: View {
   let node: SummaryFlowNode
@@ -1455,11 +1424,11 @@ private struct FlowNodeBoxView: View {
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-      HStack(spacing: Tokens.Spacing.xxs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
         Text(node.title)
-          .font(.system(size: textScale.size(Tokens.FontSize.secondary), weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink)
+          .readingText(Tokens.V1.Text.strong, size: textScale.size(Tokens.V1.Text.strong.size))
+          .foregroundStyle(Tokens.V1.Color.ink)
           .fixedSize(horizontal: false, vertical: true)
           .layoutPriority(1)
           .help(node.title)
@@ -1467,8 +1436,8 @@ private struct FlowNodeBoxView: View {
       }
       if let detail = node.detail, !detail.isEmpty {
         Text(detail)
-          .font(.system(size: textScale.size(Tokens.FontSize.caption)))
-          .foregroundStyle(Tokens.Color.ink3)
+          .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
+          .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
           .help(detail)
       }
@@ -1476,20 +1445,20 @@ private struct FlowNodeBoxView: View {
     }
     .frame(maxWidth: .infinity, alignment: .leading)
     .fixedSize(horizontal: false, vertical: true)
-    .padding(.horizontal, Tokens.Spacing.xsm)
-    .padding(.vertical, Tokens.Spacing.xs)
-    .background(Tokens.Color.card)
+    .padding(.horizontal, Tokens.V1.Space.xs)
+    .padding(.vertical, Tokens.V1.Space.xs)
+    .background(Tokens.V1.Color.raised)
     .overlay(
-      RoundedRectangle(cornerRadius: Tokens.Radius.control).stroke(Tokens.Color.line, lineWidth: 1)
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md).stroke(Tokens.V1.Color.recapTopicReadRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
     )
-    .clipShape(RoundedRectangle(cornerRadius: Tokens.Radius.control))
+    .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
   }
 }
 
 extension SummaryVisualization {
   @ViewBuilder
   @MainActor
-  func makeView(
+  package func makeView(
     onJumpToTranscript: ((TimeInterval) -> Void)? = nil
   ) -> some View {
     switch self {
@@ -1530,7 +1499,7 @@ extension SummaryVisualization {
         onJumpToTranscript: onJumpToTranscript
       )
     case .flow(let title, let nodes, let edges):
-      FlowWidgetView(
+      MeetingDiagramView(
         title: title,
         nodes: nodes,
         edges: edges,
@@ -1564,11 +1533,16 @@ private struct EvidenceMarkLine: View {
 
   var body: some View {
     if mark != nil || TranscriptAnchorButton.canRender(anchor, onJump: onJump) {
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        EvidenceBadge(mark: mark)
-        TranscriptAnchorButton(anchor: anchor, onJump: onJump)
+      ViewThatFits(in: .horizontal) {
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+          EvidenceBadge(mark: mark)
+          TranscriptAnchorButton(anchor: anchor, onJump: onJump)
+        }.fixedSize()
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          EvidenceBadge(mark: mark)
+          TranscriptAnchorButton(anchor: anchor, onJump: onJump)
+        }.fixedSize()
       }
-      .fixedSize()
     }
   }
 }

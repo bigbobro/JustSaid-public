@@ -16,7 +16,7 @@ struct V1SecondaryPanelHeader<Accessory: View>: View {
   var titleIdentifier = "secondary-panel.heading"
   @ViewBuilder var accessory: () -> Accessory
   var body: some View {
-    HStack {
+    HStack(spacing: Tokens.V1.Space.xs) {
       Text(title).font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
         .runtimeAccessibilityIdentifier(titleIdentifier)
       Spacer()
@@ -40,7 +40,7 @@ struct V1SecondaryPanelRowSurface: ViewModifier {
       .background(
         selected
           ? Tokens.V1.Color.accentSoft : (hovering && enabled ? Tokens.V1.Color.paper2 : .clear),
-        in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+        in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
       )
       .onHover { hovering = $0 }
   }
@@ -50,7 +50,7 @@ struct V1SecondaryPanelRowStyle: ButtonStyle {
   var selected: Bool
   func makeBody(configuration: Configuration) -> some View {
     configuration.label
-      .font(Tokens.V1.Text.meta.font)
+      .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
       .padding(.horizontal, Tokens.V1.Space.xs)
       .frame(height: Tokens.V1.Size.control, alignment: .leading)
       .contentShape(Rectangle())

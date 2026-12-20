@@ -3,7 +3,7 @@ import JustSaidCore
 import SwiftUI
 
 /// 会议提醒胶囊（设计系统「会议提醒胶囊」）：和点名强提醒同一套深色胶囊，
-/// 图标 + App 名 + 时间，后面跟按钮。开始提醒与结束提醒两种。
+/// 开始、结束和系统声范围提示共用图标、应用名和动作区。
 struct MeetingPromptCapsule: View {
   let prompt: MeetingPrompt
   let icon: NSImage?
@@ -18,34 +18,12 @@ struct MeetingPromptCapsule: View {
   var onScopeDismiss: () -> Void = {}
   var showsShadow = true
 
-  @ViewBuilder
   var body: some View {
-    if showsShadow {
-      capsule
-        .tokenShadow(Tokens.V1.Shadow.floatNear)
-        .tokenShadow(Tokens.V1.Shadow.floatFar)
-    } else {
-      capsule
-    }
-  }
-
-  private var capsule: some View {
-    HStack(spacing: Tokens.V1.Space.sm) {
+    PresenceCapsule(showsShadow: showsShadow) {
       appIcon
       label
-      Rectangle()
-        .fill(Tokens.V1.Color.handleRule2)
-        .frame(width: Tokens.V1.Size.controlRuleWidth, height: Tokens.V1.Space.md)
-        .accessibilityHidden(true)
+    } actions: {
       buttons
-    }
-    .padding(.leading, Tokens.V1.Space.sm)
-    .padding(.trailing, Tokens.V1.Space.s2xs)
-    .frame(height: MeetingPresenceMetrics.strongPillHeight)
-    .background(Tokens.V1.Color.handle, in: Capsule())
-    .overlay {
-      Capsule().strokeBorder(
-        Tokens.V1.Color.handleRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
     }
     .fixedSize()
     .runtimeAccessibilityIdentifier("meeting-prompt.capsule")
@@ -60,11 +38,20 @@ struct MeetingPromptCapsule: View {
         .accessibilityHidden(true)
     } else {
       Image(systemName: "waveform")
-        .font(.system(size: Tokens.V1.Text.micro.size, weight: .semibold))
+        .font(Tokens.V1.Text.strong.font)
         .foregroundStyle(Tokens.V1.Color.handleAccent)
         .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
         .accessibilityHidden(true)
     }
+  }
+
+  private func appName(_ name: String) -> some View {
+    Text(name)
+      .fontWeight(.semibold)
+      .lineLimit(1)
+      .truncationMode(.tail)
+      .frame(maxWidth: Tokens.V1.Size.promptNameMaxWidth, alignment: .leading)
+      .help(name)
   }
 
   @ViewBuilder
@@ -74,12 +61,7 @@ struct MeetingPromptCapsule: View {
     case .start(let info):
       let time = ChineseDateText.time(info.startedAt)
       HStack(spacing: Tokens.V1.Space.s2xs) {
-        Text(name)
-          .fontWeight(.semibold)
-          .lineLimit(1)
-          .truncationMode(.tail)
-          .frame(maxWidth: Tokens.V1.Size.promptNameMaxWidth, alignment: .leading)
-          .help(name)
+        appName(name)
         Text("\(time) 开始通话")
           .lineLimit(1)
         // 浏览器会议只能按整个浏览器录，开始前写明（不写就是录完才发现录了别的标签页）。
@@ -99,21 +81,27 @@ struct MeetingPromptCapsule: View {
           + (MeetingBrowsers.isBrowser(appKey: info.app.key) ? "，会录整个浏览器的声音" : ""))
       .runtimeAccessibilityIdentifier("meeting-prompt.start.label")
     case .scopeSilent, .scopeIdle:
-      Text(prompt.quietText ?? "")
-        .lineLimit(1)
-        .truncationMode(.tail)
-        .font(Tokens.V1.Text.body.font)
-        .foregroundStyle(Tokens.V1.Color.handleInk)
-        .runtimeAccessibilityIdentifier(prompt.scopeLabelIdentifier)
+      let text = prompt.quietText ?? ""
+      let app = name.trimmingCharacters(in: .whitespacesAndNewlines)
+      // 原句由 Core 处理空名与中西文空格。只约束应用名，始终保留后面的状态和动作。
+      HStack(spacing: 0) {
+        if !app.isEmpty, text.hasPrefix(app) {
+          appName(app)
+          Text(String(text.dropFirst(app.count)))
+        } else {
+          Text(text)
+        }
+      }
+      .lineLimit(1)
+      .font(Tokens.V1.Text.body.font)
+      .foregroundStyle(Tokens.V1.Color.handleInk)
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(text)
+      .runtimeAccessibilityIdentifier(prompt.scopeLabelIdentifier)
     case .scopeFallback, .scopeFailed:
       let text = prompt.scopeText
       HStack(spacing: Tokens.V1.Space.s2xs) {
-        Text(name)
-          .fontWeight(.semibold)
-          .lineLimit(1)
-          .truncationMode(.tail)
-          .frame(maxWidth: Tokens.V1.Size.promptNameMaxWidth, alignment: .leading)
-          .help(name)
+        appName(name)
         Text(text)
           .lineLimit(1)
       }
@@ -124,12 +112,7 @@ struct MeetingPromptCapsule: View {
       .runtimeAccessibilityIdentifier(prompt.scopeLabelIdentifier)
     case .stop:
       HStack(spacing: Tokens.V1.Space.s2xs) {
-        Text(name)
-          .fontWeight(.semibold)
-          .lineLimit(1)
-          .truncationMode(.tail)
-          .frame(maxWidth: Tokens.V1.Size.promptNameMaxWidth, alignment: .leading)
-          .help(name)
+        appName(name)
         Text("通话已结束，结束会议？")
           .lineLimit(1)
       }
@@ -202,27 +185,16 @@ struct SleepPausePromptCapsule: View {
   var onContinue: () -> Void = {}
   var showsShadow = true
 
-  @ViewBuilder
-  var body: some View {
-    if showsShadow {
-      capsule
-        .tokenShadow(Tokens.V1.Shadow.floatNear)
-        .tokenShadow(Tokens.V1.Shadow.floatFar)
-    } else {
-      capsule
-    }
-  }
-
   static func text(sleptAt: Date, cause: SleepPause.Cause = .sleep) -> String {
     let recorded = "录音已在 \(ChineseDateText.time(sleptAt)) 暂停"
     return cause == .manual ? recorded : "电脑睡眠，\(recorded)"
   }
 
-  private var capsule: some View {
+  var body: some View {
     let text = Self.text(sleptAt: prompt.sleptAt, cause: prompt.cause)
-    return HStack(spacing: Tokens.V1.Space.sm) {
+    return PresenceCapsule(showsShadow: showsShadow) {
       Image(systemName: prompt.cause == .manual ? "pause.fill" : "moon.fill")
-        .font(.system(size: Tokens.V1.Text.micro.size, weight: .semibold))
+        .font(Tokens.V1.Text.strong.font)
         .foregroundStyle(Tokens.V1.Color.handleAccent)
         .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
         .accessibilityHidden(true)
@@ -233,10 +205,7 @@ struct SleepPausePromptCapsule: View {
         .fixedSize()
         .accessibilityLabel(text)
         .runtimeAccessibilityIdentifier("meeting-prompt.sleep.label")
-      Rectangle()
-        .fill(Tokens.V1.Color.handleRule2)
-        .frame(width: Tokens.V1.Size.controlRuleWidth, height: Tokens.V1.Space.md)
-        .accessibilityHidden(true)
+    } actions: {
       HStack(spacing: Tokens.V1.Space.s2xs) {
         Button("结束会议", action: onEnd)
           .buttonStyle(PromptCapsuleButtonStyle(role: .main))
@@ -245,14 +214,6 @@ struct SleepPausePromptCapsule: View {
           .buttonStyle(PromptCapsuleButtonStyle(role: .quiet))
           .runtimeAccessibilityIdentifier("meeting-prompt.sleep.continue")
       }
-    }
-    .padding(.leading, Tokens.V1.Space.sm)
-    .padding(.trailing, Tokens.V1.Space.s2xs)
-    .frame(height: MeetingPresenceMetrics.strongPillHeight)
-    .background(Tokens.V1.Color.handle, in: Capsule())
-    .overlay {
-      Capsule().strokeBorder(
-        Tokens.V1.Color.handleRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
     }
     .fixedSize()
     .runtimeAccessibilityIdentifier("meeting-prompt.capsule")

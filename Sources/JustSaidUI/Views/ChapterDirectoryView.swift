@@ -67,6 +67,7 @@ public struct ChapterDirectoryView: View {
         }
         .buttonStyle(.plain)
         .hoverRowBackground()
+        .disabled(showsBullets && ChapterNavigation.startSeconds(for: topic) == nil)
         .accessibilityLabel("\(topic.title)，\(rangeLabel)")
         .runtimeAccessibilityIdentifier("chapter.row-\(index)")
       }
@@ -140,6 +141,85 @@ public struct ChapterDirectoryView: View {
     .padding(.vertical, Tokens.Spacing.xs)
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
+  }
+}
+
+/// 完整转写的并排目录。旧留痕的 UUID 随解析变化，行按这一版的阅读顺序保持稳定。
+struct TranscriptChapterRail: View {
+  let topics: [SummaryTopic]
+  let width: CGFloat
+  let isSelecting: Bool
+  let onSelect: (SummaryTopic) -> Void
+
+  var body: some View {
+    let hours = TopicTimeRangeDisplay.usesHours(topics.map(\.timeRangeLabel))
+    ScrollView {
+      VStack(alignment: .leading, spacing: .zero) {
+        RecapSectionHeader(title: "章节目录")
+          .padding(.horizontal, Tokens.V1.Space.md)
+          .padding(.top, Tokens.V1.Space.md)
+          .padding(.bottom, Tokens.V1.Space.xs)
+        LazyVStack(alignment: .leading, spacing: .zero) {
+          ForEach(Array(topics.enumerated()), id: \.offset) { index, topic in
+            let range = TopicTimeRangeDisplay.label(topic.timeRangeLabel, usesHours: hours)
+            Button {
+              onSelect(topic)
+            } label: {
+              chapter(topic, range: range)
+            }
+            .buttonStyle(.plain)
+            .hoverRowBackground()
+            .help(topic.title + "  " + range)
+            .disabled(isSelecting || ChapterNavigation.startSeconds(for: topic) == nil)
+            .runtimeAccessibilityIdentifier("chapter.row-\(index)")
+          }
+        }
+        .padding(.horizontal, Tokens.V1.Space.xs)
+        .padding(.bottom, Tokens.V1.Space.xs)
+      }
+      .background(Tokens.V1.Color.panel, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
+    }
+    .scrollBounceBehavior(.basedOnSize)
+    .frame(width: width - Tokens.V1.Space.md, alignment: .leading)
+    .frame(maxHeight: .infinity, alignment: .top)
+    .padding(.vertical, Tokens.V1.Space.sm)
+    .padding(.trailing, Tokens.V1.Space.md)
+    .runtimeAccessibilityIdentifier("chapter.spread")
+  }
+
+  private func chapter(_ topic: SummaryTopic, range: String) -> some View {
+    let title = Text(topic.title).font(Tokens.V1.Text.strong.font)
+    let time = Text(range).font(Tokens.V1.Text.timecode.font).foregroundStyle(Tokens.V1.Color.ink3)
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      ViewThatFits(in: .horizontal) {
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+          title.fixedSize()
+          if topic.hasVisualization { ChapterVisualizationTag() }
+          Spacer(minLength: .zero)
+          time.fixedSize()
+        }
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          title.fixedSize(horizontal: false, vertical: true)
+          HStack(spacing: Tokens.V1.Space.xs) {
+            time
+            if topic.hasVisualization { ChapterVisualizationTag() }
+          }
+        }
+      }
+      .foregroundStyle(Tokens.V1.Color.ink)
+      ForEach(topic.bullets.prefix(3)) { bullet in
+        Text(bullet.text.plainText)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .lineLimit(2)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .multilineTextAlignment(.leading)
+    .padding(.horizontal, Tokens.V1.Space.xs)
+    .padding(.vertical, Tokens.V1.Space.sm)
+    .contentShape(Rectangle())
   }
 }
 

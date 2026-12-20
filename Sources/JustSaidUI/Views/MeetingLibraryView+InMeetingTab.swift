@@ -8,27 +8,69 @@ extension MeetingLibraryView {
   /// 正文套「这场会」的居中阅读列(ui-polish Q3),三个页签左缘对齐;分区标题和「这场会」
   /// 用同一个 `RecapSectionHeader`,不带数量、不加线(ui-polish B-24、F-12)。
   func inMeetingPage(_ item: MeetingLibraryItem) -> some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-        if foldsSummaryHistory(item) {
-          SummaryUpdateHistory(records: item.inMeetingFailures.filter { $0.kind == .liveSummary })
-            .id(item.id)
+    ScrollViewReader { proxy in
+      ScrollView {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+          if unreadableFocusMeeting == item.meetingID {
+            Text("未能读取本场个人视角").foregroundStyle(Tokens.V1.Color.warn)
+          }
+          ForEach(personalViews(item)) { focus in
+            MeetingFocusReader(
+              item: focus, archived: true, onJump: model.jumpToTranscript, held: .constant(nil))
+              .id(focus.id)
+            Divider()
+          }
+          if foldsSummaryHistory(item) {
+            SummaryUpdateHistory(records: item.inMeetingFailures.filter { $0.kind == .liveSummary })
+              .id(item.id)
+          }
+          RecapSectionHeader(title: "会中总结")
+            // 截图检查用它量会中记录阅读列的左缘(MeetingRecapShots.readingLeft)。
+            .runtimeAccessibilityIdentifier("library.in-meeting.summary-header")
+          SummaryTopicCardsDocumentView(
+            topics: model.selectedHistoryTopics,
+            emptyHint: model.inMeetingHistoryEmptyHint(),
+            onJumpToTranscript: model.jumpToTranscript,
+            embedded: true
+          )
         }
-        RecapSectionHeader(title: "会中总结")
-          // 截图检查用它量会中记录阅读列的左缘(MeetingRecapShots.readingLeft)。
-          .runtimeAccessibilityIdentifier("library.in-meeting.summary-header")
-        SummaryTopicCardsDocumentView(
-          topics: model.selectedHistoryTopics,
-          emptyHint: model.inMeetingHistoryEmptyHint(),
-          onJumpToTranscript: model.jumpToTranscript,
-          embedded: true
-        )
+        .padding(.vertical, Tokens.V1.Space.md)
+        .readingColumn()
       }
-      .padding(.vertical, Tokens.V1.Space.md)
-      .modifier(InMeetingReadingColumn())
+      .rememberedScrollOffset(tabScrollBinding(for: .inMeeting))
+      .onChange(of: focusJump) { _, target in
+        if let target {
+          proxy.scrollTo(target, anchor: .top)
+          focusJump = nil
+        }
+      }
     }
-    .rememberedScrollOffset(tabScrollBinding(for: .inMeeting))
+    .task(id: item.id) {
+      let store = model.meetingStore
+      do {
+        let archive = try await Task.detached(priority: .utility) {
+          var archive = try MeetingFocusArchive.read(item.paths, meetingID: item.meetingID)
+          if !archive.items.isEmpty {
+            let policy = ExclusionPolicy(metadata: try store.read(from: item.paths))
+            for index in archive.items.indices { archive.items[index].exclude(policy) }
+          }
+          return archive
+        }.value
+        guard !Task.isCancelled else { return }
+        focusArchive = archive
+        unreadableFocusMeeting = nil
+      } catch {
+        guard !Task.isCancelled else { return }
+        focusArchive = nil
+        unreadableFocusMeeting = item.meetingID
+      }
+    }
     .runtimeAccessibilityIdentifier("library.in-meeting")
+  }
+
+  private func personalViews(_ item: MeetingLibraryItem) -> [MeetingFocus] {
+    guard let focusArchive, focusArchive.meetingID == item.meetingID else { return [] }
+    return focusArchive.items
   }
 
   /// 版本选择:有多版时放在页签行右端(它管整页看哪一版),和「这场会」的版本选择同一个位置,
@@ -55,52 +97,48 @@ extension MeetingLibraryView {
   /// 并排看才对得上号——原来它排在总结留痕**下面**,要一直滚到底才看得见自己写过什么。
   /// `item` 传进来是因为记录按会议读盘,不从当前选中推。
   func inMeetingNotesRail(_ item: MeetingLibraryItem) -> some View {
-    VStack(alignment: .leading, spacing: .zero) {
-      ScrollView {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          RecapSectionHeader(title: "补充记录")
-          MeetingNotesDocumentView(
-            entries: model.noteEntries(for: item),
-            emptyHint: model.inMeetingNotesEmptyHint(),
-            onJumpToTranscript: model.jumpToTranscript,
-            embedded: true,
-            compact: true
-          )
+    ScrollView {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+        let views = personalViews(item)
+        if !views.isEmpty {
+          RecapSectionHeader(title: "我的视角")
+          ForEach(views) { view in
+            Button {
+              focusJump = view.id
+            } label: {
+              HStack {
+                Text(view.title).lineLimit(2)
+                Spacer()
+                Image(systemName: "chevron.right").font(Tokens.V1.Text.micro.font)
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .font(Tokens.V1.Text.label.font)
+            .runtimeAccessibilityIdentifier("focus.archive.\(view.id)")
+          }
+          Divider().padding(.vertical, Tokens.V1.Space.xs)
         }
-        .padding(Tokens.V1.Space.md)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        RecapSectionHeader(title: "补充记录")
+        MeetingNotesDocumentView(
+          entries: model.noteEntries(for: item),
+          emptyHint: model.inMeetingNotesEmptyHint(),
+          onJumpToTranscript: model.jumpToTranscript,
+          embedded: true,
+          compact: true
+        )
       }
-      .scrollBounceBehavior(.basedOnSize)
-    }
-    .frame(width: Tokens.V1.Size.meetingRailWidth, alignment: .leading)
-    .frame(maxHeight: .infinity, alignment: .top)
-    .background(Tokens.V1.Color.paper2)
-    .overlay(alignment: .leading) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.controlRuleWidth)
-    }
-    .runtimeAccessibilityIdentifier("meeting.notes-rail")
-  }
-}
-
-/// 会中记录的阅读列。右边常驻补充记录栏（`meeting-rail-w`），阅读列若只在剩下的宽度里居中，
-/// 左缘会比「这场会」和完整转写靠左一截。改成按整页宽居中（Q3「三个页签左缘对齐」），但不压到
-/// 右栏：左缘取 min((整页宽 − 列宽) / 2, 整页宽 − 右栏 − space-xl − 列宽)，最少 `space-xl`。
-/// 整页宽 1344 起三个页签左缘一致；更窄时列贴着右栏、靠左一些（ui-polish T6 评审）。
-private struct InMeetingReadingColumn: ViewModifier {
-  @State private var width: CGFloat = 0
-
-  func body(content: Content) -> some View {
-    let rail = Tokens.V1.Size.meetingRailWidth
-    let page = width + rail
-    let left = max(
-      Tokens.V1.Space.xl,
-      min((page - ReadingColumn.width) / 2, page - rail - Tokens.V1.Space.xl - ReadingColumn.width))
-    content
-      .frame(maxWidth: ReadingColumn.width, alignment: .leading)
-      .padding(.leading, left)
-      .padding(.trailing, Tokens.V1.Space.xl)
+      .padding(.horizontal, Tokens.V1.Space.md)
+      .padding(.vertical, Tokens.V1.Space.sm)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+      .background(Tokens.V1.Color.panel, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
+    }
+    .scrollBounceBehavior(.basedOnSize)
+    .frame(width: Tokens.V1.Size.meetingRailWidth - Tokens.V1.Space.md, alignment: .leading)
+    .frame(maxHeight: .infinity, alignment: .top)
+    .padding(.vertical, Tokens.V1.Space.sm)
+    .padding(.trailing, Tokens.V1.Space.md)
+    .runtimeAccessibilityIdentifier("meeting.notes-rail")
   }
 }
 

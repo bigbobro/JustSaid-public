@@ -371,8 +371,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       WindowAccessor { window in
         // 会中呈现宿主在 AppCoordinator 上,登记窗口时一并更新前后台观察。
         appCoordinator.registerMainWindow(window)
-        // 单一最小宽(2026-08-19 契约):转写抽屉走 overlay 不参与 flex,
-        // 展开不再抬最小宽——旧的 920/1220 两档跳变随左栏转写一起撤销。
+        // 转写底部展开与固定均保持主窗口最小宽度。
         appCoordinator.enforceMainWindowMinSize(
           width: Tokens.Layout.cockpitMinWidth + Tokens.V1.Size.railWidth)
       }
@@ -568,74 +567,57 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   /// 主工作台永久挂在窗口根部，⌘L 只切换这里的内容。录音、总结、笔记和缩略窗的
   /// 生命周期监听都留在外层，因此浏览会议库不会暂停任何一条录制链路。
   ///
-  /// 视觉顺序固定为(R1):控制轨 → 顶栏 → 此刻舞台 → 系统横幅 → 整理区与右栏 → 底栏转写。
-  /// 从会议窗口回来第一眼必须是「当前正在聊」,然后才是整理区。
+  /// 工作台持有录音和转写意图。小结、回看和原话共享一列，右侧保持可编辑。
   private var cockpit: some View {
-    HStack(spacing: 0) {
-      VStack(spacing: 0) {
-        cockpitToolbar
-        Divider()
-        // 录音异常是唯一允许打断用户的情况(ui-spec §6),所以它——也只有它——
-        // 允许压在舞台之上;其余系统横幅一律排到舞台之下,不挡「回来一眼」。
-        recordingFailureBanner
-        NowPaneView(
-          state: summaryFeed.now,
-          isSessionLive: isSessionLive,
-          isPaused: recordingSession.sleepPause != nil,
-          onJumpToTranscript: showTranscript
-        )
-        .environment(\.liveReferenceNames, recordingSession.voiceprintReferences)
-        // 舞台空着（没有话题也没有要点）时按内容排，不占定高（ui-polish A-12）。
-        .frame(height: summaryFeed.now.hasCurrentContent ? Tokens.Layout.nowStageHeight : nil)
-        .overlay {
-          if let nameAlerts = appCoordinator.meetingPresence?.nameAlerts {
-            NameAlertStageOverlay(session: nameAlerts)
-          }
-        }
-        .runtimeAccessibilityIdentifier("dashboard.current")
-        .runtimeAccessibilityIdentifier("cockpit.now-stage")
-        Divider()
-        systemBanners
-        SummaryPaneView(
-          feed: summaryFeed,
-          notesController: notesController,
-          scrollRequest: $scrollRequest,
-          onSaveSourceAsNote: {
-            notesController.addSourceQuote($0, speakerLabels: recordingSession.liveSpeakerLabels)
+    VStack(spacing: 0) {
+      cockpitToolbar
+      recordingFailureBanner
+      systemBanners
+      SummaryPaneView(
+        feed: summaryFeed,
+        nameAlerts: appCoordinator.meetingPresence?.nameAlerts,
+        notesController: notesController,
+        scrollRequest: $scrollRequest,
+        onSaveSourceAsNote: {
+          notesController.addSourceQuote($0, speakerLabels: recordingSession.liveSpeakerLabels)
+        },
+        onJumpToTranscript: showTranscript,
+        onExcludeBulletAnchor: canWriteExclusions ? { excludeBulletAnchor($0) } : nil,
+        onExcludeTopicRange: canWriteExclusions ? { excludeTopicRange($0) } : nil,
+        // G4:空态两态切换;「开始记录」复用既有 startMeeting 入口,不新造开始路径。
+        isSessionLive: isSessionLive,
+        isPaused: recordingSession.sleepPause != nil,
+        transcriptPresentation: $transcriptPresentation,
+        transcriptSegments: displaySegments,
+        transcriptSpeakerLabels: recordingSession.liveSpeakerLabels,
+        transcriptExcludedRanges: exclusionRanges,
+        transcriptSleepPauses: recordingSession.sleepPauses,
+        onMarkChatFrom: canWriteExclusions ? { markChatExcluded(from: $0) } : nil,
+        onRemoveExclusion: canWriteExclusions ? { removeExclusion(id: $0) } : nil,
+        meetingQA: MeetingQAHost(
+          settings: providerSettings,
+          meetingDirectory: recordingSession.currentMeetingDirectory,
+          meetingElapsed: { [weak session = recordingSession] in
+            guard let session, session.startedAt != nil else { return nil }
+            return session.meetingElapsed(at: Date())
           },
-          onJumpToTranscript: showTranscript,
-          onExcludeBulletAnchor: canWriteExclusions ? { excludeBulletAnchor($0) } : nil,
-          onExcludeTopicRange: canWriteExclusions ? { excludeTopicRange($0) } : nil,
-          // G4:空态两态切换;「开始记录」复用既有 startMeeting 入口,不新造开始路径。
-          isSessionLive: isSessionLive,
-          isPaused: recordingSession.sleepPause != nil,
-          transcriptPresentation: $transcriptPresentation,
-          transcriptSegments: displaySegments,
-          transcriptSpeakerLabels: recordingSession.liveSpeakerLabels,
-          transcriptExcludedRanges: exclusionRanges,
-          transcriptSleepPauses: recordingSession.sleepPauses,
-          onMarkChatFrom: canWriteExclusions ? { markChatExcluded(from: $0) } : nil,
-          onRemoveExclusion: canWriteExclusions ? { removeExclusion(id: $0) } : nil,
-          meetingQA: MeetingQAHost(
-            settings: providerSettings,
-            meetingDirectory: recordingSession.currentMeetingDirectory,
-            meetingElapsed: { [weak session = recordingSession] in
-              guard let session, session.startedAt != nil else { return nil }
-              return session.meetingElapsed(at: Date())
-            },
-            onOpenMeeting: { appCoordinator.openLibrary(focus: $0) })
-        )
+          onOpenMeeting: { appCoordinator.openLibrary(focus: $0) },
+          focusSource: { [weak session = recordingSession] in
+            guard let session, session.phase == .recording, session.sleepPause == nil,
+              let id = session.currentMeetingID, let directory = session.currentMeetingDirectory
+            else { return nil }
+            return MeetingFocusSource(
+              directory: directory.standardizedFileURL, meetingID: id,
+              elapsed: session.meetingElapsed(at: Date()), segments: session.liveSegments)
+          })
+      )
         // 溯源弹层的引文和转写一样写「发言人 N」(local-speaker-diarization 票 06)。
         .environment(\.liveSpeakerLabels, recordingSession.liveSpeakerLabels)
         .environment(\.liveReferenceNames, recordingSession.voiceprintReferences)
         .environment(\.voiceprintSession, VoiceprintMode.current.includesAcquaintances ? recordingSession : nil)
         .environment(\.liveTranscriptListening, isSessionLive && recordingSession.sleepPause == nil)
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    // 主区保留原最小宽，图标轨由 AppShellView 单独占位。
-    // 转写抽屉是 overlay,展开不再把最小宽抬到 1220。
-    .frame(minWidth: Tokens.Layout.cockpitMinWidth)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
   private var cockpitControls: some View {
@@ -663,16 +645,19 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     )
   }
 
-  /// 会议库内容沿用自己的顶栏，主图标轨由外层壳共享。
+  @ViewBuilder private var libraryNotices: some View {
+    recordingFailureBanner
+    systemBanners
+    if let nameAlerts = appCoordinator.meetingPresence?.nameAlerts {
+      NameAlertLibraryStrip(session: nameAlerts)
+    }
+  }
+
   private var library: some View {
-    VStack(spacing: 0) {
-      if appCoordinator.openedMeetingDirectory == nil {
-        libraryToolbar
-      }
-      recordingFailureBanner
-      systemBanners
-      if let nameAlerts = appCoordinator.meetingPresence?.nameAlerts {
-        NameAlertLibraryStrip(session: nameAlerts)
+    let reading = appCoordinator.openedMeetingDirectory != nil
+    return VStack(spacing: 0) {
+      if reading {
+        libraryNotices.reservingRailToggle()
       }
       MeetingLibraryView(
         meetingStore: appCoordinator.meetingStore,
@@ -711,8 +696,12 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         todoPage: appCoordinator.todoPage,
         onShowTodos: { appCoordinator.showTodos() }
       )
+      .listHeader {
+        libraryToolbar
+        if !reading { libraryNotices }
+      }
       .environment(appCoordinator.meetingPageMemory)
-    .environment(\.voiceprintTrialBusy, recordingSession.phase.isBusy || modelAssetManager.isBusy)
+      .environment(\.voiceprintTrialBusy, recordingSession.phase.isBusy || modelAssetManager.isBusy)
       .id(appCoordinator.libraryRefreshGeneration)
     }
   }
@@ -988,17 +977,15 @@ public struct ContentScaleControl: View {
 
   public var body: some View {
     HStack(spacing: 0) {
-      Button("A−") {
-        if let previous = selection.previous {
-          selection = previous
-        }
+      Button {
+        if let previous = selection.previous { selection = previous }
+      } label: {
+        stepLabel("A−")
       }
+      .help("缩小会议内容")
       .disabled(selection.previous == nil)
       .accessibilityLabel("缩小会议内容，当前 \(selection.displayName)")
       .runtimeAccessibilityIdentifier("toolbar.content-scale.decrease")
-
-      Divider()
-        .frame(height: 16)
 
       Menu {
         ForEach(TextScale.allCases) { candidate in
@@ -1013,43 +1000,40 @@ public struct ContentScaleControl: View {
           }
         }
       } label: {
-        // 等宽数字(2026-08-20 用户实测):系统字体默认按比例排数字,「110%」比「100%」窄 3pt,
-        // 控件宽度随档位变,顶栏里它右侧的按钮就被来回挤——调字号时看着整条工具栏在跳。
-        // `minWidth: 34` 挡不住(自然宽度超过下限时照样变);裸 `.monospacedDigit()` 也挡不住
-        // ——外层 HStack 那句 `.font(...)` 会把它设的字体环境整个覆盖掉(实测宽度一字未变)。
-        // 只有把等宽数字写进**这颗 Text 自己的显式字体**才压得住。
+        // 单独设在数字上，切换 100%、110% 等档位时不会挤动右侧按钮。
         Text(selection.displayName)
-          .font(.system(size: Tokens.FontSize.secondary, weight: .semibold).monospacedDigit())
-          .frame(minWidth: 34)
+          .font(Tokens.V1.Text.meta.font.weight(.medium).monospacedDigit())
+          .frame(minWidth: Tokens.V1.Size.controlLg, minHeight: Tokens.V1.Size.controlSm)
+          .contentShape(Rectangle())
       }
       .menuStyle(.button)
-      .buttonStyle(IconHoverButtonStyle(base: Tokens.Color.ink2, hover: Tokens.Color.ink))
+      .buttonStyle(IconHoverButtonStyle(base: Tokens.V1.Color.ink2, hover: Tokens.V1.Color.ink))
       .menuIndicator(.hidden)
       .accessibilityLabel("会议内容字号，当前 \(selection.displayName)，可直接选择")
       .runtimeAccessibilityIdentifier("toolbar.content-scale.value")
 
-      Divider()
-        .frame(height: 16)
-
-      Button("A+") {
-        if let next = selection.next {
-          selection = next
-        }
+      Button {
+        if let next = selection.next { selection = next }
+      } label: {
+        stepLabel("A+")
       }
+      .help("放大会议内容")
       .disabled(selection.next == nil)
       .accessibilityLabel("放大会议内容，当前 \(selection.displayName)")
       .runtimeAccessibilityIdentifier("toolbar.content-scale.increase")
     }
-    // 顶栏这组三件此前是唯一没有悬停反馈的 chrome:同一排的胶囊钮全是 toolbarPill。
-    // 走 iconHover 并把 base 钉在原来的 ink2 上——静止态逐像素不变,只多一档扫过加深。
-    .buttonStyle(IconHoverButtonStyle(base: Tokens.Color.ink2, hover: Tokens.Color.ink))
-    .font(.system(size: Tokens.FontSize.secondary, weight: .semibold))
-    .padding(.horizontal, Tokens.Spacing.xxs)
-    .padding(.vertical, Tokens.Spacing.hairline)
-    .background(Tokens.Color.pane, in: RoundedRectangle(cornerRadius: Tokens.Radius.control))
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.Radius.control).stroke(Tokens.Color.line, lineWidth: 1)
-    )
+    .buttonStyle(IconHoverButtonStyle(base: Tokens.V1.Color.ink2, hover: Tokens.V1.Color.ink))
+    .padding(.horizontal, Tokens.V1.Space.s2xs)
+    .frame(height: Tokens.V1.Size.control)
+    .background(Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+    .fixedSize()
     .runtimeAccessibilityIdentifier("toolbar.content-scale")
+  }
+
+  private func stepLabel(_ label: String) -> some View {
+    Text(label)
+      .font(Tokens.V1.Text.meta.font.weight(.medium))
+      .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
+      .contentShape(Rectangle())
   }
 }

@@ -159,12 +159,29 @@ final class ChatGPTLoopbackListener: @unchecked Sendable {
       }
       self.respond(
         connection, status: "200 OK",
-        body:
-          "<!doctype html><meta charset=utf-8><title>JustSaid</title>"
-          + "<p>已返回 JustSaid，可以关闭此页。</p>")
+        body: Self.returnPage)
       self.finish(with: .success(components.queryItems ?? []))
     }
   }
+
+  // 收到回调时尚未验证授权，页面只提示用户返回应用，不回显参数。
+  private static let returnPage = """
+    <!doctype html>
+    <html lang="zh-CN">
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>JustSaid</title>
+    <style>
+    :root { color-scheme: light dark; background: #fff; color: #1b1c1e; }
+    @media (prefers-color-scheme: dark) { :root { background: #1c1c1f; color: #f0f0f3; } }
+    body { margin: 0; font: .9375rem/1.6 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; }
+    main { padding: 32px 16px; text-align: center; }
+    h1 { font-size: 1.125rem; font-weight: 600; margin: 0 0 8px; }
+    p { margin: 0; }
+    </style>
+    <main><h1>JustSaid</h1><p>已返回 JustSaid，可以关闭此页。</p></main>
+    </html>
+    """
 
   private func respond(_ connection: NWConnection, status: String, body: String) {
     let payload = Data(body.utf8)

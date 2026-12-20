@@ -9,6 +9,15 @@ import UniformTypeIdentifiers
 /// Finder 目录和一个 .md 文件——那是文件系统,不是产品。会中记录页内两段承接
 /// 总结留痕与补充记录,不把四种产物压成一份大文档。
 public struct MeetingLibraryView: View {
+  // 主工作台提供的列表顶栏随列表留在详情下方。独立展示会议时不预留这行。
+  private var listHeader: AnyView?
+
+  func listHeader<Header: View>(@ViewBuilder _ header: () -> Header) -> Self {
+    var page = self
+    page.listHeader = AnyView(VStack(spacing: 0, content: header))
+    return page
+  }
+
   @StateObject var model: MeetingLibraryModel
   @Binding private var retainedSelectedMeetingID: String?
   @Binding private var retainedSelectedTab: MeetingDetailTab
@@ -40,6 +49,9 @@ public struct MeetingLibraryView: View {
   /// 面板展开状态回传,供顶栏那颗开关显示按下态。
   let onFilterPanelVisibilityChange: ((Bool) -> Void)?
   @State var showsMeetingPage: Bool
+  @State var focusArchive: MeetingFocusArchive?
+  @State var focusJump: UUID?
+  @State var unreadableFocusMeeting: UUID?
   let onMeetingPageChange: ((URL?) -> Void)?
   @State var isTranscriptSearchPresented = false
   @State var transcriptSearchQuery = ""
@@ -177,11 +189,15 @@ public struct MeetingLibraryView: View {
       // 先画在顶上再跳一下,被锚住的那一行上面还留着半截日期节头(「空栏间隔」)。
       // 不拆它,ScrollView 自己的偏移就在那儿,返回即原位,不需要任何恢复动作。
       ZStack {
-        HStack(spacing: .zero) {
-          if showsFilterPanel { libraryFilterPanel }
-          meetingList
+        VStack(spacing: 0) {
+          listHeader
+          HStack(spacing: .zero) {
+            if showsFilterPanel { libraryFilterPanel }
+            meetingList
+          }
         }
-        .opacity(showsMeetingPage ? 0 : 1)
+        // 推入时保留底下的列表，整页不透明的详情负责遮挡。
+        .disabled(showsMeetingPage)
         .allowsHitTesting(!showsMeetingPage)
         .accessibilityHidden(showsMeetingPage)
         if showsMeetingPage {
@@ -189,8 +205,10 @@ public struct MeetingLibraryView: View {
           // (owner 2026-09-20「感觉跟整个 app 不自然」)。
           // 见 docs/design-system/README.md「往里走一层」。
           detail
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Tokens.V1.Color.paper)
-            .transition(.move(edge: .trailing))
+            .zIndex(1)
+            .transition(reduceMotion ? .identity : .move(edge: .trailing))
             .onExitCommand {
               if returnsToTodos {
                 onReturnToTodos?()
@@ -200,10 +218,6 @@ public struct MeetingLibraryView: View {
             }
         }
       }
-      .animation(
-        reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base),
-        value: showsMeetingPage
-      )
       .frame(width: geometry.size.width, height: geometry.size.height)
     }
     .background(Tokens.V1.Color.paper)
@@ -239,7 +253,7 @@ public struct MeetingLibraryView: View {
       }
       .onAppear {
         if focusedPane == nil {
-          focusedPane = .list
+          focusedPane = showsMeetingPage ? .detail : .list
         }
       }
       .onDisappear {
@@ -399,7 +413,9 @@ public struct MeetingLibraryView: View {
     HangSentinel.shared.note("library:open-meeting")
     // 不改锚点(owner 2026-09-20):原来进会议时把锚点改成这一场,返回时它就被顶到
     // 列表第一行,整份列表看着像重新排了序。列表自己在滚动停下和卸载时记住真实位置。
-    showsMeetingPage = true
+    withAnimation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base)) {
+      showsMeetingPage = true
+    }
     onMeetingPageChange?(item.paths.directory)
     focusedPane = .detail
   }
@@ -407,7 +423,9 @@ public struct MeetingLibraryView: View {
   func returnToMeetingLibrary() {
     HangSentinel.shared.note("library:return-to-list")
     // 同上:返回沿用列表自己记住的位置,不把选中那一场顶到第一行。
-    showsMeetingPage = false
+    withAnimation(reduceMotion ? nil : .easeIn(duration: Tokens.V1.Motion.base)) {
+      showsMeetingPage = false
+    }
     onMeetingPageChange?(nil)
     focusedPane = .list
   }

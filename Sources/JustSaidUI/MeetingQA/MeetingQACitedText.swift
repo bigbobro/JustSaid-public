@@ -22,7 +22,9 @@ struct MeetingQACitedText: NSViewRepresentable {
     let openURL = context.environment.openURL
     view.openURL = { openURL($0) }
     view.identifier = NSUserInterfaceItemIdentifier(identifier)
-    view.configure(answer: answer, dimmed: dimmed, names: context.environment.liveReferenceNames)
+    view.configure(
+      answer: answer, dimmed: dimmed, names: context.environment.liveReferenceNames,
+      bodySize: context.environment.textScale.size(Tokens.V1.Text.body.size))
   }
 
   func sizeThatFits(
@@ -52,6 +54,7 @@ final class MeetingQACitationTextView: NSTextView {
 
   private var configuredAnswer: MeetingQAAnswer?
   private var configuredDimmed = false
+  private var configuredBodySize: CGFloat?
   private var configuredNames: [String: String]?
   private var pressedLink: Int?
   private var linkElements: [MeetingQACitationAccessibilityElement] = []
@@ -86,12 +89,19 @@ final class MeetingQACitationTextView: NSTextView {
 
   // MARK: 内容
 
-  func configure(answer: MeetingQAAnswer, dimmed: Bool, names: [String: String]? = nil) {
-    guard answer != configuredAnswer || dimmed != configuredDimmed || names != configuredNames else { return }
+  func configure(
+    answer: MeetingQAAnswer, dimmed: Bool, names: [String: String]? = nil,
+    bodySize: CGFloat = Tokens.V1.Text.body.size
+  ) {
+    guard answer != configuredAnswer || dimmed != configuredDimmed || names != configuredNames
+      || configuredBodySize != bodySize
+    else { return }
+    configuredBodySize = bodySize
     configuredNames = names
     configuredAnswer = answer
     configuredDimmed = dimmed
-    let (text, links) = Self.attributedBody(answer: answer, dimmed: dimmed, names: names)
+    let (text, links) = Self.attributedBody(
+      answer: answer, dimmed: dimmed, names: names, bodySize: bodySize)
     textStorage?.setAttributedString(text)
     self.links = links
     focusedLink = nil
@@ -103,15 +113,19 @@ final class MeetingQACitationTextView: NSTextView {
 
   /// 正文与角标。角标插在 `citationMarks` 给的码位处；万一落在一个字形簇中间（如 emoji 和肤色），
   /// 挪到这个字形簇之后，不把字拆开。
-  static func attributedBody(answer: MeetingQAAnswer, dimmed: Bool, names: [String: String]? = nil)
-    -> (NSAttributedString, [Link])
-  {
+  static func attributedBody(
+    answer: MeetingQAAnswer, dimmed: Bool, names: [String: String]? = nil,
+    bodySize: CGFloat = Tokens.V1.Text.body.size
+  ) -> (NSAttributedString, [Link]) {
     // 按原始码位切片后再渲染，昵称长度变化不移动正文角标的切点。
     func render(_ slice: Substring) -> String {
       answer.displayText(String(slice), names: names ?? [:])
     }
     let body = answer.body
-    let bodyFont = NSFont.systemFont(ofSize: Tokens.V1.Text.body.size)
+    let bodyFont = NSFont.systemFont(ofSize: bodySize)
+    let paragraph = NSMutableParagraphStyle()
+    let style = Tokens.V1.Text.body
+    paragraph.minimumLineHeight = style.lineHeight * bodySize / style.size
     let bodyAttributes: [NSAttributedString.Key: Any] = [
       .font: bodyFont,
       .foregroundColor: NSColor(dimmed ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink),
@@ -167,6 +181,8 @@ final class MeetingQACitationTextView: NSTextView {
     if consumed < body.endIndex {
       result.append(NSAttributedString(string: render(body[consumed...]), attributes: bodyAttributes))
     }
+    // 角标也要继承整段行高，首字符就有引用时仍与普通正文一致。
+    result.addAttribute(.paragraphStyle, value: paragraph, range: NSRange(location: 0, length: result.length))
     return (result, links)
   }
 

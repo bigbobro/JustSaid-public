@@ -689,37 +689,54 @@ struct StorageSettingsRow: View {
     postMeetingTasks?.changes.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
   }
 
+  @ViewBuilder
+  private var connectionRows: some View {
+    SettingsFormRow("对象存储") {
+      V1Dropdown(
+        value: binding.selectedStorageProviderKind.displayName,
+        identifier: "settings.storage.kind"
+      ) {
+        ForEach(StorageProviderKind.allCases) { kind in
+          Button(kind.displayName) { [binding] in requestStorageKindSwitch(to: kind, from: binding) }
+        }
+      }
+      .frame(width: Tokens.V1.Size.settingsModelField)
+      // 只有 R2 有随包教程；选别的存储时不出这个按钮。
+      if binding.selectedStorageProviderKind == .cloudflareR2 {
+        Button("怎么申请") { BundledTutorial.cloudflareR2.open() }
+          .buttonStyle(.v1Outline)
+          .help("打开 Cloudflare R2 的申请教程")
+          .runtimeAccessibilityIdentifier("settings.tutorial.r2")
+      }
+    }
+    .runtimeAccessibilityIdentifier("settings.storage.provider")
+    SettingsFormRow("连接配置", labelDetail: summary) {
+      Button("配置…") { isConfiguring = true }
+        .buttonStyle(.v1Outline)
+        .runtimeAccessibilityIdentifier("settings.storage.configure")
+      Button(testState.isRunning ? "测试中…" : "测试连接") { runStorageConnectionTest() }
+        .buttonStyle(.v1Outline)
+        .disabled(testState.isRunning)
+        .runtimeAccessibilityIdentifier("settings.storage.test")
+    }
+    .runtimeAccessibilityIdentifier("settings.storage.connection")
+  }
+
   var body: some View {
     VStack(spacing: .zero) {
-      SettingsFormRow("对象存储") {
-        V1Dropdown(
-          value: binding.selectedStorageProviderKind.displayName,
-          identifier: "settings.storage.kind"
-        ) {
-          ForEach(StorageProviderKind.allCases) { kind in
-            Button(kind.displayName) { [binding] in requestStorageKindSwitch(to: kind, from: binding) }
-          }
+      if settingsStore.hasAssignedBatchChannel {
+        connectionRows
+      } else {
+        // 缺少精转渠道时旧绑定返回整套默认值，存储类型必须从独立配置读。
+        let kind = settingsStore.configuration.storage.selectedKind.displayName
+        SettingsFormRow("对象存储", labelDetail: "选择会后精转渠道后可编辑。") {
+          Text(kind)
+            .font(Tokens.V1.Text.label.font)
+            .foregroundStyle(Tokens.V1.Color.ink2)
+            .runtimeAccessibilityIdentifier("settings.storage.unassigned", probeLabel: kind)
         }
-        .frame(width: Tokens.V1.Size.settingsModelField)
-        // 只有 R2 有随包教程；选别的存储时不出这个按钮。
-        if binding.selectedStorageProviderKind == .cloudflareR2 {
-          Button("怎么申请") { BundledTutorial.cloudflareR2.open() }
-            .buttonStyle(.v1Outline)
-            .help("打开 Cloudflare R2 的申请教程")
-            .runtimeAccessibilityIdentifier("settings.tutorial.r2")
-        }
+        .runtimeAccessibilityIdentifier("settings.storage.provider")
       }
-      .runtimeAccessibilityIdentifier("settings.storage.provider")
-      SettingsFormRow("连接配置", labelDetail: summary) {
-        Button("配置…") { isConfiguring = true }
-          .buttonStyle(.v1Outline)
-          .runtimeAccessibilityIdentifier("settings.storage.configure")
-        Button(testState.isRunning ? "测试中…" : "测试连接") { runStorageConnectionTest() }
-          .buttonStyle(.v1Outline)
-          .disabled(testState.isRunning)
-          .runtimeAccessibilityIdentifier("settings.storage.test")
-      }
-      .runtimeAccessibilityIdentifier("settings.storage.connection")
       if !cleanupSummary.isEmpty || isCleaningRemoteAudio {
         SettingsFormRow(
           "云端临时录音",
@@ -860,5 +877,16 @@ private extension PostMeetingTranscriptionSettings {
     case .some(false): "请先完成对象存储配置并保存密钥"
     case nil: checkingStorageCredentials ? "" : "暂时无法确认凭证"
     }
+  }
+}
+
+extension ProviderSettingsStore {
+  /// 只判断界面指向哪个渠道，不读取凭证，也不代替云端精转就绪检查。
+  var hasAssignedBatchChannel: Bool {
+    guard let id = selection(for: ProviderRole.batchASR)?.channelID,
+      let channel = configuration.channel(id: id)
+    else { return false }
+    return channel.supportedRoles.contains(.batchASR)
+      && registry.provider(id: channel.providerID, for: .batchASR) != nil
   }
 }

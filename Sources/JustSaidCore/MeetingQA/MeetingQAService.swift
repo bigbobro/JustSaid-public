@@ -266,7 +266,7 @@ public enum MeetingQAService {
     diagnostics.append(event: "meetingQA.webSearch", source: "MeetingQAService", fields: fields)
   }
 
-  private static func complete(
+  static func complete(
     _ request: LLMRequest, options: LLMCallOptions, client: any LLMClient
   ) async throws -> LLMResponse {
     if client.streamsProgress {
@@ -289,7 +289,7 @@ public enum MeetingQAService {
   }
 
   /// `response` 为 nil = 请求已发出但没有完成:token 保持 nil,不用 0 兜底。
-  private static func recordUsage(
+  static func recordUsage(
     _ response: LLMResponse?, webAttached: Bool, client: any LLMClient,
     store: MeetingStore, paths: MeetingPaths
   ) {

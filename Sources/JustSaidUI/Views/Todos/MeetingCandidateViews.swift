@@ -387,20 +387,16 @@ struct MeetingCandidateFallbackRail: View {
   }
 }
 
-/// 会议右栏的两种样子：平时是候选列表，点开编辑或核对时同一栏原位换成表单（#146）。
-/// 左边的纪要与转写不被盖住，可以边看边填。
-struct MeetingCandidateRailSwitch<Normal: View>: View {
+/// 右栏和工具栏使用同一个判断，待办编辑占用章节栏时恢复工具栏的目录入口。
+struct MeetingCandidateRailSwitch<Editor: View, Normal: View>: View {
   @ObservedObject var page: TodoPageModel
   var meetingID: UUID
-  var transcriptFingerprint: String?
-  var references: [String: String]
-  var onJump: (TimeInterval) -> Void
+  @ViewBuilder var editor: () -> Editor
   @ViewBuilder var normal: () -> Normal
 
   var body: some View {
     if page.candidateSurface != .meeting, page.candidateContext?.meetingID == meetingID {
-      MeetingCandidateEditorRail(
-        model: page, transcriptFingerprint: transcriptFingerprint, references: references, onJump: onJump)
+      editor()
     } else {
       normal()
     }
@@ -469,6 +465,7 @@ private struct MeetingCandidateReceiptToast: View {
 }
 
 struct MeetingCandidateEditorRail: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject var model: TodoPageModel
   var transcriptFingerprint: String?
   var references: [String: String]
@@ -514,7 +511,9 @@ struct MeetingCandidateEditorRail: View {
   }
 
   private func scroll(_ proxy: ScrollViewProxy, to target: ScrollTarget) {
-    withAnimation(.easeOut(duration: Tokens.V1.Motion.base)) { proxy.scrollTo(target, anchor: .top) }
+    withAnimation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base)) {
+      proxy.scrollTo(target, anchor: .top)
+    }
   }
 
   /// 第一处还要你处理的地方：确认负责人、选日期的那一行；事项没填就到那一条的框。

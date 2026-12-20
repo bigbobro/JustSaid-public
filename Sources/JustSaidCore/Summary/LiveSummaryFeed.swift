@@ -141,6 +141,9 @@ private enum SummaryRetryAction {
 }
 
 private struct PendingSlowCommit {
+  /// 写盘可能隔了好几轮才成功，重试和停录收尾都要重新核对原始输入。
+  let inputs: [TranscriptSegment]
+  let flowSourceStarts: Set<TimeInterval>
   let topics: [SummaryTopic]
   let actionItems: [SummaryActionItem]
   let coveredUntil: TimeInterval
@@ -187,6 +190,19 @@ public final class LiveSummaryFeed: SummaryFeed {
   @Published public private(set) var topics: [SummaryTopic] = []
   @Published public private(set) var actionItems: [SummaryActionItem] = []
   @Published public private(set) var now: SummaryNowState = .empty
+  // 回看是本场历史在当前排除范围下的投影。撤销追标直接恢复原轮次，无须再次请求。
+  @Published private var momentHistory: [LiveSummaryMoment] = []
+  @Published private var momentPolicy = ExclusionPolicy.none
+  /// 图形引用只能定位到整秒。同一秒内有被排除的原话时，不能让邻句替它作证。
+  private var excludedFlowStarts = Set<TimeInterval>()
+  public var liveMoments: [LiveSummaryMoment] {
+    guard !momentPolicy.normalizedRanges.isEmpty else { return momentHistory }
+    return momentHistory.filter { moment in
+      !moment.sourceStarts.contains { momentPolicy.isExcluded(time: $0) }
+    }
+  }
+
+  @Published public private(set) var organizedThrough: TimeInterval?
   @Published public private(set) var engineStatus: SummaryEngineStatus = .idle(
     lastFollowedLabel: "--:--"
   )
@@ -494,6 +510,8 @@ public final class LiveSummaryFeed: SummaryFeed {
     publishedSlowRounds = 0
     actionItems = []
     now = .empty
+    resetMoments()
+    organizedThrough = nil
     engineStatus = .idle(lastFollowedLabel: "--:--")
     transcript = []
     speakers = LivePromptSpeakers()
@@ -557,9 +575,9 @@ public final class LiveSummaryFeed: SummaryFeed {
       topics = upsertingCurrentTopic(
         context,
         summaryLines: now.lines,
-        selectedSegments: transcript.filter {
+        sourceStart: transcript.first {
           $0.t1 > lastSlowCovered && $0.t0 < covered
-        },
+        }?.t0,
         coveredUntil: covered,
         existing: topics,
         minimumStart: lastSlowCovered
@@ -653,6 +671,8 @@ public final class LiveSummaryFeed: SummaryFeed {
     publishedSlowRounds = 0
     actionItems = []
     now = .empty
+    resetMoments()
+    organizedThrough = nil
     transcript = []
     speakers = LivePromptSpeakers()
     echoFilter.reset()
@@ -791,6 +811,8 @@ public final class LiveSummaryFeed: SummaryFeed {
     let targetChanged = nextDirectory != currentDirectory
     if targetChanged {
       attachmentRevision &+= 1
+      resetMoments()
+      organizedThrough = nil
       topics.removeAll { fastTopicSeatIDs.contains($0.id) }
       fastTopicSeatIDs.removeAll()
       hasPublishedSlowSummary = false
@@ -848,8 +870,15 @@ public final class LiveSummaryFeed: SummaryFeed {
       .flatMap { try? meetingStore.read(from: $0) }
       .map(ExclusionPolicy.init(metadata:))
       ?? .none
-    let finalSegments = segments.filter {
-      $0.isFinal && !exclusionPolicy.isExcluded(time: $0.t0)
+    updateMomentPolicy(exclusionPolicy)
+    excludedFlowStarts.removeAll(keepingCapacity: true)
+    let finalSegments = segments.filter { segment in
+      guard segment.isFinal else { return false }
+      if exclusionPolicy.isExcluded(time: segment.t0) {
+        excludedFlowStarts.insert(segment.t0.rounded(.down))
+        return false
+      }
+      return true
     }
     var seen = Set<String>()
     let unique =
@@ -925,6 +954,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     guard isCurrent() else { throw CancellationError() }
     recordUsage(
       response, client: client, paths: usagePaths, purpose: CloudUsageRecord.markDistillPurpose)
+    guard stillIncludes(selected) else { throw CancellationError() }
     // 只处理标记提炼的模型输出，不触及用户手写的笔记。
     if let data = Self.jsonData(from: response.text),
       let wire = try? JSONDecoder().decode(MarkWire.self, from: data)
@@ -1088,12 +1118,14 @@ public final class LiveSummaryFeed: SummaryFeed {
         )
         return .normalCadence
       }
+      // 返回前可能有片段被排除或订正。不能把旧窗口的文字重新放回阅读区。
+      guard stillIncludes(selected) else { return .normalCadence }
       let covered = min(maximumTime, max(0, parsed.coveredUntil))
       if !hasPublishedSlowSummary, let context = parsed.context {
         topics = upsertingCurrentTopic(
           context,
           summaryLines: parsed.lines,
-          selectedSegments: selected,
+          sourceStart: selected.map(\.t0).min(),
           coveredUntil: covered,
           existing: topics
         )
@@ -1107,6 +1139,7 @@ public final class LiveSummaryFeed: SummaryFeed {
           context: parsed.context,
           updatedAt: Date()
         )
+        rememberMoment(now, from: selected)
       }
       lastFastCovered = max(lastFastCovered, covered)
       self[.fast].failure = nil
@@ -1134,6 +1167,57 @@ public final class LiveSummaryFeed: SummaryFeed {
     }
   }
 
+  /// 发言按同一顺序排列，允许期间插入新句子。一次遍历即可验证整轮输入。
+  private func stillIncludes(_ selected: [TranscriptSegment]) -> Bool {
+    var remaining = transcript[...]
+    for segment in selected {
+      guard let index = remaining.firstIndex(of: segment) else { return false }
+      remaining = remaining.suffix(from: remaining.index(after: index))
+    }
+    return true
+  }
+
+  private func resetMoments() {
+    momentHistory.removeAll()
+    momentPolicy = .none
+    excludedFlowStarts.removeAll()
+  }
+
+  private func updateMomentPolicy(_ policy: ExclusionPolicy) {
+    guard policy.normalizedRanges != momentPolicy.normalizedRanges else { return }
+    let previous = liveMoments.last?.id
+    momentPolicy = policy
+    let latest = liveMoments.last
+    guard isActive, latest?.id != previous else { return }
+    now = latest?.state ?? .empty
+    guard !hasPublishedSlowSummary else { return }
+    // 首次慢整理前的临时话题也来自快小结，隐藏和恢复要跟着同一轮走。
+    if let latest, let context = now.context, let covered = now.coveredUntil {
+      topics = upsertingCurrentTopic(
+        context, summaryLines: now.lines, sourceStart: latest.sourceStarts.min(),
+        coveredUntil: covered, existing: topics)
+    } else {
+      topics.removeAll { fastTopicSeatIDs.contains($0.id) }
+      fastTopicSeatIDs.removeAll()
+    }
+  }
+
+  /// 重试或相邻窗口经常返回同样的句子，去重只比较内容，不比较每次生成的 UUID。
+  private func rememberMoment(_ state: SummaryNowState, from input: [TranscriptSegment]) {
+    let starts = input.map(\.t0).filter { $0.isFinite && $0 >= 0 }
+    guard !starts.isEmpty else { return }
+    let prior = momentHistory.last
+    let same = prior?.state.context?.topicTitle == state.context?.topicTitle
+      && prior?.state.context?.speakingAbout == state.context?.speakingAbout
+      && prior?.state.lines.map { $0.text.plainText } == state.lines.map { $0.text.plainText }
+    if same, let prior, prior.id == liveMoments.last?.id {
+      momentHistory[momentHistory.endIndex - 1] = LiveSummaryMoment(
+        id: prior.id, state: state, sourceStarts: starts)
+    } else {
+      momentHistory.append(LiveSummaryMoment(state: state, sourceStarts: starts))
+    }
+  }
+
   private func performSlowUpdate(
     origin: SummaryAttemptOrigin,
     expectedGeneration: UInt64,
@@ -1151,7 +1235,9 @@ public final class LiveSummaryFeed: SummaryFeed {
       return .normalCadence
     }
     if let pendingSlowCommit, !pendingMatchesCurrentSession(pendingSlowCommit) {
+      // 这次唤醒只允许重试本地写盘。即便窗口中还有别的发言，也要等下个正常节拍。
       self.pendingSlowCommit = nil
+      return .normalCadence
     }
     let maximumTime = transcript.map(\.t1).max() ?? 0
     let hasPendingCommit = pendingSlowCommit != nil
@@ -1166,7 +1252,10 @@ public final class LiveSummaryFeed: SummaryFeed {
       max(0, lastSlowCovered - 1),
       maximumTime - cadence.slowWindowCapSeconds
     )
-    let selected = transcript.filter { $0.t1 > windowStart }
+    // 整图重发会沿用窗口外的原话。只在有 flow 时核对本次请求发出前已有的起点。
+    let requestTranscript = transcript
+    let excludedAtStart = excludedFlowStarts
+    let selected = requestTranscript.filter { $0.t1 > windowStart }
     guard hasPendingCommit || !selected.isEmpty else { return .normalCadence }
     guard
       let token = beginAttempt(
@@ -1212,6 +1301,28 @@ public final class LiveSummaryFeed: SummaryFeed {
       let closedTopics = promptTopics.filter { !openIDs.contains($0.id) }
       lastSlowPromptGroups = (openIDs.count, closedTopics.count)
       let openTopics = promptTopics.filter { openIDs.contains($0.id) }
+      // 展开的图会把旧节点和边传回模型。旧版保留在本地，已追标的依据不再随骨架发出。
+      let sendTranscript = transcript
+      let excludedBeforeSend = excludedFlowStarts
+      lazy var availableStarts = Set(requestTranscript.map { $0.t0.rounded(.down) })
+        .intersection(sendTranscript.lazy.map { $0.t0.rounded(.down) })
+        .subtracting(excludedAtStart).subtracting(excludedBeforeSend)
+      var sentStarts = Set<TimeInterval>()
+      func skeleton(_ diagram: SummaryVisualization) -> PromptVisualization? {
+        let starts = diagram.flowSourceStarts
+        if !starts.isEmpty {
+          guard starts.isSubset(of: availableStarts) else { return nil }
+          sentStarts.formUnion(starts)
+        }
+        return Self.vizSkeleton(diagram)
+      }
+      let open = Self.previousTopicsJSON(
+        openTopics, references: topicReferences, hints: broadTopicHints(for: openTopics),
+        skeleton: skeleton)
+      let closed = Self.closedTopicsPrompt(closedTopics, references: topicReferences, skeleton: skeleton)
+      let graphInputs = sentStarts.isEmpty ? [] : requestTranscript.filter {
+        $0.t1 <= windowStart && sentStarts.contains($0.t0.rounded(.down))
+      }
       let prompt = transcriptPrompt(selected)
       let response = try await completeWithTimeout(
         client: client,
@@ -1219,14 +1330,14 @@ public final class LiveSummaryFeed: SummaryFeed {
         token: token, isCurrent: { self.isAttemptCurrent(token) },
         request: Self.slowRequest(
           dictionaryEntries: entries,
-          openTopics: Self.previousTopicsJSON(
-            openTopics, references: topicReferences, hints: broadTopicHints(for: openTopics)),
-          closedTopics: Self.closedTopicsPrompt(closedTopics, references: topicReferences),
+          openTopics: open,
+          closedTopics: closed,
           topicTitle: now.context?.topicTitle ?? "未确定",
           actions: Self.previousActionsJSON(actionItems),
           transcript: prompt.text),
         transcript: prompt,
         segments: selected,
+        graphInputs: graphInputs, graphStarts: sentStarts,
         progressTimeout: cadence.requestTimeout
       )
       guard isAttemptCurrent(token) else {
@@ -1246,6 +1357,8 @@ public final class LiveSummaryFeed: SummaryFeed {
         parsed = try Self.parseSlow(
           response.text,
           segments: selected,
+          speechStarts: availableStarts.intersection(transcript.lazy.map { $0.t0.rounded(.down) })
+            .subtracting(excludedFlowStarts),
           existing: topics.filter { !fastTopicSeatIDs.contains($0.id) },
           existingActions: actionItems,
           referenceIDs: referenceIDs
@@ -1303,8 +1416,16 @@ public final class LiveSummaryFeed: SummaryFeed {
         )
         return .normalCadence
       }
+      // 返回前可能有片段被排除或订正。不能把旧窗口的文字重新放回阅读区。
+      // 按原顺序保留本轮用到的发言。原样沿用的旧图不应阻塞无关的文字更新。
+      let inputs = parsed.flowSourceStarts.isEmpty ? selected : requestTranscript.filter {
+        $0.t1 > windowStart || parsed.flowSourceStarts.contains($0.t0.rounded(.down))
+      }
+      guard stillIncludes(inputs) else { return .normalCadence }
       let covered = min(maximumTime, max(0, parsed.coveredUntil))
       pendingSlowCommit = PendingSlowCommit(
+        inputs: inputs,
+        flowSourceStarts: parsed.flowSourceStarts,
         topics: parsed.topics,
         actionItems: parsed.actionItems,
         coveredUntil: covered,
@@ -1343,6 +1464,8 @@ public final class LiveSummaryFeed: SummaryFeed {
     request: LLMRequest,
     transcript: OutboundSpeakerCheck.RenderedTranscript,
     segments: [TranscriptSegment],
+    graphInputs: [TranscriptSegment] = [],
+    graphStarts: Set<TimeInterval> = [],
     progressTimeout: TimeInterval? = nil
   ) async throws -> LLMResponse {
     let metadata = meetingPaths.flatMap { try? meetingStore.read(from: $0) }
@@ -1362,7 +1485,11 @@ public final class LiveSummaryFeed: SummaryFeed {
     // 任务组的子任务可能在暂停或换场后才运行。归属、凭证和发送许可在同一主线程回合检查。
     let prepared = client as? LiveCallClient
     let admittedClient = LiveCallClient(base: prepared?.base ?? client) {
-      guard isCurrent() else { throw CancellationError() }
+      // 准备凭证时用户仍可追标闲聊。只允许输入原样存在的请求，追加新发言不受影响。
+      guard isCurrent(), self.stillIncludes(segments), self.stillIncludes(graphInputs),
+        graphStarts.isDisjoint(with: self.excludedFlowStarts) else {
+        throw CancellationError()
+      }
       try prepared?.validate()
       if let token {
         guard !self.isPaused else { throw CancellationError() }
@@ -1671,7 +1798,8 @@ public final class LiveSummaryFeed: SummaryFeed {
     assignTopicReferences(to: topics)
     actionItems = candidate.actionItems
     lastSlowCovered = max(lastSlowCovered, candidate.coveredUntil)
-    if now.lines.isEmpty {
+    organizedThrough = lastSlowCovered
+    if !now.hasCurrentContent {
       now = SummaryNowState(
         coveredUntilLabel: wallClockLabel(for: candidate.coveredUntil),
         coveredUntil: candidate.coveredUntil,
@@ -1687,6 +1815,8 @@ public final class LiveSummaryFeed: SummaryFeed {
     candidate.generation == generation
       && candidate.attachmentRevision == attachmentRevision
       && candidate.directoryIdentity == meetingPaths?.directory.standardizedFileURL
+      && stillIncludes(candidate.inputs)
+      && candidate.flowSourceStarts.isDisjoint(with: excludedFlowStarts)
   }
 
   private func pending(
@@ -2493,7 +2623,7 @@ extension LiveSummaryFeed {
           }],
           "roots":[{"title":"...","detail":"...","children":[],"anchor":"HH:MM:SS"}],
           "nodes":[{"id":"n1","title":"...","detail":"...","anchor":"HH:MM:SS"}],
-          "edges":[{"from":"n1","to":"n2","label":"条件或关系","feedback":false}]
+          "edges":[{"from":"n1","to":"n2","label":"条件或关系","feedback":false,"anchor":"HH:MM:SS"}]
         }
       }],
       "currentRef":"当前话题的 ref；本轮新话题写该块的 title",
@@ -2508,7 +2638,8 @@ extension LiveSummaryFeed {
     }
     viz 只在内容确实适合时给出；一场会只保留 1–2 个主骨架，不硬凑。
     上一版话题块里的 viz 是这个话题**已经画出来的图**，只给骨架（类型、标题、
-    条目标题），不含图的正文。已有图的内容未实质变化就省略 viz：省略等于沿用
+    条目标题）。带来源的 flow 另给与 items 同序的节点和路径，沿用未变部分的编号、分组、条件与原话起点。
+    已有图的内容未实质变化就省略 viz：省略等于沿用
     上一版，不是删除。内容实质变化才重发整图（整张给全，不要只给增量）；
     这个话题不再适合配图时写 "viz": null，那才会移除旧图。
     tree 用 roots；nums 的 value 必须逐字保留数字原文；chain 用 relationToNext。
@@ -2707,12 +2838,29 @@ extension LiveSummaryFeed {
   /// 已经是这 5 条之一」,模型只能保守重发整图(churn)或错误省略(stale)。带上条目
   /// 标题才把「沿用还是更新」从瞎猜变成可判断。
   ///
-  /// **不带** detail / anchor / evidence / 表格单元格内容——那些是图的正文,
-  /// 回传它们等于每轮再发一份全量图。
+  /// 不带 detail、核验标记、表格单元格。只有带出处的关系图为跨轮重发补充拓扑与时刻。
   fileprivate struct PromptVisualization: Encodable {
     let type: String
     let title: String
     let items: [String]
+    var nodes: [Node]?
+    var edges: [Edge]?
+
+    struct Node: Encodable {
+      let id: String
+      let group: String?
+      let decision: Bool?
+      let anchor: String?
+    }
+
+    struct Edge: Encodable {
+      let from: String
+      let to: String
+      let label: String?
+      let anchor: String?
+      let status: SummaryFlowStatus?
+      let feedback: Bool?
+    }
   }
 
   fileprivate static func vizSkeleton(
@@ -2734,17 +2882,25 @@ extension LiveSummaryFeed {
       return PromptVisualization(type: "nums", title: title, items: items.map(\.label))
     case .chain(let title, let items):
       return PromptVisualization(type: "chain", title: title, items: items.map(\.title))
-    case .flow(let title, let nodes, _):
-      // 只取节点标题。边是图的正文,回传等于每轮再发一份全量图 —— 与 table 只取
-      // 表头、tree 只取顶层同一条纪律。残余限制:模型据此能判断「这个节点是不是
-      // 新的」,但判断不了「这条关系是不是新的」,与 table 骨架答不了「这一行在不在
-      // 表里」同型。
-      return PromptVisualization(type: "flow", title: title, items: nodes.map(\.title))
+    case .flow(let title, let nodes, let edges):
+      var skeleton = PromptVisualization(type: "flow", title: title, items: nodes.map(\.title))
+      // 普通旧图仍只回传标题。增强图的旧源可能早已退出滚动窗口；不重发详情和历史修订。
+      if nodes.contains(where: { $0.group != nil }) || edges.contains(where: { $0.anchor != nil }) {
+        skeleton.nodes = nodes.map {
+          .init(id: $0.nodeID, group: $0.group, decision: $0.decision, anchor: $0.anchor?.timecode)
+        }
+        skeleton.edges = edges.map {
+          .init(from: $0.from, to: $0.to, label: $0.label, anchor: $0.anchor?.timecode,
+            status: $0.status, feedback: $0.feedbackMarked ? true : nil)
+        }
+      }
+      return skeleton
     }
   }
 
   fileprivate static func previousTopicsJSON(
-    _ topics: [SummaryTopic], references: [UUID: String], hints: [UUID: String] = [:]
+    _ topics: [SummaryTopic], references: [UUID: String], hints: [UUID: String],
+    skeleton: (SummaryVisualization) -> PromptVisualization?
   ) -> String {
     struct PromptTopic: Encodable {
       let title: String
@@ -2769,7 +2925,7 @@ extension LiveSummaryFeed {
             title: topic.title,
             timeRange: topic.timeRangeLabel,
             bullets: topic.bullets.map(\.text.plainText),
-            viz: topic.visualizations.first.map(vizSkeleton),
+            viz: topic.visualizations.first.flatMap(skeleton),
             hint: hints[topic.id]
           ))
       else { return nil }
@@ -2782,12 +2938,13 @@ extension LiveSummaryFeed {
 
   /// 已收尾话题的单行紧凑形式:`ref｜标题｜时间段[｜viz 类型·标题]`,不含要点。
   fileprivate static func closedTopicsPrompt(
-    _ topics: [SummaryTopic], references: [UUID: String]
+    _ topics: [SummaryTopic], references: [UUID: String],
+    skeleton: (SummaryVisualization) -> PromptVisualization?
   ) -> String {
     let lines = topics.compactMap { topic -> String? in
       guard let ref = references[topic.id] else { return nil }
       var line = "\(ref)｜\(topic.title)｜\(topic.timeRangeLabel)"
-      if let viz = topic.visualizations.first.map(vizSkeleton) {
+      if let viz = topic.visualizations.first.flatMap(skeleton) {
         line += "｜\(viz.type)·\(viz.title)"
       }
       return line
@@ -2851,6 +3008,7 @@ extension LiveSummaryFeed {
     var droppedBlockCount: Int = 0
     var referenceStatistics = SlowReferenceStatistics()
     var touchedIDs: Set<UUID> = []
+    var flowSourceStarts: Set<TimeInterval> = []
   }
 
   fileprivate struct SlowVizDiagnostic {
@@ -2988,6 +3146,7 @@ extension LiveSummaryFeed {
   fileprivate static func parseSlow(
     _ text: String,
     segments: [TranscriptSegment],
+    speechStarts: @autoclosure () -> Set<TimeInterval>,
     existing: [SummaryTopic],
     existingActions: [SummaryActionItem],
     referenceIDs: [String: UUID]
@@ -3026,6 +3185,8 @@ extension LiveSummaryFeed {
       parsedActions = existingActions
     }
 
+    lazy var validStarts = speechStarts()
+    var flowSourceStarts = Set<TimeInterval>()
     var vizDiagnostics: [SlowVizDiagnostic] = []
     var stats = SlowReferenceStatistics()
     stats.malformedRefs = wire.currentRef.malformed ? 1 : 0
@@ -3154,6 +3315,9 @@ extension LiveSummaryFeed {
         }
         let resolution = resolveViz(
           block.viz,
+          previous: existingTopic?.visualizations.first,
+          speechStarts: validStarts,
+          flowSourceStarts: &flowSourceStarts,
           topicTitle: title,
           diagnostics: &vizDiagnostics
         )
@@ -3272,7 +3436,8 @@ extension LiveSummaryFeed {
       vizDiagnostics: vizDiagnostics,
       droppedBlockCount: wire.droppedBlockCount,
       referenceStatistics: stats,
-      touchedIDs: touchedIDs
+      touchedIDs: touchedIDs,
+      flowSourceStarts: flowSourceStarts
     )
   }
 
@@ -3448,6 +3613,9 @@ extension LiveSummaryFeed {
   /// 「没给」「写坏了」「形状不合格」一律沿用上一版,后两者留诊断。
   fileprivate static func resolveViz(
     _ field: VizWireField,
+    previous: SummaryVisualization?,
+    speechStarts: @autoclosure () -> Set<TimeInterval>,
+    flowSourceStarts: inout Set<TimeInterval>,
     topicTitle: String,
     diagnostics: inout [SlowVizDiagnostic]
   ) -> VizResolution {
@@ -3462,7 +3630,8 @@ extension LiveSummaryFeed {
       )
       return .keepPrevious
     case .value(let wire):
-      let normalization = SummaryVisualizationNormalizer.make(wire)
+      let normalization = SummaryVisualizationNormalizer.make(
+        wire, speechStarts: wire.flowNodes == nil ? nil : speechStarts(), previous: previous)
       diagnostics.append(
         contentsOf: normalization.diagnostics.map {
           SlowVizDiagnostic(topicTitle: topicTitle, issue: .normalization($0))
@@ -3474,6 +3643,7 @@ extension LiveSummaryFeed {
       else {
         return .keepPrevious
       }
+      flowSourceStarts.formUnion(normalization.flowSourceStarts)
       return .use(visualization)
     }
   }
@@ -3515,7 +3685,7 @@ extension LiveSummaryFeed {
   private func upsertingCurrentTopic(
     _ context: SummaryNowContext,
     summaryLines: [SummaryNowLine],
-    selectedSegments: [TranscriptSegment],
+    sourceStart: TimeInterval?,
     coveredUntil: TimeInterval,
     existing: [SummaryTopic],
     minimumStart: TimeInterval = 0
@@ -3531,7 +3701,7 @@ extension LiveSummaryFeed {
           SummaryBullet(text: .plain($0.text))
         }
       }
-      let start = max(minimumStart, selectedSegments.map(\.t0).min() ?? coveredUntil)
+      let start = max(minimumStart, sourceStart ?? coveredUntil)
       let seat = SummaryTopic(
         title: context.topicTitle,
         timeRangeLabel: "\(Self.elapsedLabel(start))–\(Self.elapsedLabel(coveredUntil))",

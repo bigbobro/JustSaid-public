@@ -153,33 +153,24 @@ public struct DictionarySettingsView: View {
     GeometryReader { geometry in
       SettingsPage(fullWidth: true) {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
-          if let errorMessage = model.errorMessage {
-            DegradedBanner(text: errorMessage)
-              .overlay(alignment: .trailing) {
-                if model.canDismissWriteError {
-                  Button("关闭") { model.dismissWriteError() }
-                    .buttonStyle(.v1Outline)
-                    .accessibilityLabel("关闭写入失败提示")
-                    .runtimeAccessibilityIdentifier("settings.dictionary.error-dismiss")
-                }
-              }
+          dictionaryNotices
+          let width = geometry.size.width - 2 * Tokens.V1.Space.lg
+          let height = max(Tokens.V1.Size.settingsSheetMinHeight,
+            geometry.size.height - Tokens.V1.Size.barHeight - Tokens.V1.Space.lg)
+          let columnsWidth = width - Tokens.V1.Space.lg
+          let wordsWidth = columnsWidth * Tokens.V1.Size.dictionaryWordsShare
+          let wide = columnsWidth - wordsWidth >= Tokens.V1.Size.sideWidth
+          let layout = wide
+            ? AnyLayout(HStackLayout(alignment: .top, spacing: Tokens.V1.Space.lg))
+            : AnyLayout(VStackLayout(alignment: .leading, spacing: Tokens.V1.Space.lg))
+          layout {
+            // 在两区边界截断泛型，避免 release 类型替换递归。
+            AnyView(wordsSection.frame(
+              width: wide ? wordsWidth : nil, height: height))
+            AnyView(harvestSection.frame(maxWidth: .infinity).frame(height: height))
           }
-          HStack(alignment: .top, spacing: Tokens.V1.Space.lg) {
-            // AnyView 在这里切断页面类型。收割箱三段加上两层确认框之后，
-            // 编 release 时类型替换会在 DictionarySettingsView.body 里死循环。
-            AnyView(
-              wordsSection.frame(
-                width: (geometry.size.width - Tokens.V1.Space.xl * 2 - Tokens.V1.Space.lg) * 3 / 5)
-            )
-            AnyView(harvestSection.frame(maxWidth: .infinity))
-          }
-          .frame(
-            height: max(
-              Tokens.V1.Size.settingsSheetMinHeight,
-              geometry.size.height - Tokens.V1.Size.barHeight - Tokens.V1.Space.lg)
-          )
           .runtimeAccessibilityIdentifier("settings.dictionary.regions")
-          .disabled(model.isLoading)
+          .disabled(!model.canEdit)
         }
       }
     }
@@ -242,6 +233,25 @@ public struct DictionarySettingsView: View {
     }
   }
 
+  @ViewBuilder
+  private var dictionaryNotices: some View {
+    if let message = model.writeErrorMessage {
+      NoticeShell(level: .warn, systemImage: "exclamationmark.triangle.fill", text: message) {
+        Button("关闭") { model.dismissWriteError() }
+          .buttonStyle(.v1Quiet)
+          .accessibilityLabel("关闭写入失败提示")
+          .runtimeAccessibilityIdentifier("settings.dictionary.error-dismiss")
+      }
+    }
+    if let message = model.readErrorMessage {
+      DegradedBanner(
+        text: message,
+        retryAction: model.isLoading ? nil : { model.reload() },
+        retryIdentifier: "settings.dictionary.error-retry",
+        trailingNote: model.isLoading ? "重试中…" : nil)
+    }
+  }
+
   /// 用户改搜索词才清提示;程序把 query 清空(已存在回执)不走这个 Binding。
   private var searchQuery: Binding<String> {
     Binding(
@@ -260,9 +270,11 @@ public struct DictionarySettingsView: View {
   private var wordsSection: some View {
     VStack(spacing: .zero) {
       HStack(spacing: Tokens.V1.Space.xs) {
-        Text("词典").font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
-        Text("\(model.words.count) 个词")
-          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+        Text("常用词").font(Tokens.V1.Text.title.font).foregroundStyle(Tokens.V1.Color.ink)
+        if model.canEdit || !model.words.isEmpty {
+          Text("\(model.words.count) 个词")
+            .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+        }
         Spacer(minLength: .zero)
       }
       .padding(.horizontal, Tokens.V1.Space.md)
@@ -275,7 +287,6 @@ public struct DictionarySettingsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .runtimeAccessibilityIdentifier("settings.dictionary.words.viewport")
     }
-    .modifier(DictionaryRegionSurface())
     .runtimeAccessibilityIdentifier("settings.dictionary.words.region")
   }
 
@@ -288,7 +299,7 @@ public struct DictionarySettingsView: View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       HStack(spacing: Tokens.V1.Space.xs) {
         searchTools
-        Button("新词") {
+        Button("新增词条") {
           model.beginAdding()
           editorFocus = .newWord
         }
@@ -368,9 +379,13 @@ public struct DictionarySettingsView: View {
 
   @ViewBuilder
   private var content: some View {
-    if model.isLoading && model.words.isEmpty {
-      ProgressView("正在读取词典…")
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    if !model.canEdit && model.visibleWords.isEmpty && !model.isAddingWord {
+      if model.readErrorMessage == nil {
+        ProgressView("正在读取词典…")
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        Spacer(minLength: .zero)
+      }
     } else if model.words.isEmpty && !model.isAddingWord {
       emptyState(
         title: "词表还是空的",
@@ -454,12 +469,14 @@ public struct DictionarySettingsView: View {
   private var harvestSection: some View {
     VStack(spacing: .zero) {
       HStack(spacing: Tokens.V1.Space.xs) {
-        Text("新词候选").font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
+        Text("新词候选").font(Tokens.V1.Text.title.font).foregroundStyle(Tokens.V1.Color.ink)
           .runtimeAccessibilityIdentifier("settings.group.新词候选.heading")
-        Text("\(model.actionableHarvestCount) 个候选")
-          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-          .runtimeAccessibilityIdentifier(
-            "settings.dictionary.harvest.count.\(model.actionableHarvestCount)")
+        if model.canEdit || !model.harvest.isEmpty {
+          Text("\(model.actionableHarvestCount) 个候选")
+            .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+            .runtimeAccessibilityIdentifier(
+              "settings.dictionary.harvest.count.\(model.actionableHarvestCount)")
+        }
         Spacer(minLength: .zero)
         // 组头的「全部忽略」只作用于组头数着的「值得处理」,确认框的数字和组头一致;
         // 「只出现过一场」展开后折叠头右端有它自己的一颗(ui-polish D-20)。
@@ -471,7 +488,9 @@ public struct DictionarySettingsView: View {
       .padding(.horizontal, Tokens.V1.Space.md)
       .frame(height: Tokens.V1.Size.barHeight)
       regionDivider
-      if model.harvest.isEmpty {
+      if !model.canEdit && model.harvest.isEmpty {
+        Spacer(minLength: .zero)
+      } else if model.harvest.isEmpty {
         V1EmptyState(inline: "暂无新词候选")
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
           .padding(Tokens.V1.Space.md)
@@ -650,9 +669,9 @@ public struct DictionarySettingsView: View {
               "settings.dictionary.harvest.transcript.\(item.text).\(item.transcriptForms.joined(separator: "、"))"
             )
         }
+        harvestActions(item, adopted: adopted)
+          .padding(.top, Tokens.V1.Space.s2xs)
       }
-      Spacer(minLength: .zero)
-      harvestActions(item, adopted: adopted)
     }
     .padding(.horizontal, Tokens.V1.Space.sm)
     .padding(.vertical, Tokens.V1.Space.sm)
@@ -675,7 +694,8 @@ public struct DictionarySettingsView: View {
       }
       .labelsHidden()
       .pickerStyle(.menu)
-      .fixedSize()
+      .fixedSize(horizontal: false, vertical: true)
+      .help(adopted)
       .accessibilityLabel("「\(item.text)」的采用写法")
       .accessibilityValue(adopted)
       .runtimeAccessibilityIdentifier("settings.dictionary.harvest.form.\(item.text)")
@@ -964,7 +984,7 @@ private struct DictionaryWordCard: View {
     .background(
       isRecentlySaved
         ? Tokens.V1.Color.accentSoft
-        : isHovering || isSelected ? Tokens.V1.Color.paper3 : Tokens.V1.Color.raised
+        : isHovering || isSelected ? Tokens.V1.Color.paper3 : Tokens.V1.Color.paper
     )
     .overlay(alignment: .bottom) {
       Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
@@ -1077,9 +1097,8 @@ final class DictionaryPaneModel: ObservableObject {
   @Published var query = ""
   @Published private(set) var writeErrorMessage: String?
   @Published private(set) var readErrorMessage: String?
-  /// 写失败优先于读失败:reload 成功不得盖掉尚未关闭的写入提示。
-  var errorMessage: String? { writeErrorMessage ?? readErrorMessage }
-  var canDismissWriteError: Bool { writeErrorMessage != nil }
+  /// 读失败时 words 可能是空表或旧快照，不可据此覆盖词典。
+  var canEdit: Bool { !isLoading && readErrorMessage == nil }
   /// 搜索回车或加词撞到已有词时的就地反馈,不是失败横幅。
   @Published private(set) var searchHint: String?
   /// 两段式删除的武装词:悬停离开或 5 秒后复位。
@@ -1138,7 +1157,11 @@ final class DictionaryPaneModel: ObservableObject {
       let snapshot = await Task.detached(priority: .userInitiated) {
         var loadedWords = previousWords
         var readFailure: String?
-        do { loadedWords = try store.load() } catch {
+        do {
+          loadedWords = try store.load()
+        } catch CocoaError.fileReadInapplicableStringEncoding, CocoaError.fileReadCorruptFile {
+          readFailure = "词典文件无法读取，请另存为 UTF-8 文本后重试。"
+        } catch {
           readFailure = "读取词典文件失败：\(error.localizedDescription)"
         }
         let roster = DictionaryEntry.parseAll(loadedWords).flatMap(\.allSpokenForms)
@@ -1286,7 +1309,8 @@ final class DictionaryPaneModel: ObservableObject {
   }
 
   private func persist(_ candidate: [String], flashing saved: String?) {
-    guard !isLoading else { return }
+    // 失焦提交和已打开的确认框不依赖页面按钮的禁用状态。
+    guard canEdit else { return }
     do {
       try store.save(candidate)
       writeErrorMessage = nil
@@ -1430,11 +1454,8 @@ private struct DictionaryRegionSurface: ViewModifier {
   func body(content: Content) -> some View {
     content
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      .background(Tokens.V1.Color.raised)
+      .background(Tokens.V1.Color.paper2)
       .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
-      .overlay {
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
-          .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-      }
+
   }
 }

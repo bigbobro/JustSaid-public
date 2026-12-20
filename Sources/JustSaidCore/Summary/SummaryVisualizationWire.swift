@@ -14,10 +14,15 @@ import Foundation
 /// `BatchPipelineVerification` 钉会后中文纪要提示词含同样三条。
 enum SummaryVisualizationPrompt {
   static let flowClause = """
-    flow 用 nodes+edges，只在讨论里出现「分支之后又汇到一起」「多个东西共用同一个
-    上游」「A 影响 B、B 又回过来影响 A」这三类结构时用——一条线能讲完就用 chain
-    或 steps，不要把线性流程画成 flow。nodes 按出现顺序编号 n1、n2……，同一张图内
-    id 不重复；edges 的 from/to 只能引用这些 id。
+    flow 用 nodes+edges，适合分支、汇合、共享依赖、反馈回路或有明确分层的系统。
+    一条线用 chain 或 steps。只有一个组件，或归属和连线都不清楚时写要点，不猜后续。
+    同一节点只写一次，按出现顺序编号 n1、n2……，更新时沿用 id，边用 from/to 引用。
+    node 和 edge 各自的 anchor 必须是支持它的原话起点。明确至少两层归属时，每个节点
+    填 group 层名。只知归属时明确写 "edges":[]，知道传输方向才连线。分层图不混判断。
+    流程判断节点写 "decision":true，每条出边用 label 写条件，未知分支留在要点。
+    只对明确提议或确认的边写 status 为 proposed 或 confirmed。改口要移除旧路径，
+    新边附 "revision":{"previousTarget":"原去向名称","previousAnchor":"原话起点","revisedAt":"改口起点"}。
+    后续确认只更新该边的 status 和 anchor，保留改口。没有说过的状态、时间和变更都不补。
     **箭头方向一律顺着事情走**：从上游指向下游、从提供方指向使用方。
     `{"from":"A","to":"B"}` 读作「A 之后到 B」或「A 供给 B」，与 steps、chain 的
     阅读方向一致。不要按「谁依赖谁」反着标：说「移动端依赖统一认证」时，
@@ -27,7 +32,7 @@ enum SummaryVisualizationPrompt {
 }
 
 /// LLM 边界使用的宽松 tagged payload。会中总结与会后骨架共用同一个解码器，
-/// 避免两条生成链路各自解释一遍六原语。
+/// 避免两条生成链路各自解释一遍七种原语。
 struct SummaryVisualizationWire: Decodable {
   struct Item: Decodable {
     let timeLabel: String?
@@ -78,13 +83,24 @@ struct SummaryVisualizationWire: Decodable {
     let detail: String?
     let anchor: String?
     let evidence: String?
+    let group: String?
+    let decision: Bool?
   }
 
   struct Edge: Decodable {
+    struct Revision: Decodable {
+      let previousTarget: String
+      let previousAnchor: String
+      let revisedAt: String
+    }
+
     let from: String?
     let to: String?
     let label: String?
     let feedback: Bool?
+    let anchor: String?
+    let status: SummaryFlowStatus?
+    let revision: Revision?
   }
 
   struct Row: Decodable {
@@ -204,7 +220,7 @@ struct VizDiagnostic {
     /// 归它们为契约性会让 `rejectedByContract` 为真,`LiveSummaryFeed.resolveViz`
     /// 与 `PostMeetingPipeline.normalizedSkeleton` 的守卫随即把那张已经造好的
     /// 边表丢掉、退回沿用上一版 —— 降级通道整条死掉,而边表本身一条边都没丢,
-    /// 剩下的产物并没有撒谎。真正「什么都渲染不出来」的 flow(没有 edges、
+    /// 剩下的产物并没有撒谎。真正「什么都渲染不出来」的 flow(缺少 edges 键、
     /// 一个节点 title 都解不出)照旧走 `missingRequiredFields` /
     /// `emptyAfterNormalization` 拒收,所以 `visualization == nil` 与
     /// `rejectedByContract` 同真同假这条不变式仍然成立。
@@ -256,12 +272,28 @@ struct VizDiagnostic {
   }
 }
 
+extension SummaryVisualization {
+  /// 节点与边都按会内整秒定位。改口依赖旧去向和更正两处原话。
+  var flowSourceStarts: Set<TimeInterval> {
+    guard case .flow(_, let nodes, let edges) = self else { return [] }
+    var starts = Set(nodes.compactMap { $0.anchor?.seconds })
+    for edge in edges {
+      if let anchor = edge.anchor?.seconds { starts.insert(anchor) }
+      if let original = edge.revision?.previousAnchor.seconds { starts.insert(original) }
+      if let corrected = edge.revision?.revisedAt.seconds { starts.insert(corrected) }
+    }
+    return starts
+  }
+}
+
 /// 归一化结果。诊断跟着返回值走而不是注入日志回调:归一化被会中慢通道与
 /// 会后骨架两条链路共用,返回值是唯一能让两边都拿到诊断、又不给纯函数
 /// 带上生命周期的方式。
 struct VizNormalization {
   let visualization: SummaryVisualization?
   let diagnostics: [VizDiagnostic]
+  /// 降为边表后也要保留本次校验过的来源，以便重试写盘时核对。
+  var flowSourceStarts: Set<TimeInterval> = []
 
   /// 上游据此决定「沿用上一版」还是「按新图渲染」。
   /// 不变式:`visualization == nil` 与 `rejectedByContract` 同真同假。
@@ -284,7 +316,11 @@ enum SummaryVisualizationNormalizer {
   ]
   private static let allContainerFields = ["headers", "rows", "items", "roots"]
 
-  static func make(_ wire: SummaryVisualizationWire) -> VizNormalization {
+  static func make(
+    _ wire: SummaryVisualizationWire,
+    speechStarts: Set<TimeInterval>? = nil,
+    previous: SummaryVisualization? = nil
+  ) -> VizNormalization {
     switch wire.type.lowercased() {
     case "steps":
       return itemBased(
@@ -400,7 +436,7 @@ enum SummaryVisualizationNormalizer {
       )
 
     case SummaryVisualizationWire.flowType:
-      return flow(wire)
+      return flow(wire, speechStarts: speechStarts, previous: previous)
 
     default:
       return .rejected([.init(kind: .unknownType(clamped(wire.type)))])
@@ -602,9 +638,13 @@ enum SummaryVisualizationNormalizer {
   static let flowMaxEdges = 12
 
   /// flow 归一化。**降级判定就落在这一层**(design §4.4bis 的 Core 方案):
-  /// 契约校验不过时直接产出标准 `.table` 三列边表,`flow` 这个 type 根本到不了 UI,
+  /// 普通结构错误直接产出标准 `.table` 三列边表,`flow` 这个 type 根本到不了 UI,
   /// 徽标自然显示 `table` —— 它此刻就是一张表(D2「安静降级,不加提示条」)。
-  private static func flow(_ wire: SummaryVisualizationWire) -> VizNormalization {
+  private static func flow(
+    _ wire: SummaryVisualizationWire,
+    speechStarts: Set<TimeInterval>?,
+    previous: SummaryVisualization?
+  ) -> VizNormalization {
     let type = SummaryVisualizationWire.flowType
     var diagnostics = foreignDiagnostics(
       wire,
@@ -617,16 +657,48 @@ enum SummaryVisualizationNormalizer {
     let rawNodes = wire.flowNodes ?? []
     let rawEdges = wire.edges ?? []
 
-    // 容器级缺失 = 契约性失败,拒收整图。没有边的 flow 不是 flow(design §1.2),
-    // 而边表的单元格内容取自节点 title,没有 nodes 时表里只剩模型内部 id。
+    func reject(_ fields: [String]) -> VizNormalization {
+      .rejected(diagnostics + [.init(kind: .missingRequiredFields(type: type, fields: fields))])
+    }
+    let groups = rawNodes.compactMap { nonEmpty($0.group) }
+    let grouped = !groups.isEmpty
+    let decisions = rawNodes.contains { $0.decision == true }
+    let sourced = grouped || decisions || rawEdges.contains {
+      $0.anchor != nil || $0.status != nil || $0.revision != nil
+    }
+    // 明确的空数组只表示已知分组、方向未定。缺键、解码失败和普通空图仍走拒收。
     var missingContainers: [String] = []
     if rawNodes.isEmpty { missingContainers.append("nodes") }
-    if rawEdges.isEmpty { missingContainers.append("edges") }
-    guard missingContainers.isEmpty else {
-      diagnostics.append(
-        .init(kind: .missingRequiredFields(type: type, fields: missingContainers))
-      )
-      return .rejected(diagnostics)
+    if wire.edges == nil || (rawEdges.isEmpty && !grouped) { missingContainers.append("edges") }
+    guard missingContainers.isEmpty else { return reject(missingContainers) }
+    if grouped && (groups.count != rawNodes.count || Set(groups).count < 2 || decisions) {
+      return reject(["nodes.group"])
+    }
+    func source(_ code: String?) -> TranscriptAnchor? {
+      guard let anchor = anchor(code), let seconds = anchor.seconds,
+        speechStarts?.contains(seconds) != false else { return nil }
+      return anchor
+    }
+    // 旧 flow 可以没有来源。增强图整图校验，避免把没有依据的部分当成既定事实。
+    if sourced && (rawNodes.count < 2 || rawNodes.contains { source($0.anchor) == nil }) {
+      return reject(["nodes.anchor"])
+    }
+    let previousNodes: [SummaryFlowNode]
+    let previousEdges: [SummaryFlowEdge]
+    if case .flow(_, let oldNodes, let oldEdges) = previous {
+      previousNodes = oldNodes
+      previousEdges = oldEdges
+    } else {
+      previousNodes = []
+      previousEdges = []
+    }
+    // 同一话题更新不能通过略去全部出处，退回无来源的旧协议覆盖可追溯的图。
+    if !sourced && (previousNodes.contains { $0.group != nil }
+      || previousEdges.contains { $0.anchor != nil }) {
+      return reject(["edges.anchor"])
+    }
+    func priorTitle(_ id: String) -> String? {
+      previousNodes.first { $0.nodeID == id }?.title
     }
 
     var degradation: VizDiagnostic.FlowDegradation?
@@ -660,8 +732,10 @@ enum SummaryVisualizationNormalizer {
           nodeID: id,
           title: nodeTitle,
           detail: nonEmpty(node.detail),
-          anchor: anchor(node.anchor),
-          evidence: evidence(node.evidence)
+          anchor: source(node.anchor),
+          evidence: evidence(node.evidence),
+          group: nonEmpty(node.group),
+          decision: node.decision
         )
       )
     }
@@ -683,16 +757,65 @@ enum SummaryVisualizationNormalizer {
         )
         continue
       }
+      let edgeSource = source(edge.anchor)
+      if sourced && edgeSource == nil { return reject(["edges.anchor"]) }
+      let label = nonEmpty(edge.label)
+      if nodes.contains(where: { $0.nodeID == from && $0.decision == true }) && label == nil {
+        return reject(["edges.label"])
+      }
+      // 匹配名称和条件，不能将复用编号的另一条分支误认成延续。
+      let prior = previousEdges.first {
+        priorTitle($0.from) == titleByID[from] && priorTitle($0.to) == titleByID[to]
+          && $0.label == label
+      }
+      // 提议与确认是两次发言。不能只换状态，沿用提议时刻当作确认依据。
+      if let oldStatus = prior?.status, let status = edge.status, status != oldStatus,
+        let then = prior?.anchor?.seconds, let now = edgeSource?.seconds, now <= then {
+        return reject(["edges.status"])
+      }
+      var revision = sourced ? prior?.revision : nil
+      if let change = edge.revision {
+        guard let target = nonEmpty(change.previousTarget), target != titleByID[to],
+          let before = source(change.previousAnchor), let at = source(change.revisedAt),
+          let earlier = before.seconds, let later = at.seconds, let now = edgeSource?.seconds,
+          earlier < later, later <= now
+        else { return reject(["edges.revision"]) }
+        let correction = SummaryFlowRevision(
+          previousTarget: target, previousAnchor: before, revisedAt: at)
+        // 同话题上一轮已经画过这个来源时，旧去向必须对得上。第一轮和会后只校验原话。
+        let outgoing = previousEdges.filter { priorTitle($0.from) == titleByID[from] }
+        let repeated = prior?.revision?.previousTarget == target
+          && prior?.revision?.previousAnchor.seconds == earlier
+          && prior?.revision?.revisedAt.seconds == later
+        guard outgoing.isEmpty || repeated || outgoing.contains(where: {
+          priorTitle($0.to) == target && $0.anchor?.seconds == earlier
+        }) else { return reject(["edges.revision.previousTarget"]) }
+        revision = correction
+      }
+      if let revision {
+        guard let changed = revision.revisedAt.seconds, let old = revision.previousAnchor.seconds,
+          let current = edgeSource?.seconds, current >= changed,
+          speechStarts?.contains(changed) != false, speechStarts?.contains(old) != false,
+          !rawEdges.contains(where: {
+            trimmed($0.from) == from && titleByID[trimmed($0.to) ?? ""] == revision.previousTarget
+          })
+        else { return reject(["edges.revision"]) }
+      }
       edges.append(
         SummaryFlowEdge(
           from: from,
           to: to,
-          label: nonEmpty(edge.label),
-          feedbackMarked: edge.feedback ?? false
+          label: label,
+          feedbackMarked: edge.feedback ?? false,
+          anchor: edgeSource,
+          status: edge.status ?? (prior?.anchor?.seconds == edgeSource?.seconds ? prior?.status : nil),
+          revision: revision
         )
       )
     }
 
+    // 有出处的图不能把尚未检查时刻、条件和状态的悬空边当作已知事实展示。
+    if sourced && edges.count != rawEdges.count { return reject(["edges.from", "edges.to"]) }
     if rawNodes.count > flowMaxNodes {
       degrade(.flowNodesOverLimit(count: rawNodes.count), .nodesOverLimit)
     }
@@ -700,16 +823,15 @@ enum SummaryVisualizationNormalizer {
       degrade(.flowEdgesOverLimit(count: rawEdges.count), .edgesOverLimit)
     }
 
+    let graph = SummaryVisualization.flow(title: title, nodes: nodes, edges: edges)
     guard let degradation else {
       return VizNormalization(
-        visualization: .flow(title: title, nodes: nodes, edges: edges),
-        diagnostics: diagnostics
-      )
+        visualization: graph, diagnostics: diagnostics, flowSourceStarts: graph.flowSourceStarts)
     }
 
     // 一个 title 都解析不出来时,边表里只剩模型内部 id —— 那不是「不丢字」,
     // 是「只剩没有意义的字」。与 table 全列被清空同型,按契约性失败拒收。
-    guard !titleByID.isEmpty else {
+    guard !titleByID.isEmpty, !rawEdges.isEmpty else {
       diagnostics.append(.init(kind: .emptyAfterNormalization(type: type)))
       return .rejected(diagnostics)
     }
@@ -717,9 +839,10 @@ enum SummaryVisualizationNormalizer {
     return VizNormalization(
       visualization: .table(
         title: title,
-        table: flowEdgeTable(rawEdges: rawEdges, titleByID: titleByID)
+        table: flowEdgeTable(rawEdges: rawEdges, verified: sourced ? edges : nil, titleByID: titleByID)
       ),
-      diagnostics: diagnostics
+      diagnostics: diagnostics,
+      flowSourceStarts: graph.flowSourceStarts
     )
   }
 
@@ -731,6 +854,7 @@ enum SummaryVisualizationNormalizer {
   /// 一个引用错误,这比行数对不上更能支持排障。
   private static func flowEdgeTable(
     rawEdges: [SummaryVisualizationWire.Edge],
+    verified: [SummaryFlowEdge]?,
     titleByID: [String: String]
   ) -> SummaryTable {
     func cell(_ raw: String?) -> SummaryRichText {
@@ -739,9 +863,11 @@ enum SummaryVisualizationNormalizer {
     }
     return SummaryTable(
       headers: ["从", "关系", "到"],
-      rows: rawEdges.map { edge in
-        SummaryTableRow(
-          cells: [cell(edge.from), .plain(nonEmpty(edge.label) ?? ""), cell(edge.to)]
+      rows: rawEdges.enumerated().map { index, edge in
+        let checked = verified?[index]
+        let relation = checked?.relationText ?? nonEmpty(edge.label) ?? ""
+        return SummaryTableRow(
+          cells: [cell(edge.from), .plain(relation), cell(edge.to)], anchor: checked?.anchor
         )
       }
     )

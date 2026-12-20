@@ -11,7 +11,6 @@ public struct LiveTranscriptPresentationState: Equatable {
   public private(set) var pendingJump: TranscriptJumpRequest?
   public private(set) var latestRequest = UUID()
   public private(set) var readingAnchor: LiveTranscriptRowID?
-  public private(set) var highlightRequest: UUID?
   public private(set) var highlightedRow: LiveTranscriptRowID?
 
   public init(isExpanded: Bool = false) { mode = isExpanded ? .quick : .closed }
@@ -44,7 +43,6 @@ public struct LiveTranscriptPresentationState: Equatable {
     pendingJump = TranscriptJumpRequest(seconds: seconds)
     readingAnchor = nil
     highlightedRow = nil
-    highlightRequest = nil
   }
 
   public mutating func returnToLatest() {
@@ -55,7 +53,6 @@ public struct LiveTranscriptPresentationState: Equatable {
   public mutating func userScrollBegan() {
     isFollowing = false
     pendingJump = nil
-    highlightRequest = nil
     highlightedRow = nil
   }
 
@@ -74,13 +71,6 @@ public struct LiveTranscriptPresentationState: Equatable {
     isFollowing = false
     readingAnchor = row
     highlightedRow = row
-    highlightRequest = request.id
-  }
-
-  public mutating func clearHighlight(requestID: UUID) {
-    guard highlightRequest == requestID else { return }
-    highlightedRow = nil
-    highlightRequest = nil
   }
 
   public mutating func resetForMeeting() {
@@ -92,13 +82,11 @@ public struct LiveTranscriptPresentationState: Equatable {
     isFollowing = true
     pendingJump = nil
     readingAnchor = nil
-    highlightRequest = nil
     highlightedRow = nil
   }
 }
 
-/// quick 只覆盖左栏(整理区)下沿，右栏的补充记录不被挡；
-/// pinned 只替换整理区正文，公共降级横幅仍在同一位置。
+/// 转写与小结分别占据阅读列的实际高度。固定只改变比例，保持同一份滚动意图。
 public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar: View>: View {
   @Binding var presentation: LiveTranscriptPresentationState
   var transcriptSegments: [TranscriptSegment]
@@ -136,46 +124,49 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
   }
 
   public var body: some View {
-    VStack(spacing: 0) {
-      HStack(spacing: 0) {
+    GeometryReader { bounds in
+      let width = min(
+        Tokens.V1.Size.liveSideMax,
+        max(Tokens.V1.Size.liveSideMin, bounds.size.width * Tokens.V1.Size.liveSideFraction))
+      HStack(alignment: .top, spacing: 0) {
         VStack(spacing: 0) {
           organizerHeader
-          if presentation.mode == .pinned {
-            transcript.runtimeAccessibilityIdentifier("cockpit.transcript-pinned")
-          } else {
-            organizer
-          }
-        }
-        .frame(minWidth: 520, maxWidth: .infinity, maxHeight: .infinity)
-        // 抽屉只盖**左栏**(整理区)下沿,右栏不动。
-        //
-        // 2026-09-21 owner 定。原来它盖的是两列下沿,而右栏下面正是「补充记录」的
-        // 输入框与「标记重点」按钮——抽屉一展开,「边读转写边记重点」这条路径就被堵死,
-        // 而这恰恰是抽屉态最常见的用法。
-        //
-        // 左读右记:抽屉是来读的,读的是整理区旁边的原话;右栏是记的。两件事不该互相挡。
-        .overlay(alignment: .bottom) {
-          if presentation.mode == .quick {
+          organizer
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .runtimeAccessibilityIdentifier("dashboard.organizer")
+          Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+          if presentation.isExpanded {
+            let pinned = presentation.mode == .pinned
             transcript
-              .frame(height: Tokens.Layout.transcriptDrawerHeight)
-              .overlay(alignment: .top) { Divider() }
-              .shadow(
-                color: Tokens.Shadow.sh3.color, radius: Tokens.Shadow.sh3.radius,
-                x: 0, y: -Tokens.Shadow.sh3.y
-              )
-              .runtimeAccessibilityIdentifier("cockpit.transcript-drawer")
+              .frame(maxWidth: Tokens.V1.Size.liveMeasure + Tokens.V1.Space.xl)
+              .frame(height: pinned
+                ? bounds.size.height * Tokens.V1.Size.livePinnedFraction
+                : min(Tokens.V1.Size.liveTranscriptMaxHeight,
+                      bounds.size.height * Tokens.V1.Size.liveTranscriptFraction))
+              .runtimeAccessibilityIdentifier(
+                pinned ? "cockpit.transcript-pinned" : "cockpit.transcript-drawer")
+          } else {
+            TranscriptStripView(
+              segments: transcriptSegments, speakerLabels: transcriptSpeakerLabels,
+              presentation: $presentation)
+              .frame(maxWidth: Tokens.V1.Size.liveMeasure + Tokens.V1.Space.xl)
           }
         }
-        .runtimeAccessibilityIdentifier("dashboard.organizer")
-        Divider()
-        sidebar
-      }
-      .frame(maxHeight: .infinity)
-      if presentation.mode == .closed {
-        Divider()
-        TranscriptStripView(
-          segments: transcriptSegments, speakerLabels: transcriptSpeakerLabels,
-          presentation: $presentation)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Tokens.V1.Color.paper)
+        if Sidebar.self != EmptyView.self {
+          sidebar
+            .frame(width: width)
+            .frame(maxHeight: .infinity, alignment: .topLeading)
+            .background(Tokens.V1.Color.panel)
+            .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel, style: .continuous))
+            .overlay {
+              RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel, style: .continuous)
+                .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+                .allowsHitTesting(false)
+            }
+            .padding([.trailing, .bottom], Tokens.V1.Space.sm)
+        }
       }
     }
     .runtimeAccessibilityIdentifier("dashboard.two-column")

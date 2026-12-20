@@ -1,154 +1,337 @@
 import JustSaidCore
 import SwiftUI
 
-private let bottomSentinelID = "history-bottom-sentinel"
+private let liveStartID = "live-reading-start"
 
-/// 整理区：每个话题是一张持续更新的活文档卡；最后一张进行中卡置底。
-/// 用户上翻即停止跟随并浮出「↓ 回到最新」，`scrollRequest` 由章节目录触发。
+/// 实时小结、跨话题进展和分段小结使用同一条阅读轴。原话有独立的滚动位置。
 struct HistoryPaneView: View {
   let topics: [SummaryTopic]
   let engineStatus: SummaryEngineStatus
+  let current: SummaryNowState
+  let moments: [LiveSummaryMoment]
+  let organizedThrough: TimeInterval?
+  let isSessionLive: Bool
+  let isPaused: Bool
   @Binding var scrollRequest: UUID?
   let onSaveSourceAsNote: (SummarySourceReference) -> Void
   let onJumpToTranscript: (TimeInterval) -> Void
-  /// 排除入口(08-14):bullet 右键排除锚定段、话题块头部右键整块排除。
-  /// optional——会议库留痕页不传,那里不出菜单。
   var onExcludeBulletAnchor: ((TimeInterval) -> Void)? = nil
   var onExcludeTopicRange: ((ClosedRange<TimeInterval>) -> Void)? = nil
 
   @Environment(\.textScale) private var textScale
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var isFollowing = true
+  @Environment(\.meetingClockUsesHours) private var usesHours
+  @State private var atTop = true
   @State private var openSourceBulletID: UUID?
   @State private var highlightedTopicID: UUID?
+  @State private var reviewThrough: UUID?
+  @State private var diagramTarget: LiveDiagramTarget?
+  @State private var selectedMoment: UUID?
+  @State private var readingPosition = ScrollPosition()
+  @State private var beforeResize: CGFloat?
+  @State private var selectionFrame: CGRect = .zero
+  @State private var userScrolling = false
+  @State private var collapsed: Set<UUID> = []
+  @State private var readingOrder: [UUID] = []
+
+  // 慢总结第一次到来前，引擎为章节导航保留一份实时小结。只有完全相同的占位段才合在一起。
+  private var repeatsCurrent: Bool {
+    guard organizedThrough == nil, topics.count == 1, let only = topics.first,
+      only.title == current.context?.topicTitle, !current.lines.isEmpty,
+      only.visualizations.isEmpty, only.disagreements.isEmpty, only.revisions.isEmpty,
+      only.bullets.allSatisfy({ $0.sourceRef == nil && $0.annotations.isEmpty
+        && $0.revision == nil && $0.disagreement == nil })
+    else { return false }
+    return only.bullets.map(\.text) == current.lines.map(\.text)
+  }
+
+  // 只持有定位信息。新一轮在原位更新，图已撤回或被另一张替代时不沿用旧内容。
+  private var chartTopic: SummaryTopic? {
+    guard let target = diagramTarget, let topic = topics.first(where: { $0.id == target.topic }),
+      topic.visualizations.indices.contains(target.index),
+      topic.visualizations[target.index].id == target.chart
+    else { return nil }
+    return topic
+  }
+
+  private var showsReview: Bool { reviewThrough != nil && moments.count > 1 }
+
+  // 在回看列表上方插入新一轮会把眼前正在读的那行推走。新轮次在再次进入回看时一起展示。
+  private var history: ArraySlice<LiveSummaryMoment> {
+    guard let reviewThrough, let index = moments.dropLast().firstIndex(where: { $0.id == reviewThrough })
+    else { return moments.dropLast() }
+    return moments[...index]
+  }
+
+  private func toggleReview() {
+    closeDiagram()
+    reviewThrough = showsReview ? nil : moments.dropLast().last?.id
+    selectedMoment = nil
+  }
+
+  private func closeDiagram() {
+    diagramTarget = nil
+    openSourceBulletID = nil
+  }
+
+  // 回看时不把后来讨论的旧议题突然挪到眼前。回到顶部再按当前话题排序。
+  private var ordered: [SummaryTopic] {
+    let latest = topics.reversed()
+    let ranked = latest.filter(\.isInProgress) + latest.filter { !$0.isInProgress }
+    guard !atTop, !readingOrder.isEmpty else { return ranked }
+    let byID = Dictionary(topics.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+    let known = Set(readingOrder)
+    return readingOrder.compactMap { byID[$0] } + ranked.filter { !known.contains($0.id) }
+  }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      topBar
-      ScrollViewReader { proxy in
-        ZStack(alignment: .bottom) {
-          ScrollView {
-            timeline
-              .padding(.horizontal, Tokens.V1.Space.lg)
-          }
-          .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.contentOffset.y + geometry.containerSize.height
-              >= geometry.contentSize.height - 32
-          } action: { _, atBottom in
-            isFollowing = atBottom
-          }
-          .onChange(of: topics) { _, _ in
-            guard isFollowing else { return }
-            scrollToBottom(proxy)
-          }
-          .onChange(of: engineStatus) { _, _ in
-            guard isFollowing else { return }
-            scrollToBottom(proxy)
-          }
-          .onChange(of: scrollRequest) { _, request in
-            guard let request else { return }
-            handleScrollRequest(request, proxy: proxy)
-          }
-          .onAppear {
-            if let request = scrollRequest {
-              handleScrollRequest(request, proxy: proxy)
-            } else {
-              scrollToBottom(proxy, animated: false)
-            }
-          }
-
-          if !isFollowing {
-            JumpToLatestButton {
-              scrollToBottom(proxy)
-              isFollowing = true
-            }
-            .padding(.bottom, Tokens.Spacing.sm)
-          }
+    ScrollViewReader { proxy in
+      ScrollView {
+        readingColumn(proxy)
+      }
+      .scrollPosition($readingPosition)
+      .onScrollPhaseChange { _, phase in
+        userScrolling = phase.isScrolling && phase != .animating
+        if userScrolling { beforeResize = nil }
+      }
+      .onScrollGeometryChange(for: ScrollGeometry?.self) { [reviewing = showsReview] in
+        reviewing ? $0 : nil
+      } action: { old, new in
+        guard let old, let new, !userScrolling, let selectedMoment else { return }
+        guard old.containerSize.width == new.containerSize.width else {
+          beforeResize = nil
+          return
         }
+        if old.containerSize.height < new.containerSize.height, let beforeResize {
+          self.beforeResize = nil
+          readingPosition.scrollTo(y: max(0, beforeResize))
+          return
+        }
+        // 只有缩小前能完整读到的选中行需要让位。读者已滚走时，返回行出现也不能拉回旧选择。
+        let shrank = old.containerSize.height > new.containerSize.height
+        guard shrank || old.contentInsets.bottom < new.contentInsets.bottom,
+          !selectionFrame.isEmpty, selectionFrame.minY >= old.contentOffset.y,
+          selectionFrame.maxY <= old.contentOffset.y + old.containerSize.height
+        else { return }
+        if shrank, beforeResize == nil { beforeResize = old.contentOffset.y }
+        proxy.scrollTo(selectedMoment)
+      }
+      .onScrollGeometryChange(for: Bool.self) { geometry in
+        geometry.contentOffset.y <= Tokens.V1.Space.xl
+      } action: { _, isNearStart in
+        if !isNearStart, atTop { readingOrder = ordered.map(\.id) }
+        atTop = isNearStart
+      }
+      .safeAreaInset(edge: .bottom, spacing: 0) {
+        if !atTop {
+          Button {
+            if showsReview { toggleReview() } else { closeDiagram() }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.scroll)) {
+              // 回看和整理切换时，旧列的标题会被移除。直接定位共同滚动区的顶部。
+              readingPosition.scrollTo(edge: .top)
+            }
+          } label: {
+            Label(showsReview || diagramTarget != nil ? "返回整理" : "回到实时小结", systemImage: "arrow.up")
+              .font(Tokens.V1.Text.meta.font.weight(.medium))
+              .foregroundStyle(Tokens.V1.Color.accent)
+          }
+          .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+          .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.control)
+          .background(Tokens.V1.Color.paper)
+          .runtimeAccessibilityIdentifier("cockpit.organizer.return")
+        }
+      }
+      .task(id: selectedMoment) {
+        beforeResize = nil
+        guard let id = selectedMoment else { return }
+        await Task.yield()
+        guard !Task.isCancelled, selectedMoment == id else { return }
+        // 只滚到可见，避免点最上面几条时把正在讨论的标题挤出视野。
+        proxy.scrollTo(id)
+      }
+      .task(id: scrollRequest) {
+        guard let request = scrollRequest else { return }
+        reviewThrough = nil
+        closeDiagram()
+        if repeatsCurrent {
+          proxy.scrollTo(liveStartID, anchor: .top)
+          scrollRequest = nil
+          return
+        }
+        collapsed.remove(request)
+        // 章节可以从回看页直接点。先把分段列表装回树里，再按稳定话题 ID 定位。
+        await Task.yield()
+        guard !Task.isCancelled, scrollRequest == request else { return }
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: Tokens.Motion.scroll)) {
+          proxy.scrollTo(request, anchor: .top)
+        }
+        highlightedTopicID = request
+        scrollRequest = nil
+      }
+      .task(id: highlightedTopicID) {
+        guard let id = highlightedTopicID else { return }
+        try? await Task.sleep(for: .seconds(1.2))
+        if !Task.isCancelled, highlightedTopicID == id { highlightedTopicID = nil }
+      }
+      .onChange(of: moments.isEmpty) { _, empty in
+        if empty { reviewThrough = nil; selectedMoment = nil }
+      }
+      .onChange(of: chartTopic?.id) { _, id in
+        if id == nil { closeDiagram() }
+      }
+      .onChange(of: topics.isEmpty) { _, empty in
+        if empty { collapsed.removeAll(); readingOrder.removeAll(); openSourceBulletID = nil }
       }
     }
     .background(Tokens.V1.Color.paper)
-    .environment(\.meetingClockUsesHours, timeRangeUsesHours)
   }
 
-  private func handleScrollRequest(_ topicID: UUID, proxy: ScrollViewProxy) {
-    withAnimation(reduceMotion ? nil : .easeInOut(duration: Tokens.Motion.scroll)) {
-      proxy.scrollTo(topicID, anchor: .top)
-    }
-    highlightedTopicID = topicID
-    Task {
-      try? await Task.sleep(for: .seconds(1.2))
-      if highlightedTopicID == topicID {
-        highlightedTopicID = nil
-      }
-    }
-    scrollRequest = nil
+  private struct ReviewFrame: Equatable {
+    let rect: CGRect
+    let scale: TextScale
   }
 
-  private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool = true) {
-    if animated && !reduceMotion {
-      withAnimation(.easeOut(duration: Tokens.Motion.scroll)) {
-        proxy.scrollTo(bottomSentinelID, anchor: .bottom)
-      }
-    } else {
-      proxy.scrollTo(bottomSentinelID, anchor: .bottom)
+  private var currentSummary: some View {
+    NowPaneView(
+      state: current, isSessionLive: isSessionLive, isPaused: isPaused,
+      onJumpToTranscript: onJumpToTranscript, isReviewing: showsReview,
+      onToggleReview: moments.count > 1 ? { toggleReview() } : nil,
+      onReturnFromChart: diagramTarget != nil ? { closeDiagram() } : nil,
+      currentSource: moments.last?.transcriptAnchor,
+      initialStatus: repeatsCurrent || topics.isEmpty || diagramTarget != nil ? engineStatus : nil
+    )
+    .onGeometryChange(for: ReviewFrame?.self) { [reviewing = showsReview, textScale] geometry in
+      reviewing ? ReviewFrame(rect: geometry.frame(in: .scrollView), scale: textScale) : nil
+    } action: { previous, current in
+      // 小结下沿就是回看列表的起点。只补偿更新造成的位移，尊重系统滚动和用户正在拖动的位置。
+      guard let previous, let current, !userScrolling else { return }
+      let old = previous.rect
+      let new = current.rect
+      guard old.width == new.width, old.height != new.height else { return }
+      // 换字号后，若维持原位置会裁掉标题操作，优先保留可读的列首。
+      if previous.scale != current.scale, new.height - old.maxY > Tokens.V1.Space.xs { return }
+      if let beforeResize { self.beforeResize = beforeResize + new.height - old.height }
+      guard old.maxY != new.maxY else { return }
+      readingPosition.scrollTo(y: max(0, new.height - old.maxY))
     }
+    .onChange(of: textScale) { beforeResize = nil }
+    .runtimeAccessibilityIdentifier("dashboard.current")
+    .runtimeAccessibilityIdentifier("cockpit.now-stage")
+    .id(liveStartID)
   }
 
-  /// 整理区头部:「整理区」加一句状态元信息。工作画面上不放图例(ui-polish E-06):
-  /// 标注改成和「这场会」同一套标记,字面就是意思,不用再查对照表。
-  private var topBar: some View {
-    HStack(spacing: Tokens.V1.Space.sm) {
-      Text("整理区")
-        .font(Tokens.V1.Text.strong.font)
-        .foregroundStyle(Tokens.V1.Color.ink)
-      EngineStatusChip(status: engineStatus)
-      Spacer()
+  private func readingColumn(_ proxy: ScrollViewProxy) -> some View {
+    Group {
+      if showsReview { reviewColumn } else { discussionColumn(proxy) }
     }
+    .frame(maxWidth: Tokens.V1.Size.liveMeasure, alignment: .leading)
     .padding(.horizontal, Tokens.V1.Space.lg)
-    .frame(height: Tokens.V1.Size.controlLg)
+    .padding(.bottom, Tokens.V1.Space.lg)
+    .frame(maxWidth: .infinity)
   }
 
-  private var timeRangeUsesHours: Bool {
-    TopicTimeRangeDisplay.usesHours(topics.map(\.timeRangeLabel))
+  // 保持当前小结参与布局。滚远后若只估算它的高度，长文更新后第一次向上滚会停在半句。
+  private var reviewColumn: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      currentSummary
+      rule
+      LazyVStack(alignment: .leading, spacing: 0) {
+        LiveMomentList(
+          previous: history, selection: $selectedMoment,
+          onJump: onJumpToTranscript, onSelectionFrame: { selectionFrame = $0 })
+      }
+    }
+    .coordinateSpace(name: LiveMomentList.readingSpace)
+  }
+
+  private func discussionColumn(_ proxy: ScrollViewProxy) -> some View {
+    LazyVStack(alignment: .leading, spacing: 0) {
+      currentSummary
+
+      if let target = diagramTarget, let topic = chartTopic {
+        topic.visualizations[target.index]
+          .makeView(onJumpToTranscript: onJumpToTranscript)
+          .runtimeAccessibilityIdentifier("cockpit.diagram.selected")
+          .id(target)
+        topicBlock(topic, index: 0, shownChart: target.index)
+      } else if !topics.isEmpty, !repeatsCurrent {
+        rule
+        if organizedThrough != nil {
+          MeetingProgressView(
+            topics: ordered, onJump: onJumpToTranscript,
+            showTopic: { scrollRequest = $0 },
+            showDiagram: { target in
+              openSourceBulletID = nil
+              diagramTarget = target
+              proxy.scrollTo(liveStartID, anchor: .top)
+            })
+        }
+        if case .generatingNewTopic = engineStatus {
+          GeneratingTopicNode(showsTopRule: false)
+        }
+        sectionHeading
+        timeline
+      }
+    }
+  }
+
+  private var rule: some View {
+    Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+  }
+
+  private var sectionHeading: some View {
+    let titlesOnly = topics.allSatisfy { collapsed.contains($0.id) }
+    return HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+      Text("分段小结")
+        .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .fixedSize()
+      Text("\(topics.count) 段")
+        .font(Tokens.V1.Text.meta.font.monospacedDigit())
+        .foregroundStyle(Tokens.V1.Color.ink3)
+      EngineStatusChip(status: engineStatus, through: organizedThrough)
+      Spacer(minLength: 0)
+      Button(titlesOnly ? "展开全部" : "只看标题") {
+        collapsed = titlesOnly ? [] : Set(topics.map(\.id))
+        openSourceBulletID = nil
+      }
+      .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+      .fixedSize()
+      .runtimeAccessibilityIdentifier("cockpit.topics.collapse")
+    }
+    .padding(.top, Tokens.V1.Space.lg)
+    .padding(.bottom, Tokens.V1.Space.xs)
+    .runtimeAccessibilityIdentifier("dashboard.organizer.header")
   }
 
   private var timeline: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      ForEach(Array(topics.enumerated()), id: \.element.id) { index, topic in
-        SummaryTopicCardView(
-          topic: topic,
-          isHighlighted: highlightedTopicID == topic.id,
-          fontSize: textScale.size(Tokens.FontSize.body),
-          timeRangeUsesHours: timeRangeUsesHours,
-          // P3 层级:「最新」= topics 末张(一个布尔,不动数据);旧卡退成 calm。
-          tier: index == topics.count - 1 ? .focus : .calm,
-          openSourceBulletID: $openSourceBulletID,
-          onSaveSourceAsNote: onSaveSourceAsNote,
-          onJumpToTranscript: onJumpToTranscript,
-          onExcludeBulletAnchor: onExcludeBulletAnchor,
-          onExcludeTopicRange: onExcludeTopicRange,
-          // 细线只画在两块普通话题之间:浅井自己有边界,它的上下都不再压一条线。
-          showsTopRule: index > 0 && !topic.isInProgress && !topics[index - 1].isInProgress
-        )
+    ForEach(Array(ordered.enumerated()), id: \.element.id) { index, topic in
+      topicBlock(topic, index: index)
         .id(topic.id)
         .transition(reduceMotion ? .identity : .topicCardEntrance)
-      }
-
-      if case .generatingNewTopic = engineStatus {
-        // 它占的是下一块的位置:前一块不是浅井时,同样以一条细线隔开。
-        GeneratingTopicNode(showsTopRule: topics.last.map { !$0.isInProgress } ?? false)
-      }
-
-      Color.clear.frame(height: 1).id(bottomSentinelID)
     }
-    .padding(.bottom, Tokens.V1.Space.md)
-    // 整栏宽:文字条目在话题块里各自封顶 `reading-measure`,部件用整栏宽(ui-polish A-06)。
-    .frame(maxWidth: .infinity, alignment: .leading)
-    // 新卡片入场淡入+上移 160ms（ui-spec §4）；用 `topics.count` 而非整个数组作为
-    // 动画触发键，这样“已有卡片内容变更”命中同一 count、不会被误动画（另一条 §4 规则）。
-    .animation(
-      reduceMotion ? nil : .easeOut(duration: Tokens.Motion.listShift), value: topics.count)
+  }
+
+  private func topicBlock(_ topic: SummaryTopic, index: Int, shownChart: Int? = nil) -> some View {
+    SummaryTopicCardView(
+      topic: topic,
+      isHighlighted: highlightedTopicID == topic.id,
+      fontSize: textScale.size(Tokens.V1.Text.body.size),
+      timeRangeUsesHours: usesHours,
+      tier: index == 0 ? .focus : .calm,
+      openSourceBulletID: $openSourceBulletID,
+      onSaveSourceAsNote: onSaveSourceAsNote,
+      onJumpToTranscript: onJumpToTranscript,
+      onExcludeBulletAnchor: onExcludeBulletAnchor,
+      onExcludeTopicRange: onExcludeTopicRange,
+      showsTopRule: index > 0,
+      isCollapsed: shownChart == nil && collapsed.contains(topic.id),
+      shownChart: shownChart,
+      onToggle: shownChart != nil ? nil : {
+        if !collapsed.insert(topic.id).inserted { collapsed.remove(topic.id) }
+        openSourceBulletID = nil
+      }
+    )
   }
 }
 
@@ -175,13 +358,20 @@ private struct TopicCardEntranceModifier: ViewModifier {
 /// 文案与配色都由 `SummaryEngineStatus.organizerStatusText` 单一来源给出，
 /// 健康态与降级态因此不会再渲染成同一句「已跟进到 X」（08-10：慢通道明明在正常出话题，
 /// 这里与上方横幅一起把它说成了不可用）。
-private struct EngineStatusChip: View {
+struct EngineStatusChip: View {
   let status: SummaryEngineStatus
+  let through: TimeInterval?
+  @Environment(\.meetingClockUsesHours) private var usesHours
 
   var body: some View {
     // 跟在「整理区」后面的一句元信息,不画胶囊:它是这一栏的状态,不是一颗能点的东西。
     Group {
-      if let text = status.organizerStatusText {
+      if case .idle = status, let through {
+        Text("已整理到 \(MeetingClock.label(seconds: through, usesHours: usesHours))")
+          .monospacedDigit()
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .runtimeAccessibilityIdentifier(status.engineChipIdentifier)
+      } else if let text = status.organizerStatusText {
         Text(text)
           .foregroundStyle(status.isDegraded ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
           .runtimeAccessibilityIdentifier(status.engineChipIdentifier)
@@ -240,11 +430,13 @@ struct SummaryTopicCardView: View {
   /// 排除入口(08-14),optional:留痕页不传 = 无菜单,不污染只读留痕。
   var onExcludeBulletAnchor: ((TimeInterval) -> Void)? = nil
   var onExcludeTopicRange: ((ClosedRange<TimeInterval>) -> Void)? = nil
-  /// 平铺画法下块顶那条 1 点细线。第一块、进行中的浅井、紧跟浅井的那一块不画,由调用方算好传入。
+  /// 会中分段之间的分隔线由调用方确定。
   var showsTopRule: Bool = false
+  var isCollapsed = false
+  var shownChart: Int? = nil
+  var onToggle: (() -> Void)? = nil
 
-  /// 会中整理区(focus / calm)按设计系统「板块隔离」平铺:话题块之间一条细线,
-  /// 进行中的那一块是浅井。会议页会中记录(standard)不画块,块间细线由调用方画(ui-polish B-22)。
+  /// 会中分段可以折叠，会后留痕保持完整阅读。
   private var isFlat: Bool { tier != .standard }
 
   var body: some View {
@@ -256,35 +448,27 @@ struct SummaryTopicCardView: View {
     .runtimeAccessibilityIdentifier(tier.accessibilityID)
   }
 
-  /// 2026-11-11 设计走查(截图「驾驶舱-细条」):原来每个话题是标题在外、要点在一只带描边
-  /// 与投影的盒子里,最新一张再加 3 点墨青左缘与 1.5 点墨青描边。README 写的是话题块之间
-  /// 只用细线、进行中的那一块用浅井、不用左侧竖条也不用粗边表示状态;`live.html` 同此。
   private var flatBlock: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       titleRow
-      content
-    }
-    .padding(.top, Tokens.V1.Space.xs)
-    .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.bottom, Tokens.V1.Space.sm)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    // 浅井用 surface2(浅色 paper-2、深色 paper-3):深色下 paper-2 与纸面只差 7 级,井几乎看不见。
-    .background(
-      topic.isInProgress ? Tokens.Color.surface2 : Color.clear,
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-    )
-    .overlay {
-      // 章节目录跳过来时闪一下的定位框,1.2 秒后由调用方收回。
-      if isHighlighted {
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-          .strokeBorder(Tokens.V1.Color.focus, lineWidth: Tokens.V1.Size.focusWidth)
+      if !isCollapsed {
+        content
+          .padding(.leading, Tokens.V1.Space.lg)
+          .overlay(alignment: .leading) {
+            Rectangle()
+              .fill(isHighlighted ? Tokens.V1.Color.accent : Tokens.V1.Color.rule)
+              .frame(width: isHighlighted ? Tokens.V1.Size.focusWidth : Tokens.V1.Size.controlRuleWidth)
+              .frame(width: Tokens.V1.Space.md)
+              .allowsHitTesting(false)
+              .accessibilityHidden(true)
+          }
       }
     }
+    .padding(.vertical, Tokens.V1.Space.md)
+    .frame(maxWidth: .infinity, alignment: .leading)
     .overlay(alignment: .top) {
       if showsTopRule {
-        Rectangle()
-          .fill(Tokens.V1.Color.rule)
-          .frame(height: Tokens.V1.Size.controlRuleWidth)
+        Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
       }
     }
   }
@@ -315,22 +499,42 @@ struct SummaryTopicCardView: View {
   private var titleRow: some View {
     let annotations = topic.annotations.filter { $0.kind != .inProgress }
     return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        ForEach(annotations.filter(\.kind.isMarkType)) { annotation in
-          SummaryMarkerBadge(kind: annotation.kind, label: annotation.label)
+      if let onToggle {
+        Button(action: onToggle) {
+          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+            Image(systemName: topic.isInProgress ? "circle.fill" : "circle")
+              .font(.system(size: Tokens.V1.Size.liveDot))
+              .foregroundStyle(topic.isInProgress ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3)
+              .accessibilityHidden(true)
+              .frame(width: Tokens.V1.Space.md)
+            topicHeading(annotations)
+            Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
+              .font(Tokens.V1.Text.micro.font)
+              .foregroundStyle(Tokens.V1.Color.ink3)
+              .accessibilityHidden(true)
+            Text(displayedTimeRange)
+              .font(Tokens.V1.Text.timecode.font)
+              .foregroundStyle(Tokens.V1.Color.ink3)
+              .fixedSize()
+            Spacer(minLength: 0)
+          }
+          .contentShape(Rectangle())
         }
-        Text(displayTitle)
-          .font(.system(size: fontSize, weight: isFlat ? .semibold : .bold))
-          .foregroundStyle(titleColor)
-          .fixedSize(horizontal: false, vertical: true)
-        Text(displayedTimeRange)
-          .font(Tokens.V1.Text.timecode.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .fixedSize()
-        // 字形紧跟时间段,跟着首行文字走(ui-polish B-22)。整理区原来放在标题行右端,
-        // 标题行封顶 reading-measure、部件却是整栏宽,有部件时勾悬在一行中间(#495 评审)。
-        statusGlyph
-        Spacer(minLength: 0)
+        .buttonStyle(.plain)
+        .help(isCollapsed ? "展开这段小结" : "收起这段小结")
+        .accessibilityLabel("\(displayTitle)，\(displayedTimeRange)，\(topic.isInProgress ? "进行中" : "已整理")")
+        .accessibilityValue(isCollapsed ? "已收起" : "已展开")
+        .runtimeAccessibilityIdentifier("cockpit.topic.toggle.\(topic.id)")
+      } else {
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+          topicHeading(annotations)
+          Text(displayedTimeRange)
+            .font(Tokens.V1.Text.timecode.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+            .fixedSize()
+          statusGlyph
+          Spacer(minLength: 0)
+        }
       }
       SummaryAnnotationMarksLine(
         annotations: annotations.filter { !$0.kind.isMarkType },
@@ -346,19 +550,26 @@ struct SummaryTopicCardView: View {
       ))
   }
 
-  /// 平铺画法:进行中的那一块标题与要点都用正文色;其余要点 ink-2,旧块标题也降到 ink-2
-  /// (`live.html` 的 is-calm)。要点不再降到 ink-3:活文档是拿来读的。
-  private var titleColor: Color {
-    isFlat && topic.isInProgress ? Tokens.V1.Color.ink : tier.titleColor
+  @ViewBuilder
+  private func topicHeading(_ annotations: [SummaryAnnotation]) -> some View {
+    ForEach(annotations.filter(\.kind.isMarkType)) { annotation in
+      SummaryMarkerBadge(kind: annotation.kind, label: annotation.label)
+    }
+    Text(displayTitle)
+      .readingText(Tokens.V1.Text.heading, size: headingSize)
+      .foregroundStyle(isFlat && isHighlighted ? Tokens.V1.Color.accent : Tokens.V1.Color.ink)
+      .fixedSize(horizontal: false, vertical: true)
   }
 
-  private var bodyColor: Color {
-    isFlat && topic.isInProgress ? Tokens.V1.Color.ink : Tokens.V1.Color.ink2
+  private var headingSize: CGFloat {
+    isFlat ? fontSize * Tokens.V1.Text.heading.size / Tokens.V1.Text.body.size : fontSize
   }
 
-  /// 文字条目(要点、修订、分歧)封顶 `reading-measure`;部件用整栏宽(ui-polish A-06)。
+  private var bodyColor: Color { Tokens.V1.Color.content }
+
+  /// 会中时码对齐阅读列右缘。会后文字限宽，图形仍使用整栏。
   private var content: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       ForEach(topic.bullets) { bullet in
         BulletRow(
           bullet: bullet,
@@ -372,11 +583,13 @@ struct SummaryTopicCardView: View {
           onJumpToTranscript: onJumpToTranscript,
           onExcludeBulletAnchor: onExcludeBulletAnchor
         )
-        .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+        .frame(maxWidth: isFlat ? .infinity : Tokens.V1.Size.readingMeasure, alignment: .leading)
       }
 
-      ForEach(Array(topic.visualizations.enumerated()), id: \.offset) { _, visualization in
-        visualization.makeView(onJumpToTranscript: onJumpToTranscript)
+      ForEach(Array(topic.visualizations.enumerated()), id: \.offset) { index, visualization in
+        if index != shownChart {
+          visualization.makeView(onJumpToTranscript: onJumpToTranscript)
+        }
       }
 
       ForEach(topic.revisions) { revision in
@@ -424,8 +637,10 @@ private struct BulletRow: View {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Circle()
           .fill(Tokens.V1.Color.ink4)
-          .frame(width: 4, height: 4)
-          .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 3 }
+          .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
+          .alignmentGuide(.firstTextBaseline) {
+            ($0.height + NSFont.systemFont(ofSize: fontSize).capHeight) / 2
+          }
         VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
           HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
             // 类型在行首(ui-polish E-06)。
@@ -488,12 +703,14 @@ private struct WrappingBulletText: View {
   @Environment(\.liveSpeakerLabels) private var speakerLabels
   @Environment(\.liveReferenceNames) private var names
   @Environment(\.originalQuoteContext) private var quoteContext
+  @Environment(\.meetingClockUsesHours) private var usesHours
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
       RichText(bullet.text.renderingSpeakers(names))
-        .font(.system(size: fontSize))
+        .readingText(size: fontSize)
         .foregroundStyle(textColor)
         .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
       if let sourceRef = bullet.sourceRef {
         if quoteContext != nil {
           OriginalQuoteButton(anchor: TranscriptAnchor(seconds: sourceRef.transcriptAnchor))
@@ -502,8 +719,8 @@ private struct WrappingBulletText: View {
             .fixedSize()
         } else {
           Button(action: onToggleSource) {
-            Text("原话")
-              .font(RecapReading.quoteFont)
+            Text(MeetingClock.label(seconds: sourceRef.transcriptAnchor, usesHours: usesHours))
+              .font(Tokens.V1.Text.timecode.font)
               .foregroundStyle(Tokens.V1.Color.accent)
               .underline(isSourceOpen)
               .fixedSize()
@@ -525,7 +742,9 @@ private struct WrappingBulletText: View {
               }
             )
           }
+          .help("展开查看原话，或保存为补充记录")
           .accessibilityLabel("原话，展开查看原文")
+          .runtimeAccessibilityIdentifier("cockpit.bullet.source.\(bullet.id)")
         }
       }
     }
@@ -750,7 +969,7 @@ private struct JumpToLatestButton: View {
   var body: some View {
     Button(action: action) {
       HStack(spacing: Tokens.Spacing.xxs) {
-        Image(systemName: "arrow.down")
+        Image(systemName: "arrow.up")
         Text("回到最新")
       }
       .font(.system(size: Tokens.FontSize.ui, weight: .semibold))

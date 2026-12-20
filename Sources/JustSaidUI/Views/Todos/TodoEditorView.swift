@@ -13,7 +13,7 @@ struct TodoEditorView: View {
     Group {
       if model.isCreating { creating } else { editing }
     }
-    .background(Tokens.V1.Color.paper2)
+    .background(Tokens.V1.Color.panel)
     .onAppear { applyRequestedFocus() }
     .onChange(of: model.editorFocus) { _, _ in applyRequestedFocus() }
     .onChange(of: model.editorFocusRequest) { _, _ in applyRequestedFocus() }

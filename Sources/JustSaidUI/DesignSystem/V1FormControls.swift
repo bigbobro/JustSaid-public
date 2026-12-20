@@ -2,8 +2,7 @@ import SwiftUI
 
 /// Shared form geometry mirrors .field / .popup; call sites choose a size, never restyle the frame.
 enum V1FormSize {
-  /// `home` 只给首页入口卡：那张表单的行高是 `home-field-h`（32），组合框混进 28 高会和
-  /// 上下两行的输入框差出 4 点。字号与内距同 regular。
+  /// 首页图片上的客户与项目采用无框组合框。其余尺寸仍用标准表单表面。
   case regular, compact, home
   var height: CGFloat {
     switch self {
@@ -99,6 +98,7 @@ struct V1PopupLabel: View {
 }
 
 struct V1Dropdown<Options: View>: View {
+  @Environment(\.settingsCardLayout) private var settingsLayout
   let value: String
   var size: V1FormSize = .regular
   var identifier: String
@@ -108,8 +108,24 @@ struct V1Dropdown<Options: View>: View {
 
   var body: some View {
     Menu(content: options) {
-      V1PopupLabel(value: value, size: size)
-        .modifier(V1FormSurface(focused: focused, hovered: hovering))
+      if settingsLayout {
+        HStack(spacing: Tokens.V1.Space.xs) {
+          Text(verbatim: value).font(Tokens.V1.Text.label.font)
+            .lineLimit(1).truncationMode(.middle)
+            .foregroundStyle(Tokens.V1.Color.ink)
+          Image(systemName: "chevron.down").font(Tokens.V1.Text.micro.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+        }
+        .padding(.horizontal, Tokens.V1.Space.xs)
+        .frame(maxWidth: .infinity, minHeight: size.height, alignment: .trailing)
+        .background(hovering || focused ? Tokens.V1.Color.paper2 : .clear,
+          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+        .contentShape(Rectangle())
+        .help(value)
+      } else {
+        V1PopupLabel(value: value, size: size)
+          .modifier(V1FormSurface(focused: focused, hovered: hovering))
+      }
     }
     .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
     .focused($focused)
@@ -127,6 +143,7 @@ struct V1ComboBox: View {
   /// 选项右侧的一行灰字说明，例如负责人列表里「会议里说的」。
   var details: [String: String] = [:]
   var size: V1FormSize = .regular
+  var homeSymbol: String? = nil
   var identifier: String
   /// 「补全」等入口要直接展开时用，与日期框同一套请求方式。
   var focusRequested = false
@@ -145,11 +162,35 @@ struct V1ComboBox: View {
     Button {
       presented = true
     } label: {
-      V1PopupLabel(
-        value: value.isEmpty ? "选择\(label)" : value, placeholder: value.isEmpty, size: size,
-        warns: valueWarns
-      )
-      .modifier(V1FormSurface(focused: focused || presented, hovered: hovering))
+      if size == .home, let homeSymbol {
+        HStack(spacing: Tokens.V1.Space.xs) {
+          Image(systemName: homeSymbol).accessibilityHidden(true)
+          Text(value.isEmpty ? "选择\(label)" : value).lineLimit(1)
+          Image(systemName: "chevron.down")
+            .font(Tokens.V1.Text.micro.font)
+            .accessibilityHidden(true)
+        }
+        .font(Tokens.V1.Text.label.font)
+        .foregroundStyle(Tokens.V1.Color.ink2)
+        .padding(.horizontal, Tokens.V1.Space.s2xs)
+        .frame(height: size.height)
+        .background(
+          hovering || presented ? Tokens.V1.Color.raised.opacity(Tokens.V1.Feedback.glassFill) : .clear,
+          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+        .overlay {
+          if focused {
+            RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+              .strokeBorder(Tokens.V1.Color.focus, lineWidth: Tokens.V1.Size.focusWidth)
+          }
+        }
+        .contentShape(Rectangle())
+      } else {
+        V1PopupLabel(
+          value: value.isEmpty ? "选择\(label)" : value, placeholder: value.isEmpty, size: size,
+          warns: valueWarns
+        )
+        .modifier(V1FormSurface(focused: focused || presented, hovered: hovering))
+      }
     }
     .buttonStyle(.plain).focused($focused)
     .onHover { hovering = $0 }
@@ -162,7 +203,7 @@ struct V1ComboBox: View {
     .popover(isPresented: $presented, arrowEdge: .bottom) {
       V1ComboOptions(
         label: label, value: value, suggestions: suggestions, details: details,
-        listsEmptyChoice: listsEmptyChoice, identifier: identifier
+        listsEmptyChoice: listsEmptyChoice, isHome: size == .home, identifier: identifier
       ) {
         onSelect($0)
         presented = false
@@ -177,6 +218,7 @@ struct V1ComboOptions: View {
   let suggestions: [String]
   var details: [String: String] = [:]
   var listsEmptyChoice = false
+  var isHome = false
   let identifier: String
   var onSelect: (String) -> Void
   @State private var query = ""
@@ -184,11 +226,14 @@ struct V1ComboOptions: View {
   @Environment(\.dismiss) private var dismiss
 
   private var name: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+  // 搜索前缀可能只是为了筛选，首页有匹配项时需点选带名称的新建动作。
+  private var createOnReturn: Bool { !name.isEmpty && (!isHome || matches.isEmpty) }
   private var matches: [String] {
     suggestions.filter { name.isEmpty || $0.localizedStandardContains(name) }
   }
 
   var body: some View {
+    let showsReturn = isHome && createOnReturn
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       V1TextField(
         placeholder: "搜索或新建\(label)", text: $query, focusRequested: true,
@@ -197,7 +242,7 @@ struct V1ComboOptions: View {
       .onSubmit {
         if let exact = suggestions.first(where: { $0 == name }) {
           onSelect(exact)
-        } else if !name.isEmpty {
+        } else if createOnReturn {
           onSelect(name)
         }
       }
@@ -219,7 +264,7 @@ struct V1ComboOptions: View {
             .buttonStyle(.v1Quiet)
             .runtimeAccessibilityIdentifier("\(identifier).option.\(option)")
           }
-          if matches.isEmpty {
+          if matches.isEmpty && !showsReturn {
             Text("没有匹配的\(label)").font(Tokens.V1.Text.meta.font)
               .foregroundStyle(Tokens.V1.Color.ink3)
               .frame(maxWidth: .infinity, alignment: .leading)
@@ -230,14 +275,20 @@ struct V1ComboOptions: View {
       }
       // 列表按内容收放（最多 side-w 高再滚动），输入新名字时弹层跟着变矮，不留一块空白。
       .frame(height: min(listHeight, Tokens.V1.Size.sideWidth))
-      let showsCreate = !listsEmptyChoice || !name.isEmpty
+      let canCreate = !name.isEmpty && !suggestions.contains(name)
+      let showsCreate = isHome ? canCreate : (!listsEmptyChoice || !name.isEmpty)
       let showsClear = !listsEmptyChoice && !value.isEmpty
-      if showsCreate || showsClear { Divider() }
+      if !showsReturn && (showsCreate || showsClear) { Divider() }
       if showsCreate {
-        Button(name.isEmpty ? "新建\(label)…" : "新建「\(name)」") { onSelect(name) }
-          .buttonStyle(.v1Quiet)
-          .disabled(name.isEmpty || suggestions.contains(name))
-          .runtimeAccessibilityIdentifier("\(identifier).create")
+        Button { onSelect(name) } label: {
+          HStack(spacing: Tokens.V1.Space.xs) {
+            Text(name.isEmpty ? "新建\(label)…" : "新建「\(name)」")
+            if showsReturn { Image(systemName: "return").accessibilityHidden(true) }
+          }
+        }
+        .buttonStyle(.v1Quiet)
+        .disabled(!canCreate)
+        .runtimeAccessibilityIdentifier("\(identifier).create")
       }
       if showsClear {
         Button("清除\(label)") { onSelect("") }.buttonStyle(.v1Quiet)
@@ -249,5 +300,26 @@ struct V1ComboOptions: View {
     .background(Tokens.V1.Color.raised)
     .onExitCommand { dismiss() }
     .runtimeAccessibilityIdentifier("\(identifier).options")
+  }
+}
+
+/// 补充记录和提问共用的输入框尾部操作。回车与按钮走同一提交入口。
+struct V1SubmitButton: View {
+  let title: String
+  let enabled: Bool
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      Image(systemName: "arrow.up")
+        .font(Tokens.V1.Text.strong.font)
+        .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
+        .foregroundStyle(enabled ? Tokens.V1.Color.accentInk : Tokens.V1.Color.ink3)
+        .background(enabled ? Tokens.V1.Color.accent : Tokens.V1.Color.paper2, in: Circle())
+    }
+    .buttonStyle(.plain)
+    .help(title)
+    .accessibilityLabel(Text(title))
+    .disabled(!enabled)
   }
 }

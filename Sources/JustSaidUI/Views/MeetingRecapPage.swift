@@ -28,6 +28,7 @@ struct MeetingRecapPage: View {
   let durationSeconds: TimeInterval?
   let onJumpToTranscript: (TimeInterval) -> Void
   var scrollOffset: Binding<CGFloat>? = nil
+  var actionPreviewOffset: Binding<CGFloat>? = nil
   /// 展开的撤回证据与修订痕。宿主按场、语言与版本记住，去转写再回来先恢复展开再定位。
   var expanded: Binding<Set<String>> = .constant([])
   var quoteSource: MeetingRecap? = nil
@@ -40,7 +41,6 @@ struct MeetingRecapPage: View {
   @Environment(\.textScale) private var textScale
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var focused: RecapSectionID = .overview
-  @State private var pageWidth: CGFloat = 0
   @State private var tracker = RecapSectionTracker()
   @State private var position = ScrollPosition()
   /// 从概要跳到某一题后的临时回程：回到跳之前的阅读位置。
@@ -55,37 +55,34 @@ struct MeetingRecapPage: View {
   @State private var pinned: RecapSectionID?
 
   var body: some View {
+    // 正文左距和目录宽度都取自视口。若量排版后的内容宽度再回写，换行舍入会让页宽反复变化。
+    GeometryReader { viewport in
+      page(width: viewport.size.width)
+    }
+  }
+
+  private func page(width pageWidth: CGFloat) -> some View {
     let sections = navigableSections
     let showsContents = showsTableOfContents && sections.count > 1
     let sideContents =
       showsContents
       && pageWidth >= Tokens.V1.Size.meetingTocWidth + Tokens.V1.Size.meetingReadingMinWidth
-    HStack(alignment: .top, spacing: .zero) {
-        if sideContents {
-          RecapContentsSidebar(
-            sections: sections, focused: focused, title: title(for:), number: topicNumber(for:),
-            onSelect: { returnPoint = nil; jump(to: $0) })
-        }
+    return HStack(alignment: .top, spacing: .zero) {
         VStack(alignment: .leading, spacing: .zero) {
           if let notice {
             notice
               .padding(.top, Tokens.V1.Space.md)
-              .modifier(RecapColumn(sidebarWidth: sideContents ? Tokens.V1.Size.meetingTocWidth : nil, pageWidth: pageWidth))
+              .modifier(RecapColumn(hasSidebar: sideContents, pageWidth: pageWidth))
               .runtimeAccessibilityIdentifier("meeting.recap.notice")
           }
           if showsContents && !sideContents {
-            RecapContentsBar(
-              sections: sections, focused: focused, title: title(for:), number: topicNumber(for:),
-              onSelect: { returnPoint = nil; jump(to: $0) })
-          }
-          if returnPoint != nil {
-            LibraryReturnTrailBanner(
-              backTitle: "回到概要",
-              onBack: returnToReadingPoint,
-              onDismiss: { returnPoint = nil }
-            )
-            .padding(.horizontal, Tokens.V1.Space.md)
-            .padding(.vertical, Tokens.V1.Space.s2xs)
+            HStack(spacing: .zero) {
+              returnControl
+              RecapContentsBar(
+                sections: sections, focused: focused, title: title(for:), number: topicNumber(for:),
+                onSelect: { returnPoint = nil; jump(to: $0) })
+            }
+            .frame(height: Tokens.V1.Size.controlLg + Tokens.V1.Space.xs)
           }
           ScrollView {
             VStack(alignment: .leading, spacing: .zero) {
@@ -152,15 +149,15 @@ struct MeetingRecapPage: View {
             }
             .scrollTargetLayout()
             .padding(.bottom, Tokens.V1.Space.s2xl)
-            .modifier(RecapColumn(sidebarWidth: sideContents ? Tokens.V1.Size.meetingTocWidth : nil, pageWidth: pageWidth))
+            .modifier(RecapColumn(hasSidebar: sideContents, pageWidth: pageWidth))
           }
           .coordinateSpace(.named(Self.coordinateSpace))
           .overlay(alignment: .top) {
             if let pinned {
               RecapSectionHeader(title: title(for: pinned), number: topicNumber(for: pinned), phase: .current)
                 .padding(.vertical, Tokens.V1.Space.sm)
-                .modifier(RecapColumn(sidebarWidth: sideContents ? Tokens.V1.Size.meetingTocWidth : nil, pageWidth: pageWidth))
-                .background(Tokens.V1.Color.raised)
+                .modifier(RecapColumn(hasSidebar: sideContents, pageWidth: pageWidth))
+                .background(Tokens.V1.Color.paper)
                 .overlay(alignment: .bottom) {
                   Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
                 }
@@ -193,6 +190,29 @@ struct MeetingRecapPage: View {
           }
           .rememberedScrollOffset(scrollOffset, restoresOnAppear: false, position: $position)
         }
+        if sideContents {
+          VStack(alignment: .leading, spacing: .zero) {
+            returnControl
+            if let actionInput, !actionInput.rows.isEmpty {
+              RecapActionPreview(input: actionInput, todos: todos, scrollOffset: actionPreviewOffset) {
+                pendingJump = .actions
+              }
+              Divider()
+            }
+            RecapContentsSidebar(
+              sections: sections, focused: focused, title: title(for:), number: topicNumber(for:),
+              onSelect: { returnPoint = nil; jump(to: $0) })
+          }
+          .frame(width: railWidth(in: pageWidth) - Tokens.V1.Space.md)
+          .background(Tokens.V1.Color.panel, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
+          .padding(.trailing, Tokens.V1.Space.md)
+          .padding(.vertical, Tokens.V1.Space.sm)
+        }
+    }
+    .overlay(alignment: .topTrailing) {
+      if !showsContents, returnPoint != nil {
+        returnControl.background(Tokens.V1.Color.panel, in: Capsule())
+      }
     }
     .onAppear {
       if let offset = scrollOffset?.wrappedValue, offset > 0.5 {
@@ -222,12 +242,29 @@ struct MeetingRecapPage: View {
       // 去转写或别的页签前记下此刻的位置（程序滚动和手势都算），回来接着读。
       if pendingRestore == nil, let scrollOffset { scrollOffset.wrappedValue = tracker.offset }
     }
-    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pageWidth = $0 }
-    .background(Tokens.V1.Color.raised)
+    .background(Tokens.V1.Color.paper)
     .runtimeAccessibilityIdentifier("meeting.recap")
   }
 
   // MARK: - 分节
+
+  private func railWidth(in pageWidth: CGFloat) -> CGFloat {
+    min(Tokens.V1.Size.meetingRailWidth,
+        max(Tokens.V1.Size.meetingTocWidth, (pageWidth - ReadingColumn.width) / 2 - Tokens.V1.Space.xl))
+  }
+
+  // 临时回程只占导航区。若挤短正文视口，查原话再回来会被新的滚动下限截掉一行。
+  @ViewBuilder
+  private var returnControl: some View {
+    if let point = returnPoint {
+      LibraryReturnTrailBanner(
+        backTitle: point.section == .overview ? "回到概要" : "返回原处",
+        onBack: returnToReadingPoint, onDismiss: { returnPoint = nil }
+      )
+      .fixedSize()
+      .padding(.horizontal, Tokens.V1.Space.xs)
+    }
+  }
 
   private var visibleTopics: [MeetingRecap.Topic] {
     recap.topics.filter { !readable($0.items).isEmpty || $0.withdrawn.contains { withdrawnText($0) != nil } }
@@ -751,19 +788,22 @@ enum RecapSectionID: Hashable {
   }
 }
 
-/// 阅读列的位置。没有侧栏目录时就是设计系统的居中阅读列。有侧栏时正文列仍按整页宽居中，
-/// 和完整转写、会中记录同一条左缘（Q3「三个页签左缘对齐」），但不压到侧栏：左缘取
-/// max((整页宽 − 列宽) / 2, 侧栏宽 + space-xl)。页面宽到 1144 起三个页签左缘一致，更窄时贴着侧栏。
+private extension ReadingColumn {
+  static func leadingInset(in pageWidth: CGFloat) -> CGFloat {
+    max(Tokens.V1.Space.xl, (pageWidth - width) / 2)
+  }
+}
+
+/// 右栏只收窄正文右侧，仍按整页宽度与会名对齐。
 private struct RecapColumn: ViewModifier {
-  let sidebarWidth: CGFloat?
+  let hasSidebar: Bool
   let pageWidth: CGFloat
 
   func body(content: Content) -> some View {
-    if let sidebarWidth {
-      let left = max((pageWidth - ReadingColumn.width) / 2, sidebarWidth + Tokens.V1.Space.xl)
+    if hasSidebar {
       content
         .frame(maxWidth: ReadingColumn.width, alignment: .leading)
-        .padding(.leading, left - sidebarWidth)
+        .padding(.leading, ReadingColumn.leadingInset(in: pageWidth))
         .padding(.trailing, Tokens.V1.Space.xl)
         .frame(maxWidth: .infinity, alignment: .leading)
     } else {
@@ -791,7 +831,7 @@ private final class RecapSectionTracker {
   var suppressUntilSettled = false
 }
 
-/// 宽窗：目录侧置。概要一项；「议题」组标题下是带序号的议题与「其他」；分隔线下是行动清单、骨架、章节。
+/// 宽窗右侧目录。概要、议题与「其他」在前，分隔线下是行动清单、骨架、章节。
 /// 不画整高竖线，目录与正文靠留白分开（票 08）。
 private struct RecapContentsSidebar: View {
   let sections: [RecapSectionID]
@@ -807,15 +847,12 @@ private struct RecapContentsSidebar: View {
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        Text("会议目录")
+          .font(Tokens.V1.Text.strong.font)
+          .foregroundStyle(Tokens.V1.Color.ink)
+          .padding(.horizontal, Tokens.V1.Space.xs)
+          .padding(.bottom, Tokens.V1.Space.xs)
         ForEach(sections, id: \.self) { id in
-          if id == grouped.first {
-            Text("议题")
-              .font(Tokens.V1.Text.micro.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
-              .padding(.horizontal, Tokens.V1.Space.xs)
-              .padding(.top, Tokens.V1.Space.sm)
-              .padding(.bottom, Tokens.V1.Space.s2xs)
-          }
           if id != .overview, !grouped.contains(id), id == sections.first(where: { $0 != .overview && !grouped.contains($0) }) {
             Rectangle().fill(Tokens.V1.Color.rule)
               .frame(height: Tokens.V1.Size.controlRuleWidth)
@@ -827,7 +864,7 @@ private struct RecapContentsSidebar: View {
       .padding(.horizontal, Tokens.V1.Space.xs)
       .padding(.vertical, Tokens.V1.Space.sm)
     }
-    .frame(width: Tokens.V1.Size.meetingTocWidth)
+
     .frame(maxHeight: .infinity, alignment: .top)
     .runtimeAccessibilityIdentifier("meeting.recap.toc")
   }
@@ -854,7 +891,7 @@ private struct RecapContentsSidebar: View {
           .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + Tokens.V1.Text.body.size * 0.35 }
         }
         Text(title(id))
-          .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.body.font)
+          .font(Tokens.V1.Text.body.font)
           .foregroundStyle(selected ? Tokens.V1.Color.accent : read ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink2)
           .lineLimit(4)
           .fixedSize(horizontal: false, vertical: true)
@@ -863,7 +900,7 @@ private struct RecapContentsSidebar: View {
       .padding(.horizontal, Tokens.V1.Space.xs)
       .padding(.vertical, Tokens.V1.Space.s2xs)
       .background(
-        selected ? Tokens.V1.Color.paper3 : .clear,
+        selected ? Tokens.V1.Color.accentSoft : .clear,
         in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
       .contentShape(Rectangle())
     }
@@ -889,7 +926,7 @@ private struct RecapContentsBar: View {
 
   /// 横条首枚和正文阅读列左缘对齐：阅读列在可用宽度里居中，窄到不够时退到 `space-xl`。
   private var leadingInset: CGFloat {
-    max(Tokens.V1.Space.xl, ((width - ReadingColumn.width) / 2).rounded(.down))
+    ReadingColumn.leadingInset(in: width)
   }
 
   private func phase(_ id: RecapSectionID) -> RecapTopicNumber.Phase {
@@ -914,17 +951,17 @@ private struct RecapContentsBar: View {
                   .font(Tokens.V1.Text.meta.font)
                   .lineLimit(1)
                   .foregroundStyle(
-                    selected ? Tokens.V1.Color.onPrimary
+                    selected ? Tokens.V1.Color.accent
                       : phase(id) == .read && number(id) != nil ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink2)
               }
               .padding(.horizontal, Tokens.V1.Space.sm)
               .frame(height: Tokens.V1.Size.controlSm)
               .background(
-                selected ? Tokens.V1.Color.primary : Tokens.V1.Color.raised,
+                selected ? Tokens.V1.Color.accentSoft : Tokens.V1.Color.paper,
                 in: Capsule())
               .overlay {
                 Capsule().strokeBorder(
-                  selected ? Tokens.V1.Color.primary : Tokens.V1.Color.rule,
+                  selected ? Tokens.V1.Color.accentSoft : Tokens.V1.Color.rule,
                   lineWidth: Tokens.V1.Size.controlRuleWidth)
               }
               .contentShape(Capsule())

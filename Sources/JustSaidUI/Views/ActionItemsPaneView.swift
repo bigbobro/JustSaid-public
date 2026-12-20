@@ -10,13 +10,10 @@ struct ActionItemsPaneView: View {
   @Environment(\.meetingClockUsesHours) private var usesHours
 
   var body: some View {
-    // 2026-11-11 设计走查(截图「驾驶舱-细条」):原来是一张带描边的白卡,行首一颗墨青点,
-    // 归属写在正文下面。按 `live.html` 平铺:栏头一行,行与行之间一条细线,
-    // 每行是「谁 · 事 · 时间」,时间贴右。
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: Tokens.V1.Space.sm) {
         Text("替你记")
-          .font(Tokens.V1.Text.strong.font)
+          .font(Tokens.V1.Text.heading.font)
           .foregroundStyle(Tokens.V1.Color.ink)
         if !items.isEmpty {
           Text("\(items.count)")
@@ -33,7 +30,7 @@ struct ActionItemsPaneView: View {
 
       if items.isEmpty {
         Text("听到明确承诺或待办后，会记在这里。")
-          .font(.system(size: textScale.size(Tokens.FontSize.uiEmphasis)))
+          .font(.system(size: textScale.size(Tokens.V1.Text.label.size)))
           .foregroundStyle(Tokens.V1.Color.ink3)
           .padding(.top, Tokens.V1.Space.xs)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -61,20 +58,26 @@ struct ActionItemsPaneView: View {
   }
 
   private func actionRow(_ item: SummaryActionItem) -> some View {
-    // 行首是「谁」,不再另画一颗点:归属由这两三个字与它的颜色承担(「我」用石青)。
-    // 仍然**不做可勾选交互**(2026-08-21 走查 N-8):完成用的方框只出现在待办页。
-    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-      Text(ownerLabel(item))
-        .font(
-          .system(
-            size: Tokens.FontSize.badge, weight: item.ownership == .me ? .semibold : .regular)
-        )
-        .foregroundStyle(item.ownership == .me ? Tokens.V1.Color.me : Tokens.V1.Color.ink3)
-        .lineLimit(1)
-        .fixedSize()
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        Text(ownerLabel(item))
+          .font(Tokens.V1.Text.meta.font.weight(.medium))
+          .foregroundStyle(item.ownership == .me ? Tokens.V1.Color.me : Tokens.V1.Color.ink2)
+          .fixedSize(horizontal: false, vertical: true)
+        Spacer(minLength: 0)
+        if let recorded = item.recordedAt {
+          if canJump(recorded) {
+            TranscriptAnchorButton(anchor: recorded, onJump: onJumpToTranscript)
+          } else {
+            Text(MeetingClock.label(recorded, usesHours: usesHours))
+              .font(Tokens.V1.Text.timecode.font)
+              .foregroundStyle(Tokens.V1.Color.ink3)
+          }
+        }
+      }
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         Text(item.text)
-          .font(.system(size: textScale.size(Tokens.FontSize.uiEmphasis)))
+          .readingText(Tokens.V1.Text.strong, size: textScale.size(Tokens.V1.Text.strong.size))
           .foregroundStyle(Tokens.V1.Color.ink)
           .fixedSize(horizontal: false, vertical: true)
         if item.evidence == .toVerify {
@@ -82,7 +85,7 @@ struct ActionItemsPaneView: View {
         }
         if let deadline = item.deadline {
           Text("时限：\(deadline)")
-            .font(.system(size: textScale.size(Tokens.FontSize.badge)))
+            .font(.system(size: textScale.size(Tokens.V1.Text.meta.size)))
             .foregroundStyle(Tokens.V1.Color.ink3)
             .runtimeAccessibilityIdentifier("dashboard.action-deadline")
         }
@@ -104,16 +107,6 @@ struct ActionItemsPaneView: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      // 记下这条的时刻贴右:能点的锚点替代时间文字,拿不到才退回文字。
-      if let recorded = item.recordedAt {
-        if canJump(recorded) {
-          TranscriptAnchorButton(anchor: recorded, onJump: onJumpToTranscript)
-        } else {
-          Text(MeetingClock.label(recorded, usesHours: usesHours))
-            .font(Tokens.V1.Text.timecode.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-        }
-      }
     }
     .padding(.vertical, Tokens.V1.Space.xs)
   }

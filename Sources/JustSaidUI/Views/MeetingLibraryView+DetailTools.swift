@@ -2,7 +2,7 @@ import JustSaidCore
 import SwiftUI
 
 extension MeetingLibraryView {
-  func tabBar(_ item: MeetingLibraryItem) -> some View {
+  func tabBar(_ item: MeetingLibraryItem, inlineChapters: Bool) -> some View {
     let namingPendingCount = model.namingSuggestionRows(for: item).pendingPrefillCount
     return HStack(spacing: Tokens.V1.Space.xs) {
       // 跨页签回程（如从完整转写回到「这场会」）放在页签行左端，只在有回程时出现，
@@ -17,16 +17,21 @@ extension MeetingLibraryView {
         // 和页签隔开一档；左边不加，回程字落在页签行左缘。
         .padding(.trailing, Tokens.V1.Space.md)
       }
-      ForEach(MeetingDetailTab.visibleCases) { tab in
-        LibraryDetailTabButton(
-          tab: tab,
-          isSelected: model.tab == tab,
-          isEmpty: !model.hasContent(for: item, tab: tab) && !(tab == .inMeeting && foldsSummaryHistory(item)),
-          namingPendingCount: tab == .transcript ? namingPendingCount : 0
-        ) {
-          model.tab = tab
+      HStack(spacing: .zero) {
+        ForEach(MeetingDetailTab.visibleCases) { tab in
+          LibraryDetailTabButton(
+            tab: tab,
+            isSelected: model.tab == tab,
+            isEmpty: !model.hasContent(for: item, tab: tab) && !(tab == .inMeeting && foldsSummaryHistory(item)),
+            namingPendingCount: tab == .transcript ? namingPendingCount : 0
+          ) {
+            model.tab = tab
+          }
         }
       }
+      .padding(Tokens.V1.Space.s3xs)
+      .background(Tokens.V1.Color.paper3, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+      .fixedSize()
       Spacer(minLength: 0)
       // 页签下不再单开一行工具条：「这场会」的语言、版本与复制（票 08），
       // 完整转写的发言人、选段、搜索、章节目录（ui-polish B-15），会中记录的版本选择（收尾修补），
@@ -35,15 +40,15 @@ extension MeetingLibraryView {
         minutesToolRow(item)
       }
       if model.tab == .transcript, model.hasContent(for: item, tab: .transcript) {
-        transcriptTools(item)
+        ViewThatFits(in: .horizontal) {
+          transcriptTools(item, inlineChapters: inlineChapters).fixedSize()
+          transcriptTools(item, inlineChapters: inlineChapters).labelStyle(.iconOnly).fixedSize()
+        }
       }
       if model.tab == .inMeeting {
         inMeetingRevisionPicker()
       }
     }
-    // 页签和安静按钮自带 `space-sm` 内边距：行距边缘少给这一档，页签字和工具字的外缘落在
-    // `space-lg`，和页头的返回箭头、元信息同一条竖线（ui-polish B-14）。
-    .padding(.horizontal, Tokens.V1.Space.lg - Tokens.V1.Space.sm)
     .padding(.vertical, Tokens.V1.Space.xs)
   }
 
@@ -92,11 +97,10 @@ extension MeetingLibraryView {
       // 复制的是眼前这一版:切到英文或历史版本时复制的就是那一版(05 出口先给预览)。
       if model.selectedMinutesOutput(for: item) != nil || model.isSelectedRevisionMissing {
         Button { requestSelectedMinutesOutput(item) } label: {
-          Image(systemName: "doc.on.doc")
-            .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
+          Label("复制本版纪要", systemImage: "doc.on.doc")
             .contentShape(Rectangle())
         }
-          .buttonStyle(.iconHover)
+          .buttonStyle(.v1Quiet)
           .accessibilityLabel("复制本版纪要…")
           .help("复制本版纪要…")
           .disabled(model.selectedMinutesOutput(for: item) == nil)
@@ -112,8 +116,8 @@ extension MeetingLibraryView {
       {
         Toggle("核对", isOn: $model.showsCheckWorkbench)
           .toggleStyle(.checkbox)
-          .font(.system(size: Tokens.FontSize.secondary))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(.system(size: Tokens.V1.Text.meta.size))
+          .foregroundStyle(Tokens.V1.Color.ink3)
           .help(
             "把待核数字、决定与待办列成核对队列，与转写原话并排逐条判定；"
               + "判定只写 check.json，纪要与转写产物一个字节不动"
@@ -126,7 +130,7 @@ extension MeetingLibraryView {
   }
 
   /// 完整转写的四个工具，统一安静档（图标加字）；待认名数是「发言人」后面的提醒小字。
-  func transcriptTools(_ item: MeetingLibraryItem) -> some View {
+  func transcriptTools(_ item: MeetingLibraryItem, inlineChapters: Bool) -> some View {
     let todo = model.namingTodoCount(for: item)
     return HStack(spacing: Tokens.V1.Space.xs) {
       Button {
@@ -165,24 +169,37 @@ extension MeetingLibraryView {
       .keyboardShortcut("f", modifiers: .command)
       .help("搜索完整转写 ⌘F")
       .runtimeAccessibilityIdentifier("transcript.search.trigger")
-      Button {
-        isShowingChapterDirectory = true
-      } label: {
-        Label("章节目录", systemImage: "list.bullet")
-      }
-      .buttonStyle(.v1Quiet)
-      .popover(isPresented: $isShowingChapterDirectory, arrowEdge: .bottom) {
-        ChapterDirectoryView(
-          topics: model.selectedHistoryTopics,
-          showsBullets: true
-        ) { topicID in
-          selectPostMeetingChapter(topicID)
+      if !inlineChapters {
+        chapterDirectoryButton(item)
+      } else if let todoPage, model.canProcessActions(item), model.artifactCache[item.id] != nil {
+        MeetingCandidateRailSwitch(page: todoPage, meetingID: item.meetingID) {
+          chapterDirectoryButton(item)
+        } normal: {
+          EmptyView()
         }
       }
-      .runtimeAccessibilityIdentifier("library.chapter-directory.trigger")
     }
     .fixedSize()
     .runtimeAccessibilityIdentifier("library.transcript.tools")
+  }
+
+  private func chapterDirectoryButton(_ item: MeetingLibraryItem) -> some View {
+    let revision = model.transcriptContextRevision
+    return Button {
+      isShowingChapterDirectory = true
+    } label: {
+      Label("章节目录", systemImage: "list.bullet")
+    }
+    .buttonStyle(.v1Quiet)
+    .disabled(model.isTranscriptBatchSelecting)
+    .popover(isPresented: $isShowingChapterDirectory, arrowEdge: .bottom) {
+      let topics = model.selectedHistoryTopics
+      ChapterDirectoryView(topics: topics, showsBullets: true) { id in
+        guard let topic = topics.first(where: { $0.id == id }) else { return }
+        selectPostMeetingChapter(topic, item: item, revision: revision)
+      }
+    }
+    .runtimeAccessibilityIdentifier("library.chapter-directory.trigger")
   }
 }
 
@@ -216,13 +233,14 @@ private struct LibraryDetailTabButton: View {
       .font(isSelected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
       .foregroundStyle(isSelected ? Tokens.V1.Color.ink : (isEmpty ? Tokens.V1.Color.ink4 : Tokens.V1.Color.ink2))
       .lineLimit(1)
-      .padding(.vertical, Tokens.V1.Space.xs)
-      .overlay(alignment: .bottom) {
-        Rectangle().fill(isSelected ? Tokens.V1.Color.ink : .clear)
-          .frame(height: Tokens.V1.Size.focusWidth)
-      }
+      .padding(.horizontal, Tokens.V1.Space.sm)
+      .frame(height: Tokens.V1.Size.control)
+      .background(isSelected ? Tokens.V1.Color.segmentSelected : .clear,
+                  in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+      .contentShape(Rectangle())
     }
-    .buttonStyle(.v1Quiet)
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
     .keyboardShortcut(tab.keyboardEquivalent, modifiers: .command)
     .runtimeAccessibilityIdentifier("library.tab.\(tab.rawValue)", probeLabel: isEmpty ? "empty" : nil)
     .help(emptyReason ?? "\(tab.title) \(tab.keycapLabel)")

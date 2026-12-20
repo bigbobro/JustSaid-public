@@ -5,6 +5,7 @@ import SwiftUI
 enum MeetingQASidebarTab: String {
   case records
   case qa
+  case focus
 }
 
 /// 驾驶舱交给问答的东西。nil = 这处不出问答(验证夹具、非会中)。
@@ -14,12 +15,14 @@ struct MeetingQAHost {
   /// 此刻的会议时刻(扣掉睡眠暂停);nil = 不在会中。提问时现取。
   let meetingElapsed: () -> TimeInterval?
   let onOpenMeeting: (URL) -> Void
+  var focusSource: (() -> MeetingFocusSource?)? = nil
 }
 
-/// 右栏整栏页签「记录 / 问答」。「记录」就是原来的替你记与补充记录,原样传进来。
+/// 右栏整栏页签「记录 / 问答 / 视角」。「记录」就是原来的替你记与补充记录,原样传进来。
 /// 规格见设计系统 README「会中问答」;上线后的样子以真实截图为准。
 struct MeetingQASidebar<Records: View>: View {
   let host: MeetingQAHost
+  let excludedRanges: [ExcludedRange]?
   let segments: [TranscriptSegment]
   let topics: [SummaryTopic]
   let actionItemCount: Int
@@ -27,6 +30,8 @@ struct MeetingQASidebar<Records: View>: View {
   @ViewBuilder let records: () -> Records
 
   @ObservedObject private var controller: MeetingQAController
+  @ObservedObject private var focus: MeetingFocusController
+  @State private var editor: FocusEditorRequest?
   @AppStorage(MeetingQASettings.sidebarTabDefaultsKey) private var tabRaw =
     MeetingQASidebarTab.records.rawValue
   /// 问答页期间替你记变多就亮,切回「记录」清掉。
@@ -35,17 +40,20 @@ struct MeetingQASidebar<Records: View>: View {
 
   init(
     host: MeetingQAHost, segments: [TranscriptSegment], topics: [SummaryTopic],
+    excludedRanges: [ExcludedRange]? = nil,
     actionItemCount: Int, onJumpToTranscript: @escaping (TimeInterval) -> Void,
     @ViewBuilder records: @escaping () -> Records
   ) {
     self.host = host
+    self.excludedRanges = excludedRanges
     self.segments = segments
     self.topics = topics
     self.actionItemCount = actionItemCount
     self.onJumpToTranscript = onJumpToTranscript
     self.records = records
-    _controller = ObservedObject(
-      wrappedValue: MeetingQAControllerRegistry.shared.controller(for: host.meetingDirectory))
+    let owner = MeetingQAControllerRegistry.shared.controller(for: host.meetingDirectory)
+    _controller = ObservedObject(wrappedValue: owner)
+    _focus = ObservedObject(wrappedValue: owner.focus)
   }
 
   private var tab: MeetingQASidebarTab { MeetingQASidebarTab(rawValue: tabRaw) ?? .records }
@@ -61,15 +69,31 @@ struct MeetingQASidebar<Records: View>: View {
           controller: controller,
           snapshot: snapshot,
           host: host,
-          onJumpToTranscript: onJumpToTranscript)
+          onJumpToTranscript: onJumpToTranscript,
+          offer: offer)
+      case .focus:
+        MeetingFocusPane(
+          controller: focus, onJump: onJumpToTranscript,
+          edit: { editor = $0 })
       }
+    }
+    .sheet(item: $editor) { request in
+      MeetingFocusEditor(request: request, topics: topics, controller: focus) {
+        tabRaw = MeetingQASidebarTab.focus.rawValue
+      }
+    }
+    .onChange(of: host.focusSource?()?.meetingID, initial: true) { _, _ in
+      focus.attach(host, owner: controller)
+    }
+    .onChange(of: excludedRanges, initial: true) { _, ranges in
+      if ranges != nil { focus.refreshExclusions(for: host) }
     }
     .onAppear {
       seenActionItemCount = actionItemCount
       MeetingQAControllerRegistry.shared.consumePendingFocus(into: controller)
     }
     .onChange(of: actionItemCount) { _, count in
-      if tab == .qa, count > seenActionItemCount { hasNewRecords = true }
+      if tab != .records, count > seenActionItemCount { hasNewRecords = true }
       if tab == .records { seenActionItemCount = count }
     }
     .onChange(of: tabRaw) { _, _ in
@@ -95,53 +119,31 @@ struct MeetingQASidebar<Records: View>: View {
     }
   }
 
-  private var tabRow: some View {
-    HStack(spacing: Tokens.V1.Space.md) {
-      tabButton(.records, title: "记录", showsDot: hasNewRecords)
-      tabButton(.qa, title: "问答", showsDot: false)
-      Spacer(minLength: 0)
-      if tab == .qa {
-        Button("新问题") { controller.reset(snapshot: snapshot()) }
-          .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
-          .disabled(!controller.hasTurns || controller.isAnswering)
-          .help("之后的提问不再带上前面的问答")
-          .runtimeAccessibilityIdentifier("dashboard.meeting-qa.reset")
-      }
-    }
-    // 4 + 安静按钮自带的 12 = 16,按文字对齐栏头(「替你记」「补充记录」);别改回 16。
-    .padding(.horizontal, Tokens.V1.Space.s2xs)
-    .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+  private func offer(_ question: String) {
+    if let item = focus.existing(question) {
+      focus.selectedID = item.id
+      tabRaw = MeetingQASidebarTab.focus.rawValue
+    } else {
+      editor = FocusEditorRequest(draft: question)
     }
   }
 
-  private func tabButton(_ value: MeetingQASidebarTab, title: String, showsDot: Bool)
-    -> some View
-  {
-    let isSelected = tab == value
-    return Button {
-      tabRaw = value.rawValue
-    } label: {
-      HStack(spacing: Tokens.V1.Space.s2xs) {
-        Text(title)
-        if showsDot {
-          Circle().fill(Tokens.V1.Color.accent)
-            .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
-            .accessibilityLabel("有新内容")
-        }
-      }
-      .font(isSelected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
-      .foregroundStyle(isSelected ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3)
-      .lineLimit(1)
-      .padding(.vertical, Tokens.V1.Space.xs)
-      .overlay(alignment: .bottom) {
-        Rectangle().fill(isSelected ? Tokens.V1.Color.ink : .clear)
-          .frame(height: Tokens.V1.Size.focusWidth)
-      }
-    }
-    .buttonStyle(.v1Quiet)
-    .accessibilityAddTraits(isSelected ? .isSelected : [])
-    .runtimeAccessibilityIdentifier("dashboard.meeting-qa.tab.\(value.rawValue)")
+  private var tabRow: some View {
+    V1SegmentedPicker(
+      "会中记录、问答与视角", selection: Binding(get: { tab }, set: { tabRaw = $0.rawValue }),
+      options: [
+        .init(.records, hasNewRecords ? "记录 •" : "记录"),
+        .init(.qa, "问答"),
+        .init(.focus, focus.unseen.isEmpty ? "视角" : "视角 •"),
+      ], fills: true,
+      optionIdentifier: { "dashboard.meeting-qa.tab.\($0.rawValue)" },
+      optionHelp: { value in
+        if value == .records && hasNewRecords { return "记录有新内容" }
+        if value == .focus && !focus.unseen.isEmpty { return "视角有新进展" }
+        return nil
+      })
+    .padding(.horizontal, Tokens.V1.Space.md)
+    .padding(.top, Tokens.V1.Space.sm)
   }
 }
 
@@ -153,7 +155,13 @@ struct MeetingQAPaneView: View {
   let host: MeetingQAHost
   let onJumpToTranscript: (TimeInterval) -> Void
 
+  let offer: (String) -> Void
   @FocusState private var inputFocused: Bool
+  @Environment(\.textScale) private var textScale
+  @Environment(\.meetingClockUsesHours) private var usesHours
+  @State private var followsLatest = true
+
+  private var bodySize: CGFloat { textScale.size(Tokens.V1.Text.body.size) }
 
   /// 预置问题,文字照 `docs/features/meeting-qa/prd.md` §4 逐字。点了直接发。
   static let presets = ["刚才 5 分钟说了什么？", "到现在定了哪几件事？", "还有哪些事没定、有分歧？"]
@@ -167,7 +175,7 @@ struct MeetingQAPaneView: View {
   var body: some View {
     VStack(spacing: 0) {
       if controller.items.isEmpty {
-        emptyState
+        ScrollView { emptyState }
       } else {
         thread
       }
@@ -188,16 +196,12 @@ struct MeetingQAPaneView: View {
   }
 
   private var emptyState: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-      Spacer(minLength: 0)
-      Text("只根据这场会、同项目之前的会和通用知识回答。说「搜一下」才联网。")
-        .font(Tokens.V1.Text.body.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.vertical, Tokens.V1.Space.sm)
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+    Text("只根据这场会、同项目之前的会和通用知识回答。说「搜一下」才联网。")
+      .readingText(size: bodySize)
+      .foregroundStyle(Tokens.V1.Color.ink2)
+      .fixedSize(horizontal: false, vertical: true)
+      .padding(Tokens.V1.Space.md)
+      .frame(maxWidth: .infinity, alignment: .topLeading)
   }
 
   private var thread: some View {
@@ -214,14 +218,24 @@ struct MeetingQAPaneView: View {
           }
         }
         .padding(.horizontal, Tokens.V1.Space.md)
-        .padding(.vertical, Tokens.V1.Space.sm)
+        .padding(.vertical, Tokens.V1.Space.md)
         .frame(maxWidth: .infinity, alignment: .leading)
       }
-      // 新的一问在最下面;内容不满一屏时贴底。
-      .defaultScrollAnchor(.bottom)
-      .onChange(of: controller.items) { _, items in
+      .defaultScrollAnchor(.bottom, for: .initialOffset)
+      .defaultScrollAnchor(.topLeading, for: .alignment)
+      // 用户向上翻时让他读完旧回答。回到底部或发起新问题才恢复跟随。
+      .onScrollPhaseChange { _, phase, context in
+        if phase == .interacting {
+          followsLatest = false
+        } else if phase == .idle {
+          let geometry = context.geometry
+          followsLatest = geometry.visibleRect.maxY >= geometry.contentSize.height - Tokens.V1.Space.xs
+        }
+      }
+      .onChange(of: controller.items) { old, items in
         guard let last = items.last else { return }
-        proxy.scrollTo(last.id, anchor: .bottom)
+        if last.id != old.last?.id { followsLatest = true }
+        if followsLatest { proxy.scrollTo(last.id, anchor: .bottom) }
       }
       .accessibilityLabel("本场问答")
       .runtimeAccessibilityIdentifier("dashboard.meeting-qa.thread")
@@ -251,8 +265,8 @@ struct MeetingQAPaneView: View {
       Spacer(minLength: 0)
       VStack(alignment: .trailing, spacing: Tokens.V1.Space.s3xs) {
         Text(turn.question)
-          .font(Tokens.V1.Text.body.font)
-          .foregroundStyle(Tokens.V1.Color.accentInk)
+          .readingText(size: bodySize)
+          .foregroundStyle(Tokens.V1.Color.ink)
           .textSelection(.enabled)
           .fixedSize(horizontal: false, vertical: true)
           .padding(.horizontal, Tokens.V1.Space.sm)
@@ -262,8 +276,8 @@ struct MeetingQAPaneView: View {
               topLeadingRadius: Tokens.V1.Radius.lg, bottomLeadingRadius: Tokens.V1.Radius.lg,
               bottomTrailingRadius: Tokens.V1.Radius.xs, topTrailingRadius: Tokens.V1.Radius.lg
             )
-            .fill(Tokens.V1.Color.accent))
-        Text(MeetingQATimeLabel.format(turn.askedAt))
+            .fill(Tokens.V1.Color.accentSoft))
+        Text(MeetingClock.label(seconds: turn.askedAt, usesHours: usesHours))
           .font(Tokens.V1.Text.timecode.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
       }
@@ -306,7 +320,7 @@ struct MeetingQAPaneView: View {
       let waitingForWeb = partial.isEmpty && turn.webSearch == .attached
       let text = waitingForWeb ? "正在联网查…" : partial
       (Text(text) + Text("▌").foregroundStyle(Tokens.V1.Color.accent))
-        .font(Tokens.V1.Text.body.font)
+        .readingText(size: bodySize)
         .foregroundStyle(waitingForWeb || partial.hasPrefix("会里没提到")
           ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
         .fixedSize(horizontal: false, vertical: true)
@@ -315,7 +329,7 @@ struct MeetingQAPaneView: View {
         .runtimeAccessibilityIdentifier(
           "dashboard.meeting-qa.answering.\(turn.id)", probeLabel: text)
     case .answered(let answer):
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         if answer.citationMarks.isEmpty || answer.body.isEmpty {
           answerText(answer.body.isEmpty ? "模型没有给出正文" : answer.displayText(answer.body, names: names))
         } else {
@@ -328,6 +342,16 @@ struct MeetingQAPaneView: View {
         if !answer.sources.isEmpty {
           sourceChips(answer.sources, answer: answer, turnID: turn.id)
         }
+        Button {
+          offer(turn.question)
+        } label: {
+          Label(controller.focus.existing(turn.question) == nil ? "设为视角" : "查看视角", systemImage: "scope")
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.accent)
+        }
+        .buttonStyle(.plain)
+        .frame(minHeight: Tokens.V1.Size.controlSm)
+        .runtimeAccessibilityIdentifier("dashboard.meeting-qa.focus.\(turn.id)")
       }
     case .failed(let advice, let message):
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
@@ -355,7 +379,7 @@ struct MeetingQAPaneView: View {
   private func answerText(_ text: String) -> some View {
     let isMiss = text.hasPrefix("会里没提到")
     return Text(text)
-      .font(Tokens.V1.Text.body.font)
+      .readingText(size: bodySize)
       .foregroundStyle(isMiss ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
       .textSelection(.enabled)
       .fixedSize(horizontal: false, vertical: true)
@@ -386,7 +410,7 @@ struct MeetingQAPaneView: View {
         } label: {
           HStack(spacing: Tokens.V1.Space.s2xs) {
             Text("本场")
-            Text(MeetingQATimeLabel.format(seconds)).font(Tokens.V1.Text.timecode.font)
+            Text(MeetingClock.label(seconds: seconds, usesHours: usesHours)).font(Tokens.V1.Text.timecode.font)
           }
           .modifier(
             MeetingQAChip(background: Tokens.V1.Color.accentSoft, foreground: Tokens.V1.Color.accent))
@@ -450,13 +474,25 @@ struct MeetingQAPaneView: View {
     return "\(parts.month ?? 0) 月 \(parts.day ?? 0) 日"
   }
 
-  /// 输入框上方的预置问题。胶囊不折行;一行放不下就由 ViewThatFits 退成竖排(同来源那一行)。
-  private var presetRow: some View {
-    ViewThatFits(in: .horizontal) {
-      HStack(spacing: Tokens.V1.Space.s2xs) { presetButtons }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) { presetButtons }
+  private var suggestionsHeader: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Text("建议提问")
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+      Spacer(minLength: 0)
+      if controller.hasTurns {
+        Button {
+          controller.reset(snapshot: snapshot())
+        } label: {
+          Label("新问题", systemImage: "square.and.pencil")
+        }
+        .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+        .disabled(controller.isAnswering)
+        .help("之后的提问不再带上前面的问答")
+        .runtimeAccessibilityIdentifier("dashboard.meeting-qa.reset")
+      }
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(minHeight: Tokens.V1.Size.controlSm)
   }
 
   @ViewBuilder
@@ -475,57 +511,76 @@ struct MeetingQAPaneView: View {
   }
 
   private var composer: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      presetRow
-      input
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      suggestionsHeader
+      ScrollView {
+        VStack(alignment: .leading, spacing: 0) { presetButtons }
+      }
+      .scrollBounceBehavior(.basedOnSize)
+      .frame(maxHeight: Tokens.V1.Size.controlSm * CGFloat(presets.count))
+      .fixedSize(horizontal: false, vertical: true)
+      input.padding(.top, Tokens.V1.Space.s2xs)
     }
     .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.vertical, Tokens.V1.Space.sm)
+    .padding(.top, Tokens.V1.Space.xs)
+    .padding(.bottom, Tokens.V1.Space.md)
     .overlay(alignment: .top) {
       Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
     }
   }
 
+  private func submitDraft() {
+    controller.submitDraft(snapshot: snapshot(), settings: host.settings)
+  }
+
   private var input: some View {
-    TextField(
-      "问这场会，或同项目之前的会", text: $controller.draft,
-      prompt: Text("问这场会，或同项目之前的会").foregroundColor(Tokens.V1.Color.ink3),
-      axis: .vertical
-    )
-    .textFieldStyle(.plain)
-    .font(Tokens.V1.Text.body.font)
-    .foregroundStyle(Tokens.V1.Color.ink)
-    .lineLimit(1...4)
-    .padding(.horizontal, Tokens.V1.Space.sm)
-    .padding(.vertical, Tokens.V1.Space.xs)
-    .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.control, alignment: .leading)
-    .focused($inputFocused)
+    let enabled = !controller.isAnswering
+      && !controller.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return HStack(alignment: .bottom, spacing: Tokens.V1.Space.s2xs) {
+      TextField(
+        "问这场会，或同项目之前的会", text: $controller.draft,
+        prompt: Text("问这场会").foregroundColor(Tokens.V1.Color.ink3),
+        axis: .vertical
+      )
+      .textFieldStyle(.plain)
+      .font(.system(size: bodySize))
+      .foregroundStyle(Tokens.V1.Color.content)
+      .lineLimit(1...4)
+      .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlSm, alignment: .leading)
+      .focused($inputFocused)
+      .onSubmit(submitDraft)
+      .help(controller.isAnswering ? "这一问答完后才能接着问" : "回车提问")
+      .accessibilityLabel("问这场会，或同项目之前的会")
+      .runtimeAccessibilityIdentifier("dashboard.meeting-qa.input")
+      V1SubmitButton(title: "发送问题", enabled: enabled, action: submitDraft)
+        .runtimeAccessibilityIdentifier("dashboard.meeting-qa.submit")
+    }
+    .padding(.leading, Tokens.V1.Space.sm)
+    .padding([.vertical, .trailing], Tokens.V1.Space.xs)
     .modifier(V1FormSurface(focused: inputFocused))
-    .onSubmit { controller.submitDraft(snapshot: snapshot(), settings: host.settings) }
-    .help(controller.isAnswering ? "这一问答完后才能接着问" : "回车提问")
-    .accessibilityLabel("问这场会，或同项目之前的会")
-    .runtimeAccessibilityIdentifier("dashboard.meeting-qa.input")
   }
 }
 
-/// 预置问题胶囊:描边、`type-micro`、不折行;正在回答时整颗按 `disabledOpacity` 置灰。
 private struct MeetingQAPresetLabel: View {
   let text: String
   @Environment(\.isEnabled) private var isEnabled
+  @State private var hovering = false
 
   var body: some View {
-    Text(text)
-      .font(Tokens.V1.Text.micro.font)
-      .foregroundStyle(Tokens.V1.Color.ink2)
-      .lineLimit(1)
-      .padding(.horizontal, Tokens.V1.Space.xs)
-      .padding(.vertical, Tokens.V1.Space.s3xs)
-      .overlay(
-        Capsule().strokeBorder(
-          Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth))
-      .contentShape(Capsule())
-      .opacity(isEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
-      .accessibilityLabel(text)
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+      Image(systemName: "chevron.right")
+        .font(Tokens.V1.Text.micro.font)
+        .accessibilityHidden(true)
+      Text(text)
+        .font(Tokens.V1.Text.label.font)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .foregroundStyle(hovering && isEnabled ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
+    .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlSm, alignment: .leading)
+    .contentShape(Rectangle())
+    .onHover { hovering = $0 }
+    .opacity(isEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
+    .accessibilityLabel(text)
   }
 }
 

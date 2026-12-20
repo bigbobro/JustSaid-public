@@ -24,7 +24,7 @@ extension MeetingLibraryView {
         Image(systemName: "magnifyingglass")
           .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
       }
-      .buttonStyle(.iconHover)
+      .buttonStyle(.plain)
       // 列表在会议页下仍挂载。保留 ⇧⌘F 注册会与完整转写的 ⌘F 争抢焦点。
       .keyboardShortcut(showsMeetingPage ? nil : KeyboardShortcut("f", modifiers: [.command, .shift]))
       .help("全库搜索(⌘⇧F)：搜全部会议转写里的原话")
@@ -32,7 +32,8 @@ extension MeetingLibraryView {
       .runtimeAccessibilityIdentifier("library.search.focus")
       TextField("搜全部会议的原话", text: $model.librarySearchQuery)
         .textFieldStyle(.plain)
-        .font(.system(size: Tokens.V1.Text.label.size))
+        .font(Tokens.V1.Text.label.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
         .focused($isLibrarySearchFocused)
         .onKeyPress(.escape) {
           clearLibrarySearch()
@@ -45,7 +46,7 @@ extension MeetingLibraryView {
       }
       if !normalizedLibrarySearchQuery.isEmpty {
         Text("\(filteredSearchResults.count) 场 · \(filteredSearchResults.reduce(0) { $0 + visibleSearchHits($1).count }) 条")
-          .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
+          .font(Tokens.V1.Text.meta.font.monospacedDigit())
           .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: true, vertical: false)
           .runtimeAccessibilityIdentifier("library.search.count")
@@ -61,21 +62,7 @@ extension MeetingLibraryView {
       }
     }
     .disabled(showsMeetingPage)
-    .padding(.horizontal, Tokens.V1.Space.sm)
-    .padding(.vertical, Tokens.V1.Space.xs)
-    .background(
-      Tokens.V1.Color.paper2,
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-        .stroke(
-          isLibrarySearchFocused ? Tokens.V1.Color.accent : Tokens.V1.Color.rule,
-          lineWidth: Tokens.V1.Size.controlRuleWidth
-        )
-    )
-    .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.vertical, Tokens.V1.Space.sm)
+    .modifier(WorkspaceSearchField(focused: isLibrarySearchFocused))
   }
 
   private func clearLibrarySearch() {
@@ -185,9 +172,9 @@ extension MeetingLibraryView {
             )
           }
         }
-        .padding(.horizontal, Tokens.V1.Space.md)
+        .padding(.horizontal, Tokens.V1.Space.lg)
       }
-      .padding(.bottom, Tokens.V1.Space.xs)
+      .padding(.vertical, Tokens.V1.Space.xs)
     }
   }
 
@@ -222,7 +209,7 @@ extension MeetingLibraryView {
           .buttonStyle(.textAction)
           .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
           .foregroundStyle(Tokens.V1.Color.accent)
-          .padding(.horizontal, Tokens.V1.Space.md)
+          .padding(.horizontal, Tokens.V1.Space.lg)
           .padding(.vertical, Tokens.V1.Space.s2xs)
           .runtimeAccessibilityIdentifier("library.search.more")
         }
@@ -244,10 +231,10 @@ extension MeetingLibraryView {
       guard model.selectedItem?.id == result.meetingID else { return }
       showSelectedMeetingPage()
     } label: {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         HStack(spacing: Tokens.V1.Space.xs) {
           Text(hit.timestamp)
-            .font(.system(size: Tokens.V1.Text.micro.size, design: .monospaced))
+            .font(Tokens.V1.Text.timecode.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
           Text(hit.speaker)
             .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
@@ -256,12 +243,12 @@ extension MeetingLibraryView {
         }
         librarySearchSnippet(hit.text)
           .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
-          .foregroundStyle(Tokens.V1.Color.ink2)
+          .foregroundStyle(Tokens.V1.Color.content)
           .multilineTextAlignment(.leading)
           .fixedSize(horizontal: false, vertical: true)
       }
-      .padding(.horizontal, Tokens.V1.Space.md)
-      .padding(.vertical, Tokens.V1.Space.s2xs)
+      .padding(.horizontal, Tokens.V1.Space.lg)
+      .padding(.vertical, Tokens.V1.Space.xs)
       .frame(maxWidth: .infinity, alignment: .leading)
       .contentShape(Rectangle())
     }
@@ -312,7 +299,7 @@ private struct LibrarySearchGroupHeader: View {
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
       Text(title)
-        .font(.system(size: Tokens.V1.Text.label.size, weight: .semibold))
+        .font(Tokens.V1.Text.heading.font)
         .foregroundStyle(Tokens.V1.Color.ink)
         .lineLimit(1)
         .truncationMode(.tail)
@@ -328,7 +315,7 @@ private struct LibrarySearchGroupHeader: View {
         .opacity(hovering || buttonFocused ? 1 : 0)
         .runtimeAccessibilityIdentifier("library.search.only-meeting")
     }
-    .padding(.horizontal, Tokens.V1.Space.md)
+    .padding(.horizontal, Tokens.V1.Space.lg)
     .padding(.top, Tokens.V1.Space.sm)
     .padding(.bottom, Tokens.V1.Space.s2xs)
     .contentShape(Rectangle())

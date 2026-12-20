@@ -33,7 +33,9 @@ extension MainWorkspaceView {
       ContentScaleControl(selection: textScaleSelection)
       primaryActionButton
     }
-    .padding(.horizontal, Tokens.V1.Space.md)
+    .reservingRailToggle()
+    .padding(.leading, Tokens.V1.Space.lg)
+    .padding(.trailing, Tokens.V1.Space.md)
     .frame(height: Tokens.V1.Size.barHeight)
     .background(Tokens.V1.Color.paper)
     .runtimeAccessibilityIdentifier("cockpit.toolbar")
@@ -255,6 +257,9 @@ extension MainWorkspaceView {
       .help("废弃这场会议：停止录音，不做精转、不生成纪要，并删除本场录音与补充记录")
       .accessibilityLabel("废弃并结束当前会议")
       .runtimeAccessibilityIdentifier("toolbar.discard-meeting")
+      Divider()
+        .frame(height: Tokens.V1.Space.md)
+        .accessibilityHidden(true)
     }
   }
 

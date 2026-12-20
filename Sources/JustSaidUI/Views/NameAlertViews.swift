@@ -62,11 +62,11 @@ private struct AcknowledgeButtonStyle: ButtonStyle {
 
     var body: some View {
       configuration.label
-        .foregroundStyle(strong ? Tokens.V1.Color.handleAccent : Tokens.V1.Color.call)
+        .foregroundStyle(strong ? Tokens.V1.Color.handle : Tokens.V1.Color.call)
         .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
         .background(
           strong
-            ? (isHovering ? Tokens.V1.Color.knob : Tokens.V1.Color.handleInk)
+            ? (isHovering ? Tokens.V1.Color.handleInk : Tokens.V1.Color.handleAccent)
             : (isHovering ? Tokens.V1.Color.paper2 : Tokens.V1.Color.raised), in: Circle()
         )
         .overlay {
@@ -82,46 +82,60 @@ private struct AcknowledgeButtonStyle: ButtonStyle {
   }
 }
 
-// MARK: - 独立强提醒
+// MARK: - 顶部胶囊
 
-/// 后台强提醒卡:只有名字与「知道了」,不含摘要、不超时、不抢焦点。与卡片同一套亮边与高光;
-/// 卡片只在有未确认点名时存在,确认后由面板淡出。
-/// 独立强提醒:桌面上那颗**胶囊**。
-///
-/// 设计系统 `.pill`(`styles.css`,规则见 README「浮层与把手」):40 高、pill 圆角、handle 深色底、
-/// handle-ink 文字、handle-accent 图标,一道竖线之后是一颗圆的「知道了」。
-///
-/// 2026-09-21 改回胶囊。此前是一张 408 宽的大卡片(42 的铃铛块 + 两行名字区 + 亮边),
-/// 那是实现没跟上设计:它要做的事只有一件——告诉你有人叫你、按一下确认,
-/// 不需要一张卡的体量压在别人的屏幕上(owner:「我们这个不是胶囊吗?」)。
+/// 点名与会议提醒共用外壳。端部留白取圆形控件与胶囊的半径差，边缘同心。
+struct PresenceCapsule<Label: View, Actions: View>: View {
+  let showsShadow: Bool
+  @ViewBuilder var label: () -> Label
+  @ViewBuilder var actions: () -> Actions
+
+  var body: some View {
+    let height = MeetingPresenceMetrics.strongPillHeight
+    let shell = HStack(spacing: Tokens.V1.Space.sm) {
+      label()
+      Rectangle()
+        .fill(Tokens.V1.Color.handleRule2)
+        .frame(width: Tokens.V1.Size.controlRuleWidth, height: Tokens.V1.Space.md)
+        .accessibilityHidden(true)
+      actions()
+    }
+    .padding(.horizontal, (height - Tokens.V1.Size.controlSm) / 2)
+    .frame(height: height)
+    .background(Tokens.V1.Color.handle, in: Capsule(style: .circular))
+    .overlay {
+      Capsule(style: .circular).strokeBorder(
+        Tokens.V1.Color.handleRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+    }
+
+    if showsShadow {
+      shell
+        .tokenShadow(Tokens.V1.Shadow.floatNear)
+        .tokenShadow(Tokens.V1.Shadow.floatFar)
+    } else {
+      shell
+    }
+  }
+}
+
+/// 顶部强提醒只显示名字与确认勾，设置中的同款预览关闭投影。
 struct NameAlertStrongCard: View {
   let event: NameAlertEvent
   let onAcknowledge: (NameAlertEvent.ID) -> Void
 
   var showsShadow = true
 
-  @ViewBuilder
   var body: some View {
-    if showsShadow {
-      pill
-        .tokenShadow(Tokens.V1.Shadow.floatNear)
-        .tokenShadow(Tokens.V1.Shadow.floatFar)
-    } else {
-      pill
-    }
-  }
-
-  @ViewBuilder
-  private var pill: some View {
     let eventID = event.id
-    HStack(spacing: Tokens.V1.Space.sm) {
+    PresenceCapsule(showsShadow: showsShadow) {
       Image(systemName: "bell")
-        .font(.system(size: Tokens.V1.Text.micro.size, weight: .semibold))
+        .font(Tokens.V1.Text.strong.font)
+        .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
         .foregroundStyle(Tokens.V1.Color.handleAccent)
         .accessibilityHidden(true)
 
       // 「有人叫你 · 林澈」一行说完。名字加重,眼睛先落在它上面。
-      HStack(spacing: Tokens.V1.Space.s3xs) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
         Text("有人叫你 ·")
           .foregroundStyle(Tokens.V1.Color.handleInk)
         Text(event.aliasText)
@@ -136,12 +150,7 @@ struct NameAlertStrongCard: View {
       .fixedSize(horizontal: false, vertical: true)
       .accessibilityElement(children: .combine)
       .accessibilityLabel("有人叫你：\(event.aliasText)")
-
-      Rectangle()
-        .fill(Tokens.V1.Color.handleRule2)
-        .frame(width: Tokens.V1.Size.controlRuleWidth, height: Tokens.V1.Space.md)
-        .accessibilityHidden(true)
-
+    } actions: {
       Button {
         onAcknowledge(eventID)
       } label: {
@@ -152,14 +161,6 @@ struct NameAlertStrongCard: View {
       .help("知道了")
       .accessibilityLabel("知道了，确认这次点名")
       .runtimeAccessibilityIdentifier("name-alert.acknowledge")
-    }
-    .padding(.leading, Tokens.V1.Space.md)
-    .padding(.trailing, Tokens.V1.Space.s2xs)
-    .frame(height: MeetingPresenceMetrics.strongPillHeight)
-    .background(Tokens.V1.Color.handle, in: Capsule())
-    .overlay {
-      Capsule().strokeBorder(
-        Tokens.V1.Color.handleRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
     }
     .frame(maxWidth: Tokens.V1.Size.overlayWidth)
     .fixedSize(horizontal: false, vertical: true)
@@ -738,18 +739,10 @@ private struct NameAlertToolbarMenuContent: View {
 /// 它和闲聊、暂停原来是并排的同一种格子,不能长得不一样。
 extension NameAlertToolbarMenuContent {
   fileprivate var railLabel: some View {
-    VStack(spacing: Tokens.V1.Space.s2xs) {
-      Image(systemName: railSymbol)
-        .font(.system(size: Tokens.V1.Size.railIcon, weight: .regular))
-        .accessibilityHidden(true)
-      Text(railCaption)
-        .font(Tokens.V1.Text.micro.font)
-        .lineLimit(1)
-    }
+    RailControlLabel(symbol: railSymbol, title: Text(railCaption))
     .foregroundStyle(railForeground)
-    .frame(width: Tokens.V1.Size.railItem.width, height: Tokens.V1.Size.railItem.height)
     .background(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
         .fill(railBackground)
     )
     .overlay(alignment: .topTrailing) {

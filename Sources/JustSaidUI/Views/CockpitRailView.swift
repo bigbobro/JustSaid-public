@@ -16,6 +16,7 @@ struct CockpitRailControls: View {
   let nameAlertPreferences: NameAlertPreferencesStore
   let nameAlertSession: NameAlertSession?
 
+  @Environment(\.workspaceRail) private var layout
   @State private var isMicrophoneHovering = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -54,11 +55,16 @@ struct CockpitRailControls: View {
   @ViewBuilder
   private var recordingIndicator: some View {
     if isSessionActive, let startedAt = recordingSession.startedAt {
-      Button(action: onReturnToMeeting) {
+      Button {
+        layout.dismissPreview()
+        onReturnToMeeting()
+      } label: {
         TimelineView(.periodic(from: startedAt, by: 1)) { context in
-          VStack(spacing: Tokens.V1.Space.s2xs) {
+          let stack = layout.expanded
+            ? AnyLayout(HStackLayout(spacing: Tokens.V1.Space.s2xs))
+            : AnyLayout(VStackLayout(spacing: Tokens.V1.Space.s2xs))
+          stack {
             if isSleepPaused {
-              // 电脑睡眠暂停(设计系统「电脑睡眠暂停」):红点换成琥珀色暂停字形,不呼吸。
               Image(systemName: "pause.fill")
                 .font(.system(size: Tokens.V1.Space.xs, weight: .bold))
                 .foregroundStyle(Tokens.V1.Color.warn)
@@ -68,18 +74,25 @@ struct CockpitRailControls: View {
               PulsingDot(color: Tokens.V1.Color.rec, size: Tokens.V1.Space.xs)
             }
             Text(ElapsedTime.shortLabel(recordingSession.meetingElapsed(at: context.date)))
-              .font(Tokens.V1.Text.micro.font.monospacedDigit())
-              .foregroundStyle(Tokens.V1.Color.rec)
+              .font((layout.expanded ? Tokens.V1.Text.strong : Tokens.V1.Text.micro).font.monospacedDigit())
+              .foregroundStyle(isSleepPaused ? Tokens.V1.Color.warn : Tokens.V1.Color.rec)
               .lineLimit(1)
               .fixedSize()
-            MicLevelBar(level: recordingSession.microphoneLevel, isPaused: recordingSession.isMicrophonePaused)
+            if layout.expanded { Spacer(minLength: 0) }
+            MicLevelBar(
+              level: recordingSession.microphoneLevel,
+              isPaused: recordingSession.isMicrophonePaused,
+              width: layout.expanded ? nil : Tokens.V1.Size.control)
+              .frame(maxWidth: layout.expanded ? Tokens.V1.Space.lg : Tokens.V1.Size.control)
           }
-          .frame(width: Tokens.V1.Size.recordBlock.width, height: Tokens.V1.Size.recordBlock.height)
-          .background(isSelected ? Tokens.V1.Color.paper3 : .clear,
-            in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+          .padding(.horizontal, layout.expanded ? Tokens.V1.Space.xs : 0)
+          .frame(
+            width: layout.expanded ? layout.itemWidth : Tokens.V1.Size.recordBlock.width,
+            height: layout.expanded ? layout.itemHeight : Tokens.V1.Size.recordBlock.height)
+          .contentShape(Rectangle())
         }
       }
-      .buttonStyle(.plain)
+      .buttonStyle(AppRailButtonStyle(selected: isSelected))
       .help(isSleepPaused ? "\(pausedLabel)\n返回会议" : "返回会议")
       .accessibilityLabel(isSleepPaused ? "\(pausedLabel)，返回会议" : "正在录制，返回会议")
       .runtimeAccessibilityIdentifier("cockpit.rail.recording")
@@ -98,8 +111,7 @@ struct CockpitRailControls: View {
   /// **整格都是热区**(owner 2026-09-21):原来只有那颗 14pt 的 `mic.fill` 是 Menu 的 label,
   /// 格子仍按 railItem 整格画悬停底,点在高亮区里却不出菜单——同一条轨上的
   /// 点名 / 章节 / 转写(都是 `RailButton`)是整格可点的,只有这一格例外。
-  /// 图标与状态字一起做 label,并借用 `RailButton` 的悬停画法(scrim + Radius.md);
-  /// 之前那句 `hoverRowBackground()` 用的是 `line2` + 圆角 8,和邻居也对不上。
+  /// 图标与状态字一起做 label，悬停底与 `RailButton` 共用 scrim 和 Radius.md。
   ///
   /// **第一行是「暂停麦克风」/「恢复麦克风」(⌥⌘P)**(2026-12-08 方案 C):麦克风那一路的动作放在麦克风那一格,
   /// 顶栏不再放这颗。整场暂停中不可点(隐私选择不替用户撤销,也不在暂停中改)。⌥⌘P 的 owner 仍在 App 菜单命令,
@@ -128,28 +140,11 @@ struct CockpitRailControls: View {
         Text("✓ \(name ?? "首选麦克风")（\(state)）")
       }
     } label: {
-      VStack(spacing: Tokens.V1.Space.s2xs) {
-        // 图标只在有状态字时对无障碍隐藏:菜单标签里没有一个可读的子项时,SwiftUI 会把整颗菜单按钮
-        // 从无障碍树里去掉(VoiceOver 找不到这一格)。整场暂停中图标就是唯一的子项,不隐藏;
-        // 读出来的仍是下面 `accessibilityLabel` 那句「麦克风输入，…」。
-        Image(systemName: "mic.fill")
-          .font(.system(size: Tokens.V1.Size.railIcon))
-          .accessibilityHidden(recordingSession.sleepPause == nil)
-        // 整场暂停中(主动或合盖)不写状态字:两路采集已拆,「使用中」是错的(manual-pause 票 06)。
-        // 只留图标;悬停「当前使用:设备名」与菜单不变。只暂停麦克风时照旧。
-        if recordingSession.sleepPause == nil {
-          Text(microphoneStatusLabel)
-            .font(Tokens.V1.Text.micro.font)
-            .multilineTextAlignment(.center)
-            .lineLimit(1)
-            .runtimeAccessibilityIdentifier("cockpit.rail.mic.status")
-        }
-        // 设备名**不**在这里加第三行:轨格固定 48×44(图标 + 一行状态已占满),
-        // 再塞一行会被裁切,本机渲染验证里 OCR 直接读不到字。
-        // 「用哪台」放在菜单里的「正在使用」标记 + 悬停提示 + 无障碍标签三处。
-      }
+      // 整场暂停时采集链已拆，不能再写「使用中」。保留 VoiceOver 可读的图标。
+      RailControlLabel(
+        symbol: "mic.fill", title: recordingSession.sleepPause == nil ? Text(microphoneStatusLabel) : nil,
+        microphone: true)
       .foregroundStyle(Tokens.V1.Color.ink2)
-      .frame(width: Tokens.V1.Size.railItem.width, height: Tokens.V1.Size.railItem.height)
       .background(
         RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
           .fill(isMicrophoneHovering ? Tokens.V1.Color.scrim : .clear)
@@ -160,8 +155,7 @@ struct CockpitRailControls: View {
         reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast),
         value: isMicrophoneHovering)
     }
-    // 不用 `.borderlessButton`:那个样式把 label 摊成一条横排(图标与状态字并排),
-    // 还会撑破 rail 宽。默认样式 + `.buttonStyle(.plain)` 保留 VStack 的竖排。
+    // 让原生菜单采用侧栏自己的标签布局与整行热区。
     .menuStyle(.button)
     .buttonStyle(.plain)
     .menuIndicator(.hidden)
@@ -276,6 +270,56 @@ struct CockpitRailControls: View {
 
 }
 
+/// 会话菜单和按钮共用图标基线、状态短字与整行热区。
+struct RailControlLabel: View {
+  let symbol: String
+  let title: Text?
+  var microphone = false
+  @Environment(\.workspaceRail) private var layout
+
+  var body: some View {
+    let stack = layout.expanded
+      ? AnyLayout(HStackLayout(spacing: Tokens.V1.Space.xs))
+      : AnyLayout(VStackLayout(spacing: Tokens.V1.Space.s2xs))
+    stack {
+      Image(systemName: symbol)
+        .font(.system(size: layout.iconSize))
+        .frame(width: Tokens.V1.Space.lg)
+        .accessibilityHidden(title != nil)
+      if microphone && layout.expanded {
+        ViewThatFits(in: .horizontal) {
+          HStack(spacing: Tokens.V1.Space.xs) {
+            // 由菜单朗读「麦克风输入，…」。暂停时没有状态字，保留上方图标作为可读子项。
+            Text("麦克风").font(Tokens.V1.Text.label.font).accessibilityHidden(true)
+            Spacer(minLength: 0)
+            status
+          }
+          status
+        }
+      } else if microphone {
+        status
+      } else if let title {
+        title
+          .font(layout.expanded ? Tokens.V1.Text.label.font : Tokens.V1.Text.micro.font)
+      }
+    }
+    .lineLimit(1)
+    .padding(.horizontal, layout.expanded ? Tokens.V1.Space.xs : 0)
+    .frame(
+      width: layout.itemWidth, height: layout.itemHeight,
+      alignment: layout.expanded ? .leading : .center)
+  }
+
+  @ViewBuilder private var status: some View {
+    if let title {
+      title
+        .font(Tokens.V1.Text.micro.font)
+        .fixedSize()
+        .runtimeAccessibilityIdentifier("cockpit.rail.mic.status")
+    }
+  }
+}
+
 /// 会话图标与主导航共用 v1 轨格、前景和选中背景。
 struct RailButton: View {
   let systemImage: String
@@ -285,26 +329,9 @@ struct RailButton: View {
   let statusDotIdentifier: String?
   let action: () -> Void
 
-  @State private var isHovering = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @Environment(\.isEnabled) private var isEnabled
-
   var body: some View {
     Button(action: action) {
-      VStack(spacing: Tokens.V1.Space.s2xs) {
-        Image(systemName: systemImage)
-          .font(.system(size: Tokens.V1.Size.railIcon, weight: .regular))
-          .accessibilityHidden(true)
-        Text(label)
-          .font(Tokens.V1.Text.micro.font)
-          .lineLimit(1)
-      }
-      .foregroundStyle(foreground)
-      .frame(width: Tokens.V1.Size.railItem.width, height: Tokens.V1.Size.railItem.height)
-      .background(
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-          .fill(background)
-      )
+      RailControlLabel(symbol: systemImage, title: Text(label))
       .overlay(alignment: .topTrailing) {
         if let statusDotIdentifier {
           Circle()
@@ -318,20 +345,8 @@ struct RailButton: View {
         }
       }
       .contentShape(Rectangle())
-      .onHover { isHovering = $0 }
-      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: isHovering)
     }
-    .buttonStyle(.plain)
-  }
-
-  private var foreground: Color {
-    Tokens.V1.Color.ink2.opacity(isEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
-  }
-
-  private var background: Color {
-    if !isEnabled { return .clear }
-    if isOn { return Tokens.V1.Color.paper3 }
-    return isHovering ? Tokens.V1.Color.scrim : .clear
+    .buttonStyle(AppRailButtonStyle(selected: isOn))
   }
 }
 

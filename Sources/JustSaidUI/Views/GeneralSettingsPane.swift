@@ -83,8 +83,8 @@ private struct AppearanceSettingsCard: View {
         .fixedSize()
         .runtimeAccessibilityIdentifier("settings.appearance.picker")
       }
-      // 只缩放会议正文(转写、纪要),首页与列表按设计系统的字阶不动,标签照实写(owner 2026-09-22)。
-      SettingsFormRow("字号", labelDetail: "只调整转写与纪要的正文。") {
+      // 会议正文跟随阅读字号，首页与界面控件使用固定字阶。
+      SettingsFormRow("字号", labelDetail: "调整会中和会后的正文大小。") {
         V1SegmentedPicker(
           "字号", selection: $textScaleRawValue,
           options: TextScale.allCases.map { .init($0.rawValue, $0.displayName) }

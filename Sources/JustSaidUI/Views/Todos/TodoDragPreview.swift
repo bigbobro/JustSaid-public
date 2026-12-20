@@ -17,18 +17,17 @@ public struct TodoDragPreview: View {
   }
 
   public var body: some View {
-    HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
+    HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
       Image(systemName: "circle")
-        .font(.system(size: Tokens.V1.Size.checkBox))
+        .font(.system(size: Tokens.V1.Text.title.size))
         .foregroundStyle(Tokens.V1.Color.controlRule)
-        .frame(width: Tokens.V1.Size.checkBox, height: Tokens.V1.Size.checkBox)
-        .padding(.top, Tokens.V1.Space.s2xs)
+        .frame(width: Tokens.V1.Space.lg, height: Tokens.V1.Space.lg)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
           TodoHighlightedText(text: item.title, query: query)
             .font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: Tokens.V1.Space.lg, alignment: .leading)
           if item.pinnedAt != nil {
             Image(systemName: "pin.fill").foregroundStyle(Tokens.V1.Color.accent)
               .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
@@ -39,13 +38,13 @@ public struct TodoDragPreview: View {
         metadata
       }
     }
-    .padding(.vertical, Tokens.V1.Space.sm)
+    .padding(.vertical, Tokens.V1.Space.xs)
     .padding(.horizontal, Tokens.V1.Space.xs)
     .frame(width: width, alignment: .leading)
     // 深色下纸面和拖影同色、阴影看不出，靠 raised 底加一圈细线看出浮起（ui-polish C-14）。
-    .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+    .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
     .overlay(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
         .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
     )
     .tokenShadow(Tokens.V1.Shadow.popNear)

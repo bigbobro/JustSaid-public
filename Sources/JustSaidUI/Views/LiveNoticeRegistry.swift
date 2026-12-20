@@ -140,11 +140,11 @@ public enum LiveNoticeRegistry {
       result.append(.init(id: "recording-paused", level: .warn, isPinned: true, rank: -1))
     }
 
-    // recordingFailureBanner 的 if 支(Banners.swift:182)。
+    // 录制失败的打断条单独呈现，不参与折叠。
     if inputs.isFailed, inputs.hasIssue {
       result.append(.init(id: "recording-failure", level: .interrupt, rank: 0))
     }
-    // recordingFailureBanner 的 else-if 支(同上 196):录制中带 issue = 引擎异常。
+    // 录制仍在继续时，异常只由仲裁后的系统提示呈现。
     if inputs.isRecording, inputs.hasIssue {
       result.append(.init(id: "engine-issue", level: .warn, rank: 2))
     }

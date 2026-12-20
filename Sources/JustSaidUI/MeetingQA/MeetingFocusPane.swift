@@ -1,0 +1,233 @@
+import JustSaidCore
+import SwiftUI
+
+struct FocusEditorRequest: Identifiable {
+  let id = UUID()
+  var draft = ""
+  var editing: MeetingFocus?
+}
+
+struct MeetingFocusPane: View {
+  @Environment(\.textScale) private var textScale
+  @ObservedObject var controller: MeetingFocusController
+  let onJump: (TimeInterval) -> Void
+  let edit: (FocusEditorRequest) -> Void
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      if let message = controller.message {
+        HStack {
+          Text(message).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.warn)
+          if controller.current != nil {
+            Button("重试") { controller.retry() }.buttonStyle(.v1Quiet)
+          }
+        }
+      }
+      if let item = controller.selected {
+        HStack {
+          Menu {
+            ForEach(controller.items) { option in
+              Button {
+                controller.selectedID = option.id
+              } label: {
+                let status = option.pausedAt != nil ? " · 已暂停"
+                  : controller.unseen.contains(option.id) ? " · 有进展" : ""
+                Text(option.title + status)
+              }
+            }
+          } label: {
+            HStack(spacing: Tokens.V1.Space.s2xs) {
+              Text(item.title).font(Tokens.V1.Text.heading.font).lineLimit(1)
+              Image(systemName: "chevron.down").font(Tokens.V1.Text.micro.font)
+            }
+          }
+          .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+          .accessibilityLabel("切换视角")
+          Spacer(minLength: 0)
+          Button { edit(FocusEditorRequest()) } label: { Image(systemName: "plus") }
+            .buttonStyle(.v1Icon).help("添加视角").accessibilityLabel("添加视角")
+        }
+        FocusReadingSession(controller: controller, item: item, onJump: onJump).id(item.id)
+        Divider()
+        HStack(spacing: Tokens.V1.Space.s2xs) {
+          Text("不随会议包导出")
+            .font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
+          Spacer(minLength: 0)
+          Button(item.pausedAt == nil ? "暂停整理" : "继续整理") { controller.toggle(item.id) }
+            .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+            .disabled(controller.current == nil)
+            .runtimeAccessibilityIdentifier("focus.pause")
+          Button { edit(FocusEditorRequest(draft: item.title, editing: item)) } label: {
+            Image(systemName: "ellipsis")
+          }
+          .buttonStyle(.v1Icon).help("管理视角").accessibilityLabel("管理视角")
+        }
+      } else {
+        ScrollView {
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+            Image(systemName: "scope").foregroundStyle(Tokens.V1.Color.accent)
+            Text("你想从什么角度看这场会？").font(Tokens.V1.Text.heading.font)
+            Text("从会议开始回看，后续有新内容时继续整理。")
+              .readingText(size: textScale.size(Tokens.V1.Text.body.size)).foregroundStyle(Tokens.V1.Color.ink2)
+            Button("添加视角") { edit(FocusEditorRequest()) }
+              .buttonStyle(.v1Primary)
+              .runtimeAccessibilityIdentifier("focus.add")
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.vertical, Tokens.V1.Space.lg)
+        }
+      }
+    }
+    .padding(.horizontal, Tokens.V1.Space.md)
+    .padding(.vertical, Tokens.V1.Space.sm)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .runtimeAccessibilityIdentifier("focus.pane")
+  }
+}
+
+/// 首轮直接展示。已有内容时保持快照，用户决定何时读取下一版。
+private struct FocusReadingSession: View {
+  @Environment(\.meetingClockUsesHours) private var usesHours
+  @ObservedObject var controller: MeetingFocusController
+  let item: MeetingFocus
+  let onJump: (TimeInterval) -> Void
+  @State private var reading: MeetingFocus?
+  @State private var held: UUID?
+
+  var body: some View {
+    let visible = reading?.visible(under: controller.policy) ?? item
+    let pending = controller.unseen.contains(item.id)
+    let awaitingJudgment = item.pausedAt == nil && visible.revisions.isEmpty
+      && controller.running.contains(item.id)
+    ScrollViewReader { proxy in
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+        if item.pausedAt != nil || pending || held != nil || awaitingJudgment {
+          HStack {
+            if let time = item.pausedAt {
+              Text("已暂停于 " + MeetingClock.label(seconds: time, usesHours: usesHours))
+            } else if awaitingJudgment {
+              Text("正在整理…")
+            } else if pending {
+              Text("有新进展")
+            } else if held != nil {
+              Text("正在回看")
+            }
+            Spacer(minLength: 0)
+            if pending || held != nil {
+              Button(pending ? "查看更新" : "回到最新") {
+                held = nil
+                reading = item
+                controller.read(item.id)
+                proxy.scrollTo(item.id, anchor: .top)
+              }
+              .buttonStyle(.plain).foregroundStyle(Tokens.V1.Color.accent)
+              .runtimeAccessibilityIdentifier("focus.latest")
+            }
+          }
+          .frame(height: Tokens.V1.Size.controlSm)
+          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+        }
+        ScrollView {
+          MeetingFocusReader(
+            item: visible, archived: false, onJump: onJump, held: $held,
+            awaitingJudgment: awaitingJudgment)
+            .id(item.id)
+        }
+        .onChange(of: held) { _, _ in proxy.scrollTo(item.id, anchor: .top) }
+      }
+    }
+    .onChange(of: controller.policy) { _, _ in
+      if !pending { reading = item }
+      if let held, !visible.revisions.contains(where: { $0.id == held }) { self.held = nil }
+    }
+    .onChange(of: item, initial: true) { _, new in
+      let empty = reading.map { $0.events.isEmpty && $0.revisions.isEmpty && $0.details.isEmpty } ?? true
+      let removed = visible.events.count > new.events.count || visible.revisions.count > new.revisions.count
+        || visible.details.count > new.details.count
+      if empty || removed {
+        reading = new
+        held = nil
+        controller.read(item.id)
+      }
+    }
+  }
+}
+
+struct MeetingFocusEditor: View {
+  let request: FocusEditorRequest
+  let topics: [SummaryTopic]
+  @ObservedObject var controller: MeetingFocusController
+  let show: () -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var draft = ""
+  @State private var removing = false
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+      Text(request.editing == nil ? "添加视角" : "管理视角").font(Tokens.V1.Text.title.font)
+      Text(request.editing == nil ? "这场会，你想持续关注什么？" : "显示名称")
+        .font(Tokens.V1.Text.strong.font)
+      TextField("输入问题、主题或关键词", text: $draft, axis: .vertical)
+        .textFieldStyle(.plain).font(Tokens.V1.Text.body.font)
+        .lineLimit(2...4).focused($focused).padding(Tokens.V1.Space.sm)
+        .modifier(V1FormSurface(focused: focused))
+        .runtimeAccessibilityIdentifier("focus.input")
+      if let item = request.editing {
+        Text(item.intent).lineLimit(3)
+      } else {
+        Text("从头回看并持续整理。问题、本场转写、已有判断和要点会分批发送给会中问答模型，可能产生费用。")
+          .fixedSize(horizontal: false, vertical: true)
+        if !topics.isEmpty {
+          Text("本场话题").font(Tokens.V1.Text.strong.font)
+          ForEach(topics.suffix(3)) { topic in
+            Button {
+              draft = topic.title
+            } label: {
+              HStack {
+                Text(topic.title).lineLimit(1)
+                Spacer()
+                Image(systemName: "plus")
+              }.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+      HStack {
+        if let item = request.editing {
+          Button("移除视角") { removing = true }.buttonStyle(.v1DestructiveText)
+            .alert("移除这个视角？", isPresented: $removing) {
+              Button("取消", role: .cancel) {}
+              Button("移除", role: .destructive) {
+                controller.remove(item.id)
+                dismiss()
+              }
+            } message: { Text("此视角的判断和相关记录也会移除。") }
+        }
+        Spacer()
+        Button("取消") { dismiss() }.buttonStyle(.v1Quiet).keyboardShortcut(.cancelAction)
+        Button(request.editing == nil ? "添加" : "完成") {
+          if let item = request.editing {
+            controller.rename(item.id, to: draft)
+          } else {
+            controller.add(draft)
+            show()
+          }
+          dismiss()
+        }
+        .buttonStyle(.v1Primary)
+        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || controller.current == nil)
+        .runtimeAccessibilityIdentifier("focus.confirm")
+      }
+    }
+    .foregroundStyle(Tokens.V1.Color.ink2)
+    .font(Tokens.V1.Text.meta.font)
+    .padding(Tokens.V1.Space.lg)
+    .frame(width: Tokens.V1.Size.meetingEditorWidth)
+    .onAppear {
+      draft = request.draft
+      focused = true
+    }
+  }
+}

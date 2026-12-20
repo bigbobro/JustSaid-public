@@ -45,13 +45,29 @@ public struct AppRailView<SessionControls: View>: View {
     self.sessionControls = sessionControls
   }
 
+  @Environment(\.workspaceRail) private var layout
+
   private var hasSession: Bool {
     session.phase == .recording || session.phase == .stopping
   }
 
+  // 主窗最矮 640pt。收起轨里五个会话格纵排，只收紧外围留白，按钮热区不变。
+  private var denseRail: Bool { hasSession && !layout.expanded }
+
   public var body: some View {
+    GeometryReader { proxy in
+      ScrollView {
+        navigationItems
+          .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+      }
+      .scrollBounceBehavior(.basedOnSize)
+    }
+    .frame(width: layout.width)
+    .onChange(of: coordinator.workspaceMode) { _, _ in layout.dismissPreview() }
+  }
+
+  private var navigationItems: some View {
     VStack(spacing: Tokens.V1.Space.s2xs) {
-      brand
       navigation("首页", symbol: "house", selected: coordinator.workspaceMode == .home) {
         coordinator.showHome()
       }
@@ -66,19 +82,18 @@ public struct AppRailView<SessionControls: View>: View {
       }
       .runtimeAccessibilityIdentifier("app.rail.todos")
       if hasSession {
-        Rectangle().fill(Tokens.V1.Color.rule)
-          .frame(height: Tokens.V1.Size.controlRuleWidth)
-          .padding(.horizontal, Tokens.V1.Space.sm)
-          .padding(.vertical, Tokens.V1.Space.xs)
+        separator
         sessionControls()
       }
-      Spacer(minLength: Tokens.V1.Space.sm)
+      Spacer(minLength: denseRail ? 0 : Tokens.V1.Space.sm)
+      if !denseRail { separator }
       navigation(
         "词典", symbol: "book", selected: coordinator.workspaceMode == .dictionary,
         action: onDictionary
       )
-      .overlay(alignment: .topTrailing) {
+      .overlay(alignment: layout.expanded ? .trailing : .topTrailing) {
         DictionaryHarvestBadge(count: harvestCount)
+          .padding(.trailing, layout.expanded ? Tokens.V1.Space.sm : 0)
       }
       .accessibilityLabel("词典，新词候选 \(harvestCount) 个")
       .runtimeAccessibilityIdentifier("app.rail.dictionary")
@@ -89,41 +104,43 @@ public struct AppRailView<SessionControls: View>: View {
       .runtimeAccessibilityIdentifier("app.rail.settings")
       .runtimeAccessibilityIdentifier("cockpit.rail.settings")
     }
-    // 顶端让出一条顶栏的高度(52)给系统红绿灯:窗口没有独立标题栏,内容顶到 y=0,
-    // 红绿灯就落在轨的这条顶带上,宽度由 Tokens.V1.Size.railWidth 留足余量。那个角落归红绿灯;
-    // 应用图标放在这条带子正下方的第一格(见 brand),不进红绿灯那一角。
-    .padding(.top, Tokens.V1.Size.barHeight)
-    .padding(.bottom, Tokens.V1.Space.sm)
+    .padding(.bottom, denseRail ? Tokens.V1.Space.xs : Tokens.V1.Space.sm)
   }
 
-  /// 应用图标,放在红绿灯正下方的第一格,明显大于导航字形(露出的方块 rail-brand 32 对 rail-icon 20)
-  /// ——owner 2026-09-21:「应该放在最左侧轨道的红绿灯正下方,而且图标要比其他图标略大一些」,
-  /// 28 的画框上线后:「不是说了比其他图标都大吗？现在这么小」。
-  /// 原来放在设置分区栏底部。它是静态的,不是按钮:没有目的地,做成可点就是一个假入口。
-  /// 版本号写进悬停提示与无障碍标签;要复制版本号去设置页底部那一行。
-  private var brand: some View {
-    BrandMark()
-      .frame(width: Tokens.V1.Size.railItem.width, height: Tokens.V1.Size.railItem.height)
-      // 图标格下再空 8,加上栈间距 4 共 12,再往下才是「首页」。
-      .padding(.bottom, Tokens.V1.Space.xs)
-      .help("JustSaid  \(ProviderSettingsView.buildLabel)")
-      .accessibilityElement(children: .ignore)
-      .accessibilityLabel("JustSaid,版本 \(ProviderSettingsView.buildLabel)")
-      .runtimeAccessibilityIdentifier("app.rail.brand")
+  private var separator: some View {
+    Rectangle()
+      .fill(Tokens.V1.Color.rule)
+      .frame(height: Tokens.V1.Size.controlRuleWidth)
+      .padding(.horizontal, Tokens.V1.Space.md)
+      .padding(.vertical, denseRail ? Tokens.V1.Space.s2xs : Tokens.V1.Space.xs)
+      .accessibilityHidden(true)
   }
 
   private func navigation(
     _ title: String, symbol: String, selected: Bool, action: @escaping () -> Void
   ) -> some View {
-    Button(action: action) {
-      Image(systemName: symbol)
-        .font(.system(size: Tokens.V1.Size.railIcon))
-        .frame(width: Tokens.V1.Size.railItem.width, height: Tokens.V1.Size.railItem.height)
-        .background(
-          selected ? Tokens.V1.Color.paper3 : .clear,
-          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+    Button {
+      layout.dismissPreview()
+      action()
+    } label: {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        Image(systemName: symbol)
+          .font(.system(size: layout.iconSize))
+          .foregroundStyle(selected ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
+          .frame(width: Tokens.V1.Space.lg)
+        if layout.expanded {
+          Text(title)
+            .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
+            .foregroundStyle(selected ? Tokens.V1.Color.ink : Tokens.V1.Color.ink2)
+            .lineLimit(1)
+        }
+      }
+      .padding(.leading, layout.expanded ? Tokens.V1.Space.xs : 0)
+      .frame(
+        width: layout.itemWidth, height: layout.itemHeight,
+        alignment: layout.expanded ? .leading : .center)
     }
-    .buttonStyle(AppRailButtonStyle())
+    .buttonStyle(AppRailButtonStyle(selected: selected))
     .help(title)
     .accessibilityLabel(title)
     .accessibilityAddTraits(selected ? .isSelected : [])
@@ -132,23 +149,49 @@ public struct AppRailView<SessionControls: View>: View {
   }
 }
 
-private struct AppRailButtonStyle: ButtonStyle {
+/// 选中底和指针反馈分层绘制，录音计时、状态点和字形不随按压变淡。
+struct AppRailButtonStyle: ButtonStyle {
+  let selected: Bool
+
   func makeBody(configuration: Configuration) -> some View {
-    RailLabel(configuration: configuration)
+    RailLabel(configuration: configuration, selected: selected)
   }
 
   private struct RailLabel: View {
     let configuration: ButtonStyleConfiguration
+    let selected: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
+
+    private var feedback: Color {
+      guard isEnabled else { return .clear }
+      if configuration.isPressed { return selected ? Tokens.V1.Color.scrim : Tokens.V1.Color.paper3 }
+      return hovered && !selected ? Tokens.V1.Color.scrim : .clear
+    }
+
     var body: some View {
+      let shape = RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
       configuration.label
         .foregroundStyle(Tokens.V1.Color.ink2)
-        .background(
-          hovered ? Tokens.V1.Color.scrim : .clear,
-          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-        )
-        .opacity(configuration.isPressed ? Tokens.V1.Feedback.pressedOpacity : 1)
-        .contentShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+        .background {
+          shape.fill(selected && isEnabled ? Tokens.V1.Color.paper3 : .clear)
+            .overlay {
+              shape.fill(feedback)
+                .animation(
+                  reduceMotion || !isEnabled || configuration.isPressed
+                    ? nil : .easeOut(duration: Tokens.V1.Motion.fast),
+                  value: feedback)
+            }
+        }
+        .overlay {
+          if isEnabled && isFocused && NSApplication.shared.isFullKeyboardAccessEnabled {
+            shape.strokeBorder(Tokens.V1.Color.focus, lineWidth: Tokens.V1.Size.focusWidth)
+          }
+        }
+        .opacity(isEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
+        .contentShape(shape)
         .onHover { hovered = $0 }
     }
   }

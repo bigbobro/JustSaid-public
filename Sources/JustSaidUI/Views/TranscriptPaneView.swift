@@ -117,20 +117,42 @@ public struct TranscriptPaneView: View {
     VStack(alignment: .leading, spacing: 0) {
       HStack(spacing: 0) {
         TranscriptToggleButton(presentation: $presentation)
+        if !presentation.isFollowing {
+          Button { presentation.returnToLatest() } label: {
+            Label("回到最新", systemImage: "arrow.down")
+              .font(Tokens.V1.Text.meta.font.weight(.medium))
+              .foregroundStyle(Tokens.V1.Color.accent)
+              .fixedSize()
+          }
+          .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+          .runtimeAccessibilityIdentifier("transcript.live.latest")
+        }
         Button {
           presentation.rememberReadingAnchor(firstVisibleRow)
           presentation.togglePin()
         } label: {
-          Image(systemName: presentation.mode == .pinned ? "pin.slash" : "pin")
-            .padding(Tokens.Spacing.xsm)
+          Image(systemName: presentation.mode == .pinned ? "pin.fill" : "pin")
+            .foregroundStyle(presentation.mode == .pinned ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
+            .padding(Tokens.V1.Space.xs)
             .contentShape(Rectangle())
         }
         .buttonStyle(.iconHover)
         .help(presentation.mode == .pinned ? "取消固定" : "固定在整理区")
         .accessibilityLabel(presentation.mode == .pinned ? "取消固定" : "固定在整理区")
         .runtimeAccessibilityIdentifier("transcript.live.pin")
+        Button {
+          presentation.close()
+        } label: {
+          Image(systemName: "xmark")
+            .foregroundStyle(Tokens.V1.Color.ink2)
+            .padding(Tokens.V1.Space.xs)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.iconHover)
+        .help("收起实时转写")
+        .accessibilityLabel("收起实时转写")
+        .runtimeAccessibilityIdentifier("transcript.live.close")
       }
-      Divider()
       ScrollView {
         LazyVStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
           if segments.isEmpty {
@@ -213,27 +235,13 @@ public struct TranscriptPaneView: View {
       .onChange(of: presentation.pendingJump) { _, _ in applyScrollIntent() }
       .onChange(of: presentation.latestRequest) { _, _ in applyScrollIntent() }
       .onAppear { applyScrollIntent(restoringReading: true) }
-      .overlay(alignment: .bottomTrailing) {
-        if !presentation.isFollowing {
-          OutlineActionButton(icon: "arrow.down", title: "回到最新") {
-            presentation.returnToLatest()
-          }
-          .padding(Tokens.Spacing.sm)
-          .runtimeAccessibilityIdentifier("transcript.live.latest")
-        }
-      }
     }
     .onKeyPress(.escape) {
       presentation.close()
       return .handled
     }
-    .task(id: presentation.highlightRequest) {
-      guard let requestID = presentation.highlightRequest else { return }
-      do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
-      presentation.clearHighlight(requestID: requestID)
-    }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(Tokens.Color.pane)
+    .background(Tokens.V1.Color.paper)
     .runtimeAccessibilityIdentifier("transcript.live.expanded")
   }
 
@@ -278,6 +286,7 @@ extension TranscriptSegment {
 }
 
 private struct TranscriptRow: View {
+  @Environment(\.meetingClockUsesHours) private var usesHours
   @Environment(\.voiceprintSession) private var voiceprint
   @State private var editing = false
   /// 昵称没存上：填昵称弹层开着时写在输入框下面，弹层不关、输入保留；从「不是某某」来的
@@ -319,10 +328,6 @@ private struct TranscriptRow: View {
   let excludedRangeID: UUID?
   let onMarkChatFrom: ((TimeInterval) -> Void)?
   let onRemoveExclusion: ((UUID) -> Void)?
-
-  private var speakerColor: Color {
-    segment.source == .me ? Tokens.Color.me : Tokens.Color.others
-  }
 
   var body: some View {
     // 两个回调都没有时连空菜单都不挂——空 contextMenu 会把文本选中态的
@@ -379,34 +384,32 @@ private struct TranscriptRow: View {
       .runtimeAccessibilityIdentifier("transcript.live.nickname.failed")
   }
 
-  /// 左边窄列放发言人和时间，同一行；正文在右边，最宽 `reading-measure`（ui-polish A-14）。
+  /// 回看和原话的起始时间上下对齐。换人、跳到原话时重新标明发言人。
   private var content: some View {
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        if showsSpeaker {
-          HStack(spacing: Tokens.V1.Space.s2xs) {
-            Circle().fill(speakerColor).frame(width: 5, height: 5)
-            Text(displayName)
-              .font(Tokens.V1.Text.strong.font)
-              .foregroundStyle(segment.liveSpeakerColor(speakerLabel))
-              .lineLimit(1)
-              .truncationMode(.tail)
-              .help(displayName)
-          }
+        Text(MeetingClock.label(seconds: segment.t0, usesHours: usesHours))
+          .font(Tokens.V1.Text.timecode.font)
+          .foregroundStyle(isHighlighted ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3)
+          .fixedSize()
+          .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .leading)
+          .runtimeAccessibilityIdentifier("transcript.live.chrome.timestamp")
+        if showsSpeaker || isHighlighted {
+          Text(displayName)
+            .font(Tokens.V1.Text.label.font.weight(.medium))
+            .foregroundStyle(segment.liveSpeakerColor(speakerLabel))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .help(displayName)
         }
         Spacer(minLength: 0)
-        Text(ElapsedTime.shortLabel(segment.t0))
-          .font(Tokens.V1.Text.timecode.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .fixedSize()
-          .runtimeAccessibilityIdentifier("transcript.live.chrome.timestamp")
       }
       .frame(width: Tokens.V1.Size.liveTranscriptLabelWidth)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
         Text(segment.text)
-          .font(.system(size: fontSize))
+          .readingText(size: fontSize)
           // 未定稿的那一句只降一档灰，不用斜体：中文没有斜体，系统是把字硬推斜的（README「字体」）。
-          .foregroundStyle(segment.isFinal ? Tokens.Color.inkBody : Tokens.V1.Color.ink3)
+          .foregroundStyle(segment.isFinal ? Tokens.V1.Color.content : Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
           .textSelection(.enabled)
           .runtimeAccessibilityIdentifier("transcript.live.body")
@@ -421,15 +424,24 @@ private struct TranscriptRow: View {
       .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
       Spacer(minLength: 0)
     }
+    .padding(.horizontal, Tokens.V1.Space.sm)
+    .padding(.vertical, Tokens.V1.Space.s2xs)
     .background(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
         .fill(isHighlighted ? Tokens.V1.Color.accentSoft : Color.clear)
     )
+    .overlay(alignment: .leading) {
+      if isHighlighted {
+        Capsule().fill(Tokens.V1.Color.accent)
+          .frame(width: Tokens.V1.Size.controlRuleWidth * 2)
+          .padding(.vertical, Tokens.V1.Space.s2xs)
+      }
+    }
     // 排除态只用不透明度,不占色相——与发言人高亮(并行任务)不冲突。
     .opacity(excludedRangeID != nil ? 0.45 : 1)
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
-      "\(displayName)，\(ElapsedTime.shortLabel(segment.t0))：\(segment.text)"
+      "\(displayName)，\(MeetingClock.label(seconds: segment.t0, usesHours: usesHours))：\(segment.text)"
     )
   }
 
@@ -480,6 +492,7 @@ struct SleepPauseSeamDivider: View {
 
 /// 标题、留白和装饰箭头属于同一颗 toggle；固定按钮是它的相邻控件。
 private struct TranscriptToggleButton: View {
+  @Environment(\.meetingClockUsesHours) private var usesHours
   @Environment(\.liveTranscriptListening) private var isListening
   @Binding var presentation: LiveTranscriptPresentationState
   var preview: TranscriptSegment?
@@ -490,22 +503,26 @@ private struct TranscriptToggleButton: View {
       presentation.toggle()
     } label: {
       HStack(spacing: Tokens.Spacing.sm) {
+        Image(systemName: "text.alignleft")
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .accessibilityHidden(true)
         Text("实时转写")
-          .font(.system(size: Tokens.FontSize.secondary, weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(Tokens.V1.Text.strong.font)
+          .foregroundStyle(Tokens.V1.Color.ink)
           .fixedSize()
         if !presentation.isExpanded {
           if let preview {
-            Text(ElapsedTime.shortLabel(preview.t0))
-              .font(.system(size: Tokens.FontSize.badge, design: .monospaced))
+            Text(MeetingClock.label(seconds: preview.t0, usesHours: usesHours))
+              .font(Tokens.V1.Text.timecode.font)
               .foregroundStyle(Tokens.Color.ink3)
               .fixedSize()
             Text(preview.liveSpeakerName(previewLabel))
-              .font(.system(size: Tokens.FontSize.caption, weight: .bold))
+              .font(Tokens.V1.Text.label.font)
               .foregroundStyle(preview.liveSpeakerColor(previewLabel))
               .fixedSize()
             Text(preview.text)
-              .font(.system(size: Tokens.FontSize.uiEmphasis))
+              .font(Tokens.V1.Text.label.font)
               .foregroundStyle(Tokens.Color.ink2)
               .lineLimit(1)
           } else if isListening {
@@ -518,13 +535,13 @@ private struct TranscriptToggleButton: View {
         }
         Spacer(minLength: 0)
         Image(systemName: presentation.isExpanded ? "chevron.down" : "chevron.up")
-          .font(.system(size: Tokens.FontSize.micro, weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink4)
+          .font(Tokens.V1.Text.micro.font.weight(.semibold))
+          .foregroundStyle(Tokens.V1.Color.ink3)
           .accessibilityHidden(true)
       }
-      .padding(.horizontal, Tokens.Spacing.md)
-      .frame(minHeight: Tokens.Layout.transcriptStripHeight)
-      .padding(.vertical, presentation.isExpanded ? Tokens.Spacing.xxs : 0)
+      .padding(.horizontal, Tokens.V1.Space.md)
+      .frame(minHeight: Tokens.V1.Size.stripHeight)
+      .padding(.vertical, presentation.isExpanded ? Tokens.V1.Space.s3xs : 0)
       .frame(maxWidth: .infinity)
       .contentShape(Rectangle())
       .hoverRowBackground(cornerRadius: 0)
@@ -547,7 +564,7 @@ struct TranscriptStripView: View {
       // 不开分离时表是空的，不用为最后一行算行身份。
       previewLabel: speakerLabels.isEmpty
         ? nil : LiveTranscriptRowID.rows(for: segments).last.flatMap { speakerLabels[$0] })
-      .background(Tokens.Color.card)
+      .background(Tokens.V1.Color.paper)
       .runtimeAccessibilityIdentifier("cockpit.transcript-strip")
   }
 }

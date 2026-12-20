@@ -90,7 +90,7 @@ struct ChatGPTAccountSection: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       Text("ChatGPT 账户")
-        .font(Tokens.V1.Text.micro.font)
+        .font(Tokens.V1.Text.strong.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
       if let statusText {
         Text(statusText)
@@ -120,11 +120,11 @@ struct ChatGPTAccountSection: View {
             .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
           Button("取消") { service.cancelSignIn(account: channel.id) }
-            .buttonStyle(.textAction)
+            .buttonStyle(.v1Quiet)
         } else {
           if snapshot?.state == .ready {
             Button(isRefreshingCatalog ? "刷新中…" : "刷新模型目录") { refreshCatalog() }
-              .buttonStyle(.textAction)
+              .buttonStyle(.v1Outline)
               .disabled(isRefreshingCatalog || isExiting)
               .runtimeAccessibilityIdentifier("settings.chatgpt.refresh-catalog")
           } else if snapshot?.state != .cleanupPending, snapshot?.state != .reauthRequired {
@@ -137,19 +137,19 @@ struct ChatGPTAccountSection: View {
             Button(isExiting ? "正在退出…" : "退出") {
               signOut()
             }
-            .buttonStyle(.textAction)
+            .buttonStyle(.v1Quiet)
             .disabled(isExiting)
             .runtimeAccessibilityIdentifier("settings.chatgpt.sign-out")
           }
         }
       }
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        Text("选用这个渠道的总结与纪要会使用你的 ChatGPT 计划用量，计入计划或额度。")
+        Text("使用此渠道总结、问答或生成纪要，会消耗 ChatGPT 计划用量。")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
         Button("管理用量") { NSWorkspace.shared.open(ChatGPTPlanContract.usageSettingsURL) }
-          .buttonStyle(.textAction)
+          .buttonStyle(.v1Quiet)
           .font(Tokens.V1.Text.meta.font)
           .runtimeAccessibilityIdentifier("settings.chatgpt.manage-usage")
       }
@@ -193,7 +193,7 @@ struct ChatGPTAccountSection: View {
     .alert("你正在使用 ChatGPT 计划用量", isPresented: $showsPlanConfirmation) {
       Button("知道了") { planUseConfirmed = true }
     } message: {
-      Text("在 JustSaid 里选用这个渠道的总结与纪要会使用你的 ChatGPT 计划用量，可以在 ChatGPT 设置里管理。")
+      Text("使用此渠道总结、问答或生成纪要，会消耗 ChatGPT 计划用量。你可以在 ChatGPT 设置里管理用量。")
     }
   }
 

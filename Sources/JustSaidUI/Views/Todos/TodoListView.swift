@@ -8,7 +8,7 @@ struct TodoListView: View {
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
         if model.isSearching {
           group(
             "未完成", items: model.openSections.flatMap(\.items), identifier: "todos.group.search-open"
@@ -30,7 +30,7 @@ struct TodoListView: View {
               // 钉住组头写本组行数，不写已钉数／上限（ui-polish Q5）。
               header(
                 TodoText.groupTitle(section.group),
-                count: section.group == .pinned ? "\(section.items.count)" : nil,
+                count: section.items.count,
                 pinned: section.group == .pinned,
                 identifier: "todos.group.\(section.group.rawValue)")
               VStack(spacing: 0) { rows(section.items) }
@@ -38,7 +38,8 @@ struct TodoListView: View {
           }
         }
       }
-      .padding(Tokens.V1.Space.lg)
+      .padding(.horizontal, Tokens.V1.Space.md)
+      .padding(.bottom, Tokens.V1.Space.lg)
     }
     .rememberedScrollOffset(Binding(get: { model.scrollOffset }, set: { model.scrollOffset = $0 }))
     .runtimeAccessibilityIdentifier("todos.list")
@@ -48,7 +49,7 @@ struct TodoListView: View {
   private func group(_ title: String, items: [TodoItem], identifier: String) -> some View {
     if !items.isEmpty {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-        header(title, count: "\(items.count)", pinned: false, identifier: identifier)
+        header(title, count: items.count, pinned: false, identifier: identifier)
         VStack(spacing: 0) { rows(items) }
       }
     }
@@ -60,17 +61,17 @@ struct TodoListView: View {
     }
   }
 
-  private func header(_ title: String, count: String?, pinned: Bool, identifier: String)
+  private func header(_ title: String, count: Int, pinned: Bool, identifier: String)
     -> some View
   {
     HStack(spacing: Tokens.V1.Space.xs) {
       if pinned { Image(systemName: "pin.fill").foregroundStyle(Tokens.V1.Color.accent) }
       Text(title)
-      if let count { Text(count).monospacedDigit() }
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      Text("\(count)").monospacedDigit().fontWeight(Tokens.V1.Text.meta.weight)
     }
     .font(Tokens.V1.Text.meta.font).fontWeight(Tokens.V1.Text.strong.weight)
     .foregroundStyle(Tokens.V1.Color.ink3)
+    .padding(.horizontal, Tokens.V1.Space.xs)
     .runtimeAccessibilityIdentifier(identifier)
   }
 }

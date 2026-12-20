@@ -1068,7 +1068,7 @@ public final class ProviderSettingsStore: ObservableObject {
     selection.channelID = channel.id
     selection.model = binding.model
     selection.automaticLanguageRouting = true
-    upsert(selection)
+    Self.upsert(selection, in: &configuration)
     persist()
   }
 
@@ -1143,7 +1143,7 @@ public final class ProviderSettingsStore: ObservableObject {
     updatedSelection.model = ProviderConfiguration.batchModelName(
       for: updatedSelection, providerID: binding.providerID)
     updatedSelection.automaticLanguageRouting = binding.automaticLanguageRouting
-    upsert(updatedSelection)
+    Self.upsert(updatedSelection, in: &configuration)
   }
 
   /// 存储字段落到独立配置;账户基址与 TOS endpoint 来源保持冻结,不随编辑漂移。
@@ -1214,9 +1214,9 @@ public final class ProviderSettingsStore: ObservableObject {
 
   /// `roleSelections` 的唯一写入口。写会中总结(快路)前先物化慢路:只改快路时,
   /// 尚未单独保存过的慢路必须保留改动前的值,不能隐式跟着变。
-  private func upsert(_ selection: RoleChannelSelection) {
-    if selection.role == .liveSummaryLLM {
-      materializeSlowSummaryIfNeeded()
+  private static func upsert(_ selection: RoleChannelSelection, in configuration: inout ProviderConfiguration) {
+    if selection.role == .liveSummaryLLM, configuration.slowSummarySelection == nil {
+      configuration.slowSummarySelection = configuration.selection(for: .liveSummaryLLM)
     }
     if let index = configuration.roleSelections.firstIndex(where: {
       $0.role == selection.role
@@ -1227,20 +1227,18 @@ public final class ProviderSettingsStore: ObservableObject {
     }
   }
 
-  /// 首次显式改动会中任一路时,把当前有效值物化成两份。纯读取路径不调用它。
-  private func materializeSlowSummaryIfNeeded() {
-    guard configuration.slowSummarySelection == nil,
-      let fast = configuration.selection(for: .liveSummaryLLM)
-    else { return }
-    configuration.slowSummarySelection = fast
-  }
-
   private func currentSelection(_ slot: ProviderSelectionSlot) -> RoleChannelSelection? {
     slot.lane.map { configuration.selection(for: $0) } ?? configuration.selection(for: slot.role)
   }
 
   /// 按处写回选择:慢路、会中问答各写独立键,其余写 `roleSelections`(经 `upsert` 物化慢路)。
   private func storeSelection(_ selection: RoleChannelSelection, in slot: ProviderSelectionSlot) {
+    Self.storeSelection(selection, in: slot, of: &configuration)
+  }
+
+  private static func storeSelection(
+    _ selection: RoleChannelSelection, in slot: ProviderSelectionSlot, of configuration: inout ProviderConfiguration
+  ) {
     switch slot {
     case .slowSummary:
       var slow = selection
@@ -1251,7 +1249,7 @@ public final class ProviderSettingsStore: ObservableObject {
       qa.role = .liveSummaryLLM
       configuration.meetingQASelection = qa
     case .liveTranscriber, .fastSummary, .batchASR, .minutes:
-      upsert(selection)
+      upsert(selection, in: &configuration)
     }
   }
 
@@ -1368,13 +1366,47 @@ public final class ProviderSettingsStore: ObservableObject {
   public func updateChannel(
     _ channel: ProviderChannel, secrets: [ProviderSecretSlot: String] = [:]
   ) throws {
+    try updateChannel(channel, secrets: secrets, choices: [:])
+  }
+
+  package func updateChannel(
+    _ channel: ProviderChannel, secrets: [ProviderSecretSlot: String] = [:],
+    choices: [ProviderSelectionSlot: String]
+  ) throws {
     guard channel.id != pendingChannelID else { throw CancellationError() }
-    let plan = try prepareUpdate(channel, secrets: secrets)
+    let plan = try prepareUpdate(channel, secrets: secrets, choices: choices)
     try commitChannelSave(plan)
   }
 
+  /// 详情只能改本渠道已有的分配。沿用单项选择的写入规则，但在完整校验前不发布。
+  private func applyChannelChoices(
+    _ choices: [ProviderSelectionSlot: String], for channel: ProviderChannel,
+    to candidate: inout ProviderConfiguration
+  ) throws {
+    for (slot, value) in choices {
+      guard var selection = currentSelection(slot), selection.channelID == channel.id,
+        channel.supportedRoles.contains(slot.role),
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      else { throw PostMeetingSettingsChanged() }
+      if slot == .batchASR,
+        registry.provider(id: channel.providerID, for: .batchASR)?.asrVendorKind == .volcengine {
+        guard let name = ASRModelNaming.selectionModelName(forVolcengineResource: value) else {
+          throw PostMeetingSettingsChanged()
+        }
+        selection.asrResourceID = value
+        selection.model = name
+      } else {
+        guard let model = Self.declaredModel(matching: value, in: channel.availableModels) else {
+          throw PostMeetingSettingsChanged()
+        }
+        selection.model = model
+      }
+      Self.storeSelection(selection, in: slot, of: &candidate)
+    }
+  }
+
   private func prepareUpdate(
-    _ channel: ProviderChannel, secrets: [ProviderSecretSlot: String]
+    _ channel: ProviderChannel, secrets: [ProviderSecretSlot: String], choices: [ProviderSelectionSlot: String]
   ) throws -> ChannelSave {
     allowPersist = true
     guard let index = configuration.channels.firstIndex(where: { $0.id == channel.id }) else {
@@ -1399,8 +1431,10 @@ public final class ProviderSettingsStore: ObservableObject {
         throw ProviderChannelError.invalidBaseURL(channel.baseURL)
       }
     }
-    // 引用方一律经 selectionsBySlot 枚举:慢路(含跟随快路的隐式慢路)不能漏查。
-    for (slot, selection) in configuration.selectionsBySlot
+    // 先应用同次改选，移除旧模型时按最终分配校验，含跟随快路的隐式慢路。
+    var candidate = configuration
+    try applyChannelChoices(choices, for: channel, to: &candidate)
+    for (slot, selection) in candidate.selectionsBySlot
     where selection.channelID == channel.id {
       guard channel.supportedRoles.contains(slot.role) else {
         throw ProviderChannelError.capabilityMismatch(
@@ -1408,6 +1442,11 @@ public final class ProviderSettingsStore: ObservableObject {
           role: slot.role
         )
       }
+      // 火山识别版本由资源 ID 决定，渠道清单里可能只保留出厂版本的显示名。
+      if slot == .batchASR,
+        registry.provider(id: channel.providerID, for: .batchASR)?.asrVendorKind == .volcengine,
+        selection.model == ASRModelNaming.selectionModelName(forVolcengineResource: selection.selectedASRResourceID)
+      { continue }
       // 引用完整性延伸到模型:非空模型列表必须仍包含引用角色正在用的模型
       // (大小写不敏感)——否则保存一生效,该角色的选择就成了渠道声明外的组合。
       // 校验全部在写入前,拒绝就是整体拒绝,不存在写了一半的状态。
@@ -1420,7 +1459,7 @@ public final class ProviderSettingsStore: ObservableObject {
         // 收集与匹配同一口径(大小写折叠):既然白名单匹配不分大小写,大小写变体
         // 引用同一被删模型的角色也一样被挡,漏列会让用户少解锁一张角色卡。
         let foldedModel = selection.model.lowercased()
-        let referencingSlots = configuration.selectionsBySlot
+        let referencingSlots = candidate.selectionsBySlot
           .filter {
             $0.selection.channelID == channel.id
               && $0.selection.model.lowercased() == foldedModel
@@ -1452,7 +1491,6 @@ public final class ProviderSettingsStore: ObservableObject {
     } else {
       secretChanges = Self.secretChanges(filled: secrets, for: sanitized)
     }
-    var candidate = configuration
     candidate.channels[index] = sanitized
     Self.dropInvalidMeetingQASelection(in: &candidate)
     return (candidate, sanitized, secretChanges, [])
@@ -1671,18 +1709,20 @@ public final class ProviderSettingsStore: ObservableObject {
   }
 
   package func saveChannelDraft(
-    _ channel: ProviderChannel, creating: Bool, secrets: [ProviderSecretSlot: String]
+    _ channel: ProviderChannel, creating: Bool, secrets: [ProviderSecretSlot: String],
+    choices: [ProviderSelectionSlot: String] = [:]
   ) async throws -> ProviderChannel {
     try Task.checkCancellation()
     guard !savingCredentials else { throw CancellationError() }
-    guard ownsConfiguration, creating || channel.credentialOrigin.version == boundTargets[channel.id, default: 0]
+    guard ownsConfiguration, !creating || choices.isEmpty,
+      creating || channel.credentialOrigin.version == boundTargets[channel.id, default: 0]
     else { throw PostMeetingSettingsChanged() }
     let plan = try creating
       ? prepareCreation(
         id: channel.id, name: channel.name, providerID: channel.providerID,
         baseURL: channel.baseURL, appID: channel.appID, supportedRoles: channel.supportedRoles,
         availableModels: channel.availableModels, secrets: secrets)
-      : prepareUpdate(channel, secrets: secrets)
+      : prepareUpdate(channel, secrets: secrets, choices: choices)
     var candidate = plan.candidate
     var data = try JSONEncoder().encode(candidate)
     if plan.changes.isEmpty {
@@ -1702,6 +1742,7 @@ public final class ProviderSettingsStore: ObservableObject {
           } else {
             candidate.channels.append(plan.channel)
           }
+          try applyChannelChoices(choices, for: plan.channel, to: &candidate)
           Self.dropInvalidMeetingQASelection(in: &candidate)
           data = try JSONEncoder().encode(candidate)
         }

@@ -341,8 +341,6 @@ extension MainWorkspaceView {
       .padding(.vertical, Tokens.Spacing.xs)
       .background(Tokens.Color.rec)
       .accessibilityElement(children: .combine)
-    } else if recordingSession.phase == .recording, let issue = recordingSession.issue {
-      liveIssueBanner(issue)
     }
   }
 }
@@ -425,6 +423,7 @@ public struct RecordingPausedBanner: View {
       if showsContinue {
         Button("继续记录", action: onContinue)
           .buttonStyle(.v1Outline)
+          .fixedSize()
           .disabled(isResuming)
           .runtimeAccessibilityIdentifier("cockpit.recording-paused.continue")
       }

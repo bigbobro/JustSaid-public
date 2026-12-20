@@ -493,9 +493,15 @@ public enum OnePagerMarkdownRenderer {
       // **只消费已校验的 `edges`**:不让模型另写一份 Mermaid 文本,否则同一张图
       // 会有第二份节点文案与第二个方向口径。方向照 `from`→`to` 原样落,不翻转。
       //
-      // 画不出图时退回三列边表(不产出空的 mermaid 块:markdown 里看不出错,
+      // 画不出图时退回证据表或普通三列边表(不产出空的 mermaid 块:markdown 里看不出错,
       // 只是图不出来)。节点自带的 detail/anchor/evidence 两条路径都单独成行,
       // 否则只挂在边上会把它们静默丢掉。
+      if let evidence = SummaryMarkdownRenderer.flowEvidenceTable(nodes: nodes, edges: edges) {
+        if let diagram = mermaidFlowchart(nodes: nodes, edges: edges) {
+          lines += diagram + [""]
+        }
+        return lines + evidence
+      }
       let diagram =
         mermaidFlowchart(nodes: nodes, edges: edges)
         ?? flowEdgeTable(nodes: nodes, edges: edges)
@@ -512,7 +518,7 @@ public enum OnePagerMarkdownRenderer {
   }
 
   /// 从已校验的有向边确定性生成 Mermaid flowchart。**返回 nil = 这张图画不出来**,
-  /// 调用方退回三列边表 —— 空的 mermaid 块在 markdown 源码里看不出错,只是图不出来。
+  /// 调用方退回证据表或普通三列边表 —— 空的 mermaid 块在 markdown 源码里看不出错,只是图不出来。
   ///
   /// 节点标识符按声明序取 `n1…nN`,**不复用模型给的 `nodeID`**:归一化对 id 只要求
   /// 「载荷内唯一的非空字符串」,里面的空格、括号或中文会直接让整个代码块解析失败。
@@ -540,7 +546,9 @@ public enum OnePagerMarkdownRenderer {
 
     var body: [String] = []
     for (index, node) in nodes.enumerated() {
-      body.append("  n\(index + 1)[\"\(mermaidText(node.title))\"]")
+      let label = mermaidText([node.group, node.title].compactMap { $0 }.joined(separator: " · "))
+      let shape = node.decision == true ? "{\"\(label)\"}" : "[\"\(label)\"]"
+      body.append("  n\(index + 1)\(shape)")
     }
     for edge in edges {
       guard
@@ -549,7 +557,8 @@ public enum OnePagerMarkdownRenderer {
       else {
         return nil
       }
-      let label = edge.label.map { "|\"\(mermaidEdgeLabel($0))\"|" } ?? ""
+      let condition = [edge.label, edge.status?.label].compactMap { $0 }.joined(separator: " · ")
+      let label = condition.isEmpty ? "" : "|\"\(mermaidEdgeLabel(condition))\"|"
       body.append("  \(from) -->\(label) \(to)")
     }
     return ["```mermaid", "flowchart TD"] + body + ["```"]
@@ -627,12 +636,7 @@ public enum OnePagerMarkdownRenderer {
   }
 
   private static func evidenceSuffix(_ mark: SummaryEvidenceMark?) -> String {
-    switch mark {
-    case .toVerify: return " [待核]"
-    case .corrected: return " [已修正]"
-    case .confirmed: return " [已确认]"
-    case nil: return ""
-    }
+    mark.map { " [\($0.text)]" } ?? ""
   }
 
   private static func anchorSuffix(_ anchor: TranscriptAnchor?) -> String {

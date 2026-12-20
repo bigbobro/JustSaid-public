@@ -10,11 +10,14 @@ struct MeetingQASettingsCard: View {
     // 只有一行的组不写组说明;「实验」是类型小标签,去哪里换模型留在行说明里(ui-polish D-07)。
     SettingsFormGroup("会中问答") {
       SettingsFormRow(
-        "会中问答", labelDetail: "模型在「模型与服务」里选。", tag: "实验", isFirst: true
+        "会中问答", labelDetail: "开启后可在会中添加个人视角。模型在「模型与服务」里选。", tag: "实验", isFirst: true
       ) {
         Toggle("会中问答", isOn: $enabled)
           .toggleStyle(.v1Switch)
           .labelsHidden()
+          .onChange(of: enabled) { _, value in
+            if !value { MeetingQAControllerRegistry.shared.suspendPersonalViews() }
+          }
           .runtimeAccessibilityIdentifier("settings.meeting-qa")
       }
     }

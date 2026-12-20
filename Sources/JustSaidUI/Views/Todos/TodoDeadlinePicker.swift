@@ -274,13 +274,3 @@ enum TodoDeadlineShortcuts {
     return day(now: now, zone: zone, offset: 7 - weekdayFromMonday)
   }
 }
-
-struct TodoFieldSurface: ViewModifier {
-  func body(content: Content) -> some View {
-    content
-      .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
-      .overlay(
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
-          .strokeBorder(Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth))
-  }
-}

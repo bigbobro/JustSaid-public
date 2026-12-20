@@ -14,6 +14,7 @@ public struct V1SwitchToggleStyle: ToggleStyle {
     let configuration: ToggleStyleConfiguration
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
     @FocusState private var isFocused: Bool
     @State private var isHovering = false
 
@@ -22,33 +23,44 @@ public struct V1SwitchToggleStyle: ToggleStyle {
     }
 
     var body: some View {
+      let track = Capsule(style: .circular)
+      let feedback: Animation? = reduceMotion || !isEnabled
+        ? nil : .easeOut(duration: Tokens.V1.Motion.fast)
       LabeledContent {
-        Capsule()
+        track
           .fill(configuration.isOn ? Tokens.V1.Color.accent : Tokens.V1.Color.paper3)
           .overlay {
-            Capsule()
+            track
               .fill(configuration.isOn ? Tokens.V1.Color.accentInk : Tokens.V1.Color.scrim)
               .opacity(
                 isEnabled && isHovering
                   ? (configuration.isOn ? Tokens.V1.Feedback.primaryHoverOpacity : 1) : 0)
           }
-          .overlay {
-            Capsule()
-              .strokeBorder(
-                showsFocus
-                  ? Tokens.V1.Color.focus
-                  : (configuration.isOn ? Tokens.V1.Color.accent : Tokens.V1.Color.controlRule),
-                lineWidth: showsFocus ? Tokens.V1.Size.focusWidth : Tokens.V1.Size.controlRuleWidth)
-          }
+          .animation(feedback, value: isHovering)
           .overlay(alignment: configuration.isOn ? .trailing : .leading) {
             Circle()
-              .fill(Tokens.V1.Color.knob)
+              .fill(configuration.isOn ? Tokens.V1.Color.accentInk : Tokens.V1.Color.knob)
+              .overlay {
+                if !configuration.isOn && scheme == .light {
+                  Circle().strokeBorder(Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+                }
+              }
               .frame(width: Tokens.V1.Space.md, height: Tokens.V1.Space.md)
               .shadow(
                 color: Tokens.V1.Shadow.control.color, radius: Tokens.V1.Shadow.control.radius,
                 y: Tokens.V1.Shadow.control.y
               )
               .padding(.horizontal, Tokens.V1.Space.s3xs + Tokens.V1.Size.controlRuleWidth)
+          }
+          .animation(feedback, value: configuration.isOn)
+          .overlay {
+            let on = configuration.isOn
+            let focusColor = on ? Tokens.V1.Color.accentInk : Tokens.V1.Color.focus
+            track
+              .inset(by: showsFocus && on ? Tokens.V1.Size.controlRuleWidth : 0)
+              .strokeBorder(
+                showsFocus ? focusColor : (on ? Tokens.V1.Color.accent : Tokens.V1.Color.controlRule),
+                lineWidth: showsFocus ? Tokens.V1.Size.focusWidth : Tokens.V1.Size.controlRuleWidth)
           }
           .frame(width: Tokens.V1.Size.chipsRowHeight, height: Tokens.V1.Size.controlSm)
           .accessibilityHidden(true)
@@ -76,12 +88,6 @@ public struct V1SwitchToggleStyle: ToggleStyle {
           .toggleStyle(.switch)
           .labelsVisibility(.visible)
       }
-      .animation(
-        reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast),
-        value: configuration.isOn
-      )
-      .animation(
-        reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: isHovering)
     }
   }
 }

@@ -75,7 +75,7 @@ struct CurrentMeetingTitleField: View {
 
 /// Blank SwiftUI views are not focus targets. End just this editor before an outside mouseDown
 /// reaches its destination, so buttons and other text fields still receive the original event.
-private struct TitleEditingBoundary: NSViewRepresentable {
+struct TitleEditingBoundary: NSViewRepresentable {
   let isEditing: Bool
   let onEndEditing: () -> Void
 
