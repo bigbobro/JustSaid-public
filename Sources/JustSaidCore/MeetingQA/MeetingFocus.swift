@@ -24,6 +24,8 @@ package struct MeetingFocus: Codable, Equatable, Identifiable, Sendable {
   package var revisions: [FocusEntry] = []
   package var events: [FocusEntry] = []
   package var details: [FocusEntry] = []
+  /// 按块组织的视角（live-native-blocks）。旧文件没有这个键，判断、记录和条件仍按原样读取。
+  package var blocks: [SummaryBlock]?
 
   package init(intent: String, startedAt: TimeInterval) {
     id = UUID()
@@ -56,6 +58,22 @@ package struct MeetingFocus: Codable, Equatable, Identifiable, Sendable {
     revisions.removeAll(where: excluded)
     events.removeAll(where: excluded)
     details.removeAll(where: excluded)
+    blocks?.removeAll { $0.cites(excludedBy: policy) }
+  }
+
+  /// 旧格式视角第一次按块整理时，当时的判断和条件变成初始块。记录留在文件里，不进块。
+  package func seededBlocks(source: (FocusQuote) -> AudioSource) -> [SummaryBlock] {
+    func block(_ entry: FocusEntry, text: String, group: String?, inferred: Bool) -> SummaryBlock {
+      SummaryBlock(
+        id: entry.id, group: group, content: .text(.plain(text)),
+        source: .quoted(entry.quotes.map {
+          SummaryQuotedLine(source: source($0), timestamp: $0.time, text: $0.text)
+        }), inferred: inferred)
+    }
+    let judgment = revisions.last.map { [block($0, text: $0.label + "。" + $0.text, group: nil, inferred: true)] } ?? []
+    return judgment + fields(at: .infinity).map {
+      block($0, text: $0.label + "：" + $0.text, group: group, inferred: false)
+    }
   }
 }
 

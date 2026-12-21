@@ -858,6 +858,8 @@ public struct SummaryTopic: Identifiable, Codable, Equatable, Sendable {
   public let revisions: [SummaryRevisionTrace]
   public let disagreements: [SummaryDisagreement]
   public let actionItems: [SummaryActionItem]
+  /// 按块组织的话题（live-native-blocks）。有块时要点和图形由块推出，旧读者和会后链路照旧读取。
+  public let blocks: [SummaryBlock]?
 
   public init(
     id: UUID = UUID(),
@@ -868,20 +870,32 @@ public struct SummaryTopic: Identifiable, Codable, Equatable, Sendable {
     annotations: [SummaryAnnotation] = [],
     revisions: [SummaryRevisionTrace] = [],
     disagreements: [SummaryDisagreement] = [],
-    actionItems: [SummaryActionItem] = []
+    actionItems: [SummaryActionItem] = [],
+    blocks: [SummaryBlock]? = nil
   ) {
     self.id = id
     self.title = title
     self.timeRangeLabel = timeRangeLabel
-    self.bullets = bullets
-    self.visualizations = visualizations
+    self.bullets = blocks.map(Self.discussionBullets) ?? bullets
+    self.visualizations = blocks?.compactMap(\.visualization) ?? visualizations
     self.annotations = annotations
     self.revisions = revisions
     self.disagreements = disagreements
     self.actionItems = actionItems
+    self.blocks = blocks
   }
 
   public var hasVisualization: Bool { !visualizations.isEmpty }
+
+  /// 会后链路、整场进展和导出只拿会上说过的内容，模型推断只在块列表里带标记显示。
+  static func discussionBullets(_ blocks: [SummaryBlock]) -> [SummaryBullet] {
+    blocks.filter { !$0.inferred }.compactMap(\.bullet)
+  }
+
+  /// 按块修订时的起点。旧话题没有块，由要点和图形按原顺序生成。
+  package var currentBlocks: [SummaryBlock] {
+    blocks ?? SummaryBlock.seeded(bullets: bullets, visualizations: visualizations, owner: id)
+  }
   public var isInProgress: Bool {
     annotations.contains { $0.kind == .inProgress }
   }
@@ -896,6 +910,7 @@ public struct SummaryTopic: Identifiable, Codable, Equatable, Sendable {
     case revisions
     case disagreements
     case actionItems
+    case blocks
   }
 
   public init(from decoder: Decoder) throws {
@@ -903,9 +918,12 @@ public struct SummaryTopic: Identifiable, Codable, Equatable, Sendable {
     id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
     title = try container.decode(String.self, forKey: .title)
     timeRangeLabel = try container.decode(String.self, forKey: .timeRangeLabel)
-    bullets = try container.decodeIfPresent([SummaryBullet].self, forKey: .bullets) ?? []
-    visualizations =
-      try container.decodeIfPresent([SummaryVisualization].self, forKey: .visualizations) ?? []
+    // 块解不出时退回落盘的要点和图形，不让一处新字段拖垮整份留痕。
+    blocks = try? container.decodeIfPresent([SummaryBlock].self, forKey: .blocks)
+    bullets = try blocks.map(Self.discussionBullets)
+      ?? container.decodeIfPresent([SummaryBullet].self, forKey: .bullets) ?? []
+    visualizations = try blocks?.compactMap(\.visualization)
+      ?? container.decodeIfPresent([SummaryVisualization].self, forKey: .visualizations) ?? []
     annotations =
       try container.decodeIfPresent([SummaryAnnotation].self, forKey: .annotations) ?? []
     revisions =

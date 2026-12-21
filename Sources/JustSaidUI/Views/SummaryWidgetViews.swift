@@ -38,7 +38,10 @@ struct SummaryWidgetContainer<Content: View>: View {
           .fixedSize(horizontal: false, vertical: true)
           .foregroundStyle(Tokens.V1.Color.ink)
         // 部件类型是类型标签,和「这场会」行首那枚同一个组件(ui-polish E-06)。
-        RecapTypeTag(label: kind.badgeText)
+        // 没给标题时归一化用默认名,与徽标同名就只写标题。
+        if title.trimmingCharacters(in: .whitespaces) != kind.badgeText {
+          RecapTypeTag(label: kind.badgeText)
+        }
       }
       content()
     }

@@ -179,6 +179,15 @@ public struct ExclusionPolicy: Equatable, Sendable {
         return nil
       }
 
+      if let blocks = topic.blocks {
+        let kept = blocks.filter { !$0.cites(excludedBy: self) }
+        guard !kept.isEmpty else { return nil }
+        guard kept != blocks else { return topic }
+        return SummaryTopic(
+          id: topic.id, title: topic.title, timeRangeLabel: topic.timeRangeLabel, bullets: [],
+          annotations: topic.annotations, revisions: topic.revisions,
+          disagreements: topic.disagreements, actionItems: topic.actionItems, blocks: kept)
+      }
       let bullets = topic.bullets.filter { bullet in
         guard let anchor = bullet.sourceRef?.transcriptAnchor else { return true }
         return !isExcluded(time: anchor)

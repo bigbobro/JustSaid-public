@@ -7,6 +7,8 @@ public struct SourcePopoverView: View {
   let speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel]
   let onSaveAsNote: (() -> Void)?
   let onJumpToTranscript: () -> Void
+  /// 多句原话时每句的时码可单独跳转。
+  let onJumpToLine: ((TimeInterval) -> Void)?
   /// 「存为补充记录」只给弹层打开时右栏所属的那一场(票 02 规则表「旧操作跨场」)。
   @Environment(\.voiceprintSession) private var voiceprint
   @Environment(\.meetingClockUsesHours) private var usesHours
@@ -26,12 +28,14 @@ public struct SourcePopoverView: View {
     reference: SummarySourceReference,
     speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:],
     onSaveAsNote: (() -> Void)?,
-    onJumpToTranscript: @escaping () -> Void
+    onJumpToTranscript: @escaping () -> Void,
+    onJumpToLine: ((TimeInterval) -> Void)? = nil
   ) {
     self.reference = reference
     self.speakerLabels = speakerLabels
     self.onSaveAsNote = onSaveAsNote
     self.onJumpToTranscript = onJumpToTranscript
+    self.onJumpToLine = onJumpToLine
   }
 
   public var body: some View {
@@ -99,7 +103,7 @@ public struct SourcePopoverView: View {
       ForEach(reference.lines) { line in
         QuotedLineRow(
           line: line, speaker: SummaryQuoteSpeaker.name(for: line, labels: speakerLabels,
-            names: voiceprint?.liveVoiceprintNames ?? [:]))
+            names: voiceprint?.liveVoiceprintNames ?? [:]), onJump: onJumpToLine)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -109,6 +113,7 @@ public struct SourcePopoverView: View {
 private struct QuotedLineRow: View {
   let line: SummaryQuotedLine
   let speaker: String
+  var onJump: ((TimeInterval) -> Void)? = nil
   @Environment(\.textScale) private var textScale
   @Environment(\.meetingClockUsesHours) private var usesHours
 
@@ -123,16 +128,29 @@ private struct QuotedLineRow: View {
         Text(speaker)
           .font(Tokens.V1.Text.strong.font)
           .foregroundStyle(speakerColor)
-        Text(MeetingClock.label(seconds: line.timestamp, usesHours: usesHours))
-          .font(Tokens.V1.Text.timecode.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+        if let onJump {
+          Button {
+            onJump(line.timestamp)
+          } label: {
+            Label(MeetingClock.label(seconds: line.timestamp, usesHours: usesHours), systemImage: "arrow.up.right")
+              .font(Tokens.V1.Text.timecode.font)
+              .foregroundStyle(Tokens.V1.Color.accent)
+          }
+          .buttonStyle(.plain)
+          .help("跳到转写")
+          .runtimeAccessibilityIdentifier("source.line.\(Int(line.timestamp))")
+        } else {
+          Text(MeetingClock.label(seconds: line.timestamp, usesHours: usesHours))
+            .font(Tokens.V1.Text.timecode.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+        }
       }
       Text(line.text)
         .readingText(size: textScale.size(Tokens.V1.Text.body.size))
         .foregroundStyle(Tokens.V1.Color.content)
         .fixedSize(horizontal: false, vertical: true)
     }
-    .accessibilityElement(children: .combine)
+    .accessibilityElement(children: onJump == nil ? .combine : .contain)
   }
 }
 

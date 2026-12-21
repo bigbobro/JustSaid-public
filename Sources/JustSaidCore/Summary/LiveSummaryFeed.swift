@@ -307,6 +307,8 @@ public final class LiveSummaryFeed: SummaryFeed {
   private var fastTopicSeatIDs: Set<UUID> = []
   private var hasPublishedSlowSummary = false
   private var topicReferences: [UUID: String] = [:]
+  /// 块编号 `b1…bn` 跨话题唯一、跨轮不复用，生命周期重置时清空。
+  private var blockReferences: [UUID: String] = [:]
   /// 每个话题最近一次被慢通道新建/更新/重新打开时的轮次(已发布轮次序号)。
   /// 只用于冻结分组;不解析模型写的 timeRange。start/换会议时清空。
   private var topicTouchedRound: [UUID: Int] = [:]
@@ -505,6 +507,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     fastTopicSeatIDs.removeAll()
     hasPublishedSlowSummary = false
     topicReferences.removeAll()
+    blockReferences.removeAll()
     topicTouchedRound.removeAll()
     topicFirstCovered.removeAll()
     publishedSlowRounds = 0
@@ -666,6 +669,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     fastTopicSeatIDs.removeAll()
     hasPublishedSlowSummary = false
     topicReferences.removeAll()
+    blockReferences.removeAll()
     topicTouchedRound.removeAll()
     topicFirstCovered.removeAll()
     publishedSlowRounds = 0
@@ -817,6 +821,7 @@ public final class LiveSummaryFeed: SummaryFeed {
       fastTopicSeatIDs.removeAll()
       hasPublishedSlowSummary = false
       topicReferences.removeAll()
+      blockReferences.removeAll()
       topicTouchedRound.removeAll()
       topicFirstCovered.removeAll()
       publishedSlowRounds = 0
@@ -1297,6 +1302,25 @@ public final class LiveSummaryFeed: SummaryFeed {
         uniqueKeysWithValues: promptTopics.compactMap { topic in
           topicReferences[topic.id].map { ($0, topic.id) }
         })
+      // 追标闲聊后，引用该范围的块不再回传，也不给编号；已发布的话题不改写。
+      // 文字按原话精确起点；图的节点和边按整秒，与旧图骨架同一口径。
+      let hiddenBy = momentPolicy
+      let hiddenSeconds = excludedFlowStarts
+      func shown(_ topic: SummaryTopic) -> [SummaryBlock]? {
+        topic.blocks?.filter {
+          !$0.cites(excludedBy: hiddenBy)
+            && ($0.visualization?.flowSourceStarts ?? []).isDisjoint(with: hiddenSeconds)
+        }
+      }
+      let blockReferenceIDs = Dictionary(
+        uniqueKeysWithValues: promptTopics.compactMap(shown).joined().compactMap { block in
+          blockReferences[block.id].map { ($0, block.id) }
+        })
+      // 发放时再核对一次回传块，准备期间新追标的范围不得随上一版发出。原话按精确起点对最新排除范围核对，
+      // 不取整：同一秒里排后句、留前句时，前句块照常发出。图的节点和边按整秒并进图形来源。
+      let shownBlocks = promptTopics.compactMap(shown).joined()
+      let blockQuoteTimes = shownBlocks.flatMap { $0.source?.lines.map(\.timestamp) ?? [] }
+      let blockStarts = Set(shownBlocks.flatMap { $0.visualization?.flowSourceStarts ?? [] })
       let openIDs = openTopicIDs(among: promptTopics)
       let closedTopics = promptTopics.filter { !openIDs.contains($0.id) }
       lastSlowPromptGroups = (openIDs.count, closedTopics.count)
@@ -1317,9 +1341,11 @@ public final class LiveSummaryFeed: SummaryFeed {
         return Self.vizSkeleton(diagram)
       }
       let open = Self.previousTopicsJSON(
-        openTopics, references: topicReferences, hints: broadTopicHints(for: openTopics),
+        openTopics, references: topicReferences, blockReferences: blockReferences,
+        hints: broadTopicHints(for: openTopics), shown: shown, skeleton: skeleton)
+      let closed = Self.closedTopicsPrompt(
+        closedTopics, references: topicReferences, blockReferences: blockReferences, shown: shown,
         skeleton: skeleton)
-      let closed = Self.closedTopicsPrompt(closedTopics, references: topicReferences, skeleton: skeleton)
       let graphInputs = sentStarts.isEmpty ? [] : requestTranscript.filter {
         $0.t1 <= windowStart && sentStarts.contains($0.t0.rounded(.down))
       }
@@ -1337,7 +1363,8 @@ public final class LiveSummaryFeed: SummaryFeed {
           transcript: prompt.text),
         transcript: prompt,
         segments: selected,
-        graphInputs: graphInputs, graphStarts: sentStarts,
+        graphInputs: graphInputs, graphStarts: sentStarts.union(blockStarts),
+        quoteTimes: blockQuoteTimes,
         progressTimeout: cadence.requestTimeout
       )
       guard isAttemptCurrent(token) else {
@@ -1361,7 +1388,8 @@ public final class LiveSummaryFeed: SummaryFeed {
             .subtracting(excludedFlowStarts),
           existing: topics.filter { !fastTopicSeatIDs.contains($0.id) },
           existingActions: actionItems,
-          referenceIDs: referenceIDs
+          referenceIDs: referenceIDs,
+          blockReferenceIDs: blockReferenceIDs
         )
       } catch {
         guard !Self.looksLikeJSON(response.text) else {
@@ -1392,6 +1420,12 @@ public final class LiveSummaryFeed: SummaryFeed {
       }
       lastSlowReferenceStatistics = parsed.referenceStatistics
       let stats = parsed.referenceStatistics
+      if stats.blocks.rejected + stats.blocks.unknownIDs + stats.blocks.downgradedChanges > 0 {
+        // 单块坏只丢该块。只记计数，不记内容。
+        logger.notice(
+          "lane=slow stage=parse blocksApplied=\(stats.blocks.applied, privacy: .public) blocksRejected=\(stats.blocks.rejected, privacy: .public) unknownBlockIDs=\(stats.blocks.unknownIDs, privacy: .public) downgradedChanges=\(stats.blocks.downgradedChanges, privacy: .public)"
+        )
+      }
       if stats.unknownRefs + stats.malformedRefs + stats.duplicateRefs + stats.rejectedGapBlocks
         + stats.unknownCurrentRefs > 0
       {
@@ -1466,6 +1500,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     segments: [TranscriptSegment],
     graphInputs: [TranscriptSegment] = [],
     graphStarts: Set<TimeInterval> = [],
+    quoteTimes: [TimeInterval] = [],
     progressTimeout: TimeInterval? = nil
   ) async throws -> LLMResponse {
     let metadata = meetingPaths.flatMap { try? meetingStore.read(from: $0) }
@@ -1487,7 +1522,8 @@ public final class LiveSummaryFeed: SummaryFeed {
     let admittedClient = LiveCallClient(base: prepared?.base ?? client) {
       // 准备凭证时用户仍可追标闲聊。只允许输入原样存在的请求，追加新发言不受影响。
       guard isCurrent(), self.stillIncludes(segments), self.stillIncludes(graphInputs),
-        graphStarts.isDisjoint(with: self.excludedFlowStarts) else {
+        graphStarts.isDisjoint(with: self.excludedFlowStarts),
+        !quoteTimes.contains(where: self.momentPolicy.isExcluded(time:)) else {
         throw CancellationError()
       }
       try prepared?.validate()
@@ -1748,6 +1784,9 @@ public final class LiveSummaryFeed: SummaryFeed {
       && topicReferences[topic.id] == nil
     {
       topicReferences[topic.id] = "t\(topicReferences.count + 1)"
+    }
+    for block in topics.compactMap(\.blocks).joined() where blockReferences[block.id] == nil {
+      blockReferences[block.id] = "b\(blockReferences.count + 1)"
     }
   }
 
@@ -2599,32 +2638,8 @@ extension LiveSummaryFeed {
         "timeRange":"HH:MM–HH:MM",
         "isCurrent":false,
         "annotations":[{"kind":"highlight|convergence|inProgress","label":"...","anchor":"HH:MM:SS"}],
-        "bullets":[{
-          "text":"...",
-          "annotations":[{"kind":"highlight|revision|disagreement|convergence|toVerify"}],
-          "revision":{"originalText":"原说法","reason":"修正原因","revisedAt":"HH:MM:SS"},
-          "disagreement":{
-            "status":"open|resolved",
-            "positions":[{"speaker":"...","text":"...","anchor":"HH:MM:SS"}],
-            "resolution":"收敛结果","resolvedAt":"HH:MM:SS"
-          }
-        }],
-        "sourceRefs":[{"bulletIndex":0,"segmentIndexes":[0,1]}],
-        "viz":{
-          "type":"steps|timeline|table|tree|nums|chain|flow",
-          "title":"...",
-          "headers":["..."],
-          "rows":[["..."]],
-          "items":[{
-            "timeLabel":"...","title":"...","detail":"...","isPrerequisite":false,
-            "value":"数字原文","label":"指标","context":"所属语境",
-            "owner":"听到的责任人称呼原文","interval":"起止区间原文",
-            "relationToNext":"到下一节点的关系","anchor":"HH:MM:SS","evidence":"confirmed|toVerify|corrected"
-          }],
-          "roots":[{"title":"...","detail":"...","children":[],"anchor":"HH:MM:SS"}],
-          "nodes":[{"id":"n1","title":"...","detail":"...","anchor":"HH:MM:SS"}],
-          "edges":[{"from":"n1","to":"n2","label":"条件或关系","feedback":false,"anchor":"HH:MM:SS"}]
-        }
+        "items":[块,...],
+        "retract":["b4"]
       }],
       "currentRef":"当前话题的 ref；本轮新话题写该块的 title",
       "actionItems":[{
@@ -2636,12 +2651,22 @@ extension LiveSummaryFeed {
       }],
       "coveredUntil":秒数
     }
-    viz 只在内容确实适合时给出；一场会只保留 1–2 个主骨架，不硬凑。
-    上一版话题块里的 viz 是这个话题**已经画出来的图**，只给骨架（类型、标题、
-    条目标题）。带来源的 flow 另给与 items 同序的节点和路径，沿用未变部分的编号、分组、条件与原话起点。
-    已有图的内容未实质变化就省略 viz：省略等于沿用
-    上一版，不是删除。内容实质变化才重发整图（整张给全，不要只给增量）；
-    这个话题不再适合配图时写 "viz": null，那才会移除旧图。
+    每个话题的正文是 items 里的块，refs 写新增速记的 [#索引] 数字。
+    一句话可带 "annotations":[{"kind":"highlight|disagreement|convergence|toVerify"}]，
+    有分歧时带 "disagreement":{"status":"open|resolved","positions":[{"speaker":"...","text":"...","anchor":"HH:MM:SS"}],
+    "resolution":"收敛结果","resolvedAt":"HH:MM:SS"}；分歧收敛时修订那一块。
+    \(SummaryBlockPrompt.grammar)
+    图形块的字段：
+    {"type":"steps|timeline|table|tree|nums|chain|flow","title":"...","headers":["..."],"rows":[["..."]],
+     "items":[{"timeLabel":"...","title":"...","detail":"...","isPrerequisite":false,
+       "value":"数字原文","label":"指标","context":"所属语境","owner":"听到的责任人称呼原文",
+       "interval":"起止区间原文","relationToNext":"到下一节点的关系","anchor":"HH:MM:SS",
+       "evidence":"confirmed|toVerify|corrected"}],
+     "roots":[{"title":"...","detail":"...","children":[],"anchor":"HH:MM:SS"}],
+     "nodes":[{"id":"n1","title":"...","detail":"...","anchor":"HH:MM:SS"}],
+     "edges":[{"from":"n1","to":"n2","label":"条件或关系","feedback":false,"anchor":"HH:MM:SS"}],
+     "refs":[0]}
+    修订图形块时整张给全，不要只给增量。
     tree 用 roots；nums 的 value 必须逐字保留数字原文；chain 用 relationToNext。
     timeline 用 timeLabel/title，可选 detail/owner/interval/relationToNext。
     owner 逐字保留听到的称呼，没有听到就省略，禁止补“待定”“相关同学”。
@@ -2652,33 +2677,30 @@ extension LiveSummaryFeed {
     话题身份规则：
     1. 这一块讲的仍是某个既有话题的事，必须原样写它的 ref（标题创建后固定，不会因此改名）。
     2. 只有既有列表里没有的新话题才省略 ref；快通道话题名只是提示，不是既有话题。
-    3. 进行中话题给了全文，已收尾话题只给编号、标题和时间段。blocks 只返回有变化的话题与新增话题，
-       每个话题最多一块；没有变化的话题不要输出。带 ref 的块，bullets 只写本轮新增的要点
-       （程序会追加到该话题原要点之后，不会替换；标题也不会改，不要为改名再写块）；
-       不带 ref 的块是新话题，bullets 写它的全部要点。本轮没有需要修改或新增的话题时，blocks 给 []。
+    3. 进行中话题给了每块的编号和完整内容，已收尾话题给编号、标题、时间段和每块的短摘要。
+       blocks 只返回有变化的话题与新增话题，每个话题最多一块；没有变化的话题不要输出。
+       带 ref 的话题，items 只写新增或修订的块，没写到的块原样保留；不带 ref 的是新话题，items 写它的全部块。
+       改口涉及已收尾话题里的块时，写那个话题的 ref，用 change 修订那一块。
+       本轮没有需要修改或新增的话题时，blocks 给 []。
        本轮讨论的是既有话题之外的新主题时，必须省略 ref 新建话题，不要把它塞进当前话题。
     话题粒度：一个话题只讲一个问题（一个对象 + 一个问题）。讨论转到另一个对象或另一个问题时——
        即使还在同一场会议语境、同一个客户之下——省略 ref，开新话题。判定：如果既有标题
-       已经概括不了新的要点，就开新话题。某个话题带有「已有 N 条、跨 M 分钟」提示时，
-       只有本轮内容仍是同一个问题才写它的 ref。
+       已经概括不了新的内容，就开新话题。某个话题带有「已有 N 条、跨 M 分钟」提示时，
+       只有本轮内容仍是同一个问题才写它的 ref。一个话题的块尽量不超过 12 个，能合并就修订合并。
     4. 顶层 currentRef 每轮都给：既有话题写 ref，本轮新话题写该块的 title；拿不准就省略。
        currentRef 省略时沿用上一轮当前话题；不要为标记当前话题额外复制一个块。
     5. 当前话题只由顶层 currentRef 决定，不要求它排在 blocks 最后；isCurrent 可省略，
        写了就必须与 currentRef 指向同一话题，其他块写 false。当前话题本轮没有变化时不必为它输出块。
-    6. 更新既有要点的状态（annotations、disagreement、revision，例如分歧由 open 变 resolved）：
-       在带 ref 的块里原样重发该要点的完整文字并带上新的字段；程序按文字识别同一条要点，
-       保留原位置，只更新这些字段。文字不同则视为新要点，追加在后面。
-    完整示例（只演示身份、增量与话题粒度；sourceRefs 索引来自该轮新增速记）：
+    完整示例（只演示身份、修订和话题粒度）：
     输入进行中话题：
-    [{"ref":"t1","title":"需求范围","timeRange":"00:00:00–00:01:00","bullets":["首版包含查询能力"]},
-     {"ref":"t2","title":"交付安排","timeRange":"00:01:00–00:02:00","bullets":["交付前完成联调"],"hint":"已有 10 条、跨 9 分钟：只有仍是同一问题才写它的 ref，否则开新话题"}]
-    输入已收尾话题：
-    t3｜权限方案｜00:02:00–00:03:00
-    新增速记：[#0] 联调后还需验收；[#1] 接下来聊培训：培训时间尚未确定。
-    输出（t1 没有变化，不输出；[#0] 仍是交付问题，追加到 t2；[#1] 换成培训问题，标题概括不了，开新话题）：
+    [{"ref":"t1","title":"预算","timeRange":"00:00:00–00:01:00","items":[{"id":"b1","type":"text","text":"预算 80 万"}]},
+     {"ref":"t2","title":"交付安排","timeRange":"00:01:00–00:02:00","items":[{"id":"b2","type":"text","text":"交付前完成联调"}]}]
+    新增速记：[#0] 联调后还需验收；[#1] 更正一下，预算是 40 万；[#2] 接下来聊培训：培训时间尚未确定。
+    输出（[#0] 追加到 t2；[#1] 改口，修订 b1；[#2] 换成培训问题，开新话题）：
     {"blocks":[
-      {"ref":"t2","title":"交付安排","timeRange":"00:01:00–00:04:00","isCurrent":false,"bullets":["联调后还需验收"],"sourceRefs":[{"bulletIndex":0,"segmentIndexes":[0]}]},
-      {"title":"培训安排","timeRange":"00:04:00–00:05:00","isCurrent":true,"bullets":["培训时间尚未确定"],"sourceRefs":[{"bulletIndex":0,"segmentIndexes":[1]}]}
+      {"ref":"t2","title":"交付安排","timeRange":"00:01:00–00:04:00","items":[{"type":"text","text":"联调后还需验收","refs":[0]}]},
+      {"ref":"t1","title":"预算","timeRange":"00:00:00–00:04:00","items":[{"type":"change","id":"b1","text":"预算 40 万","refs":[1]}]},
+      {"title":"培训安排","timeRange":"00:04:00–00:05:00","isCurrent":true,"items":[{"type":"text","text":"培训时间尚未确定","refs":[2]}]}
     ],"currentRef":"培训安排","actionItems":[],"coveredUntil":300}
     actionItems 每轮返回当前全部承诺/待办，改期写进 updates，不静默覆盖旧值。
     deadline 必须逐字保留听到的时限原文；没有听到时限就省略 deadline，禁止补成
@@ -2686,7 +2708,7 @@ extension LiveSummaryFeed {
     原话确有更新时复用它的 id，origin 仍写 manualMark。
     每条新 actionItem 必须有 recordedAt，每条 update 必须有 anchor；两者都用真实
     HH:MM:SS，拿不准就保留上一版原项，不许编时间或输出无时间痕的更新。
-    速记编号只能出现在 sourceRefs 里：bullets、title、viz 的表头与单元格中
+    速记编号只能出现在 refs 里：块的文字、title、图形的表头与单元格中
     一律不得写 [#3]、#3 这类编号，也不得加「来源」「出处」「引用」这类列。
     界面会另有溯源入口，正文里写编号只会干扰阅读。
     """
@@ -2767,7 +2789,7 @@ extension LiveSummaryFeed {
         上一版话题块（进行中话题，含全文）：
         \(openTopics)
 
-        已收尾话题（只有编号、标题、时间段，没有要点；新讨论接回其中某个话题时写它的 ref，bullets 只写新增要点）：
+        已收尾话题（编号、标题、时间段和每块的短摘要；新讨论接回或修订其中某个话题时写它的 ref，items 只写新增或修订的块）：
         \(closedTopics)
 
         快通道判断的当前话题名：\(topicTitle)（仅供参考，不是既有话题，不能作为 ref）。
@@ -2775,7 +2797,7 @@ extension LiveSummaryFeed {
         上一版替你记（更新既有项时必须原样复用 id）：
         \(actions)
 
-        新增速记（sourceRefs 只能引用本段的 [#索引]）：
+        新增速记（refs 只能写本段的 [#索引] 数字）：
         \(transcript)
         """,
       expectsJSON: true
@@ -2899,16 +2921,19 @@ extension LiveSummaryFeed {
   }
 
   fileprivate static func previousTopicsJSON(
-    _ topics: [SummaryTopic], references: [UUID: String], hints: [UUID: String],
+    _ topics: [SummaryTopic], references: [UUID: String], blockReferences: [UUID: String],
+    hints: [UUID: String], shown: (SummaryTopic) -> [SummaryBlock]? = { $0.blocks },
     skeleton: (SummaryVisualization) -> PromptVisualization?
   ) -> String {
     struct PromptTopic: Encodable {
       let title: String
       let timeRange: String
-      let bullets: [String]
+      let bullets: [String]?
       /// 没有图时整个键省略,不写 null——`viz: null` 在输出侧是「移除」的意思,
       /// 输入侧也不要让它出现在没有图的话题上。
       let viz: PromptVisualization?
+      /// 按块组织的话题给每块的编号和完整内容，修订数字和表格前要看到当前值。
+      let items: [SummaryBlockPrompt.Entry]?
       let hint: String?
     }
     let encoder = JSONEncoder()
@@ -2924,8 +2949,9 @@ extension LiveSummaryFeed {
           PromptTopic(
             title: topic.title,
             timeRange: topic.timeRangeLabel,
-            bullets: topic.bullets.map(\.text.plainText),
-            viz: topic.visualizations.first.flatMap(skeleton),
+            bullets: topic.blocks == nil ? topic.bullets.map(\.text.plainText) : nil,
+            viz: topic.blocks == nil ? topic.visualizations.first.flatMap(skeleton) : nil,
+            items: shown(topic).map { SummaryBlockPrompt.entries($0, references: blockReferences) },
             hint: hints[topic.id]
           ))
       else { return nil }
@@ -2938,13 +2964,18 @@ extension LiveSummaryFeed {
 
   /// 已收尾话题的单行紧凑形式:`ref｜标题｜时间段[｜viz 类型·标题]`,不含要点。
   fileprivate static func closedTopicsPrompt(
-    _ topics: [SummaryTopic], references: [UUID: String],
+    _ topics: [SummaryTopic], references: [UUID: String], blockReferences: [UUID: String],
+    shown: (SummaryTopic) -> [SummaryBlock]? = { $0.blocks },
     skeleton: (SummaryVisualization) -> PromptVisualization?
   ) -> String {
     let lines = topics.compactMap { topic -> String? in
       guard let ref = references[topic.id] else { return nil }
       var line = "\(ref)｜\(topic.title)｜\(topic.timeRangeLabel)"
-      if let viz = topic.visualizations.first.flatMap(skeleton) {
+      if let blocks = shown(topic) {
+        // 跨话题改口时要能找到旧值所在的块，只给编号和短摘要控制长度。
+        let brief = SummaryBlockPrompt.brief(blocks, references: blockReferences)
+        if !brief.isEmpty { line += "｜" + brief }
+      } else if let viz = topic.visualizations.first.flatMap(skeleton) {
         line += "｜\(viz.type)·\(viz.title)"
       }
       return line
@@ -2996,6 +3027,7 @@ extension LiveSummaryFeed {
     var rejectedGapBlocks = 0
     var unknownCurrentRefs = 0
     var newTopics = 0
+    var blocks = SummaryBlockStatistics()
   }
 
   fileprivate struct SlowParseResult {
@@ -3149,7 +3181,8 @@ extension LiveSummaryFeed {
     speechStarts: @autoclosure () -> Set<TimeInterval>,
     existing: [SummaryTopic],
     existingActions: [SummaryActionItem],
-    referenceIDs: [String: UUID]
+    referenceIDs: [String: UUID],
+    blockReferenceIDs: [String: UUID] = [:]
   ) throws -> SlowParseResult {
     guard
       let data = jsonData(from: text),
@@ -3227,6 +3260,15 @@ extension LiveSummaryFeed {
         {
           targetID = sameTitle.id
           stats.titleFallbacks += 1
+        }
+        let existingTarget = targetID.flatMap { id in merged.first { $0.id == id } }
+        if block.edits != nil || existingTarget?.blocks != nil {
+          if targetID == nil { stats.newTopics += 1 }
+          return blockTopic(
+            block, existing: existingTarget, title: title, segments: segments,
+            speechStarts: validStarts, references: blockReferenceIDs, actions: parsedActions,
+            flowSourceStarts: &flowSourceStarts, diagnostics: &vizDiagnostics,
+            statistics: &stats.blocks)
         }
         // 话题硬上限:目标话题加上本块的新要点会超过 `topicBulletCap` 条时,本块不再追加给它,
         // 改落到它的续篇(「标题（续）」);续篇不存在就新建。模型对粒度规则不够听话(同一场会
@@ -3381,7 +3423,9 @@ extension LiveSummaryFeed {
         )
       }()
       guard var topic = parsedTopic else { continue }
-      if touchedIDs.contains(topic.id), let previous = merged.first(where: { $0.id == topic.id }) {
+      if topic.blocks == nil, touchedIDs.contains(topic.id),
+        let previous = merged.first(where: { $0.id == topic.id })
+      {
         stats.duplicateRefs += 1
         topic = SummaryTopic(
           id: topic.id, title: topic.title, timeRangeLabel: topic.timeRangeLabel,
@@ -3439,6 +3483,96 @@ extension LiveSummaryFeed {
       touchedIDs: touchedIDs,
       flowSourceStarts: flowSourceStarts
     )
+  }
+
+  /// 按块修订一个话题。话题身份、当前话题和时间段沿用原规则，正文改为宿主核对过的有序块。
+  /// 旧格式回复落到按块组织的话题上时，新要点和图转成新增或修订的块。
+  fileprivate static func blockTopic(
+    _ block: SlowWire.Block, existing: SummaryTopic?, title: String,
+    segments: [TranscriptSegment], speechStarts: Set<TimeInterval>, references: [String: UUID],
+    actions: [SummaryActionItem], flowSourceStarts: inout Set<TimeInterval>,
+    diagnostics: inout [SlowVizDiagnostic], statistics: inout SummaryBlockStatistics
+  ) -> SummaryTopic? {
+    let current = existing?.currentBlocks ?? []
+    let edits = block.edits ?? legacyEdits(block, current: current, references: references)
+    var starts = Set<TimeInterval>()
+    var notes: [SlowVizDiagnostic] = []
+    let applier = SummaryBlockApplier(
+      source: { refs in
+        let picked = refs.compactMap { segments[safe: $0] }
+        guard picked.count == refs.count else { return nil }
+        return .lines(picked.sorted { $0.t0 < $1.t0 })
+      },
+      visualization: { wire, previous in
+        guard case .use(let visualization) = resolveViz(
+          .value(wire), previous: previous, speechStarts: speechStarts,
+          flowSourceStarts: &starts, topicTitle: title, diagnostics: &notes)
+        else { return nil }
+        return visualization
+      },
+      acceptsText: { !isFragmentBullet($0) })
+    let result = applier.apply(edits, to: current, references: references)
+    statistics.add(result.statistics)
+    // 标注和分歧按「显式值胜出、缺省继承」更新，与要点相同。
+    let blocks = result.blocks.map { built -> SummaryBlock in
+      guard let offset = result.produced.first(where: { $0.value == built.id })?.key,
+        let marks = block.itemMarks[safe: offset]
+      else { return built }
+      return built.marked(
+        annotations: marks.annotations.map(makeAnnotations),
+        disagreement: marks.disagreement.flatMap(makeDisagreement))
+    }
+    flowSourceStarts.formUnion(starts)
+    diagnostics += notes
+    // 本轮没有有效修改（空回复、全是坏块）就原样保留，界面和留痕都不刷新。
+    // 明确撤下最后一块时现状清空；新话题没有有效块不建卡。
+    guard blocks != current || existing == nil else { return existing }
+    guard !blocks.isEmpty || existing != nil else { return nil }
+    var annotations = block.annotations.map(makeAnnotations) ?? existing?.annotations ?? []
+    if block.isCurrent == true, !annotations.contains(where: { $0.kind == .inProgress }) {
+      annotations.append(SummaryAnnotation(kind: .inProgress))
+    } else if block.isCurrent == false {
+      annotations.removeAll { $0.kind == .inProgress }
+    }
+    let used = edits.items.compactMap { $0?.refs }.joined()
+    var timeRange = canonicalTimeRange(
+      TextAssetSanitizer.sanitize(block.timeRange), sourceIndexes: Array(used), segments: segments)
+    if let existing {
+      timeRange = reopenedTimeRange(existing: existing.timeRangeLabel, incoming: timeRange)
+    }
+    let outgoingTitle = existing?.title ?? title
+    let topicActions = actions.filter { $0.topicTitle == outgoingTitle }
+    return SummaryTopic(
+      id: existing?.id ?? UUID(), title: outgoingTitle, timeRangeLabel: timeRange, bullets: [],
+      annotations: annotations,
+      revisions: block.revisions?.compactMap(makeRevision) ?? existing?.revisions ?? [],
+      disagreements: block.disagreements?.compactMap(makeDisagreement) ?? existing?.disagreements ?? [],
+      actionItems: topicActions.isEmpty ? (existing?.actionItems ?? []) : topicActions,
+      blocks: blocks)
+  }
+
+  /// 模型偶尔对按块组织的话题仍写 bullets/viz：要点按 sourceRefs 变成新块，图修订第一张图，
+  /// `viz: null` 撤下所有图。没有原话的要点按坏块丢弃。
+  fileprivate static func legacyEdits(
+    _ block: SlowWire.Block, current: [SummaryBlock], references: [String: UUID]
+  ) -> SummaryBlockEdits {
+    var edits = SummaryBlockEdits()
+    for (index, bullet) in block.bullets.enumerated() {
+      let refs = block.sourceRefs.first { $0.bulletIndex == index }?.segmentIndexes ?? []
+      edits.items.append(SummaryBlockWire(type: "text", text: bullet.text, refs: refs))
+    }
+    let names = Dictionary(references.map { ($1, $0) }, uniquingKeysWith: { first, _ in first })
+    let charts = current.filter { $0.visualization != nil }.compactMap { names[$0.id] }
+    switch block.viz {
+    case .value(let wire):
+      let refs = Array(Set(block.sourceRefs.flatMap(\.segmentIndexes))).sorted()
+      edits.items.append(SummaryBlockWire(id: charts.first, type: wire.type.lowercased(), text: nil, refs: refs, visualization: wire))
+    case .explicitNull:
+      edits.retract = charts
+    case .absent, .malformed:
+      break
+    }
+    return edits
   }
 
   /// 一个话题最多这么多条要点,装不下的一轮新要点整块落到它的续篇(`continuationTarget`)。
@@ -3756,7 +3890,8 @@ extension LiveSummaryFeed {
       annotations: annotations,
       revisions: topic.revisions,
       disagreements: topic.disagreements,
-      actionItems: topic.actionItems
+      actionItems: topic.actionItems,
+      blocks: topic.blocks
     )
   }
 
@@ -4477,6 +4612,10 @@ private struct SlowWire: Decodable {
     let revisions: [RevisionWire]?
     let disagreements: [DisagreementWire]?
     let isCurrent: Bool?
+    /// 按块修改（`items` 与 `retract`）。键都不在时是旧格式。
+    let edits: SummaryBlockEdits?
+    /// 同一份 `items` 里一句话的标注和分歧，按下标对应。
+    let itemMarks: [ItemMarksWire]
 
     enum CodingKeys: String, CodingKey {
       case ref
@@ -4489,6 +4628,8 @@ private struct SlowWire: Decodable {
       case revisions
       case disagreements
       case isCurrent
+      case items
+      case retract
     }
 
     init(from decoder: Decoder) throws {
@@ -4498,7 +4639,13 @@ private struct SlowWire: Decodable {
         ?? TopicReferenceWire()
       title = try container.decode(String.self, forKey: .title)
       timeRange = try container.decode(String.self, forKey: .timeRange)
-      bullets = try container.decode([BulletWire].self, forKey: .bullets)
+      edits = SummaryBlockEdits.decode(container, items: .items, retract: .retract)
+      itemMarks = (try? container.decode([ItemMarksWire].self, forKey: .items)) ?? []
+      // 旧格式的块必须有 bullets；按块修改时 bullets 可省略。
+      bullets =
+        edits == nil
+        ? try container.decode([BulletWire].self, forKey: .bullets)
+        : (try? container.decode([BulletWire].self, forKey: .bullets)) ?? []
       sourceRefs =
         (try? container.decode([SourceRefWire].self, forKey: .sourceRefs)) ?? []
       if !container.contains(.viz) {
@@ -4550,6 +4697,20 @@ private struct SlowWire: Decodable {
     droppedBlockCount = lossyBlocks.count - blocks.count
     coveredUntil = flexibleSeconds(from: container, forKey: .coveredUntil)
     actionItems = try? container.decode([ActionItemWire].self, forKey: .actionItems)
+  }
+}
+
+/// 一句话可带的标注和分歧，坏了就当没给。
+private struct ItemMarksWire: Decodable {
+  let annotations: [AnnotationWire]?
+  let disagreement: DisagreementWire?
+
+  private enum CodingKeys: String, CodingKey { case annotations, disagreement }
+
+  init(from decoder: Decoder) {
+    let container = try? decoder.container(keyedBy: CodingKeys.self)
+    annotations = try? container?.decode([AnnotationWire].self, forKey: .annotations)
+    disagreement = try? container?.decode(DisagreementWire.self, forKey: .disagreement)
   }
 }
 

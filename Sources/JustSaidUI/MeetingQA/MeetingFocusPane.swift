@@ -98,7 +98,7 @@ private struct FocusReadingSession: View {
     let visible = reading?.visible(under: controller.policy) ?? item
     let pending = controller.unseen.contains(item.id)
     let awaitingJudgment = item.pausedAt == nil && visible.revisions.isEmpty
-      && controller.running.contains(item.id)
+      && (visible.blocks ?? []).isEmpty && controller.running.contains(item.id)
     ScrollViewReader { proxy in
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         if item.pausedAt != nil || pending || held != nil || awaitingJudgment {
@@ -141,7 +141,9 @@ private struct FocusReadingSession: View {
       if let held, !visible.revisions.contains(where: { $0.id == held }) { self.held = nil }
     }
     .onChange(of: item, initial: true) { _, new in
-      let empty = reading.map { $0.events.isEmpty && $0.revisions.isEmpty && $0.details.isEmpty } ?? true
+      let empty = reading.map {
+        $0.events.isEmpty && $0.revisions.isEmpty && $0.details.isEmpty && ($0.blocks ?? []).isEmpty
+      } ?? true
       let removed = visible.events.count > new.events.count || visible.revisions.count > new.revisions.count
         || visible.details.count > new.details.count
       if empty || removed {

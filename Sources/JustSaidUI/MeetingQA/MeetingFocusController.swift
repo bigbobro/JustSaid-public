@@ -284,7 +284,9 @@ final class MeetingFocusController: ObservableObject {
     let old = originals[index]
     var updated = result
     if old.title != old.intent { updated.title = old.title }
-    if old.revisions != updated.revisions || old.events != updated.events || old.details != updated.details {
+    if old.blocks != updated.blocks || old.revisions != updated.revisions || old.events != updated.events
+      || old.details != updated.details
+    {
       unseen.insert(result.id)
     }
     originals[index] = updated

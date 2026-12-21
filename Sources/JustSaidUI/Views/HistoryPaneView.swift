@@ -568,7 +568,34 @@ struct SummaryTopicCardView: View {
   private var bodyColor: Color { Tokens.V1.Color.content }
 
   /// 会中时码对齐阅读列右缘。会后文字限宽，图形仍使用整栏。
-  private var content: some View {
+  @ViewBuilder private var content: some View {
+    if let blocks = topic.blocks {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+        SummaryBlocksView(
+          blocks: blocks, fontSize: fontSize, textColor: bodyColor,
+          textMeasure: isFlat ? .infinity : Tokens.V1.Size.readingMeasure,
+          openSourceID: $openSourceBulletID, hiddenChart: shownChart,
+          onSaveSourceAsNote: onSaveSourceAsNote, onJumpToTranscript: onJumpToTranscript,
+          onExcludeBulletAnchor: onExcludeBulletAnchor)
+        topicTraces
+      }
+    } else {
+      legacyContent
+    }
+  }
+
+  @ViewBuilder private var topicTraces: some View {
+    ForEach(topic.revisions) { revision in
+      TopicRevisionView(revision: revision, onJumpToTranscript: onJumpToTranscript)
+        .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+    }
+    ForEach(topic.disagreements) { disagreement in
+      DisagreementTraceView(disagreement: disagreement, onJumpToTranscript: onJumpToTranscript)
+        .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+    }
+  }
+
+  private var legacyContent: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       ForEach(topic.bullets) { bullet in
         BulletRow(
@@ -619,8 +646,10 @@ extension Tokens.CardTier {
   }
 }
 
-private struct BulletRow: View {
+struct BulletRow: View {
   let bullet: SummaryBullet
+  /// 行首的额外类型标签，例如原生块的「推断」。
+  var typeTag: String? = nil
   let fontSize: CGFloat
   var textColor: Color = Tokens.V1.Color.ink2
   let isSourceOpen: Bool
@@ -644,6 +673,7 @@ private struct BulletRow: View {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
           HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
             // 类型在行首(ui-polish E-06)。
+            if let typeTag { RecapTypeTag(label: typeTag) }
             ForEach(bullet.annotations.filter(\.kind.isMarkType)) { annotation in
               SummaryMarkerBadge(kind: annotation.kind, label: annotation.label)
             }
@@ -739,7 +769,11 @@ private struct WrappingBulletText: View {
               onJumpToTranscript: {
                 onJumpToTranscript(sourceRef.transcriptAnchor)
                 onToggleSource()
-              }
+              },
+              onJumpToLine: sourceRef.lines.count > 1 ? { time in
+                onJumpToTranscript(time)
+                onToggleSource()
+              } : nil
             )
           }
           .help("展开查看原话，或保存为补充记录")

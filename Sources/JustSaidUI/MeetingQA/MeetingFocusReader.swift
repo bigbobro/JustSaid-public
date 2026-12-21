@@ -72,6 +72,7 @@ struct MeetingFocusReader: View {
   @Binding var held: UUID?
   var awaitingJudgment = false
   @State private var section = Section.fields
+  @State private var openSourceID: UUID?
   private enum Section: String { case fields, history, events }
 
   private var judgment: FocusEntry? {
@@ -91,16 +92,16 @@ struct MeetingFocusReader: View {
       if item.intent != item.title {
         Text(item.intent).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
       }
-      if let judgment {
-        synthesis(judgment)
-      } else if !awaitingJudgment || !item.events.isEmpty {
-        Text(item.events.isEmpty ? "还没有相关发言" : "暂时还不能下结论")
-          .font(Tokens.V1.Text.strong.font)
-      }
-      if archived {
-        archive
+      if let blocks = item.blocks {
+        // 按块组织的视角：块的种类、顺序和分组来自内容，会中和会后共用。
+        if blocks.isEmpty, !awaitingJudgment {
+          Text("还没有相关发言").font(Tokens.V1.Text.strong.font)
+        }
+        SummaryBlocksView(
+          blocks: blocks, fontSize: textScale.size(Tokens.V1.Text.body.size),
+          openSourceID: $openSourceID, onJumpToTranscript: onJump)
       } else {
-        live
+        legacy
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -108,6 +109,21 @@ struct MeetingFocusReader: View {
     .font(Tokens.V1.Text.body.font)
     .fixedSize(horizontal: false, vertical: true)
     .runtimeAccessibilityIdentifier("focus.reader")
+  }
+
+  /// 旧版本留下的视角：判断加条件、判断变化和相关记录。
+  @ViewBuilder private var legacy: some View {
+    if let judgment {
+      synthesis(judgment)
+    } else if !awaitingJudgment || !item.events.isEmpty {
+      Text(item.events.isEmpty ? "还没有相关发言" : "暂时还不能下结论")
+        .font(Tokens.V1.Text.strong.font)
+    }
+    if archived {
+      archive
+    } else {
+      live
+    }
   }
 
   private func synthesis(_ entry: FocusEntry) -> some View {
