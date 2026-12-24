@@ -87,7 +87,7 @@ package struct MeetingFocusArchive: Codable, Sendable {
     self.items = items
   }
 
-  private static func file(_ paths: MeetingPaths) -> URL {
+  static func file(_ paths: MeetingPaths) -> URL {
     paths.directory.appendingPathComponent("focus.json")
   }
 

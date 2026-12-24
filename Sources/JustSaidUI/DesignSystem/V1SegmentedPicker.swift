@@ -25,6 +25,8 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
   /// 等分撑满容器宽度,对应设计系统的 `.seg-fill`。面板里放不下时,
   /// 按内容宽排会把「今天」压成省略号;等分则四格一起变窄,全部可读。
   private let fills: Bool
+  /// 只画图标，给放不下字的窄处；选项没有图标时照旧写字。悬停提示和读屏名仍是全名。
+  private let iconOnly: Bool
   private let style: Style
   private let segmentHeight: CGFloat
   private let optionIdentifier: (Value) -> String?
@@ -41,6 +43,7 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
 
   public init(
     _ label: String, selection: Binding<Value>, options: [Option], fills: Bool = false,
+    iconOnly: Bool = false,
     style: Style = .standard,
     segmentHeight: CGFloat? = nil,
     optionIdentifier: @escaping (Value) -> String? = { _ in nil },
@@ -51,6 +54,7 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
     _selection = selection
     self.options = options
     self.fills = fills
+    self.iconOnly = iconOnly
     self.style = style
     self.segmentHeight = segmentHeight ?? (Tokens.V1.Size.control - Tokens.V1.Space.s2xs)
     self.optionIdentifier = optionIdentifier
@@ -66,7 +70,6 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
     }
     .padding(Tokens.V1.Space.s3xs)
     .modifier(TrackSurface(glass: style != .standard))
-    .opacity(isEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
     .accessibilityElement(children: .contain)
     .accessibilityLabel(label)
   }
@@ -77,7 +80,7 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
       selection = option.value
     } label: {
       // 每一格都按加粗后的字宽占位,看得见的字叠在上面:选中只换字重和颜色,不改布局。
-      // 原来直接给字换字重,选中「Auto」比不选宽 1 点,整组跟着变宽,首页左边的
+      // 原来直接给字换字重,选中比不选宽 1 点,整组跟着变宽,首页左边的
       // 「语言」标签一起挪(owner 2026-10-03,build 1169)。
       segmentLabel(option)
         .font(.system(size: textSize, weight: .semibold))
@@ -89,9 +92,9 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
             .font(
               .system(
                 size: textSize,
-                weight: selected ? .semibold : .medium)
+                weight: selected && isEnabled ? .semibold : .medium)
             )
-            .foregroundStyle(selected ? selectedInk : Tokens.V1.Color.ink2)
+            .foregroundStyle(ink(selected: selected, enabled: optionEnabled(option.value)))
             .lineLimit(1)
         }
         .padding(.horizontal, fills ? Tokens.V1.Space.xs : Tokens.V1.Space.sm)
@@ -116,7 +119,7 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm, style: .continuous))
     }
-    .buttonStyle(.plain)
+    .buttonStyle(SegmentButtonStyle())
     // 标签里有一份隐藏的占位字和一份看得见的字,无障碍名直接写死成选项名,只读一次。
     .accessibilityLabel(option.title)
     .disabled(!optionEnabled(option.value))
@@ -127,7 +130,7 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
         hovered = nil
       }
     }
-    .modifier(SegmentHelp(text: optionHelp(option.value)))
+    .modifier(SegmentHelp(text: optionHelp(option.value) ?? (iconOnly ? option.title : nil)))
     .accessibilityAddTraits(selected ? [.isSelected] : [])
     .modifier(SegmentRuntimeIdentifier(identifier: optionIdentifier(option.value)))
   }
@@ -137,7 +140,7 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
     if let symbol = option.systemImage {
       HStack(spacing: Tokens.V1.Space.s2xs) {
         Image(systemName: symbol)
-        Text(option.title)
+        if !iconOnly { Text(option.title) }
       }
     } else {
       Text(option.title)
@@ -147,6 +150,12 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
   private var textSize: CGFloat {
     segmentHeight > Tokens.V1.Size.control - Tokens.V1.Space.s2xs
       ? Tokens.V1.Text.label.size : Tokens.V1.Text.meta.size
+  }
+
+  /// 整组置灰，或单独一格不能选。
+  private func ink(selected: Bool, enabled: Bool) -> Color {
+    guard isEnabled, enabled else { return Tokens.V1.Color.disabledInk }
+    return selected ? selectedInk : Tokens.V1.Color.ink2
   }
 
   private var selectedInk: Color {
@@ -159,6 +168,8 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
 
   /// 标准样式用 `segment-selected`：深色下比 paper-3 轨道亮一档，看得出哪格选中（ui-polish D-08）。
   private var selectedFill: Color {
+    // 整组置灰时选中格只留一点浅底，不描边、不加重。
+    guard isEnabled else { return Tokens.V1.Color.segmentSelectedDisabled }
     switch style {
     case .standard: return Tokens.V1.Color.segmentSelected
     case .accentFill: return Tokens.V1.Color.accent
@@ -167,6 +178,7 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
   }
 
   private var selectedEdge: Color {
+    guard isEnabled else { return .clear }
     switch style {
     case .standard: return Tokens.V1.Color.rule
     case .accentFill: return .clear
@@ -176,6 +188,13 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
 
   private var selectedEdgeWidth: CGFloat {
     style == .accentOutline ? Tokens.V1.Size.focusWidth : Tokens.V1.Size.controlRuleWidth
+  }
+}
+
+/// 系统的 `.plain` 在置灰时自己再淡一次，和这里的颜色叠起来就读不清了。
+struct SegmentButtonStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label.opacity(configuration.isPressed ? Tokens.V1.Feedback.pressedOpacity : 1)
   }
 }
 

@@ -41,7 +41,7 @@ struct MeetingQASnapshot {
   var speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:]
 }
 
-/// 一场会一个控制器(会中问答,10-09 实验性)。由 `MeetingQAControllerRegistry` 按会议目录持有,
+/// 一场会一个控制器(会中问答)。由 `MeetingQAControllerRegistry` 按会议目录持有,
 /// 切页签、切到会议库、主窗重建都不丢;换场时整个换掉。
 @MainActor
 final class MeetingQAController: ObservableObject {
@@ -51,6 +51,8 @@ final class MeetingQAController: ObservableObject {
   @Published private(set) var focusToken = 0
   /// 这一问会不会带上历史纪要;决定预置问题里多不多「上次会留了哪些事没了结？」。
   @Published private(set) var hasPastMinutes = false
+  /// 问答和视角共用的那一路缺什么;nil = 能用或暂时判断不了。
+  @Published private(set) var missingSetup: LLMRecoveryAdvice?
   /// 每一问取模型客户端的地方。验证程序换成离线桩,生产不改。
   var makeClient: ((ProviderSettingsStore) throws -> any LLMClient)?
   let focus = MeetingFocusController()
@@ -80,21 +82,33 @@ final class MeetingQAController: ObservableObject {
     items.contains { if case .turn = $0 { return true } else { return false } }
   }
 
+  /// 能不能发新的一问。正在答、或缺渠道、模型、密钥时不能;输入框照常可打字。
+  var canAsk: Bool { !isAnswering && missingSetup == nil }
+
   func requestFocus() {
     focusToken += 1
   }
 
-  /// 送出输入框里的问题。正在答时不送(输入框照常可打字)。
+  /// 重新判断缺不缺东西。换了离线桩就不查真的配置。
+  func refreshSetup(settings: ProviderSettingsStore) async {
+    let found = makeClient == nil ? await settings.missingSetup(for: .meetingQA, feature: .meetingQA) : nil
+    guard !Task.isCancelled else { return }
+    let resolved = missingSetup != nil && found == nil
+    if found != missingSetup { missingSetup = found }
+    if resolved { focus.resumeAfterSetup() }
+  }
+
+  /// 送出输入框里的问题。`canAsk` 为假时不送,字留在输入框里。
   func submitDraft(snapshot: MeetingQASnapshot, settings: ProviderSettingsStore) {
     let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard accepts(snapshot), !question.isEmpty, !isAnswering else { return }
+    guard accepts(snapshot), !question.isEmpty, canAsk else { return }
     draft = ""
     ask(question, snapshot: snapshot, settings: settings)
   }
 
-  /// 直接发一问(预置问题走这里,不碰输入框里打了一半的字)。正在答时不送。
+  /// 直接发一问(预置问题走这里,不碰输入框里打了一半的字)。`canAsk` 为假时不送。
   func ask(_ question: String, snapshot: MeetingQASnapshot, settings: ProviderSettingsStore) {
-    guard accepts(snapshot), !question.isEmpty, !isAnswering else { return }
+    guard accepts(snapshot), !question.isEmpty, canAsk else { return }
     let turn = MeetingQATurn(
       id: UUID(), question: question, askedAt: elapsed(snapshot), state: .answering(partial: ""))
     items.append(.turn(turn))
@@ -226,7 +240,10 @@ final class MeetingQAController: ObservableObject {
     items[index] = .turn(turn)
     session.record(
       MeetingQAExchange(
-        question: question, answer: answer.body, hasWebCitations: !answer.webCitations.isEmpty))
+        question: question, answer: answer.body, hasWebCitations: !answer.webCitations.isEmpty,
+        citedTimes: answer.sources.compactMap { source in
+          if case .thisMeeting(let seconds) = source { seconds } else { nil }
+        }))
     task = nil
   }
 

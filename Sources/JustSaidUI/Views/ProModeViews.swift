@@ -154,7 +154,6 @@ public struct ModelSwitchRowContent: View {
   let onCancel: () -> Void
   /// 重新下载这项模型(「修复」,以及模型已在时的「重试」)。
   let onPrepare: () -> Void
-  @Environment(\.settingsCardLayout) private var cardLayout
 
   public init(
     kind: ModelSwitchRowKind, state: ProModeSwitchState,
@@ -202,7 +201,6 @@ public struct ModelSwitchRowContent: View {
       if state.showsProgress {
         // 同首页「正在准备本机模型」那条:知道总量画确定进度,不知道画不定进度;不显示百分比。
         SettingsProgressBar(fraction: state.progress)
-          .padding(.horizontal, cardLayout ? Tokens.V1.Space.md : Tokens.V1.Space.sm)
           .padding(.bottom, Tokens.V1.Space.xs)
           .runtimeAccessibilityIdentifier("\(id).progress")
       }
@@ -233,7 +231,7 @@ public struct ModelSwitchRowContent: View {
 }
 
 /// 会中 Pro 模式那一句(PR-10):中性级,不自动收起,散会消失。
-/// 「Pro 模型需要修复」那句跟一颗文字动作「去设置」,打开设置 › 模型与服务(ui-polish A-20);
+/// 「Pro 模型需要修复」那句跟一颗描边「去设置」,打开设置 › 模型与服务(ui-polish A-20);
 /// 「已改用标准识别继续」没有按钮。public 是为了截图装置把它和其他提示摆在一起。
 public struct ProModeNotice: View {
   public static let needsRepairText = "本场使用标准识别：Pro 模型需要修复"
@@ -253,11 +251,8 @@ public struct ProModeNotice: View {
       text: fellBack ? Self.fellBackText : Self.needsRepairText
     ) {
       if !fellBack, let onOpenSettings {
-        // 和其他提示条的动作同一种:文字动作、加粗,中性级用墨青(同语言错配「本场改用英语」)。
         Button("去设置", action: onOpenSettings)
-          .buttonStyle(.textAction)
-          .fontWeight(.semibold)
-          .foregroundStyle(Tokens.V1.Color.accent)
+          .buttonStyle(.v1Outline)
           .runtimeAccessibilityIdentifier("banner.pro-standard-needs-repair.open-settings")
       }
     }

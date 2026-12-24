@@ -365,6 +365,25 @@ public enum SummaryMarkdownRenderer {
       "",
     ]
 
+    lines += topicLines(topics)
+
+    return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+      + "\n"
+  }
+
+  /// 一版会中总结的正文，去掉从闲聊写出来的。没有要去掉的就原样返回盘上那份，全去掉了就是空的。
+  package static func content(of snapshot: MeetingSummarySnapshot, excluding policy: ExclusionPolicy) -> String {
+    let topics = snapshot.structuredTopics ?? topics(fromHistorySnapshot: snapshot.content)
+    let kept = policy.filterTopics(topics)
+    guard kept != topics else { return snapshot.content }
+    guard !kept.isEmpty else { return "" }
+    let header = snapshot.content.components(separatedBy: "\n").prefix { !$0.hasPrefix("## ") }
+    return (header + topicLines(kept)).joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+      + "\n"
+  }
+
+  private static func topicLines(_ topics: [SummaryTopic]) -> [String] {
+    var lines: [String] = []
     for topic in topics {
       lines.append("## \(TextAssetSanitizer.sanitize(topic.title))")
       lines.append("")
@@ -381,9 +400,7 @@ public enum SummaryMarkdownRenderer {
         lines.append("")
       }
     }
-
-    return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-      + "\n"
+    return lines
   }
 
   public static func chapters(_ topics: [SummaryTopic]) -> String {

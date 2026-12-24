@@ -3,16 +3,19 @@ import SwiftUI
 /// 侧栏只调整工作区的可用宽度。窄窗临时展开时，正文保留原尺寸与滚动位置。
 struct WorkspaceRailLayout {
   var width: CGFloat = Tokens.V1.Size.railWidth
+  /// 收起盖在页面上的侧栏，不改偏好。选页、进会议都先调它。
   var dismissPreview: @MainActor () -> Void = {}
+  /// 轨底的侧栏开关和「显示」菜单走的是这一个，不经过 `dismissPreview`。
+  var toggle: @MainActor () -> Void = {}
   var expanded: Bool { width > Tokens.V1.Size.railWidth }
+  /// 图标格的左缘：收起时格子在轨里居中，展开时留在原处。
+  var itemInset: CGFloat { (Tokens.V1.Size.railWidth - Tokens.V1.Size.railItem.width) / 2 }
+  /// 最窄的三档（148、152、156）右边距收到 12，「收起侧栏」四个字才放得下。
+  private var trailingInset: CGFloat {
+    width < Tokens.V1.Size.railExpandedMin + Tokens.V1.Space.sm ? Tokens.V1.Space.sm : itemInset
+  }
   var itemWidth: CGFloat {
-    expanded ? width - Tokens.V1.Space.sm * 2 : Tokens.V1.Size.railItem.width
-  }
-  var iconSize: CGFloat {
-    expanded ? Tokens.V1.Size.railLabelIcon : Tokens.V1.Size.railCompactIcon
-  }
-  var itemHeight: CGFloat {
-    expanded ? Tokens.V1.Size.railExpandedRow : Tokens.V1.Size.railItem.height
+    expanded ? width - itemInset - trailingInset : Tokens.V1.Size.railItem.width
   }
 }
 
@@ -20,46 +23,23 @@ private enum WorkspaceRailKey: EnvironmentKey {
   static var defaultValue: WorkspaceRailLayout { WorkspaceRailLayout() }
 }
 
-private enum RailToggleInsetKey: EnvironmentKey {
-  static let defaultValue: CGFloat = 0
-}
-
 extension EnvironmentValues {
-  var railToggleInset: CGFloat {
-    get { self[RailToggleInsetKey.self] }
-    set { self[RailToggleInsetKey.self] = newValue }
-  }
-
   var workspaceRail: WorkspaceRailLayout {
     get { self[WorkspaceRailKey.self] }
     set { self[WorkspaceRailKey.self] = newValue }
   }
 }
 
-extension View {
-  /// 只有窗口顶边的第一行需要给侧栏开关留位，独立页面与其余正文沿用自己的页边。
-  func reservingRailToggle(_ enabled: Bool = true) -> some View {
-    modifier(RailToggleInset(enabled: enabled))
-  }
-}
-
-private struct RailToggleInset: ViewModifier {
-  @Environment(\.railToggleInset) private var inset
-
-  let enabled: Bool
-
-  func body(content: Content) -> some View {
-    content.padding(.leading, enabled ? inset : 0)
-  }
-}
-
 struct AppShellView<Rail: View, Content: View>: View {
+  /// 「显示」菜单的一次开合请求；处理完在这里清掉。
+  var toggleRequest: Binding<Bool> = .constant(false)
+  /// 侧栏此刻画成展开还是收起，菜单按它换字；外壳不在窗口里时报 nil。
+  var onExpandedChange: (Bool?) -> Void = { _ in }
   @ViewBuilder let rail: () -> Rail
   @ViewBuilder let content: () -> Content
-  @AppStorage("justsaid.rail.expanded") private var prefersExpanded = true
+  @AppStorage("justsaid.rail.expanded") private var prefersExpanded = false
   @FocusState private var previewHasFocus: Bool
   @State private var previewing = false
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     GeometryReader { proxy in
@@ -74,31 +54,22 @@ struct AppShellView<Rail: View, Content: View>: View {
         Tokens.V1.Size.railExpandedMin, min(budget, Tokens.V1.Size.railExpandedMax, preferred))
       let layout = WorkspaceRailLayout(
         width: expanded ? (narrow ? Tokens.V1.Size.railExpandedMax : width) : Tokens.V1.Size.railWidth,
-        dismissPreview: { previewing = false })
-      // 窄窗预览只覆盖正文，不能改变它的顶栏位置。
-      let inlineWidth = narrow ? Tokens.V1.Size.railWidth : layout.width
-      let toggleInset = inlineWidth == Tokens.V1.Size.railWidth ? Tokens.V1.Size.control : 0
+        dismissPreview: { previewing = false },
+        toggle: { if narrow { previewing.toggle() } else { prefersExpanded.toggle() } })
       HStack(spacing: 0) {
         rail()
           .environment(\.workspaceRail, layout)
-          .padding(.top, Tokens.V1.Size.barHeight + Tokens.V1.Space.lg)
           .frame(width: layout.width)
           .frame(maxHeight: .infinity)
-          .background(expanded ? Tokens.V1.Color.rail : Tokens.V1.Color.paper)
-          .overlay(alignment: .trailing) {
-            if !expanded {
-              Rectangle().fill(Tokens.V1.Color.rule)
-                .frame(width: Tokens.V1.Size.controlRuleWidth)
-                .padding(.top, Tokens.V1.Size.barHeight)
-            }
-          }
+          // 同 `surfaceBackground`。窄窗里侧栏盖在遮罩上时才接收点击，不然点侧栏的空白会落到遮罩，把自己收起来。
+          .background { Tokens.V1.Color.railTint.allowsHitTesting(narrow && previewing) }
           .runtimeAccessibilityIdentifier("app.rail")
           .runtimeAccessibilityIdentifier("cockpit.rail")
-          .frame(width: inlineWidth, alignment: .leading)
+          // 窄窗里展开的侧栏只盖住正文，不能改变正文的位置。
+          .frame(width: narrow ? Tokens.V1.Size.railWidth : layout.width, alignment: .leading)
           .zIndex(1)
 
         content()
-          .environment(\.railToggleInset, toggleInset)
           .accessibilityHidden(true, isEnabled: narrow && previewing)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .overlay {
@@ -110,75 +81,27 @@ struct AppShellView<Rail: View, Content: View>: View {
               .focusable()
               .focusEffectDisabled()
               .focused($previewHasFocus)
-              .onAppear { previewHasFocus = true }
+              .focusedOnAppear($previewHasFocus)
               .onExitCommand { previewing = false }
               .keyboardShortcut(.cancelAction)
               .accessibilityHidden(true)
             }
           }
       }
-      .overlay(alignment: .topLeading) {
-        // 展开时品牌占据系统按钮与开关之间的空间。收起时，页名接到开关右侧。
-        let fullBrand = expanded && layout.width == Tokens.V1.Size.railExpandedMax
-        let compactBrand = layout.width == Tokens.V1.Size.railExpandedMin
-        HStack(spacing: Tokens.V1.Space.s2xs) {
-          if expanded {
-            brand
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .transition(
-                reduceMotion ? .identity : .asymmetric(
-                  insertion: .opacity.animation(.easeOut(duration: Tokens.V1.Motion.fast)),
-                  removal: .identity))
-          }
-          toggle(expanded: expanded, narrow: narrow)
-        }
-        .padding(.leading, Tokens.V1.Size.railWidth + (fullBrand ? Tokens.V1.Space.md : Tokens.V1.Space.xs))
-        .padding(.trailing, compactBrand ? Tokens.V1.Space.s2xs : Tokens.V1.Space.xs)
-        .frame(width: expanded ? layout.width : nil, height: Tokens.V1.Size.barHeight, alignment: .leading)
-      }
       .onChange(of: narrow) { _, _ in previewing = false }
-    }
-    .background(Tokens.V1.Color.paper)
-    // 系统控制、品牌与页面顶栏共享窗口的第一行。
-    .ignoresSafeArea(.container, edges: .top)
-    .runtimeAccessibilityIdentifier("app.shell")
-  }
-
-  private var brand: some View {
-    let side = Tokens.V1.Size.railMark
-    let mark = BrandMark()
-      .scaleEffect(side / Tokens.V1.Size.railBrand)
-      .frame(width: side, height: side)
-    let name = Text("JustSaid").font(Tokens.V1.Text.strong.font).fixedSize()
-    return ViewThatFits(in: .horizontal) {
-      HStack(spacing: Tokens.V1.Space.s2xs) { mark; name }
-        .fixedSize()
-      name
-      mark
-    }
-    .foregroundStyle(Tokens.V1.Color.ink)
-    .help("JustSaid  \(ProviderSettingsView.buildLabel)")
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel("JustSaid,版本 \(ProviderSettingsView.buildLabel)")
-    .runtimeAccessibilityIdentifier("app.rail.brand")
-  }
-
-  private func toggle(expanded: Bool, narrow: Bool) -> some View {
-    let title = expanded ? "收起侧栏" : "展开侧栏"
-    return Button {
-      if narrow {
-        previewing.toggle()
-      } else {
-        prefersExpanded.toggle()
+      // 关掉主窗再打开时也要重新回报，所以不靠 onChange 的首次触发。
+      .onAppear { onExpandedChange(expanded) }
+      .onChange(of: expanded) { _, expanded in onExpandedChange(expanded) }
+      .onChange(of: toggleRequest.wrappedValue) { _, requested in
+        guard requested else { return }
+        toggleRequest.wrappedValue = false
+        layout.toggle()
       }
-    } label: {
-      Image(systemName: "sidebar.left")
-        .font(.system(size: Tokens.V1.Size.railLabelIcon))
-        .foregroundStyle(Tokens.V1.Color.ink3)
     }
-    .buttonStyle(.v1Icon)
-    .help(title)
-    .accessibilityLabel(title)
-    .runtimeAccessibilityIdentifier("app.rail.toggle")
+    .surfaceBackground(Tokens.V1.Color.paper)
+    // 系统窗口按钮落在轨顶，页面内容顶到窗口顶。
+    .ignoresSafeArea(.container, edges: .top)
+    .onDisappear { onExpandedChange(nil) }
+    .runtimeAccessibilityIdentifier("app.shell")
   }
 }

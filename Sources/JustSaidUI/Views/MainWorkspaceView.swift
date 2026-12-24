@@ -30,7 +30,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   /// 本视图只转交、不读它的发布值，列表由 `NotesPaneView` 观察。
   private var notesController: NotesController { appCoordinator.notesController }
 
-  /// 保留既有 Bool 兼容字段；App 冷启动仍复位为 false，固定模式只存在本窗口实例。
+  /// 保留既有 Bool 兼容字段；App 冷启动复位为 true，固定模式只存在本窗口实例。
   @AppStorage("justsaid.transcriptExpanded") var isTranscriptExpanded = false
   /// 转写区呈现用的片段：`liveSegments` 是原始双录记录（原样落盘，保证证据完整），
   /// 界面上则去掉麦克风把扬声器录进去产生的回声副本，否则每句话都会出现两遍。
@@ -44,6 +44,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   @StateObject private var dictionaryPane: DictionaryPaneModel
   @State var isConfirmingDiscard = false
   @State var isShowingChapterDirectory = false
+  @State var isShowingReadingOptions = false
   @State var meetingTitleDraft = ""
   /// 开会前在首页入口卡上填的客户 / 项目(owner 2026-09-21 批的首页参考稿:开会前就知道
   /// 这场是谁的,原来只能进会议库事后补)。开会成功后写进这场的 meeting.json,随即清空。
@@ -54,6 +55,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   @State var meetingTitle = "会议"
   @State var scrollRequest: UUID?
   @State private var transcriptPresentation: LiveTranscriptPresentationState
+  /// 会中转写是不是单独一列，由排布层回报。
+  @State private var isTranscriptBeside = false
 
   @AppStorage(TextScale.defaultsKey) private var textScaleRawValue = TextScale.standard.rawValue
   /// 语言错配提示(P2-b):速记检测语言与所选不符时置为检测语言,首中即定格,
@@ -69,6 +72,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   @State var exclusionRanges: [ExcludedRange] = []
   /// 排除写入失败的内联提示;走与降级细带同一视觉语言,不打断录音。
   @State var exclusionError: String?
+  /// 右键排除刚加的那条，回执还在时有值。
+  @State var exclusionReceipt: UUID?
   /// 「还有 N 条提示」展开了没有。刻意**不**在新提示进来时自动展开——
   /// 自动展开等于替用户决定他现在该被打断(设计系统「做成什么感觉」第 2 条)。
   @State var isShowingAllNotices = false
@@ -84,11 +89,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   /// 这里只服务状态条的时长显示与超时轻提醒。
   @State var microphonePausedAt: Date?
 
-  /// 顶栏「会议库 · N 场」;由 MeetingLibraryView reload 回写。
-  @State var libraryMeetingCount = 0
-  @State var libraryFilterAction: (() -> Void)?
-  /// 筛选面板当前是否展开,供顶栏那颗开关显示按下态。
-  @State var libraryFilterPanelShown = true
   @State var libraryImportAction: (() -> Void)?
   @State var preparationSessionActive = false
   @State var preparationDismissed = false
@@ -116,7 +116,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         store: dictionaryStore, meetingStore: appCoordinator.meetingStore,
         harvestIgnoreStore: HarvestIgnoreStore(
           fileURL: dictionaryStore.fileURL
-            .deletingLastPathComponent().appendingPathComponent("dictionary-harvest-ignored.json")))
+            .deletingLastPathComponent().appendingPathComponent("dictionary-harvest-ignored.json"),
+          conflicts: dictionaryStore.conflicts))
     )
     _transcriptPresentation = State(
       initialValue: LiveTranscriptPresentationState(
@@ -137,11 +138,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     )
   }
 
-  /// 录制链路活跃(recording/stopping):与工具栏录制态分支同一判定。
-  private var isRecordingActive: Bool {
-    recordingSession.phase == .recording || recordingSession.phase == .stopping
-  }
-
   /// G4(08-15):驾驶舱空态的相位分组,与工具栏主按钮同一口径——
   /// starting/recording/stopping = 会话活跃(空态保留「正在听…」);
   /// idle/completed/failed = 非录制(空态换「未在录制」+「开始记录」)。
@@ -151,20 +147,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       return true
     case .idle, .completed, .failed:
       return false
-    }
-  }
-
-  /// R1:录制中身处会议库——切换钮升级为「返回驾驶舱」强调入口。
-  var isReturnToCockpit: Bool {
-    appCoordinator.workspaceMode == .library && isRecordingActive
-  }
-
-  /// R2' 短标签(08-09 第二轮):语言 UI 统一只显示「Auto/中/英」。
-  func shortLabel(for language: MeetingLanguage) -> String {
-    switch language {
-    case .auto: return "Auto"
-    case .chinese: return "中"
-    case .english: return "英"
     }
   }
 
@@ -248,6 +230,10 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     // 整个会议库的时间集体挪位是坏体验(owner 2026-09-21)。
     applyWorkspaceSheets(workspaceRoot)
       .timeZoneDriftPrompt(appCoordinator.displayTimeZone)
+      // 首页给下一场填的客户、项目，不换的话一开会又写回旧名。
+      .onReceive(appCoordinator.tagRename.swaps) { swap in
+        if swap.movesDrafts { swap.apply(client: &meetingClientDraft, project: &meetingProjectDraft) }
+      }
   }
 
   /// 设置是壳里的一页,不是弹窗(F2 设计:它的左边就是图标轨)。
@@ -280,7 +266,10 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
 
   var workspaceRoot: some View {
     // 主导航和录制控件共用唯一图标轨，切页不改变录制生命周期。
-    AppShellView {
+    AppShellView(
+      toggleRequest: $appCoordinator.pendingRailToggleRequest,
+      onExpandedChange: { appCoordinator.isRailExpanded = $0 }
+    ) {
       AppRailView(
         coordinator: appCoordinator,
         session: recordingSession,
@@ -303,6 +292,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
             .opacity(appCoordinator.workspaceMode == .cockpit ? 1 : 0)
             .allowsHitTesting(appCoordinator.workspaceMode == .cockpit)
             .accessibilityHidden(appCoordinator.workspaceMode != .cockpit)
+            .keepsFocusWhileHidden(appCoordinator.workspaceMode != .cockpit)
           Group {
             switch appCoordinator.workspaceMode {
             case .home:
@@ -315,10 +305,14 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
                 capabilityID: visiblePreparationCapabilityID,
                 discarding: isDiscardingMeeting, onStart: startMeeting
               ) {
-                // 首页与驾驶舱/会议库共用同一个仲裁入口:以前首页自己又挂了一份
-                // `recordingFailureBanner` + 路由横幅,同一条会中 issue 会画两遍
-                // (2026-10-20 owner 截图:速记引擎异常上下各一条)。
-                systemBanners
+                // 首页与驾驶舱/会议库共用同一个仲裁入口:以前首页自己又挂了一份路由横幅,同一条会中 issue
+                // 会画两遍(2026-10-20 owner 截图:速记引擎异常上下各一条)。录音失败的红条只在失败后画,
+                // 仲裁里不画它,不会重。
+                NoticeStack {
+                  recordingFailureBanner(edgeToEdge: false)
+                  saveFailureBanner(edgeToEdge: false)
+                  systemBanners()
+                }
               }
             case .cockpit:
               Color.clear.allowsHitTesting(false)
@@ -347,7 +341,10 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         .frame(width: geometry.size.width, height: geometry.size.height)
       }
     }
-    .onChange(of: appCoordinator.workspaceMode) { _, _ in dictionaryPane.reload() }
+    .onChange(of: appCoordinator.workspaceMode) { _, _ in
+      dictionaryPane.reload()
+      exclusionReceipt = nil
+    }
     .environment(\.textScale, textScale)
     .environment(\.minutesUsesChatGPTPlan, providerSettings.usesChatGPTPlan(for: .minutes))
     .environment(
@@ -371,11 +368,10 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       WindowAccessor { window in
         // 会中呈现宿主在 AppCoordinator 上,登记窗口时一并更新前后台观察。
         appCoordinator.registerMainWindow(window)
-        // 转写底部展开与固定均保持主窗口最小宽度。
-        appCoordinator.enforceMainWindowMinSize(
-          width: Tokens.Layout.cockpitMinWidth + Tokens.V1.Size.railWidth)
+        appCoordinator.enforceMainWindowMinSize()
       }
     )
+    .opensWithoutEditing()
     .onChange(of: transcriptPresentation.isExpanded) { _, expanded in
       isTranscriptExpanded = expanded
     }
@@ -571,8 +567,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   private var cockpit: some View {
     VStack(spacing: 0) {
       cockpitToolbar
-      recordingFailureBanner
-      systemBanners
+      recordingFailureBanner(edgeToEdge: true)
+      saveFailureBanner(edgeToEdge: true)
       SummaryPaneView(
         feed: summaryFeed,
         nameAlerts: appCoordinator.meetingPresence?.nameAlerts,
@@ -601,15 +597,20 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
             guard let session, session.startedAt != nil else { return nil }
             return session.meetingElapsed(at: Date())
           },
-          onOpenMeeting: { appCoordinator.openLibrary(focus: $0) },
+          onOpenMeeting: { appCoordinator.openLibrary(focus: $0, from: .cockpit) },
           focusSource: { [weak session = recordingSession] in
             guard let session, session.phase == .recording, session.sleepPause == nil,
               let id = session.currentMeetingID, let directory = session.currentMeetingDirectory
             else { return nil }
             return MeetingFocusSource(
               directory: directory.standardizedFileURL, meetingID: id,
-              elapsed: session.meetingElapsed(at: Date()), segments: session.liveSegments)
-          })
+              elapsed: session.meetingElapsed(at: Date()), segments: session.liveSegments,
+              speakerLabels: session.liveSpeakerLabels)
+          }, isShown: appCoordinator.workspaceMode == .cockpit),
+        transcriptActions: AnyView(chatButton),
+        receipt: exclusionReceiptView.map { AnyView($0) },
+        notices: AnyView(systemBanners(inCockpit: true)),
+        onSplitsChange: { isTranscriptBeside = $0 }
       )
         // 溯源弹层的引文和转写一样写「发言人 N」(local-speaker-diarization 票 06)。
         .environment(\.liveSpeakerLabels, recordingSession.liveSpeakerLabels)
@@ -633,77 +634,91 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       chapterTopics: summaryFeed.topics,
       chapterNowCoveredLabel: summaryFeed.now.coveredUntilLabel,
       onSelectChapter: {
-        transcriptPresentation.close()
+        // 上下排时收起转写给分段让地方；左右分时它不挡，收了反而整列横跳。
+        if !isTranscriptBeside { transcriptPresentation.close() }
         appCoordinator.showCockpit()
         scrollRequest = $0
       },
       onReturnToMeeting: { appCoordinator.showCockpit() },
       isSelected: appCoordinator.workspaceMode == .cockpit,
+      language: railLanguage,
       onOpenSettings: { appCoordinator.showSettings(section: .nameAlert) },
       nameAlertPreferences: appCoordinator.nameAlertPreferences,
       nameAlertSession: appCoordinator.meetingPresence?.nameAlerts
     )
+    .environment(\.liveReferenceNames, recordingSession.voiceprintReferences)
   }
 
-  @ViewBuilder private var libraryNotices: some View {
-    recordingFailureBanner
-    systemBanners
-    if let nameAlerts = appCoordinator.meetingPresence?.nameAlerts {
-      NameAlertLibraryStrip(session: nameAlerts)
+  private func libraryNotices(_ place: LibraryNoticePlace) -> some View {
+    // 会议页只画自己那一场的录音失败。没开起来的那次没有会议身份，会议页都不画。
+    let showsFailure =
+      switch place {
+      case .list: true
+      case .meeting(let id): id != nil && id == recordingSession.currentMeetingID
+      }
+    return NoticeStack {
+      if showsFailure { recordingFailureBanner(edgeToEdge: false) }
+      saveFailureBanner(edgeToEdge: false)
+      systemBanners()
+      if let nameAlerts = appCoordinator.meetingPresence?.nameAlerts {
+        NameAlertLibraryStrip(session: nameAlerts)
+      }
     }
+  }
+
+  /// 从问答来源打开的往期会回会中；那场会已经结束，就回会议库。
+  private var meetingReturn: MeetingReturn {
+    let origin = appCoordinator.meetingOrigin
+    return origin == .cockpit && !recordingSession.phase.isBusy ? .library : origin
   }
 
   private var library: some View {
-    let reading = appCoordinator.openedMeetingDirectory != nil
-    return VStack(spacing: 0) {
-      if reading {
-        libraryNotices.reservingRailToggle()
-      }
-      MeetingLibraryView(
-        meetingStore: appCoordinator.meetingStore,
-        focus: appCoordinator.libraryFocus,
-        recordingSession: recordingSession,
-        postMeetingTasks: appCoordinator.postMeetingTasks,
-        dictionaryStore: dictionaryPane.store,
-        selectedMeetingID: $appCoordinator.librarySelectedMeetingID,
-        selectedTab: $appCoordinator.librarySelectedTab,
-        listScrollPosition: $appCoordinator.libraryListScrollPosition,
-        tabScrollOffsets: Binding(
-          get: { appCoordinator.libraryTabScrollOffsets },
-          set: { appCoordinator.libraryTabScrollOffsets = $0 }
-        ),
-        globalSearchQuery: $appCoordinator.libraryGlobalSearchQuery,
-        groupByClient: $appCoordinator.libraryGroupByClient,
-        queueFilter: $appCoordinator.libraryQueueFilter,
-        filters: $appCoordinator.libraryFilterSelection,
-        onFilterActionReady: { libraryFilterAction = $0 },
-        onFilterPanelVisibilityChange: { libraryFilterPanelShown = $0 },
-        onMeetingPageChange: { appCoordinator.openedMeetingDirectory = $0 },
-        onMeetingsCountChange: { libraryMeetingCount = $0 },
-        onChromeActionsReady: { importRecording, reload in
-          libraryImportAction = importRecording
-          appCoordinator.registerLibraryCommandHandlers(
-            importRecording: importRecording, rescan: reload)
-        },
-        // 上次扫盘的列表先画出来,后台照常重扫(见 AppCoordinator.libraryItemsCache)。
-        initialMeetings: appCoordinator.libraryItemsCache,
-        onSnapshot: { [appCoordinator] items in appCoordinator.libraryItemsCache = items },
-        transcriptJumpSeconds: appCoordinator.libraryOpensTranscript
-          ? appCoordinator.libraryTranscriptSeconds : nil,
-        opensSourceTranscript: appCoordinator.libraryOpensTranscript
-          && appCoordinator.libraryTranscriptSeconds == nil,
-        deletedMeetingLedger: appCoordinator.deletedMeetings,
-        todoPage: appCoordinator.todoPage,
-        onShowTodos: { appCoordinator.showTodos() }
-      )
-      .listHeader {
-        libraryToolbar
-        if !reading { libraryNotices }
-      }
-      .environment(appCoordinator.meetingPageMemory)
-      .environment(\.voiceprintTrialBusy, recordingSession.phase.isBusy || modelAssetManager.isBusy)
-      .id(appCoordinator.libraryRefreshGeneration)
-    }
+    MeetingLibraryView(
+      meetingStore: appCoordinator.meetingStore,
+      focus: appCoordinator.openedMeetingDirectory,
+      recordingSession: recordingSession,
+      postMeetingTasks: appCoordinator.postMeetingTasks,
+      dictionaryStore: dictionaryPane.store,
+      selectedMeetingID: $appCoordinator.librarySelectedMeetingID,
+      selectedTab: $appCoordinator.librarySelectedTab,
+      listScrollPosition: $appCoordinator.libraryListScrollPosition,
+      tabScrollOffsets: Binding(
+        get: { appCoordinator.libraryTabScrollOffsets },
+        set: { appCoordinator.libraryTabScrollOffsets = $0 }
+      ),
+      globalSearchQuery: $appCoordinator.libraryGlobalSearchQuery,
+      grouping: $appCoordinator.libraryGrouping,
+      queueFilter: $appCoordinator.libraryQueueFilter,
+      filters: $appCoordinator.libraryFilterSelection,
+      showsFilterPanel: $appCoordinator.showsLibraryFilterPanel,
+      onMeetingPageChange: { appCoordinator.openedMeetingDirectory = $0 },
+      onChromeActionsReady: { importRecording, reload in
+        libraryImportAction = importRecording
+        appCoordinator.registerLibraryCommandHandlers(
+          importRecording: importRecording, rescan: reload)
+      },
+      // 上次扫盘的列表先画出来,后台照常重扫(见 AppCoordinator.libraryItemsCache)。
+      initialMeetings: appCoordinator.libraryItemsCache,
+      onSnapshot: { [appCoordinator] items in appCoordinator.libraryItemsCache = items },
+      transcriptJumpSeconds: appCoordinator.libraryOpensTranscript
+        ? appCoordinator.libraryTranscriptSeconds : nil,
+      opensSourceTranscript: appCoordinator.libraryOpensTranscript
+        && appCoordinator.libraryTranscriptSeconds == nil,
+      transcriptJumpLineKey: appCoordinator.libraryTranscriptLineKey,
+      onTranscriptJumpSettled: { [appCoordinator] in appCoordinator.clearLibraryJump() },
+      returnTarget: meetingReturn,
+      onReturn: { [appCoordinator] in appCoordinator.returnFromMeeting(to: $0) },
+      deletedMeetingLedger: appCoordinator.deletedMeetings,
+      todoPage: appCoordinator.todoPage,
+      onShowTodos: { appCoordinator.showTodos() }
+    )
+    .listHeader { libraryToolbar() }
+    .emptyActions { libraryToolbar(isEmptyLibrary: true) }
+    .notices { libraryNotices($0) }
+    .environment(appCoordinator.meetingPageMemory)
+    .environment(appCoordinator.tagRename)
+    .environment(\.voiceprintTrialBusy, recordingSession.phase.isBusy || modelAssetManager.isBusy)
+    .id(appCoordinator.libraryRefreshGeneration)
   }
 
   /// 排除入口只在「有一场可写的会议」时挂载:没有目录就没有 meeting.json 可写,
@@ -989,15 +1004,7 @@ public struct ContentScaleControl: View {
 
       Menu {
         ForEach(TextScale.allCases) { candidate in
-          Button {
-            selection = candidate
-          } label: {
-            if candidate == selection {
-              Label(candidate.displayName, systemImage: "checkmark")
-            } else {
-              Text(candidate.displayName)
-            }
-          }
+          MenuChoice(candidate.displayName, isCurrent: candidate == selection) { selection = candidate }
         }
       } label: {
         // 单独设在数字上，切换 100%、110% 等档位时不会挤动右侧按钮。
@@ -1035,5 +1042,72 @@ public struct ContentScaleControl: View {
       .font(Tokens.V1.Text.meta.font.weight(.medium))
       .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
       .contentShape(Rectangle())
+  }
+}
+
+extension View {
+  /// 一直挂着、只改透明度的页：看不见时 Tab 走不进去，正在编辑的也先放开；再看见时焦点和选中的字放回原处。
+  /// 不用 `disabled`：那会连这一页上注册的快捷键（⌥⌘M）一起停掉。
+  fileprivate func keepsFocusWhileHidden(_ hidden: Bool) -> some View {
+    // 不给任何交互：看得见时这一层自己不成为焦点，里面的控件照常；看不见时整棵都不参与。
+    focusable(!hidden, interactions: [])
+      .background(HiddenPageFocus(isHidden: hidden).allowsHitTesting(false))
+  }
+}
+
+private struct HiddenPageFocus: NSViewRepresentable {
+  let isHidden: Bool
+
+  func makeNSView(context: Context) -> FocusView { FocusView() }
+  func updateNSView(_ view: FocusView, context: Context) { view.setPageHidden(isHidden) }
+
+  final class FocusView: NSView {
+    private var isPageHidden = false
+    private weak var remembered: NSView?
+    private var selection: NSRange?
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func setPageHidden(_ hidden: Bool) {
+      guard hidden != isPageHidden else { return }
+      isPageHidden = hidden
+      hidden ? release() : restore()
+    }
+
+    /// 这时页面刚换，窗口的焦点还在原来那一页。改焦点会回写 SwiftUI 状态，放到这次更新之后。
+    private func release() {
+      guard let window, let focused = focusedView(in: window),
+        focused.convert(focused.bounds, to: nil).intersects(convert(bounds, to: nil))
+      else { return }
+      remembered = focused
+      selection = (window.firstResponder as? NSTextView)?.selectedRange()
+      DispatchQueue.main.async { [weak self, weak window, weak focused] in
+        guard let self, let window, let focused, isPageHidden, focusedView(in: window) === focused else { return }
+        window.makeFirstResponder(nil)
+      }
+    }
+
+    private func restore() {
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !isPageHidden, let window, let view = remembered else { return }
+        let selection = selection
+        remembered = nil
+        self.selection = nil
+        // 别处已经拿到焦点就不抢。
+        guard window.firstResponder === window, view.window === window, view.acceptsFirstResponder,
+          window.makeFirstResponder(view), let selection, let editor = window.firstResponder as? NSTextView,
+          NSMaxRange(selection) <= editor.string.utf16.count
+        else { return }
+        editor.setSelectedRange(selection)
+      }
+    }
+
+    /// 输入框编辑时窗口的第一响应者是共用的编辑器，要记住的是输入框自己。
+    private func focusedView(in window: NSWindow) -> NSView? {
+      if let editor = window.firstResponder as? NSTextView, editor.isFieldEditor {
+        return editor.delegate as? NSView
+      }
+      return window.firstResponder as? NSView
+    }
   }
 }

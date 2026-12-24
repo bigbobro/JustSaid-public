@@ -384,8 +384,12 @@ extension TodoPageModel {
       return
     }
     // 台账比对之前先核库，不能让缺档的 r0 或倒退版本被刷新写成新基线。
-    guard let fresh = try? store.load(), fresh.state.revision >= store.minimumRevision,
-      recoveryRetirements.allSatisfy({ $0.matches(fresh.state) }) else {
+    guard let fresh = try? store.load(), fresh.state.revision >= store.minimumRevision else {
+      invalidateCandidates(TodoText.readFailureBanner)
+      return
+    }
+    adoptRollback(fresh.state)
+    guard recoveryRetirements.allSatisfy({ $0.matches(fresh.state) }) else {
       invalidateCandidates(TodoText.readFailureBanner)
       return
     }
@@ -452,7 +456,9 @@ extension TodoPageModel {
     }
     let fingerprint =
       reconciliation.ledger.lastFingerprint ?? MinutesFingerprint.hex(of: minutesData)
-    candidateActionError = nil
+    // 正文晚到、别的任务结束都会让同一份纪要重读一遍：刚才那次操作没写成的原因要留着，等用户再做一次。
+    // 上次没读出来留下的原因、纪要已经换了的，到这里就过时了。
+    if !candidateWritable || previousFingerprint != fingerprint { candidateActionError = nil }
     recoveryRetirements.removeAll()
     candidateWritable = true
     candidateMinutesState = .withMinutes
@@ -824,6 +830,7 @@ extension TodoPageModel {
       }
       cleanError = nil
       cleanRetry = false
+      candidateActionError = nil
       return true
     } catch {
       checkCandidateWriteFailure(error)
@@ -854,6 +861,7 @@ extension TodoPageModel {
       let changed = saved.state.revision != revision
       apply(saved)
       refreshRowsFromSnapshot()
+      candidateActionError = nil
       if let before, let after = self.item(todoID) {
         let same =
           before.title == after.title && before.assignee == after.assignee

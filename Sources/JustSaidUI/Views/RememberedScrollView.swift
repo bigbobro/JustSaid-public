@@ -95,15 +95,15 @@ extension View {
   }
 }
 
-/// 普通 ID 是要完整露出的会议；手动滚动记的是物理顶行，恢复时不能再让出一行。
+/// 普通 ID 是要完整露出的会议，滚到最上面；手动滚动记的是物理顶行，恢复时不能再让出一行。
+/// 上下键换选中用 `revealPrefix`：看得见就不滚，露不全才滚到刚好露全。
 enum LibraryListAnchor {
   static let sectionPrefix = "@section:"
   static let viewportPrefix = "@viewport:"
+  static let revealPrefix = "@reveal:"
 
   static func prefix(_ anchor: String) -> String? {
-    if anchor.hasPrefix(sectionPrefix) { return sectionPrefix }
-    if anchor.hasPrefix(viewportPrefix) { return viewportPrefix }
-    return nil
+    [sectionPrefix, viewportPrefix, revealPrefix].first(where: anchor.hasPrefix)
   }
 
   static func meetingID(_ anchor: String) -> String {
@@ -220,6 +220,7 @@ private final class ListScrollAnchorView: NSView {
   private var needsRestore = true
   private var isLiveScrolling = false
   private var idleCommit: DispatchWorkItem?
+  private var tabMonitor: Any?
 
   func configure(rowIDs: [String?], grouping: LibraryGrouping, retainedID: Binding<String?>) {
     let rowsChanged = self.grouping != grouping || self.rowIDs != rowIDs
@@ -251,9 +252,21 @@ private final class ListScrollAnchorView: NSView {
 
   override func viewDidMoveToWindow() {
     super.viewDidMoveToWindow()
+    stopWatchingTab()
     if window != nil {
       DispatchQueue.main.async { [weak self] in self?.attachAndRestore() }
+      // 整张列表已经是一站（`focusedPane`），里面的系统表格又是一站，每圈连停两次、画面不变。
+      // 表格不能干脆不接焦点：点一行以后，上下键靠它。
+      tabMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        self?.window?.passesTab(event) { $0 === self?.table }
+        return event
+      }
     }
+  }
+
+  private func stopWatchingTab() {
+    if let tabMonitor { NSEvent.removeMonitor(tabMonitor) }
+    tabMonitor = nil
   }
 
   private func attachAndRestore() {
@@ -295,14 +308,30 @@ private final class ListScrollAnchorView: NSView {
       let row =
         requestedID.hasPrefix(LibraryListAnchor.sectionPrefix)
         ? rowIDs[...meetingRow].lastIndex(where: { $0 == nil }) ?? meetingRow : meetingRow
-      let rect = table.rect(ofRow: row)
-      let top = table.convert(rect.origin, to: scroll.documentView)
-      let showTarget = grouping != .none && LibraryListAnchor.prefix(requestedID) == nil
-      let inset = showTarget ? Tokens.V1.Size.libraryRow : 0
-      scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, top.y - inset)))
-      scroll.reflectScrolledClipView(scroll.contentView)
+      let rect = table.convert(table.rect(ofRow: row), to: scroll.documentView)
+      let reveals = requestedID.hasPrefix(LibraryListAnchor.revealPrefix)
+      let showTarget = grouping != .none && (reveals || LibraryListAnchor.prefix(requestedID) == nil)
+      let top = rect.minY - (showTarget ? Tokens.V1.Size.libraryRow : 0)
+      let visible = scroll.contentView.bounds
+      let isThere = scrollList(
+        to: !reveals || top < visible.minY ? top : max(visible.minY, rect.maxY - visible.height))
+      // 到了就换回视口锚点，没滚也换：留着这一场，下次再选到它不当成新的请求，行一变又会照它再定位一次，
+      // 把插到前面的行推出顶上。列表太短到不了的先留着，取消筛选后还回得去。
+      if isThere { scheduleIdleCommit() }
     }
     trackPosition()
+  }
+
+  /// 只滚到列表自己滚得到的地方，返回到没到 `y`。`scroll(to:)` 不管这个，列表短时会把前几场顶到上面，下面空一片。
+  private func scrollList(to y: CGFloat) -> Bool {
+    guard let scroll else { return false }
+    let clip = scroll.contentView
+    let target = clip.constrainBoundsRect(NSRect(origin: NSPoint(x: 0, y: y), size: clip.bounds.size)).origin
+    if target != clip.bounds.origin {
+      clip.scroll(to: target)
+      scroll.reflectScrolledClipView(clip)
+    }
+    return abs(target.y - y) < 1
   }
 
   // 这三个通知用 selector 注册、不带 queue,在发送方线程同步送达，没有写明一定在主线程。
@@ -323,12 +352,14 @@ private final class ListScrollAnchorView: NSView {
     guard !needsRestore else { return }
     trackPosition()
     // 非触控板路径（滚动条、程序性滚动）没有 live-scroll 阶段，静止后同样提交。
-    if !isLiveScrolling {
-      idleCommit?.cancel()
-      let work = DispatchWorkItem { [weak self] in self?.commitPosition() }
-      idleCommit = work
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
-    }
+    if !isLiveScrolling { scheduleIdleCommit() }
+  }
+
+  private func scheduleIdleCommit() {
+    idleCommit?.cancel()
+    let work = DispatchWorkItem { [weak self] in self?.commitPosition() }
+    idleCommit = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
   }
 
   private func handleScrollStarted() {
@@ -390,6 +421,7 @@ private final class ListScrollAnchorView: NSView {
   }
 
   func detach() {
+    stopWatchingTab()
     isLiveScrolling = false
     idleCommit?.cancel()
     commitPosition()

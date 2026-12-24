@@ -8,6 +8,8 @@ public struct MeetingQAContext: Sendable {
   public let topicsSection: String
   /// 历史会议纪要部分;没有可带的历史会议时为空串。
   public let pastMeetingsSection: String
+  /// 补充记录部分(手写的和标记重点提炼的);没有时为空串。
+  public let notesSection: String
   /// 本次提供的转写覆盖的会议计时;没有转写时为 nil。
   public let transcriptRange: ClosedRange<TimeInterval>?
   public let pastMeetings: [MeetingQAPastMeeting]
@@ -25,13 +27,14 @@ public struct MeetingQAContext: Sendable {
 
   public init(
     transcriptSection: String, topicsSection: String, pastMeetingsSection: String,
-    transcriptRange: ClosedRange<TimeInterval>?, pastMeetings: [MeetingQAPastMeeting],
+    notesSection: String = "", transcriptRange: ClosedRange<TimeInterval>?, pastMeetings: [MeetingQAPastMeeting],
     transcriptTruncated: Bool, transcriptSegments: [TranscriptSegment] = [],
     transcriptSpeakerRanges: [Range<String.Index>] = []
   ) {
     self.transcriptSection = transcriptSection
     self.topicsSection = topicsSection
     self.pastMeetingsSection = pastMeetingsSection
+    self.notesSection = notesSection
     self.transcriptRange = transcriptRange
     self.pastMeetings = pastMeetings
     self.transcriptTruncated = transcriptTruncated
@@ -40,13 +43,15 @@ public struct MeetingQAContext: Sendable {
   }
 }
 
-/// 组装上下文:本场转写 + 本场话题 + 同客户同项目最近 3 场的纪要。会读盘,不要在主线程调用。
+/// 组装上下文:本场转写 + 本场话题 + 补充记录 + 同客户同项目最近 3 场的纪要。会读盘,不要在主线程调用。
 public enum MeetingQAContextBuilder {
   /// 转写超过这个字符数时只保留最近的部分(一小时中文会议约 2 到 3 万字)。
   public static let transcriptCharacterLimit = 120_000
   public static let pastMeetingLimit = 3
   /// 单场历史纪要的字符上限,防止一份异常长的纪要挤掉本场。
   public static let pastMinutesCharacterLimit = 20_000
+  /// 补充记录的字符上限,超了按条丢最早的,最新一条自己超了就只留开头;单独算,不占转写的。
+  public static let notesCharacterLimit = 20_000
 
   public static func build(
     segments: [TranscriptSegment],
@@ -72,8 +77,9 @@ public enum MeetingQAContextBuilder {
     let past = metadata.map { pastMeetings(for: $0, store: store) } ?? ([], "")
     return MeetingQAContext(
       transcriptSection: transcript.rendered.text,
-      topicsSection: topicsSection(topics),
+      topicsSection: topicsSection(exclusion.filterTopics(topics)),
       pastMeetingsSection: past.1,
+      notesSection: notesSection(meetingPaths, exclusion: exclusion),
       transcriptRange: transcript.range,
       pastMeetings: past.0,
       transcriptTruncated: transcript.truncated,
@@ -125,6 +131,48 @@ public enum MeetingQAContextBuilder {
     ).map(\.1)
     let rendered = OutboundSpeakerCheck.RenderedTranscript.render([.plain(header)] + body)
     return (rendered, first.t0...max(first.t0, last.t1), truncated, kept.map(\.segment))
+  }
+
+  /// 每问现读 `notes.md`:盘上那份就是已保存的,输入框里没保存的字不在里面。
+  /// 「提炼中」「提炼失败」的占位行跳过;读不出来就不带,下一问再读。
+  /// 先去掉闲聊里的标记重点再按上限截,闲聊不占别的记录的位置。
+  private static func notesSection(_ paths: MeetingPaths?, exclusion: ExclusionPolicy) -> String {
+    guard let paths, let stored = try? String(contentsOf: paths.notes, encoding: .utf8) else { return "" }
+    let text = exclusion.filterNotes(stored, forModel: true)
+    var entries: [(time: String?, text: String)] = []
+    for raw in text.split(separator: "\n") {
+      let line = String(raw)
+      if NotesWriter.unresolvedMarkTimestamp(in: line) != nil { continue }
+      if let match = line.wholeMatch(of: /- \[([0-9]{2,}:[0-9]{2}:[0-9]{2})\] (.*)/) {
+        let stamp = String(match.1)
+        let time = MeetingQATimeLabel.parse(stamp).map(MeetingQATimeLabel.format) ?? stamp
+        entries.append((time, "- [\(time)] \(match.2)"))
+      } else if entries.isEmpty {
+        entries.append((nil, "- \(line)"))
+      } else {
+        // 一条里换了行:续行缩进,跟着上一条走,不和转写行混在一起。
+        entries[entries.count - 1].text += "\n  \(line)"
+      }
+    }
+    guard !entries.isEmpty else { return "" }
+    var kept: [(time: String?, text: String)] = []
+    var total = 0
+    var clipped = false
+    for var entry in entries.reversed() {
+      if total + entry.text.count > notesCharacterLimit {
+        guard kept.isEmpty else { break }
+        // 最新一条自己就超了:只带开头,不然每问都整条发。
+        entry.text = String(entry.text.prefix(notesCharacterLimit)) + "…"
+        clipped = true
+      }
+      kept.append(entry)
+      total += entry.text.count + 1
+    }
+    kept.reverse()
+    var header = "【补充记录】用户自己记的，或从会上内容提炼的，不是会上原话"
+    if kept.count < entries.count { header += "；记录较多，更早的 \(entries.count - kept.count) 条没有带上" }
+    if clipped { header += "；最新一条太长，只带了开头" }
+    return ([header] + kept.map(\.text)).joined(separator: "\n")
   }
 
   private static func topicsSection(_ topics: [SummaryTopic]) -> String {

@@ -15,7 +15,8 @@ import JustSaidCore
 /// **本文件只做判定,不做渲染。** 条件逐条对照原组件搬来,不重写:漏一条就是
 /// 「本该出现的提示不出现」,在录音路径上这比多显示一条严重得多。
 public enum LiveNoticeLevel: Int, Comparable, Sendable {
-  /// 整宽压在顶栏之下、舞台之上,同时弹一次系统提示。全 app 只有录音失败。
+  /// 整宽压在顶栏之下、舞台之上。全 app 只有两条:录音失败(同时弹一次系统提示),
+  /// 录音中两路都没存上(不弹)。
   case interrupt = 0
   /// 会丢内容或要你处理的事。
   case warn = 1
@@ -55,6 +56,8 @@ public struct LiveNoticeInputs: Equatable, Sendable {
   /// stopping 或 completed,会后横幅的那道 phase 门。
   public var isAfterMeeting: Bool
   public var hasIssue: Bool
+  /// 本场录音从某处起没存上(`RecordingSession.saveFailure`)。
+  public var saveFailure: RecordingSaveFailure?
   public var microphoneRouteNotice: String?
   public var hasLegHealthNotice: Bool
   public var openChatRangeStart: TimeInterval?
@@ -80,6 +83,7 @@ public struct LiveNoticeInputs: Equatable, Sendable {
     isFailed: Bool = false,
     isAfterMeeting: Bool = false,
     hasIssue: Bool = false,
+    saveFailure: RecordingSaveFailure? = nil,
     microphoneRouteNotice: String? = nil,
     hasLegHealthNotice: Bool = false,
     openChatRangeStart: TimeInterval? = nil,
@@ -98,6 +102,7 @@ public struct LiveNoticeInputs: Equatable, Sendable {
     self.isFailed = isFailed
     self.isAfterMeeting = isAfterMeeting
     self.hasIssue = hasIssue
+    self.saveFailure = saveFailure
     self.microphoneRouteNotice = microphoneRouteNotice
     self.hasLegHealthNotice = hasLegHealthNotice
     self.openChatRangeStart = openChatRangeStart
@@ -117,10 +122,10 @@ public struct LiveNoticeInputs: Equatable, Sendable {
 public enum LiveNoticeRegistry {
   /// 所有可能出现的提示 id。定点验证用它逐条核对 registry 有没有漏。
   public static let allIdentifiers = [
-    "recording-failure", "engine-issue", "microphone-route", "leg-health",
+    "recording-failure", "save-failure", "engine-issue", "microphone-route", "leg-health",
     "chat-open", "microphone-paused", "exclusion-error",
     "post-meeting", "language-mismatch", "low-recognition",
-    "system-scope-fallback", "system-scope-silent", "system-scope-failed",
+    "system-scope-fallback", "system-scope-silent", "system-scope-idle", "system-scope-failed",
     "pro-standard-needs-repair", "pro-fell-back", "sleep-paused", "recording-paused",
   ]
 
@@ -130,6 +135,14 @@ public enum LiveNoticeRegistry {
   public static func notices(for inputs: LiveNoticeInputs) -> [LiveNotice] {
     var result: [LiveNotice] = []
 
+    // 录音没存上(recording-disk-safety):录音结束前一直在,永不折叠。两路都坏是打断级,
+    // 由 `saveFailureBanner` 单独画;只坏一路是警示级,排在所有警示最前。
+    if inputs.isRecording, let failure = inputs.saveFailure {
+      result.append(
+        .init(
+          id: "save-failure", level: failure.losesBothLegs ? .interrupt : .warn, isPinned: true,
+          rank: -2))
+    }
     // 醒来提问(设计系统「电脑睡眠暂停」):和会议提醒胶囊同时出现、同时收起。永不折叠,
     // 排在所有警示最前——这场会此刻唯一要你处理的事。
     if inputs.sleepPausedAt != nil {

@@ -220,6 +220,48 @@ struct SleepPausePromptCapsule: View {
   }
 }
 
+/// 录音没存上（recording-disk-safety）：和暂停提问同一块胶囊，换成警示字形，「结束会议」后面跟一枚安静的勾，
+/// 点勾只收起胶囊，主窗的提示照旧。
+struct SaveFailurePromptCapsule: View {
+  let text: String
+  var onEnd: () -> Void = {}
+  var onAcknowledge: () -> Void = {}
+
+  var body: some View {
+    PresenceCapsule(showsShadow: true) {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .font(Tokens.V1.Text.strong.font)
+        .foregroundStyle(Tokens.V1.Color.warn)
+        // 胶囊两种外观下都是深色底，警示黄固定取深色值。
+        .environment(\.colorScheme, .dark)
+        .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
+        .accessibilityHidden(true)
+      Text(text)
+        .font(Tokens.V1.Text.body.font)
+        .foregroundStyle(Tokens.V1.Color.handleInk)
+        .lineLimit(1)
+        .fixedSize()
+        .runtimeAccessibilityIdentifier("meeting-prompt.save-failure.label")
+    } actions: {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        Button("结束会议", action: onEnd)
+          .buttonStyle(PromptCapsuleButtonStyle(role: .main))
+          .runtimeAccessibilityIdentifier("meeting-prompt.save-failure.end")
+        Button(action: onAcknowledge) {
+          Image(systemName: "checkmark")
+            .font(.system(size: Tokens.V1.Text.micro.size, weight: .bold))
+        }
+        .buttonStyle(PromptCapsuleButtonStyle(role: .quiet))
+        .help("知道了")
+        .accessibilityLabel("知道了")
+        .runtimeAccessibilityIdentifier("meeting-prompt.save-failure.acknowledge")
+      }
+    }
+    .fixedSize()
+    .runtimeAccessibilityIdentifier("meeting-prompt.capsule")
+  }
+}
+
 /// 深色胶囊里的按钮：主按钮是亮青实底深字，安静按钮只有浅字，悬停时铺一层细白。文字不换行。
 private struct PromptCapsuleButtonStyle: ButtonStyle {
   enum Role { case main, quiet }
@@ -266,7 +308,14 @@ struct MeetingPromptPanelRoot: View {
 
   var body: some View {
     ZStack {
-      if let sleepPrompt = model.sleepPrompt {
+      if let text = model.saveFailureText {
+        SaveFailurePromptCapsule(
+          text: text, onEnd: model.onSaveFailureEnd, onAcknowledge: model.onSaveFailureAcknowledge
+        )
+          .padding(.horizontal, MeetingPresenceMetrics.strongShadowSide)
+          .padding(.top, MeetingPresenceMetrics.strongShadowTop)
+          .padding(.bottom, MeetingPresenceMetrics.strongShadowBottom)
+      } else if let sleepPrompt = model.sleepPrompt {
         SleepPausePromptCapsule(
           prompt: sleepPrompt, onEnd: model.onSleepEnd, onContinue: model.onSleepContinue
         )
@@ -294,6 +343,8 @@ final class MeetingPromptViewModel: ObservableObject {
   @Published var prompt: MeetingPrompt?
   /// 暂停提问。非 nil 时胶囊只画它（排在最前）。
   @Published var sleepPrompt: PausePrompt?
+  /// 录音没存上那一句。非 nil 时胶囊只画它（排在暂停提问前面）。
+  @Published var saveFailureText: String?
   @Published var icon: NSImage?
   @Published var canExclude = true
   var onStart: () -> Void = {}
@@ -304,6 +355,8 @@ final class MeetingPromptViewModel: ObservableObject {
   var onDiscard: () -> Void = {}
   var onScopeSwitch: () -> Void = {}
   var onScopeDismiss: () -> Void = {}
+  var onSaveFailureEnd: () -> Void = {}
+  var onSaveFailureAcknowledge: () -> Void = {}
   var onSleepEnd: () -> Void = {}
   var onSleepContinue: () -> Void = {}
 }

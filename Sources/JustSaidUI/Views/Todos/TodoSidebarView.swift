@@ -4,19 +4,20 @@ struct TodoSidebarView: View {
   @ObservedObject var model: TodoPageModel
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+    VStack(alignment: .leading, spacing: 0) {
+      // 标题行钉在窗口顶带里，不跟着下面滚。
+      V1SecondaryPanelHeader(title: "智能视图", titleIdentifier: "todos.sidebar.heading") {
+        Button {
+          model.sidebarVisible = false
+        } label: {
+          Image(systemName: "sidebar.left")
+        }
+        .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
+        .help("收起智能视图").accessibilityLabel("收起智能视图")
+        .runtimeAccessibilityIdentifier("todos.sidebar.toggle")
+      }
       ScrollView {
         VStack(alignment: .leading, spacing: 0) {
-          V1SecondaryPanelHeader(title: "智能视图", titleIdentifier: "todos.sidebar.heading") {
-            Button {
-              model.sidebarVisible = false
-            } label: {
-              Image(systemName: "sidebar.left")
-            }
-            .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
-            .help("收起侧栏").accessibilityLabel("收起侧栏")
-            .runtimeAccessibilityIdentifier("todos.sidebar.toggle")
-          }
           ForEach(TodoScope.allCases) { scope in
             navigation(
               scope.title, symbol: symbol(scope), count: model.count(in: scope),
@@ -62,10 +63,12 @@ struct TodoSidebarView: View {
                 navigation(
                   client, symbol: nil, count: model.clientCount(client),
                   selected: !model.isSearching && model.selectedClient == client
-                    && model.selectedProject == nil
+                    && model.selectedProject == nil,
+                  drawsSurface: false
                 ) {
                   model.chooseClient(client)
                 }
+                .help(client)
                 .runtimeAccessibilityIdentifier("todos.client.\(client)")
               }
               .modifier(
@@ -81,6 +84,7 @@ struct TodoSidebarView: View {
                   ) {
                     model.chooseClient(client, project: project)
                   }
+                  .help(project)
                   .padding(.leading, Tokens.V1.Size.control)
                   .runtimeAccessibilityIdentifier("todos.project.\(client).\(project)")
                 }
@@ -89,12 +93,12 @@ struct TodoSidebarView: View {
           }
         }
       }
-      Spacer(minLength: 0)
       if !model.removedItems.isEmpty {
         navigation(
           "回收箱", symbol: "trash", count: model.removedItems.count,
           selected: model.isShowingRecycleBin
         ) { model.showRemoved() }
+        .padding(.top, Tokens.V1.Space.md)
         .runtimeAccessibilityIdentifier("todos.trash")
       }
     }
@@ -106,6 +110,7 @@ struct TodoSidebarView: View {
 
   private func navigation(
     _ title: String, symbol: String?, count: Int, warnsCount: Bool = false, selected: Bool,
+    drawsSurface: Bool = true,
     action: @escaping () -> Void
   ) -> some View {
     Button(action: action) {
@@ -120,7 +125,7 @@ struct TodoSidebarView: View {
         }
       }
     }
-    .buttonStyle(V1SecondaryPanelRowStyle(selected: selected))
+    .buttonStyle(V1SecondaryPanelRowStyle(selected: selected, drawsSurface: drawsSurface))
     .accessibilityLabel("\(title)，\(count) 条")
     .accessibilityAddTraits(selected ? [.isSelected] : [])
   }

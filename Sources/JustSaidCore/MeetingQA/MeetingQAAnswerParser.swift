@@ -179,6 +179,8 @@ public enum MeetingQAAnswerParser {
     if token == "通用知识" {
       return .generalKnowledge
     }
+    // 这一问没带补充记录就不认。模型可能把时间也写进来(「补充记录 12:30」),照样认。
+    if token.hasPrefix("补充记录") { return context.notesSection.isEmpty ? nil : .notes }
     if token.hasPrefix("本场") {
       var time = token.dropFirst("本场".count).trimmingCharacters(in: .whitespaces)
       if let end = time.firstIndex(where: { "–—-~～至".contains($0) }) {

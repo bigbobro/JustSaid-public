@@ -308,7 +308,7 @@ public final class TodoPageModel: ObservableObject {
   }
 
   public var summaryText: String {
-    if isSearching { return "搜索「\(query)」· \(visibleItems.count) 条" }
+    if isSearching { return "搜索结果" }
     if isShowingRecycleBin { return "回收箱" }
     return scope.title
   }
@@ -376,7 +376,7 @@ public final class TodoPageModel: ObservableObject {
     if popoverID != nil {
       accessoryWidth = Tokens.V1.Size.todoPopoverWidth + Tokens.V1.Space.lg
     } else if inspectorShown {
-      accessoryWidth = Tokens.V1.Size.todoDetailWidth
+      accessoryWidth = Tokens.V1.Size.detailPanelWidth
     } else {
       return true
     }
@@ -457,8 +457,11 @@ public final class TodoPageModel: ObservableObject {
 
   public func reloadSynchronously() {
     guard usesDisk else { return }
+    store.mergeConflictCopies()
     do {
-      snapshot = try store.load()
+      let loaded = try store.load()
+      snapshot = loaded
+      adoptRollback(loaded.state)
       phase = .ready
       establishInitialSelection()
     } catch let error as TodoStoreError {
@@ -466,7 +469,7 @@ public final class TodoPageModel: ObservableObject {
       phase = .failed(error)
     } catch {
       snapshot = nil
-      phase = .failed(.unreadable(url: store.fileURL, reason: error.localizedDescription))
+      phase = .failed(.unreadable(url: store.fileURL, reason: FailureReason.text(of: error, what: "读待办", other: "无法读取待办文件")))
     }
   }
 
@@ -476,6 +479,41 @@ public final class TodoPageModel: ObservableObject {
     self.snapshot = snapshot
     phase = .ready
     establishInitialSelection()
+  }
+
+  /// 改名、合并的待办这一半：重读，整批提交一次，换快照。
+  func replaceTags(_ batch: inout MeetingTagBatch) throws { apply(try store.replaceTags(&batch)) }
+
+  /// 没存的草稿和选中的客户、项目跟着换，不然一保存又写回旧名。
+  func follow(_ swap: MeetingTagSwap) {
+    tagDirectory.follow(swap)
+    if var editor {
+      // 改的是已有的待办时看它自己换了没有；没换成的那条，草稿也留着旧名。
+      let moves =
+        editor.itemID.map { id in
+          swap.todos.contains(id)
+            || swap.movesDrafts && item(id).map { !swap.from.matches(client: $0.client, project: $0.project) } == true
+        } ?? swap.movesDrafts
+      if moves, swap.apply(client: &editor.client, project: &editor.project) { self.editor = editor }
+    }
+    for index in cleanLines.indices where swap.movesDrafts && !cleanLines[index].submitted {
+      var draft = cleanLines[index].draft
+      if swap.apply(client: &draft.client, project: &draft.project) { cleanLines[index].draft = draft }
+    }
+    if var context = candidateContext, swap.meetings.values.contains(where: { $0.id == context.meetingID }) {
+      var (client, project) = (context.client ?? "", context.project ?? "")
+      if swap.apply(client: &client, project: &project) {
+        (context.client, context.project) = (client.nilIfBlank, project.nilIfBlank)
+        candidateContext = context
+      }
+    }
+    if case .client = swap.from, expandedClients.contains(swap.from.name) { expandedClients.insert(swap.to.name) }
+    var (client, project) = (selectedClient ?? "", selectedProject ?? "")
+    if !activeItems.contains(where: { swap.from.matches(client: $0.client, project: $0.project) }),
+      swap.apply(client: &client, project: &project)
+    {
+      (selectedClient, selectedProject) = (client.nilIfBlank, project.nilIfBlank)
+    }
   }
 
   private func establishInitialSelection() {
@@ -771,7 +809,7 @@ public final class TodoPageModel: ObservableObject {
       selectedID = savedID
       return true
     } catch let error as TodoStoreError {
-      if case .conflict(let current) = error { snapshot = current }
+      if case .conflict(let current) = error { showConflict(current) }
       editor.error = TodoText.saveFailure(TodoText.reason(of: error))
       editor.isRetry = true
       self.editor = editor
@@ -815,7 +853,7 @@ public final class TodoPageModel: ObservableObject {
         transientMessage = TodoText.pinLimit
         return
       }
-      if case .conflict(let current) = error { snapshot = current }
+      if case .conflict(let current) = error { showConflict(current) }
       actionError = TodoText.reason(of: error)
     } catch {
       actionError = TodoText.reason(of: error)
@@ -968,7 +1006,7 @@ public final class TodoPageModel: ObservableObject {
       }
       return true
     } catch let error as TodoStoreError {
-      if case .conflict(let current) = error { snapshot = current }
+      if case .conflict(let current) = error { showConflict(current) }
       move.error = TodoText.saveFailure(TodoText.reason(of: error))
       move.isRetry = true
       self.move = move
@@ -1109,6 +1147,14 @@ public final class TodoPageModel: ObservableObject {
     actionError = nil
   }
 
+  /// 这次没写进去，页面换成盘上现在的内容。同步换进来的修订号更低时要显式重读，下一次才写得进去。
+  private func showConflict(_ current: TodoSnapshot) {
+    snapshot = current
+    guard current.state.revision < store.minimumRevision, let fresh = try? store.load() else { return }
+    snapshot = fresh
+    adoptRollback(fresh.state)
+  }
+
   private func write(
     _ message: String, itemID: UUID, kind: TodoUndoOffer.Kind,
     _ body: () throws -> TodoSnapshot
@@ -1118,7 +1164,7 @@ public final class TodoPageModel: ObservableObject {
       apply(saved)
       undo = TodoUndoOffer(message: message, itemID: itemID, kind: kind)
     } catch let error as TodoStoreError {
-      if case .conflict(let current) = error { snapshot = current }
+      if case .conflict(let current) = error { showConflict(current) }
       actionError = TodoText.reason(of: error)
     } catch {
       actionError = TodoText.reason(of: error)

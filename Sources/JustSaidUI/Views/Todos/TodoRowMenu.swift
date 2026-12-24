@@ -30,20 +30,14 @@ struct TodoRowMenu: View {
     Menu("设截止") {
       dueShortcut("今天", offset: 0)
       dueShortcut("明天", offset: 1)
-      Button {
+      // 周日时下周一就是明天，只勾「明天」（PR #514 评审）。
+      MenuChoice("下周", isCurrent: isDue(on: nextWeek) && nextWeek != day(offset: 1)) {
         if let day = nextWeek {
           model.setDue(item.id, due: .date(TodoDay(day: day, timeZoneIdentifier: zone.identifier)))
         }
-      } label: {
-        // 周日时下周一就是明天，只勾「明天」（PR #514 评审）。
-        option("下周", selected: isDue(on: nextWeek) && nextWeek != day(offset: 1))
       }
-      Button { model.setDue(item.id, due: .none) } label: {
-        option("无期限", selected: item.due == .none)
-      }
-      Button { model.setDue(item.id, due: .pending) } label: {
-        option("截止待确认", selected: item.due == .pending)
-      }
+      MenuChoice("无期限", isCurrent: item.due == .none) { model.setDue(item.id, due: .none) }
+      MenuChoice("截止待确认", isCurrent: item.due == .pending) { model.setDue(item.id, due: .pending) }
       Divider()
       Button("选择日期…") {
         model.beginEdit(item.id)
@@ -53,10 +47,8 @@ struct TodoRowMenu: View {
     .runtimeAccessibilityIdentifier("todos.menu.due")
     Menu("设优先级") {
       ForEach([TodoPriority.high, .normal, .low], id: \.rawValue) { priority in
-        Button {
+        MenuChoice(TodoText.priority(priority), isCurrent: item.priority == priority) {
           model.setPriority(item.id, priority: priority)
-        } label: {
-          option(TodoText.priority(priority), selected: item.priority == priority)
         }
       }
     }
@@ -98,23 +90,16 @@ struct TodoRowMenu: View {
     return due.day == day
   }
 
-  @ViewBuilder
-  private func option(_ title: String, selected: Bool) -> some View {
-    if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
-  }
-
   private func day(offset: Int) -> String? {
     TodoDeadlineShortcuts.day(now: model.now, zone: zone, offset: offset)
   }
 
   private func dueShortcut(_ title: String, offset: Int) -> some View {
     let day = day(offset: offset)
-    return Button {
+    return MenuChoice(title, isCurrent: isDue(on: day)) {
       if let day {
         model.setDue(item.id, due: .date(TodoDay(day: day, timeZoneIdentifier: zone.identifier)))
       }
-    } label: {
-      option(title, selected: isDue(on: day))
     }
   }
 }

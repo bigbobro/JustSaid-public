@@ -2,6 +2,28 @@ import AppKit
 import JustSaidCore
 import SwiftUI
 
+/// 速记要点的一节。没有二级标题，进目录的是各节的标题。
+enum OnePagerSection: String, CaseIterable {
+  case conclusions = "结论带"
+  case skeleton = "会议骨架"
+  case actions = "替你记"
+  case openWork = "遗留的活"
+
+  var key: String { "quick-\(self)" }
+
+  /// 画出来的各节，按先后。
+  static func shown(in document: MeetingMinutesDocument) -> [OnePagerSection] {
+    allCases.filter { section in
+      switch section {
+      case .conclusions: !document.coreConclusions.isEmpty || !document.decisions.isEmpty
+      case .skeleton: true
+      case .actions: !document.actionItems.isEmpty
+      case .openWork: !document.openQuestions.isEmpty
+      }
+    }
+  }
+}
+
 /// 会后详情的默认首屏。结构化 sidecar 可用时忠实呈现六原语；旧会议只显示
 /// 从现有纪要保守提取的要点，不反推结论类型、负责人或转写锚点。
 struct OnePagerView<Trailing: View>: View {
@@ -13,6 +35,10 @@ struct OnePagerView<Trailing: View>: View {
   let topics: [SummaryTopic]
   let onJumpToTranscript: (TimeInterval) -> Void
   var scrollOffset: Binding<CGFloat>? = nil
+  /// 本场的提示，排在滚动内容最上面。
+  let notice: AnyView?
+  /// 和目录共用：读到哪一节、要跳到哪一节。
+  let focus: MeetingContentsFocus?
   /// 尾部插槽:正式纪要正文挂在这里。一页纸就是结构化纪要本身
   /// (`MeetingArtifactProjection.onePager` 直接返回 `structuredMinutes`),
   /// 两者同一份、同一版本,所以合成一页(owner 2026-09-20)。
@@ -27,6 +53,8 @@ struct OnePagerView<Trailing: View>: View {
     topics: [SummaryTopic] = [],
     onJumpToTranscript: @escaping (TimeInterval) -> Void,
     scrollOffset: Binding<CGFloat>? = nil,
+    notice: AnyView? = nil,
+    focus: MeetingContentsFocus? = nil,
     @ViewBuilder trailing: () -> Trailing = { EmptyView() }
   ) {
     self.document = document
@@ -35,50 +63,69 @@ struct OnePagerView<Trailing: View>: View {
     self.topics = topics
     self.onJumpToTranscript = onJumpToTranscript
     self.scrollOffset = scrollOffset
+    self.notice = notice
+    self.focus = focus
     self.trailing = trailing()
   }
 
   var body: some View {
-    ScrollView {
-      LazyVStack(alignment: .leading, spacing: Tokens.Spacing.md) {
-        if !document.topicTrail.isEmpty {
-          HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xsm) {
-            Text("话题脉络")
-              .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-              .foregroundStyle(Tokens.Color.ink3)
-            OnePagerTopicTrailLayout {
-              ForEach(Array(document.topicTrail.enumerated()), id: \.offset) { index, item in
-                HStack(spacing: Tokens.Spacing.xs) {
-                  topicTrailItem(item, index: index)
-                  if index < document.topicTrail.count - 1 {
-                    Image(systemName: "arrow.right")
-                      .font(.system(size: textScale.size(Tokens.FontSize.micro)))
-                      .foregroundStyle(Tokens.Color.ink4)
-                      .accessibilityHidden(true)
-                  }
-                }
-              }
+    let sections = OnePagerSection.shown(in: document)
+    TrackedReadingScroll(sections: sections.map(\.key), focus: focus, offset: scrollOffset) {
+      VStack(alignment: .leading, spacing: .zero) {
+        Group {
+          if isLegacyFallback {
+            NoticeAfter(inset: Tokens.V1.Space.md) {
+              VStack(spacing: .zero) { notice }
+              legacyNotice
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+          } else {
+            notice
           }
-          .runtimeAccessibilityIdentifier("one-page.topic-trail")
         }
-        if isLegacyFallback {
-          legacyNotice
+        .leadingReadingColumn()
+        // 节距 32，一半算在各节里，点目录跳过来时标题不贴着顶边。
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+          if !document.topicTrail.isEmpty { topicTrail.padding(.top, Tokens.V1.Space.md) }
+          ForEach(sections, id: \.self) { section in
+            switch section {
+            case .conclusions: conclusionsBand
+            case .skeleton: skeletonSection
+            case .actions: actionsSection
+            case .openWork: openWorkSection
+            }
+          }
+          trailing
         }
-        if !orderedConclusions.isEmpty || !document.decisions.isEmpty {
-          conclusionsBand
-        }
-        skeletonSection
-        actionAndOpenWorkRow
-        trailing
+        .padding(.top, Tokens.V1.Space.xs)
+        .padding(.bottom, Tokens.V1.Space.lg)
+        .leadingReadingColumn()
       }
-      .padding(Tokens.Spacing.lg)
+    }
+    .runtimeAccessibilityIdentifier("library.one-page")
+  }
+
+  private var topicTrail: some View {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+      Text("话题脉络")
+        .font(Tokens.V1.Text.micro.scaled(textScale).font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+        .fixedSize()
+      OnePagerTopicTrailLayout {
+        ForEach(Array(document.topicTrail.enumerated()), id: \.offset) { index, item in
+          HStack(spacing: Tokens.V1.Space.xs) {
+            topicTrailItem(item, index: index)
+            if index < document.topicTrail.count - 1 {
+              Image(systemName: "arrow.right")
+                .font(Tokens.V1.Text.micro.scaled(textScale).font)
+                .foregroundStyle(Tokens.V1.Color.ink4)
+                .accessibilityHidden(true)
+            }
+          }
+        }
+      }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
-    .rememberedScrollOffset(scrollOffset)
-    .background(Tokens.Color.card)
-    .runtimeAccessibilityIdentifier("library.one-page")
+    .runtimeAccessibilityIdentifier("one-page.topic-trail")
   }
 
   /// 只给能由同名留痕或纪要自身锚定讨论证明位置的项补点击；拿不准就保持文字。
@@ -93,138 +140,99 @@ struct OnePagerView<Trailing: View>: View {
         onJumpToTranscript(seconds)
       }
       .buttonStyle(.textAction)
-      .font(.system(size: textScale.size(Tokens.FontSize.ui)))
-      .foregroundStyle(Tokens.Color.acDeep)
+      .font(.system(size: textScale.size(Tokens.V1.Text.label.size)))
+      .foregroundStyle(Tokens.V1.Color.accent)
       .help("跳到完整转写 \(MeetingClock.label(seconds: seconds))")
       .runtimeAccessibilityIdentifier("one-page.topic-trail.item-\(index)")
     } else {
       Text(item)
-        .font(.system(size: textScale.size(Tokens.FontSize.ui)))
-        .foregroundStyle(Tokens.Color.ink2)
+        .font(.system(size: textScale.size(Tokens.V1.Text.label.size)))
+        .foregroundStyle(Tokens.V1.Color.ink2)
         .runtimeAccessibilityIdentifier("one-page.topic-trail.unavailable-\(index)")
     }
   }
 
   private var legacyNotice: some View {
-    HStack(spacing: Tokens.Spacing.xs) {
-      Image(systemName: "list.bullet.rectangle")
-        .foregroundStyle(Tokens.Color.ac)
-      // 纪要生成失败时盘上只有速记:说它是「旧会议」会误导(10-06 现场截图)。
-      Text(
-        isQuickDraft
-          ? "正式纪要还没生成，下面是会中速记拼出的要点。"
-          : "这场旧会议没有类型化骨架，已退化为纪要要点；原文没有被改写。"
-      )
-      .font(.system(size: textScale.size(Tokens.FontSize.secondary)))
-      .foregroundStyle(Tokens.Color.ink3)
-    }
-    .padding(.horizontal, Tokens.Spacing.sm)
-    .padding(.vertical, Tokens.Spacing.xs)
-    .background(Tokens.Color.acSoft, in: RoundedRectangle(cornerRadius: Tokens.Radius.widget))
+    // 纪要生成失败时盘上只有速记:说它是「旧会议」会误导(10-06 现场截图)。
+    NoticeShell(
+      level: .info, systemImage: "list.bullet.rectangle",
+      text: isQuickDraft
+        ? "正式纪要还没生成，下面是会中速记拼出的要点。"
+        : "这场旧会议没有类型化骨架，已退化为纪要要点；原文没有被改写。"
+    ) { EmptyView() }
     .runtimeAccessibilityIdentifier(
       isQuickDraft ? "one-page.quick-draft-notice" : "one-page.legacy-fallback")
   }
 
   private var conclusionsBand: some View {
-    sectionCard(
-      title: "结论带",
-      identifier: "one-page.conclusions",
-      count: orderedConclusions.count,
-      hero: true
-    ) {
-      VStack(alignment: .leading, spacing: Tokens.Spacing.xsm) {
+    section(.conclusions, identifier: "one-page.conclusions", count: orderedConclusions.count) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
         ForEach(orderedConclusions) { conclusion in
           OnePagerHoverCopyRow(
             copyText: OnePagerCopyText.conclusion(conclusion),
             identifier: "one-page.conclusion-copy"
           ) {
-            HStack(alignment: .top, spacing: Tokens.Spacing.xsm) {
-              ConclusionBadge(kind: conclusion.kind)
-              VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-                Text(conclusion.content.text)
-                  .font(.system(size: textScale.size(Tokens.FontSize.body), weight: .semibold))
-                  .foregroundStyle(Tokens.Color.ink)
-                  .fixedSize(horizontal: false, vertical: true)
+            HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+              RecapTypeTag(label: conclusion.kind.recapLabel, emphasized: conclusion.kind == .decision)
+                .accessibilityLabel("结论类型：\(conclusion.kind.recapLabel)")
+              VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+                bodyText(conclusion.content.text, isStrong: true)
                 EvidenceText(mark: conclusion.content.evidence)
               }
               .frame(maxWidth: .infinity, alignment: .leading)
-              TranscriptAnchorButton(anchor: conclusion.content.anchor, onJump: onJumpToTranscript)
-                .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .trailing)
+              anchorColumn(conclusion.content.anchor)
             }
           }
         }
         if !document.decisions.isEmpty {
-          VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-            Text("决策对账")
-              .font(.system(size: Tokens.FontSize.secondary, weight: .semibold))
-              .foregroundStyle(Tokens.Color.ink3)
-            ForEach(document.decisions) { decision in
-              OnePagerHoverCopyRow(
-                copyText: OnePagerCopyText.decision(decision),
-                identifier: "one-page.decision-copy"
-              ) {
-                VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-                  HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xs) {
-                    Text(decision.issue)
-                      .font(
-                        .system(
-                          size: textScale.size(Tokens.FontSize.bodyMinimum),
-                          weight: .semibold
-                        )
-                      )
-                      .foregroundStyle(Tokens.Color.ink)
-                    Spacer(minLength: Tokens.V1.Space.xs)
-                    TranscriptAnchorButton(
-                      anchor: decision.anchor,
-                      onJump: onJumpToTranscript
-                    )
-                .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .trailing)
-                  }
-                  ForEach(decision.options) { option in
-                    HStack(alignment: .top, spacing: Tokens.Spacing.xxs) {
-                      Text("\(option.speaker)：")
-                        .font(
-                          .system(
-                            size: textScale.size(Tokens.FontSize.bodyMinimum),
-                            weight: .semibold
-                          )
-                        )
-                        .foregroundStyle(Tokens.Color.ink3)
-                      Text(option.proposal)
-                        .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-                        .foregroundStyle(Tokens.Color.ink2)
-                      Spacer(minLength: Tokens.V1.Space.xs)
-                      TranscriptAnchorButton(
-                        anchor: option.anchor,
-                        onJump: onJumpToTranscript
-                      )
-                .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .trailing)
-                    }
-                  }
-                  if !decision.rationale.isEmpty {
-                    Text("依据：\(decision.rationale)")
-                      .font(.system(size: textScale.size(Tokens.FontSize.secondary)))
-                      .foregroundStyle(Tokens.Color.ink3)
+          Text("决策对账")
+            .font(Tokens.V1.Text.micro.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+            .padding(.top, Tokens.V1.Space.xs)
+          ForEach(document.decisions) { decision in
+            OnePagerHoverCopyRow(
+              copyText: OnePagerCopyText.decision(decision),
+              identifier: "one-page.decision-copy"
+            ) {
+              VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+                HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+                  bodyText(decision.issue, isStrong: true).frame(maxWidth: .infinity, alignment: .leading)
+                  anchorColumn(decision.anchor)
+                }
+                ForEach(decision.options) { option in
+                  HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
+                    bodyText("\(option.speaker)：", color: Tokens.V1.Color.ink3, isStrong: true)
+                    bodyText(option.proposal, color: Tokens.V1.Color.ink2)
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                    anchorColumn(option.anchor)
                   }
                 }
-                .padding(.top, Tokens.Spacing.hairline)
+                if !decision.rationale.isEmpty {
+                  bodyText("依据：\(decision.rationale)", color: Tokens.V1.Color.ink3)
+                }
               }
             }
-          }
-          // 不再是卡中卡:结论带本身已经是一张卡,里面再套一张底色卡就成了双层容器
-          // (owner 2026-09-20「太乱了」;F2 v3 第 8 条明写「没有卡中卡」)。
-          // 改成一条上分隔线加留白,层级靠间距和字重表达,不靠再加一个框。
-          .padding(.top, Tokens.V1.Space.sm)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .overlay(alignment: .top) {
-            Rectangle()
-              .fill(Tokens.V1.Color.rule)
-              .frame(height: Tokens.V1.Size.controlRuleWidth)
           }
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
+  }
+
+  /// 会议内容的正文字，跟着阅读字号走。
+  private func bodyText(
+    _ text: String, color: Color = Tokens.V1.Color.ink, isStrong: Bool = false
+  ) -> some View {
+    Text(text)
+      .fontWeight(isStrong ? .semibold : nil)
+      .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+      .foregroundStyle(color)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private func anchorColumn(_ anchor: TranscriptAnchor?) -> some View {
+    TranscriptAnchorButton(anchor: anchor, onJump: onJumpToTranscript)
+      .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .trailing)
   }
 
   @ViewBuilder
@@ -235,20 +243,19 @@ struct OnePagerView<Trailing: View>: View {
       ? document.skeleton?.fallbackPoints ?? []
       : document.keyDiscussions
 
-    sectionCard(
-      title: "会议骨架",
-      identifier: "one-page.skeleton",
+    section(
+      .skeleton, identifier: "one-page.skeleton",
       subtitle: document.skeleton?.semanticTemplate.flatMap { $0.isEmpty ? nil : "形态 · \($0)" },
       subtitleIdentifier: "one-page.skeleton-template"
     ) {
       if !blocks.isEmpty {
-        VStack(alignment: .leading, spacing: Tokens.Spacing.sm) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
           ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
             block.makeView(onJumpToTranscript: onJumpToTranscript)
           }
         }
       } else if !fallback.isEmpty {
-        VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
           ForEach(Array(fallback.enumerated()), id: \.offset) { _, point in
             AnchoredOnePagerRow(
               content: point,
@@ -259,104 +266,50 @@ struct OnePagerView<Trailing: View>: View {
         .runtimeAccessibilityIdentifier("one-page.skeleton-fallback")
       } else {
         Text("这场会议没有足够可靠的信息形成会议骨架。")
-          .font(.system(size: textScale.size(Tokens.FontSize.uiEmphasis)))
-          .foregroundStyle(Tokens.Color.ink3)
+          .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+          .foregroundStyle(Tokens.V1.Color.ink3)
       }
-    }
-  }
-
-  @ViewBuilder
-  private var actionAndOpenWorkRow: some View {
-    let showActions = !orderedActions.isEmpty
-    let showOpen = !document.openQuestions.isEmpty
-    if showActions && showOpen {
-      ViewThatFits(in: .horizontal) {
-        HStack(alignment: .top, spacing: Tokens.Spacing.smd) {
-          actionsSection
-          openWorkSection
-        }
-        VStack(alignment: .leading, spacing: Tokens.Spacing.md) {
-          actionsSection
-          openWorkSection
-        }
-      }
-    } else if showActions {
-      actionsSection
-    } else if showOpen {
-      openWorkSection
     }
   }
 
   private var actionsSection: some View {
-    sectionCard(
-      title: "替你记",
-      identifier: "one-page.actions",
-      count: orderedActions.count
-    ) {
-      VStack(alignment: .leading, spacing: Tokens.Spacing.xsm) {
+    section(.actions, identifier: "one-page.actions", count: orderedActions.count) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
         ForEach(Array(orderedActions.enumerated()), id: \.element.id) { index, item in
           OnePagerHoverCopyRow(
             copyText: OnePagerCopyText.actionItem(index: index, action: item),
             identifier: "one-page.action-copy"
           ) {
-            HStack(alignment: .top, spacing: Tokens.Spacing.xsm) {
-              Text(item.ownership == .me ? "我的" : "行动")
-                .font(.system(size: Tokens.FontSize.badge, weight: .bold))
-                .foregroundStyle(
-                  item.ownership == .me ? Tokens.Color.acDeep : Tokens.Color.ink3
-                )
-                .padding(.horizontal, Tokens.Spacing.xs)
-                .padding(.vertical, Tokens.Spacing.hairline)
-                .background(
-                  item.ownership == .me ? Tokens.Color.acSoft : Tokens.Color.cardWash,
-                  in: Capsule()
-                )
-              VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-                Text(item.text)
-                  .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-                  .foregroundStyle(Tokens.Color.ink)
-                  .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: Tokens.Spacing.xs) {
+            HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+              RecapTypeTag(label: item.ownership == .me ? "我的" : "行动", emphasized: item.ownership == .me)
+              VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+                bodyText(item.text)
+                HStack(spacing: Tokens.V1.Space.xs) {
                   Text(item.displayOwner)
-                    .font(.system(size: Tokens.FontSize.secondary, weight: .medium))
-                    .foregroundStyle(Tokens.Color.ink3)
+                    .font(Tokens.V1.Text.meta.font)
+                    .foregroundStyle(Tokens.V1.Color.ink2)
                   EvidenceText(mark: item.evidence)
                 }
                 if let deadline = item.deadline {
                   Text("时限：\(deadline)")
-                    .font(.system(size: textScale.size(Tokens.FontSize.secondary)))
-                    .foregroundStyle(Tokens.Color.ink3)
+                    .font(Tokens.V1.Text.meta.font)
+                    .foregroundStyle(Tokens.V1.Color.ink2)
                     .runtimeAccessibilityIdentifier("one-page.action-deadline")
                 }
                 ForEach(item.updates) { update in
-                  HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
-                    HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xxs) {
-                      Image(systemName: "arrow.turn.down.right")
-                        .font(
-                          .system(
-                            size: textScale.size(Tokens.FontSize.micro),
-                            weight: .semibold
-                          )
-                        )
-                        .foregroundStyle(Tokens.Color.ink4)
-                        .accessibilityHidden(true)
-                      Text(update.text)
-                        .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-                        .foregroundStyle(Tokens.Color.ink3)
-                        .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: Tokens.V1.Space.xs)
-                    TranscriptAnchorButton(
-                      anchor: update.anchor,
-                      onJump: onJumpToTranscript
-                    )
-                .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .trailing)
+                  HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
+                    Image(systemName: "arrow.turn.down.right")
+                      .font(Tokens.V1.Text.micro.font)
+                      .foregroundStyle(Tokens.V1.Color.ink4)
+                      .accessibilityHidden(true)
+                    bodyText(update.text, color: Tokens.V1.Color.ink3)
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                    anchorColumn(update.anchor)
                   }
                 }
               }
               .frame(maxWidth: .infinity, alignment: .leading)
-              TranscriptAnchorButton(anchor: item.recordedAt, onJump: onJumpToTranscript)
-                .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .trailing)
+              anchorColumn(item.recordedAt)
             }
           }
         }
@@ -366,58 +319,34 @@ struct OnePagerView<Trailing: View>: View {
   }
 
   private var openWorkSection: some View {
-    sectionCard(
-      title: "遗留的活",
-      identifier: "one-page.open-work",
-      count: document.openQuestions.count
-    ) {
-      // 没有内容的那一类整列不画，不留一块写着「无」的空栏（README「整块没内容不画」）。
+    section(.openWork, identifier: "one-page.open-work", count: document.openQuestions.count) {
+      // 没有内容的那一类整块不画，不留一块写着「无」的空栏（README「整块没内容不画」）。
       let kinds = [MeetingOpenItemKind.toVerify, .disagreement].filter { kind in
         document.openQuestions.contains { $0.kind == kind }
       }
-      ViewThatFits(in: .horizontal) {
-        HStack(alignment: .top, spacing: Tokens.Spacing.xsm) {
-          ForEach(kinds, id: \.self) { openWorkColumn(kind: $0) }
-        }
-        VStack(alignment: .leading, spacing: Tokens.Spacing.smd) {
-          ForEach(kinds, id: \.self) { openWorkColumn(kind: $0) }
-        }
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+        ForEach(kinds, id: \.self) { openWorkGroup(kind: $0) }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 
-  private func openWorkColumn(
-    kind: MeetingOpenItemKind
-  ) -> some View {
-    let items = document.openQuestions.filter { $0.kind == kind }
-    return VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
+  private func openWorkGroup(kind: MeetingOpenItemKind) -> some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       Text(kind == .toVerify ? "[待核] 等确认" : "⚑ 尚有分歧")
-        .font(.system(size: Tokens.FontSize.caption, weight: .bold))
-        .foregroundStyle(
-          kind == .toVerify ? Tokens.Color.warn : Tokens.V1.Color.disagreement
-        )
-      ForEach(items) { item in
-        VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-          Text(item.content.text)
-            .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-            .foregroundStyle(Tokens.Color.ink2)
-            .fixedSize(horizontal: false, vertical: true)
-          HStack(spacing: Tokens.Spacing.xs) {
+        .font(Tokens.V1.Text.micro.font)
+        .foregroundStyle(kind == .toVerify ? Tokens.V1.Color.warn : Tokens.V1.Color.disagreement)
+      ForEach(document.openQuestions.filter { $0.kind == kind }) { item in
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+            bodyText(item.content.text, color: Tokens.V1.Color.ink2)
             EvidenceText(mark: item.content.evidence)
-            Spacer(minLength: Tokens.V1.Space.xs)
-            TranscriptAnchorButton(
-              anchor: item.content.anchor,
-              onJump: onJumpToTranscript
-            )
-            .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .trailing)
           }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          anchorColumn(item.content.anchor)
         }
-        .padding(.vertical, Tokens.Spacing.xxs)
-        .frame(maxWidth: .infinity, alignment: .leading)
       }
     }
-    .frame(maxWidth: .infinity, alignment: .topLeading)
   }
 
   private var orderedConclusions: [MeetingConclusion] {
@@ -440,38 +369,59 @@ struct OnePagerView<Trailing: View>: View {
     }
   }
 
-  private func sectionCard<Content: View>(
-    title: String,
+  /// 正文里的一节：章题加内容，不套卡，节与节之间靠留白。计数和形态是灰字，贴行宽右缘。
+  private func section<Content: View>(
+    _ section: OnePagerSection,
     identifier: String,
     count: Int? = nil,
     subtitle: String? = nil,
     subtitleIdentifier: String? = nil,
-    hero: Bool = false,
     @ViewBuilder content: () -> Content
   ) -> some View {
-    return VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-      SectionHeaderRow(
-        title: title,
-        count: count,
-        subtitle: subtitle,
-        subtitleIdentifier: subtitleIdentifier
-      )
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        RecapSectionHeader(title: section.rawValue, textStyle: Tokens.V1.Text.chapter)
+        if let subtitle {
+          sectionNote(subtitle).runtimeAccessibilityIdentifier(subtitleIdentifier ?? "")
+        }
+        if let count { sectionNote("\(count) 项") }
+      }
       content()
     }
-    .padding(Tokens.V1.Space.md)
+    .padding(.top, Tokens.V1.Space.md)
     .frame(maxWidth: .infinity, alignment: .leading)
-    // 用 background(_:in:) + strokeBorder,不要 background + clipShape:后者会把这一块
-    // 推到离屏图层渲染,文字的次像素抗锯齿被关掉,看着发糊
-    // (owner 2026-09-20「结论袋里面这个容器内的文字,感觉有点糊」)。
-    .background(
-      hero ? Tokens.V1.Color.raised : Tokens.V1.Color.paper2,
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
-    .overlay {
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
-        .strokeBorder(hero ? Tokens.V1.Color.controlRule : Tokens.V1.Color.rule,
-          lineWidth: Tokens.V1.Size.controlRuleWidth)
-    }
+    .readingSection(section.key)
     .runtimeAccessibilityIdentifier(identifier)
+  }
+
+  private func sectionNote(_ text: String) -> some View {
+    Text(text)
+      .font(Tokens.V1.Text.meta.font)
+      .monospacedDigit()
+      .foregroundStyle(Tokens.V1.Color.ink3)
+      .fixedSize()
+  }
+}
+
+/// 速记要点自己的提示接在本场别的提示后面；上面一条都没有时补上离页头的距离。
+private struct NoticeAfter: Layout {
+  let inset: CGFloat
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let (top, own) = heights(proposal.width, subviews)
+    return CGSize(width: proposal.width ?? 0, height: top + own)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let (top, own) = heights(bounds.width, subviews)
+    subviews[0].place(at: bounds.origin, proposal: .init(width: bounds.width, height: nil))
+    subviews[1].place(
+      at: CGPoint(x: bounds.minX, y: bounds.minY + top), proposal: .init(width: bounds.width, height: own))
+  }
+
+  private func heights(_ width: CGFloat?, _ subviews: Subviews) -> (CGFloat, CGFloat) {
+    let sizes = subviews.map { $0.sizeThatFits(.init(width: width, height: nil)).height }
+    return (sizes[0] > 0 ? sizes[0] : inset, sizes[1])
   }
 }
 
@@ -656,12 +606,12 @@ private struct OnePagerTopicTrailLayout: Layout {
       let size = subview.sizeThatFits(childProposal)
       if x > 0, x + size.width > maximumWidth {
         x = 0
-        y += rowHeight + Tokens.Spacing.xxs
+        y += rowHeight + Tokens.V1.Space.s2xs
         rowHeight = 0
       }
       placements.append(Placement(origin: CGPoint(x: x, y: y), size: size))
       contentWidth = max(contentWidth, x + size.width)
-      x += size.width + Tokens.Spacing.xs
+      x += size.width + Tokens.V1.Space.xs
       rowHeight = max(rowHeight, size.height)
     }
 
@@ -771,71 +721,21 @@ private struct OnePagerHoverCopyRow<Content: View>: View {
   }
 }
 
-struct ConclusionBadge: View {
-  let kind: MeetingConclusionKind
-
-  var body: some View {
-    Text(label)
-      .font(.system(size: Tokens.FontSize.badge, weight: .bold))
-      .foregroundStyle(foreground)
-      .padding(.horizontal, Tokens.Spacing.xs)
-      .padding(.vertical, Tokens.Spacing.hairline)
-      .background(background, in: RoundedRectangle(cornerRadius: Tokens.Radius.chip))
-      .overlay(
-        RoundedRectangle(cornerRadius: Tokens.Radius.chip)
-          .stroke(stroke, lineWidth: 1)
-      )
-      .accessibilityLabel("结论类型：\(label)")
-  }
-
-  private var label: String {
-    switch kind {
-    case .decision: return "拍板"
-    case .consensus: return "共识"
-    case .direction: return "方向"
-    }
-  }
-
-  private var foreground: Color {
-    switch kind {
-    case .decision: return Tokens.Color.onAccent
-    case .consensus: return Tokens.Color.acDeep
-    case .direction: return Tokens.Color.ink2
-    }
-  }
-
-  private var background: Color {
-    switch kind {
-    case .decision: return Tokens.Color.accentFill
-    case .consensus: return Tokens.Color.acSoft
-    case .direction: return Tokens.Color.line2
-    }
-  }
-
-  private var stroke: Color {
-    switch kind {
-    case .decision: return Tokens.Color.accentFill
-    case .consensus: return Tokens.Color.acLine
-    case .direction: return Tokens.Color.line
-    }
-  }
-}
-
 private struct AnchoredOnePagerRow: View {
   let content: AnchoredText
   let onJumpToTranscript: (TimeInterval) -> Void
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xs) {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
       Circle()
-        .fill(Tokens.Color.ac)
-        .frame(width: 5, height: 5)
-        .firstLineBullet(fontSize: textScale.size(Tokens.FontSize.bodyMinimum))
-      VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
+        .fill(Tokens.V1.Color.ink4)
+        .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
+        .firstLineBullet(fontSize: textScale.size(Tokens.V1.Text.body.size))
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         Text(content.text)
-          .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-          .foregroundStyle(Tokens.Color.ink2)
+          .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+          .foregroundStyle(Tokens.V1.Color.ink2)
           .fixedSize(horizontal: false, vertical: true)
         EvidenceText(mark: content.evidence)
       }
@@ -860,7 +760,8 @@ private struct EvidenceText: View {
     switch mark {
     case .toVerify:
       Text("[待核]")
-        .foregroundStyle(Tokens.Color.warn)
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.warn)
     case .corrected:
       SummaryMarkerBadge(kind: .revision, label: "已修正")
     case .confirmed:

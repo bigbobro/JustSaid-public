@@ -27,6 +27,8 @@ struct JustSaidApp: App {
     }
   }()
   private let registry: ProviderRegistry
+  /// 两台电脑同步撞出来的冲突副本只在真正的 App 里合，存储默认不合。
+  private let dictionaryStore: DictionaryStore
   @StateObject private var providerSettings: ProviderSettingsStore
   @StateObject private var recordingSession: RecordingSession
   @StateObject private var summaryFeed: LiveSummaryFeed
@@ -47,16 +49,10 @@ struct JustSaidApp: App {
     // 只登记回调,不碰 Metal;设备在 Pro 第一次加载模型时才初始化。
     TranscribeRuntimeLog.install()
     _ = Self.sentinelBootstrap
-    // 转写抽屉每次启动都从收起开始(2026-08-19 实机改判)。
-    //
-    // 07-31 的「展开偏好跨会话记住」是给**左侧定宽栏**定的:那时展开只是并排多一列,
-    // 记住它没有代价。08-19 把转写改成盖住两列下沿的 overlay 抽屉之后,同一个 true
-    // 变成了「一进驾驶舱就有 240pt 压在整理区和右栏上」——旧偏好的语义被换掉了,
-    // 键名却没换,于是老用户开机第一眼看到的是被遮住的驾驶舱。
-    // 复位放在 App 启动这一层而不是视图里:视图里改会和验证夹具打架
-    // (UIHierarchy / UIScreenshots 正是靠写这个 key 驱动细条/抽屉两态),
-    // 而夹具直接构造 MainWorkspaceView、根本不经过这里。
-    UserDefaults.standard.set(false, forKey: "justsaid.transcriptExpanded")
+    // 会中转写每次启动都从展开开始（Shaobo 2026-12-22 定）；手动收起只在本次运行里记住。
+    // 2026-08-19 改成从收起开始，是因为那时转写是盖住整理区和右栏的抽屉；现在它占自己的位置，不盖东西。
+    // 复位放在 App 启动这一层而不是视图里：验证夹具直接写这个 key 来驱动展开、收起两态，不经过这里。
+    UserDefaults.standard.set(true, forKey: "justsaid.transcriptExpanded")
     let registry = ProviderRegistry()
     let providerSettings = ProviderSettingsStore(registry: registry)
     let meetingStore = MeetingStore()
@@ -82,12 +78,6 @@ struct JustSaidApp: App {
     let postMeetingTasks = PostMeetingTaskCoordinator(
       meetingStore: meetingStore,
       pipelineResolver: postMeetingPipelineResolver,
-      recoveryPipelineResolver: {
-        try await providerSettings.makeDefaultPostMeetingPipeline(
-          transport: transport,
-          meetingStore: meetingStore
-        )
-      },
       minutesPipelineResolver: {
         try await providerSettings.makeMinutesOnlyPipeline(
           transport: transport,
@@ -144,10 +134,13 @@ struct JustSaidApp: App {
         postMeetingTasks: postMeetingTasks
       )
     )
+    let conflicts = SyncConflictCopies()
+    dictionaryStore = DictionaryStore(conflicts: conflicts)
     let appCoordinator = AppCoordinator(
       meetingStore: meetingStore,
       postMeetingPipelineResolver: postMeetingPipelineResolver,
-      postMeetingTasks: postMeetingTasks
+      postMeetingTasks: postMeetingTasks,
+      todoStore: TodoStore(conflicts: conflicts)
     )
     // 运行期云端临时录音过期检查(票 06):计时器只在 App 入口带起,随 App 存活。
     appCoordinator.startRemoteAudioExpiryChecks()
@@ -180,13 +173,13 @@ struct JustSaidApp: App {
         recordingSession: recordingSession,
         summaryFeed: summaryFeed,
         appCoordinator: appCoordinator,
-        modelAssetManager: modelAssetManager
+        modelAssetManager: modelAssetManager,
+        dictionaryStore: dictionaryStore
       )
       .preferredColorScheme(
         AppAppearance.persisted(appearanceRawValue).preferredColorScheme
       )
       .background(MainWindowOpenerRegistrar(appCoordinator: appCoordinator))
-      .background(FullSizeContentWindowConfigurator())
       .task {
         // 菜单栏常驻入口(T11):关主窗不退出、录音继续,菜单栏是唯一入口。
         appCoordinator.installMenuBarIfNeeded(
@@ -211,7 +204,7 @@ struct JustSaidApp: App {
         startupStorageFailure = providerSettings.storageHealthFailureMessage
       }
       // 窗最小 1040×640（ui-spec §2）：低于此转写区自动折叠让位。
-      .modifier(WorkspaceMinimumSize())
+      .mainWindowChrome()
       .alert(
         "对象存储不可用",
         isPresented: Binding(
@@ -231,7 +224,7 @@ struct JustSaidApp: App {
       }
     }
     .defaultSize(width: 1320, height: 780)
-    // 顶栏和系统窗口按钮共享首行，页名与侧栏一起让位。
+    // 页面内容顶到窗口顶，系统窗口按钮落在图标轨顶部。
     .windowStyle(.hiddenTitleBar)
     // 设置的唯一入口路径(2026-08-20 批4 容器收敛):此前 Settings scene 固定
     // frame 760×680 会裁长词表,且与 gear/轨按钮凑成 ⌘, 三注册。现在 ⌘, 唯一
@@ -261,57 +254,6 @@ extension JustSaidApp {
 
 /// 把 SwiftUI 的 `openWindow(id:)` 登记给 AppCoordinator:悬浮内容「回主窗」在主窗
 /// 已关闭时走这条与菜单命令相同的重开路由(`newWindowForTab` 对本 App 空转)。
-/// 让内容真的顶到 y=0。`.windowStyle(.hiddenTitleBar)` 只把标题栏做成透明并藏掉标题,
-/// 内容仍旧从标题栏底下开始,顶上因此留了一条约 28 点的白带,图标轨的底色进不去,
-/// 红绿灯浮在白带上而不是浮在轨上(2026-09-20 真机放大实测)。真正管用的开关是
-/// `.fullSizeContentView`,SwiftUI 不暴露它,所以到 NSWindow 上直接加。
-private struct FullSizeContentWindowConfigurator: NSViewRepresentable {
-  func makeNSView(context: Context) -> NSView { ConfiguratorView() }
-
-  func updateNSView(_ nsView: NSView, context: Context) {}
-
-  private final class ConfiguratorView: NSView {
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      guard let window else { return }
-      // 宿主可能在 AppKit 的首次 setFrame 中挂载。等这次布局结束再设置，
-      // 否则 AppKit 会用旧的内容区高度覆盖整窗布局。
-      DispatchQueue.main.async { [weak self, weak window] in
-        guard let self, let window, self.window === window else { return }
-        let frame = window.frame
-        window.styleMask.insert(.fullSizeContentView)
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.toolbarStyle = .unified
-        // 让系统排布窗口按钮。图文工具栏会另占一行，遮住自绘页头。
-        let toolbar = window.toolbar ?? NSToolbar(identifier: "JustSaid.Workspace")
-        toolbar.displayMode = .iconOnly
-        toolbar.showsBaselineSeparator = false
-        if window.toolbar == nil { window.toolbar = toolbar }
-        if !window.styleMask.contains(.fullScreen), frame != window.frame {
-          window.setFrame(frame, display: false)
-        }
-      }
-    }
-  }
-}
-
-/// AppKit 把安全区加在 SwiftUI 的最小内容高度之外。只读系统顶边，
-/// 确保工具栏可见、隐藏及系统高度变化时，约束的都是整个窗口。
-private struct WorkspaceMinimumSize: ViewModifier {
-  // 首次接入时 AppKit 还在把原生标题栏换成统一工具栏。此时先不锁定高度，
-  // 避免恢复最小窗口时把旧标题栏也算进去。
-  @State private var titlebarHeight: CGFloat?
-
-  func body(content: Content) -> some View {
-    content
-      .frame(minWidth: 1_040, minHeight: titlebarHeight.map { max(0, 640 - $0) })
-      .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.top } action: {
-        if $0 > 0 || titlebarHeight != nil { titlebarHeight = $0 }
-      }
-  }
-}
-
 private struct MainWindowOpenerRegistrar: View {
   @Environment(\.openWindow) private var openWindow
   let appCoordinator: AppCoordinator
@@ -384,6 +326,15 @@ private struct MeetingSessionCommands: Commands {
       }
       Divider()
       Button("在 Finder 中显示录音") { appCoordinator.revealRecordingsInFinder() }
+    }
+
+    // 放在系统「显示」菜单原有项目前面，不替换：替换会吞掉「进入全屏幕」。
+    CommandGroup(before: .sidebar) {
+      Button(appCoordinator.isRailExpanded == true ? "收起侧栏" : "展开侧栏") {
+        appCoordinator.requestRailToggle()
+      }
+      .keyboardShortcut("s", modifiers: [.command, .control])
+      .disabled(appCoordinator.isRailExpanded == nil)
     }
 
     CommandMenu("会议") {

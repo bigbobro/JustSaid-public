@@ -26,7 +26,7 @@ public struct GeneralSettingsPane: View {
 
   public var body: some View {
     SettingsPage {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xl) {
         AppearanceSettingsCard()
         GlobalHotkeySettingsCard()
         if let displayTimeZone {
@@ -234,7 +234,10 @@ final class AudioRetentionSelection: ObservableObject {
       }
       guard !Task.isCancelled, window.isVisible else { return }
       alert = prompt
+      let escape = EscapeKeyMonitor()
+      escape.clickFirstButton(of: prompt)
       let response = await present(prompt, window)
+      escape.remove()
       guard response == .alertSecondButtonReturn, !Task.isCancelled, window.isVisible else { return }
       AudioRetentionScheduler.shared.apply(change, meetingsRoot: meetingsRoot, diagnosticsRoot: diagnosticsRoot)
     }
@@ -314,69 +317,58 @@ private struct GlobalHotkeyRow: View {
   private var chord: MarkHotkeyChord { manager.configuration(for: action) }
 
   var body: some View {
-    // 没改过键时,原来同一件事说四遍:标签下「默认 ⌥⌘M」、键帽「⌥⌘M」、
-    // 「点击改键」、还有一颗「恢复默认」。「默认 X」只在**你改过**之后才有信息
-    // (它回答「本来是什么」);没改过时它和键帽一字不差(owner 2026-09-21)。
-    SettingsFormRow(
-      action.title,
-      labelDetail: chord == action.defaultChord ? nil : "默认 \(action.defaultLabel)",
-      isFirst: isFirst
-    ) {
-      HStack(spacing: Tokens.V1.Space.sm) {
-        Button {
-          if isCapturingThis {
-            manager.cancelCapture()
-          } else {
-            manager.beginCapture(action)
+    VStack(spacing: .zero) {
+      // 没改过键时,原来同一件事说四遍:标签下「默认 ⌥⌘M」、键帽「⌥⌘M」、
+      // 「点击改键」、还有一颗「恢复默认」。「默认 X」只在**你改过**之后才有信息
+      // (它回答「本来是什么」);没改过时它和键帽一字不差(owner 2026-09-21)。
+      SettingsFormRow(
+        action.title,
+        labelDetail: chord == action.defaultChord ? nil : "默认 \(action.defaultLabel)",
+        isFirst: isFirst
+      ) {
+        HStack(spacing: Tokens.V1.Space.sm) {
+          Button {
+            if isCapturingThis {
+              manager.cancelCapture()
+            } else {
+              manager.beginCapture(action)
+            }
+          } label: {
+            Text(isCapturingThis ? "按下新的组合键…" : (chord.isEnabled ? chord.displayLabel : "已停用"))
+              .font(Tokens.V1.Text.body.font.monospaced())
+              .foregroundStyle(isCapturingThis ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
+              .fixedSize()
+              .frame(minWidth: Tokens.V1.Size.settingsLabel - Tokens.V1.Space.sm * 2)
           }
-        } label: {
-          Text(isCapturingThis ? "按下新的组合键…" : (chord.isEnabled ? chord.displayLabel : "已停用"))
-            .font(Tokens.V1.Text.body.font.monospaced())
-            .foregroundStyle(isCapturingThis ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
-            .fixedSize()
-            .frame(minWidth: Tokens.V1.Size.settingsLabel - Tokens.V1.Space.sm * 2)
-        }
-        .buttonStyle(.v1Outline)
-        .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).keycap")
-        .help(chord.isEnabled ? "点击改键" : "点击设置快捷键")
-        .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).recorder")
+          .buttonStyle(.v1Outline)
+          .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).keycap")
+          .help(chord.isEnabled ? "点击改键" : "点击设置快捷键")
+          .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).recorder")
 
-        Menu {
-          Button("恢复默认") { manager.restoreDefault(action) }
-            .disabled(chord == action.defaultChord)
-            .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).restore")
-          Button("停用") { manager.disable(action) }
-            .disabled(!chord.isEnabled)
-            .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).disable")
-        } label: {
-          Image(systemName: "ellipsis")
-            .frame(width: Tokens.V1.Space.sm)
+          Menu {
+            Button("恢复默认") { manager.restoreDefault(action) }
+              .disabled(chord == action.defaultChord)
+              .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).restore")
+            Button("停用") { manager.disable(action) }
+              .disabled(!chord.isEnabled)
+              .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).disable")
+          } label: {
+            Image(systemName: "ellipsis")
+              .frame(width: Tokens.V1.Space.sm)
+          }
+          .menuStyle(.button).menuIndicator(.hidden)
+          .buttonStyle(.v1Outline)
+          .accessibilityLabel("\(action.title)选项")
+          .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).menu")
         }
-        .menuStyle(.button).menuIndicator(.hidden)
-        .buttonStyle(.v1Outline)
-        .accessibilityLabel("\(action.title)选项")
-        .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).menu")
       }
-
+      // 冲突和注册结果写在行下整行，键帽和按钮不跟着挪。
       if isCapturingThis, let hint = manager.captureHint {
-        Text(hint)
-          .font(.system(size: Tokens.V1.Text.meta.size))
-          .foregroundStyle(Tokens.V1.Color.warn)
-          .fixedSize(horizontal: false, vertical: true)
+        SettingsFormNote(hint, tone: .warn)
       }
-
       if let status = manager.statusMessage(for: action) {
-        Group {
-          if manager.statusIsError(for: action) {
-            HintText(text: status)
-          } else {
-            Text(status)
-              .font(.system(size: Tokens.V1.Text.meta.size))
-              .foregroundStyle(Tokens.V1.Color.ink3)
-          }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).status")
+        SettingsFormNote(status, tone: manager.statusIsError(for: action) ? .warn : .meta)
+          .runtimeAccessibilityIdentifier("\(action.accessibilityPrefix).status")
       }
     }
     .runtimeAccessibilityIdentifier(action.accessibilityPrefix)
@@ -401,27 +393,21 @@ private struct DiagnosticsExportCard: View {
         .disabled(diagnostics.isExporting)
         .help("包内只有哨兵日志、构建标识、设置快照（不读取密钥，地址与标识只留指纹）和本机系统信息。")
         .runtimeAccessibilityIdentifier("settings.diagnostics-export")
-        // 导出结果贴在按钮旁边,不另起一行:它是这次点击的回执,不是一条常驻状态。
-        // 行内容是横排,路径与附注必须并成一段文字,拆成多个 Text 会排成并列的几栏。
-        if let result = diagnostics.result {
-          Text(
-            (["已导出到 \(result.url.path)。请将此诊断包发送给 JustSaid 开发者。"] + result.notes)
-              .joined(separator: "\n")
-          )
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
+      }
+      // 导出的结果写在行下整行，路径再长也不把按钮推走。
+      if let result = diagnostics.result {
+        SettingsFormNote(
+          (["已导出到 \(result.url.path)。请将此诊断包发送给 JustSaid 开发者。"] + result.notes)
+            .joined(separator: "\n")
+        ) {
+          Button("在 Finder 中显示") { diagnostics.reveal() }.buttonStyle(.v1Outline)
+        }
+        .textSelection(.enabled)
+        .runtimeAccessibilityIdentifier("settings.diagnostics-export.status")
+      }
+      if let failure = diagnostics.failure {
+        SettingsFormNote(failure, tone: .warn)
           .runtimeAccessibilityIdentifier("settings.diagnostics-export.status")
-          Button("在 Finder 中显示") { diagnostics.reveal() }.buttonStyle(.v1Quiet)
-        }
-        if let failure = diagnostics.failure {
-          Text(failure)
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.warn)
-            .fixedSize(horizontal: false, vertical: true)
-            .runtimeAccessibilityIdentifier("settings.diagnostics-export.status")
-        }
       }
     }
     .runtimeAccessibilityIdentifier("settings.diagnostics")

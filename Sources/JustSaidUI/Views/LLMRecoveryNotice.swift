@@ -49,12 +49,14 @@ public struct LLMRecoveryNotice: View {
   public var affectedArea: String?
   public var retry: (() -> Void)?
   var retryDisabled = false
+  /// 给了名字，又原因不明、现在能重试：条上只放重试，导出诊断包留在详情里。
+  var retryTitle: String?
   private let diagnostics: RecoveryDiagnosticsModel?
 
   public init(
     advice: LLMRecoveryAdvice, paths: MeetingPaths? = nil, recovering: String? = nil,
     affectedArea: String? = nil, retry: (() -> Void)? = nil,
-    retryDisabled: Bool = false, diagnostics: RecoveryDiagnosticsModel? = nil
+    retryDisabled: Bool = false, retryTitle: String? = nil, diagnostics: RecoveryDiagnosticsModel? = nil
   ) {
     self.advice = advice
     self.paths = paths
@@ -62,13 +64,14 @@ public struct LLMRecoveryNotice: View {
     self.affectedArea = affectedArea
     self.retry = retry
     self.retryDisabled = retryDisabled
+    self.retryTitle = retryTitle
     self.diagnostics = diagnostics
   }
 
   public var body: some View {
     RecoveryNoticeContents(
       advice: advice, paths: paths, recovering: recovering, affectedArea: affectedArea,
-      retry: retry, retryDisabled: retryDisabled, diagnostics: diagnostics
+      retry: retry, retryDisabled: retryDisabled, retryTitle: retryTitle, diagnostics: diagnostics
     )
     .id(PresentationIdentity(advice: advice, directory: paths?.directory))
   }
@@ -87,6 +90,8 @@ private struct RecoveryNoticeContents: View {
   public var affectedArea: String?
   public var retry: (() -> Void)?
   var retryDisabled = false
+  /// 给了名字，又原因不明、现在能重试：条上只放重试，导出诊断包留在详情里。
+  var retryTitle: String?
   @Environment(\.llmRecoveryServices) private var services
   @State private var showsDetails = false
   @State private var copied = false
@@ -95,7 +100,7 @@ private struct RecoveryNoticeContents: View {
   public init(
     advice: LLMRecoveryAdvice, paths: MeetingPaths? = nil, recovering: String? = nil,
     affectedArea: String? = nil, retry: (() -> Void)? = nil,
-    retryDisabled: Bool = false, diagnostics: RecoveryDiagnosticsModel? = nil
+    retryDisabled: Bool = false, retryTitle: String? = nil, diagnostics: RecoveryDiagnosticsModel? = nil
   ) {
     self.advice = advice
     self.paths = paths
@@ -103,6 +108,7 @@ private struct RecoveryNoticeContents: View {
     self.affectedArea = affectedArea
     self.retry = retry
     self.retryDisabled = retryDisabled
+    self.retryTitle = retryTitle
     _diagnostics = StateObject(wrappedValue: diagnostics ?? RecoveryDiagnosticsModel())
   }
 
@@ -111,6 +117,17 @@ private struct RecoveryNoticeContents: View {
     advice.supportText(version: version) + (diagnostics.failure.map { "\n导出结果：\($0)" } ?? "")
   }
   private var settings: String { services?.safeSettings ?? "设置快照不可用；未读取密钥。" }
+
+  private var retriesInline: Bool {
+    retryTitle != nil && retry != nil && !retryDisabled && recovering == nil && advice.retryMessage != nil
+  }
+  private var message: String {
+    recovering ?? (retriesInline ? advice.retryMessage : nil) ?? advice.message
+  }
+
+  private var steps: [String] {
+    retriesInline ? ["先重试；仍失败，再导出诊断包。"] + advice.steps.dropFirst() : advice.steps
+  }
 
   private var isMeetingQA: Bool { advice.context.feature == .meetingQA }
 
@@ -131,11 +148,15 @@ private struct RecoveryNoticeContents: View {
       NoticeShell(
         level: .warn, systemImage: "exclamationmark.triangle",
         text:
-          "\(affectedArea ?? advice.context.feature.title) · \(recovering ?? advice.message)",
+          "\(affectedArea ?? advice.context.feature.title) · \(message)",
         density: isMeetingQA ? .compact : .regular, actionsBelowText: isMeetingQA
       ) {
         actions {
-          if recovering == nil, advice.action != .retry || retry != nil {
+          if retriesInline, let retryTitle, let retry {
+            Button(retryTitle, action: retry)
+              .buttonStyle(.v1Outline)
+              .runtimeAccessibilityIdentifier("recovery.retry")
+          } else if recovering == nil, advice.action != .retry || retry != nil {
             Button(advice.actionTitle) { perform(advice.action) }
               .buttonStyle(.v1Outline)
               .disabled(diagnostics.isExporting || (advice.action == .retry && retryDisabled))
@@ -146,62 +167,68 @@ private struct RecoveryNoticeContents: View {
             .runtimeAccessibilityIdentifier("recovery.details")
         }
       }
-      if showsDetails {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-          ForEach(advice.steps, id: \.self) {
-            Text($0).fixedSize(horizontal: false, vertical: true)
+      // 展开的内容都和条内文字同一左缘。
+      Group {
+        if showsDetails {
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+            ForEach(steps, id: \.self) {
+              Text($0).fixedSize(horizontal: false, vertical: true)
+                .runtimeAccessibilityIdentifier("recovery.step", probeLabel: $0)
+            }
+            if advice.channelIssue, services != nil {
+              Button("修改本次使用的渠道配置") { perform(.editKey) }.buttonStyle(.v1Quiet)
+            }
+            if let retry, advice.action != .retry, !retriesInline {
+              Button("重试…", action: retry).buttonStyle(.v1Quiet)
+                .disabled(retryDisabled)
+                .runtimeAccessibilityIdentifier("recovery.retry")
+            }
+            Text(supportText).textSelection(.enabled).font(Tokens.V1.Text.meta.font)
+            HStack {
+              actions {
+                Button(copied ? "已复制" : advice.channelIssue ? "复制渠道排查信息" : "复制排查信息") { copy() }
+                  .buttonStyle(.v1Outline).runtimeAccessibilityIdentifier("recovery.copy")
+                Button("导出诊断包") { perform(.exportDiagnostics) }.buttonStyle(.v1Quiet)
+                  .disabled(diagnostics.isExporting)
+              }
+            }
           }
-          if advice.channelIssue, services != nil {
-            Button("修改本次使用的渠道配置") { perform(.editKey) }.buttonStyle(.v1Quiet)
+          .padding(.vertical, Tokens.V1.Space.xs)
+          .font(Tokens.V1.Text.body.font)
+        }
+        if diagnostics.isExporting {
+          HStack {
+            ProgressView().controlSize(.small)
+            Text("正在收集诊断资料")
           }
-          if let retry, advice.action != .retry {
-            Button("重试…", action: retry).buttonStyle(.v1Quiet)
-              .disabled(retryDisabled)
-              .runtimeAccessibilityIdentifier("recovery.retry")
-          }
-          Text(supportText).textSelection(.enabled).font(Tokens.V1.Text.meta.font)
+          .runtimeAccessibilityIdentifier("recovery.export.running")
+        }
+        if let result = diagnostics.result {
+          Text("已导出到 \(result.url.path)。请将此诊断包发送给 JustSaid 开发者。")
+            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          ForEach(result.notes, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
+          Button("在 Finder 中显示") { diagnostics.reveal() }.buttonStyle(.v1Quiet)
+            .runtimeAccessibilityIdentifier("recovery.export.reveal")
+        }
+        if let failure = diagnostics.failure {
+          Text(failure).foregroundStyle(Tokens.V1.Color.warn)
           HStack {
             actions {
-              Button(copied ? "已复制" : advice.channelIssue ? "复制渠道排查信息" : "复制排查信息") { copy() }
-                .buttonStyle(.v1Outline).runtimeAccessibilityIdentifier("recovery.copy")
-              Button("导出诊断包") { perform(.exportDiagnostics) }.buttonStyle(.v1Quiet)
-                .disabled(diagnostics.isExporting)
+              Button(diagnostics.canExportGlobal ? "导出全局诊断" : "重新选择保存位置") {
+                diagnostics.chooseDestination(
+                  paths: diagnostics.canExportGlobal ? nil : paths, settings: settings, advice: advice)
+              }.buttonStyle(.v1Outline)
+              // 详情里已经有这一颗。
+              if !showsDetails { Button("复制排查信息") { copy() }.buttonStyle(.v1Quiet) }
             }
           }
         }
-        .padding(Tokens.V1.Space.sm)
-        .font(Tokens.V1.Text.body.font)
       }
-      if diagnostics.isExporting {
-        HStack {
-          ProgressView().controlSize(.small)
-          Text("正在收集诊断资料")
-        }
-        .runtimeAccessibilityIdentifier("recovery.export.running")
-      }
-      if let result = diagnostics.result {
-        Text("已导出到 \(result.url.path)。请将此诊断包发送给 JustSaid 开发者。")
-          .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-        ForEach(result.notes, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
-        Button("在 Finder 中显示") { diagnostics.reveal() }.buttonStyle(.v1Quiet)
-          .runtimeAccessibilityIdentifier("recovery.export.reveal")
-      }
-      if let failure = diagnostics.failure {
-        Text(failure).foregroundStyle(Tokens.V1.Color.warn)
-        HStack {
-          actions {
-            Button(diagnostics.canExportGlobal ? "导出全局诊断" : "重新选择保存位置") {
-              diagnostics.chooseDestination(
-                paths: diagnostics.canExportGlobal ? nil : paths, settings: settings, advice: advice)
-            }.buttonStyle(.v1Outline)
-            Button("复制排查信息") { copy() }.buttonStyle(.v1Quiet)
-          }
-        }
-      }
+      .padding(.leading, isMeetingQA ? Tokens.V1.Space.xl : NoticeMetrics.textInset)
+      .padding(.trailing, Tokens.V1.Space.sm)
     }
     .font(Tokens.V1.Text.meta.font)
     .foregroundStyle(Tokens.V1.Color.ink)
-    .background(Tokens.V1.Color.paper)
     .runtimeAccessibilityIdentifier("recovery.notice.\(advice.cause.rawValue)")
   }
 

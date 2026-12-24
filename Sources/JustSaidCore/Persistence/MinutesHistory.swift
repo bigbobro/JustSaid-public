@@ -293,3 +293,27 @@ public struct MinutesHistoryWriter {
     return base
   }
 }
+
+extension MeetingPaths {
+  /// 有没有中文纪要可看。Keep the list scan light: inspect only the files needed to decide whether a
+  /// formal minutes artifact exists. 会中速记占位稿不算。
+  package var hasChineseMinutes: Bool {
+    if Self.isNonEmptyFile(minutesFull) { return true }
+    if let data = try? Data(contentsOf: minutesStructured),
+      (try? JSONDecoder().decode(MeetingMinutesDocument.self, from: data)) != nil
+    {
+      return true
+    }
+    guard let text = try? String(contentsOf: minutes, encoding: .utf8),
+      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    else { return false }
+    return !MinutesHistoryWriter.isQuickDraftPlaceholder(text)
+  }
+
+  /// 中文或英文，任一份纪要可看。
+  var hasFormalMinutes: Bool { hasChineseMinutes || Self.isNonEmptyFile(minutesEnglish) }
+
+  private static func isNonEmptyFile(_ url: URL) -> Bool {
+    ((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) > 0
+  }
+}

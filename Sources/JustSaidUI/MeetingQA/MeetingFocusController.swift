@@ -6,6 +6,8 @@ struct MeetingFocusSource {
   let meetingID: UUID
   let elapsed: TimeInterval
   let segments: [TranscriptSegment]
+  /// 和 `segments` 同一时刻读。编号变化不触发请求。
+  let speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel]
 }
 
 /// 和问答共享会议生命周期，独立于右栏页签。只在用户确认添加或继续后启动。
@@ -39,6 +41,7 @@ final class MeetingFocusController: ObservableObject {
   @Published private(set) var unseen = Set<UUID>()
   @Published private(set) var running = Set<UUID>()
   @Published private(set) var message: String?
+  static let updateFailed = "视角未能更新。请检查会中问答模型后重试。"
   private var source: (() -> MeetingFocusSource?)?
   private var meetingID: UUID?
   private var paths: MeetingPaths?
@@ -78,8 +81,9 @@ final class MeetingFocusController: ObservableObject {
       paths = location
       store = owner.store
       let settings = host.settings
-      resolve = { [weak owner] in
-        guard let owner else { throw CancellationError() }
+      // 本控制器由全局登记处持有，不能拿住窗口的设置对象；App 自己一直持有它，关窗后照常更新。
+      resolve = { [weak owner, weak settings] in
+        guard let owner, let settings else { throw CancellationError() }
         if let stub = owner.makeClient { return try stub(settings) }
         return try await settings.prepareLiveClient(for: .meetingQA).resolve()
       }
@@ -178,6 +182,14 @@ final class MeetingFocusController: ObservableObject {
     start()
   }
 
+  /// 缺的配好了：因更新失败停下的，替用户接着整理一次。暂停着的不动，没存上、没读出的也不动。
+  func resumeAfterSetup() {
+    if message == Self.updateFailed { retry() }
+  }
+
+  /// 这个视角还一次都没整理成。这时没内容不等于会上没提到。
+  func neverOrganized(_ id: UUID) -> Bool { checked[id]?.isEmpty != false }
+
   private func start() {
     guard worker == nil, !active.isEmpty, message == nil, !invalidated else { return }
     worker = Task { [weak self] in
@@ -196,7 +208,7 @@ final class MeetingFocusController: ObservableObject {
             try await update(input)
           } catch {
             guard !invalidated, !Task.isCancelled else { return }
-            message = "视角未能更新。请检查会中问答模型后重试。"
+            message = Self.updateFailed
             return
           }
         }
@@ -230,7 +242,8 @@ final class MeetingFocusController: ObservableObject {
       guard metadata.id == input.meetingID else { throw CocoaError(.fileReadCorruptFile) }
       let policy = ExclusionPolicy(metadata: metadata)
       let batch = MeetingFocusBatch(
-        items: pending, segments: input.segments, checked: checked, policy: policy)
+        items: pending, segments: input.segments, speakerLabels: input.speakerLabels, checked: checked,
+        policy: policy)
       return (metadata, batch)
     }.value
     guard current != nil, policy == initialPolicy else { return }

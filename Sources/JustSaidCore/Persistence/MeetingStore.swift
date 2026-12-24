@@ -9,6 +9,7 @@ public enum MeetingStoreError: LocalizedError, Sendable {
   case transcriptPublicationRecoveryFailed
   case transcriptChanged
   case audioDeleted
+  case mixedMeetings
 
   public var errorDescription: String? {
     switch self {
@@ -27,7 +28,9 @@ public enum MeetingStoreError: LocalizedError, Sendable {
     case .transcriptChanged:
       return "转写已更新，请重新选择发言后再操作"
     case .audioDeleted:
-      return "录音已删除"
+      return "没有录音"
+    case .mixedMeetings:
+      return "这场会的文件夹里混进了另一场会。分开之前不能重新转写、生成纪要或删除，免得动到另一场。"
     }
   }
 }
@@ -255,18 +258,53 @@ extension MinutesInputFreshness {
   }
 }
 
+/// 各份纪要生成时排除的是哪几句。nil = 不判断：没有记录、纪要被改过，或转写已经换了。
+/// 和 `MinutesFreshnessSnapshot` 分开放：那边一有提示，昵称和会议包就按旧稿处理，改排除不该连带它们。
+package struct MinutesExclusionSnapshot: Equatable, Sendable {
+  package let displayedChinese: String?
+  package let english: String?
+  package let onePager: String?
+
+  fileprivate var isEmpty: Bool { displayedChinese == nil && english == nil && onePager == nil }
+}
+
 public struct MeetingDetailSnapshot: Sendable {
   public let artifacts: MeetingArtifacts
-  public var transcript: MeetingTranscriptSnapshot
+  public var transcript: MeetingTranscriptSnapshot {
+    didSet {
+      let (old, new) = (oldValue.metadata, transcript.metadata)
+      if old.excludedRanges != new.excludedRanges || old.excludedSpeakers != new.excludedSpeakers
+        || oldValue.transcriptFingerprint != transcript.transcriptFingerprint
+      {
+        excludedLines = currentExcludedLines()
+      }
+    }
+  }
   public var minutesFreshness: MinutesFreshnessSnapshot
+  private let minutesExclusions: MinutesExclusionSnapshot
+  /// 现在排除的是哪几句。没有一份纪要要比时不算。
+  private var excludedLines: String?
 
-  public init(
+  init(
     artifacts: MeetingArtifacts, transcript: MeetingTranscriptSnapshot,
-    minutesFreshness: MinutesFreshnessSnapshot = MinutesFreshnessSnapshot()
+    minutesFreshness: MinutesFreshnessSnapshot, minutesExclusions: MinutesExclusionSnapshot
   ) {
     self.artifacts = artifacts
     self.transcript = transcript
     self.minutesFreshness = minutesFreshness
+    self.minutesExclusions = minutesExclusions
+    excludedLines = currentExcludedLines()
+  }
+
+  /// 这份纪要写好以后，排除的句子变了。
+  package func exclusionsChanged(since minutes: KeyPath<MinutesExclusionSnapshot, String?>) -> Bool {
+    guard let used = minutesExclusions[keyPath: minutes], let excludedLines else { return false }
+    return used != excludedLines
+  }
+
+  private func currentExcludedLines() -> String? {
+    guard !minutesExclusions.isEmpty, let text = transcript.transcript else { return nil }
+    return ExclusionPolicy(metadata: transcript.metadata).excludedLinesFingerprint(in: text)
   }
 }
 
@@ -316,6 +354,10 @@ public final class MeetingStore: @unchecked Sendable {
 
   private let fileManager: FileManager
   private let rootState: MeetingStoreRootState
+  /// 外接盘的挂载目录。只有验证程序换成临时目录。
+  private let volumesDirectory: URL
+  /// 新会议的编号。只有验证程序换掉它，用来造出「删掉一场、下一场又是同一路径」。
+  private let makeMeetingID: @Sendable () -> UUID
 
   #if DEBUG
     var metadataLockID: ObjectIdentifier { ObjectIdentifier(rootState.metadataLock) }
@@ -323,8 +365,12 @@ public final class MeetingStore: @unchecked Sendable {
 
   public init(
     rootDirectory: URL = MeetingStore.defaultRootDirectory(),
-    fileManager: FileManager = .default
+    fileManager: FileManager = .default,
+    volumesDirectory: URL = URL(fileURLWithPath: "/Volumes", isDirectory: true),
+    makeMeetingID: @escaping @Sendable () -> UUID = { UUID() }
   ) {
+    self.volumesDirectory = volumesDirectory
+    self.makeMeetingID = makeMeetingID
     let root = Self.resolveDirectory(rootDirectory, linksRemaining: Int(MAXSYMLINKS))
     self.rootDirectory = root.directory
     self.fileManager = fileManager
@@ -341,6 +387,24 @@ public final class MeetingStore: @unchecked Sendable {
   /// 不用 `resolvingSymlinksInPath()`:它会去掉 `/private`,和列出的写法对不上;末端不存在时它整条都不解析。
   static func physicalDirectory(_ url: URL) -> URL {
     resolveDirectory(url, linksRemaining: 0).directory
+  }
+
+  /// 会议目录此刻能不能到达(`docs/features/recording-disk-safety/prd.md`「开始前」)。只读,不建目录。
+  /// 不能到达有两种:路径里有链接指向空处(外接盘没挂上);目录在 `/Volumes` 下,但那里没有真的挂着盘,
+  /// 最深一段已存在的目录与 `/Volumes` 在同一个设备上(写下去就进了系统盘)。
+  /// 目录还没建过不算不能到达。
+  public func isStorageReachable() -> Bool {
+    let root = Self.resolveDirectory(rootDirectory, linksRemaining: Int(MAXSYMLINKS))
+    guard root.directory.path == root.lockKey.path else { return false }
+    let volumes = Self.physicalDirectory(volumesDirectory).path
+    guard root.directory.path.hasPrefix(volumes + "/") else { return true }
+    var existing = root.directory
+    var info = stat()
+    while stat(existing.path, &info) != 0, existing.path != "/" {
+      existing.deleteLastPathComponent()
+    }
+    var volumesInfo = stat()
+    return stat(volumes, &volumesInfo) == 0 && info.st_dev != volumesInfo.st_dev
   }
 
   // realpath 无法穿过悬空链接，但链接本身可读。仅在初始化锁键时沿目标继续，
@@ -396,7 +460,8 @@ public final class MeetingStore: @unchecked Sendable {
       withIntermediateDirectories: true
     )
 
-    let directory = uniqueMeetingDirectory(title: title, date: startedAt)
+    let id = makeMeetingID()
+    let directory = uniqueMeetingDirectory(title: title, date: startedAt, id: id)
     let paths = MeetingPaths(directory: directory)
     try fileManager.createDirectory(
       at: paths.summaryHistory,
@@ -404,6 +469,7 @@ public final class MeetingStore: @unchecked Sendable {
     )
 
     let metadata = MeetingMetadata(
+      id: id,
       title: title,
       startedAt: startedAt,
       language: language,
@@ -413,15 +479,39 @@ public final class MeetingStore: @unchecked Sendable {
     return MeetingRecord(paths: paths, metadata: metadata)
   }
 
+  /// 会议目录里什么都没有，或还没建过。给界面在首次扫描前判断是不是空库，在主线程上调用，
+  /// 所以不看外接盘：盘睡着时会卡住，当作还不知道，等后台读完。
+  package var isVacant: Bool {
+    let volumes = Self.physicalDirectory(volumesDirectory).path
+    guard !rootDirectory.path.hasPrefix(volumes + "/") else { return false }
+    return storageEntries()?.isEmpty == true
+  }
+
+  /// 会议目录到得了、也列得出来（还没建过也算）。读完一场都没有时，靠它分清是空库还是没读出来。会读盘，在后台调用。
+  package var canListMeetings: Bool { storageEntries() != nil }
+
+  private func storageEntries() -> [URL]? {
+    guard isStorageReachable() else { return nil }
+    do {
+      return try fileManager.contentsOfDirectory(
+        at: Self.physicalDirectory(rootDirectory), includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
+    } catch CocoaError.fileReadNoSuchFile {
+      return []
+    } catch {
+      return nil
+    }
+  }
+
   /// 会议库列表:按开始时间倒序(最近的在最前)。
   /// `meeting.json` 缺失或损坏的目录直接跳过——一场坏会议不该挡住整个列表;
-  /// 目录名也不参与排序,因为同一天多场会议靠 `-2` 后缀区分,字典序会把 `-10` 排到 `-2` 前面。
+  /// 目录名也不参与排序:后面的短码取自会议编号,没有先后。
   public func listMeetings() -> [MeetingRecord] {
     meetingListing().records
   }
 
   // Keep usable rows even when this scan cannot prove that a copy is the last one.
-  package func meetingListing() -> (records: [MeetingRecord], complete: Bool) {
+  // `unreadable` counts directories whose meeting.json exists but does not load.
+  package func meetingListing() -> (records: [MeetingRecord], complete: Bool, unreadable: Int) {
     let root = Self.physicalDirectory(rootDirectory)
     guard
       let entries = try? fileManager.contentsOfDirectory(
@@ -430,9 +520,10 @@ public final class MeetingStore: @unchecked Sendable {
         options: [.skipsHiddenFiles]
       )
     else {
-      return ([], false)
+      return ([], false, 0)
     }
     var complete = true
+    var unreadable = 0
     let records = entries.compactMap { directory -> MeetingRecord? in
       do {
         guard try directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else { return nil }
@@ -440,10 +531,11 @@ public final class MeetingStore: @unchecked Sendable {
         return MeetingRecord(paths: paths, metadata: try read(from: paths))
       } catch {
         complete = false
+        if fileManager.fileExists(atPath: MeetingPaths(directory: directory).metadata.path) { unreadable += 1 }
         return nil
       }
     }
-    return (records.sorted { $0.metadata.startedAt > $1.metadata.startedAt }, complete)
+    return (records.sorted { $0.metadata.startedAt > $1.metadata.startedAt }, complete, unreadable)
   }
 
   /// 启动恢复扫描：只挑「已有 request_id、尚未完成、未定稿、且供应商没有返回终态失败」
@@ -456,7 +548,7 @@ public final class MeetingStore: @unchecked Sendable {
         let snapshot = try? readTranscriptSnapshot(at: record.paths),
         snapshot.hasPublishedCloudRunWithFailedMinutes
       {
-        return nil // Terminal minutes failure; the transcript is already available for manual generation.
+        return nil // An earlier version published the transcript, then its automatic minutes failed. Minutes stay manual.
       }
       return PostMeetingRecoveryCandidate(paths: record.paths, binding: binding)
     }
@@ -507,7 +599,7 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
-  /// A failed automatic minutes run can leave deletions behind even though ASR is settled.
+  /// Meetings from earlier versions: a failed automatic minutes run can leave deletions behind even though ASR is settled.
   /// Recheck the current transcript before treating its unexpired audio as safe to delete.
   func settledRemoteAudioCleanupEntries(at paths: MeetingPaths, metadata: MeetingMetadata)
     -> [PostMeetingRemoteObject]
@@ -619,10 +711,12 @@ public final class MeetingStore: @unchecked Sendable {
   /// 录制中电脑睡着后断电、崩溃或强退,meeting.json 里留着未闭合的整场暂停:结束时间取暂停那一刻
   /// (`sleptAt`),不取录音文件的最后修改时间,并记一条 `recording.sleepEnd`(合盖)或
   /// `recording.manualPauseEnd`(主动),origin=launchRepair。
+  /// 写不进盘的(盘满、只读)不算修好,逐场报给 `onUnsaved`。
   @discardableResult
   public func reconcileInterruptedMeetings(
     excludingAnyOf activeDirectories: Set<URL>,
-    diagnosticLedger: DiagnosticEventLedger = .shared
+    diagnosticLedger: DiagnosticEventLedger = .shared,
+    onUnsaved: () -> Void = {}
   ) -> Int {
     let active = Set(activeDirectories.map(\.standardizedFileURL))
     var repaired = 0
@@ -636,11 +730,15 @@ public final class MeetingStore: @unchecked Sendable {
         record.metadata.status == .processing { continue }
       let openSleepPause = record.metadata.sleepPauses?.last(where: { $0.resumedAt == nil })
       let fallbackEnd = openSleepPause?.sleptAt ?? lastWriteDate(in: record.paths)
-      _ = try? mutateMetadata(at: record.paths) {
+      let saved = try? mutateMetadata(at: record.paths) {
         $0.status = .interrupted
         if $0.endedAt == nil {
           $0.endedAt = fallbackEnd
         }
+      }
+      guard saved != nil else {
+        onUnsaved()
+        continue
       }
       if let openSleepPause {
         let operation = openSleepPause.cause == .manual ? "manualPauseEnd" : "sleepEnd"
@@ -675,6 +773,7 @@ public final class MeetingStore: @unchecked Sendable {
   public func deleteMeeting(at paths: MeetingPaths, lastKnownCopyOf id: UUID? = nil) throws {
     try synchronized {
       guard fileManager.fileExists(atPath: paths.directory.path) else { return }
+      try requireSingleMeeting(at: paths)
       let confirmedID = id.flatMap { (try? read(from: paths).id) == $0 ? $0 : nil }
       try fileManager.removeItem(at: paths.directory)
       if let confirmedID { try? removeLocalNames(for: confirmedID) }
@@ -682,12 +781,53 @@ public final class MeetingStore: @unchecked Sendable {
   }
 
   /// 预分配会议目录路径(尚未创建、尚未写 meeting.json)。导入流程先拷音频再写元数据用。
-  public func allocateMeetingDirectory(title: String, date: Date) -> URL {
+  /// `id` 是这场会的编号,之后写进 meeting.json 的必须是同一个。
+  public func allocateMeetingDirectory(title: String, date: Date, id: UUID) -> URL {
     try? fileManager.createDirectory(
       at: rootDirectory,
       withIntermediateDirectories: true
     )
-    return uniqueMeetingDirectory(title: title, date: date)
+    return uniqueMeetingDirectory(title: title, date: date, id: id)
+  }
+
+  /// 两台电脑共用一个被同步的会议目录时,旧版起的同名文件夹会被同步软件并成一个:meeting.json 是一场的,
+  /// 录音和转写可能是另一场的(`docs/features/meeting-directory-identity/prd.md`「两台电脑」)。
+  /// 会往里写、会删、会花钱的动作先过这里。录音和转写自己不带编号,只能看文件夹里别的带编号的文件:
+  /// Syncthing 留下的另一份 meeting.json、focus.json、transcript-history 里归档的 meeting.json。
+  /// 有一个和 meeting.json 不同就是混了;读不出编号的不算。被挡时记下对不上的是哪个文件,不记会名和路径。
+  package func requireSingleMeeting(at paths: MeetingPaths, ledger: DiagnosticEventLedger = .shared) throws {
+    guard let found = fileOfAnotherMeeting(at: paths) else { return }
+    ledger.append(
+      event: "meeting.mixedFolder", source: "MeetingStore",
+      fields: DiagnosticEventFields(
+        family: "persistence", operation: "requireSingleMeeting",
+        meetingHash: MeetingDiagnosticsPackageExporter.meetingHash(for: found.meetingID),
+        outcome: "refused", category: DiagnosticSanitizer.token(found.file, fallback: "unknown")))
+    throw MeetingStoreError.mixedMeetings
+  }
+
+  /// 文件夹里第一个编号对不上的文件(相对会议文件夹),和 meeting.json 的编号。没有就是没混。
+  package func fileOfAnotherMeeting(at paths: MeetingPaths) -> (file: String, meetingID: UUID)? {
+    struct Owner: Decodable {
+      let id: UUID?
+      let meetingID: UUID?
+    }
+    guard let meetingID = try? read(from: paths).id else { return nil }
+    let conflicts = ((try? fileManager.contentsOfDirectory(atPath: paths.directory.path)) ?? [])
+      .filter { $0.hasPrefix("meeting.sync-conflict-") }
+      .map { paths.directory.appendingPathComponent($0) }
+    let archived = ((try? fileManager.contentsOfDirectory(atPath: paths.transcriptHistory.path)) ?? [])
+      .map { MeetingPaths(directory: paths.transcriptHistory.appendingPathComponent($0)).metadata }
+    for file in conflicts + archived + [MeetingFocusArchive.file(paths)] {
+      guard let data = try? Data(contentsOf: file),
+        let owner = try? JSONDecoder().decode(Owner.self, from: data),
+        let other = owner.id ?? owner.meetingID
+      else { continue }
+      guard other == meetingID else {
+        return (String(file.path.dropFirst(paths.directory.path.count + 1)), meetingID)
+      }
+    }
+    return nil
   }
 
   public func write(_ metadata: MeetingMetadata, to paths: MeetingPaths) throws {
@@ -696,6 +836,8 @@ public final class MeetingStore: @unchecked Sendable {
       encoder.dateEncodingStrategy = .iso8601
       encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
       let data = try encoder.encode(metadata)
+      // 内容没变就不写：修改时间变新，同步时会盖掉另一台电脑真正改过的那份。
+      guard (try? Data(contentsOf: paths.metadata)) != data else { return }
       try data.write(to: paths.metadata, options: .atomic)
     }
   }
@@ -737,10 +879,17 @@ public final class MeetingStore: @unchecked Sendable {
   public func minutesInputFreshness(for artifact: MinutesArtifact, at paths: MeetingPaths) throws
     -> MinutesInputFreshness
   {
+    try minutesInput(for: artifact, at: paths).freshness
+  }
+
+  /// `excludedLines` 只在这份纪要依据的就是当前转写时给出。
+  private func minutesInput(for artifact: MinutesArtifact, at paths: MeetingPaths) throws
+    -> (freshness: MinutesInputFreshness, excludedLines: String?)
+  {
     try synchronized {
       let metadata = try read(from: paths)
       guard let transcript = try? Data(contentsOf: paths.transcript), !transcript.isEmpty else {
-        return .unmarked
+        return (.unmarked, nil)
       }
       func textArtifact(_ url: URL) -> (url: URL, data: Data)? {
         guard let data = try? Data(contentsOf: url),
@@ -768,15 +917,16 @@ public final class MeetingStore: @unchecked Sendable {
           minutes = textArtifact(paths.minutesFull) ?? textArtifact(paths.minutes)
         }
       }
-      guard let minutes else { return .unmarked }
+      guard let minutes else { return (.unmarked, nil) }
       if let fingerprint = metadata.minutesInputFingerprints?[minutes.url.lastPathComponent],
         fingerprint.artifact == MinutesFingerprint.hex(of: minutes.data)
       {
-        return fingerprint.transcript == MinutesFingerprint.hex(of: transcript) ? .current : .stale
+        return fingerprint.transcript == MinutesFingerprint.hex(of: transcript)
+          ? (.current, fingerprint.excludedLines) : (.stale, nil)
       }
       return TranscriptHistoryWriter.hasReplacedTranscript(
         at: paths, transcriptData: transcript, requirePreviousTranscript: true)
-        ? .possiblyStale : .unmarked
+        ? (.possiblyStale, nil) : (.unmarked, nil)
     }
   }
 
@@ -802,15 +952,19 @@ public final class MeetingStore: @unchecked Sendable {
   public func readDetailSnapshot(at paths: MeetingPaths) throws -> MeetingDetailSnapshot {
     try synchronized {
       let transcript = try readNamedTranscript(at: paths)
-      func freshness(_ artifact: MinutesArtifact) -> MinutesInputFreshness {
-        (try? minutesInputFreshness(for: artifact, at: paths)) ?? .unmarked
+      func input(_ artifact: MinutesArtifact) -> (freshness: MinutesInputFreshness, excludedLines: String?) {
+        (try? minutesInput(for: artifact, at: paths)) ?? (.unmarked, nil)
       }
+      let (chinese, english, onePager) = (input(.displayedChinese), input(.english), input(.onePager))
       return MeetingDetailSnapshot(
         artifacts: MeetingArtifacts.read(from: paths, fileManager: fileManager),
         transcript: transcript,
         minutesFreshness: MinutesFreshnessSnapshot(
-          displayedChinese: freshness(.displayedChinese), english: freshness(.english),
-          onePager: freshness(.onePager), exportedChinese: freshness(.exportedChinese)))
+          displayedChinese: chinese.freshness, english: english.freshness,
+          onePager: onePager.freshness, exportedChinese: input(.exportedChinese).freshness),
+        minutesExclusions: MinutesExclusionSnapshot(
+          displayedChinese: chinese.excludedLines, english: english.excludedLines,
+          onePager: onePager.excludedLines))
     }
   }
 
@@ -1167,7 +1321,8 @@ public final class MeetingStore: @unchecked Sendable {
   public func beginPostMeetingProcessing(
     at paths: MeetingPaths, startingCloudTranscription: Bool = false,
     runIntent: String? = nil, language: BatchLanguageDecision? = nil,
-    replacingRecovery binding: PostMeetingRecoveryBinding? = nil, cloudRerunAdmission: UUID? = nil
+    replacingRecovery binding: PostMeetingRecoveryBinding? = nil, cloudRerunAdmission: UUID? = nil,
+    keepingRequestIDs: [AudioSource: String] = [:]
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
       guard !$0.finalized else {
@@ -1179,6 +1334,9 @@ public final class MeetingStore: @unchecked Sendable {
       }
       let admitted = $0.cloudRerunAdmitted
       $0.clearPostMeetingDiagnostics()
+      // 沿用的任务号和清理同一笔写回：停在合成、上传之前退出也不丢，下次仍用它。
+      $0.postMeetingMicrophoneRequestID = keepingRequestIDs[.me]
+      $0.postMeetingSystemRequestID = keepingRequestIDs[.others]
       let highestGeneration = max(
         $0.postMeetingRunGeneration ?? 0,
         ($0.postMeetingRemoteObjects ?? []).compactMap(\.runGeneration).max() ?? 0
@@ -1642,7 +1800,6 @@ public final class MeetingStore: @unchecked Sendable {
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
     ifCurrentRun run: PostMeetingRecoveryRun? = nil,
-    automaticMinutesFailures: [PartialArtifactFailure]? = nil,
     manualEnglishFailure: PartialArtifactFailure? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
@@ -1650,10 +1807,7 @@ public final class MeetingStore: @unchecked Sendable {
       try Self.requireCurrentRun(run, in: $0)
       $0.clearPostMeetingFailureBanner()
       if run != nil || expected?.run != nil { $0.postMeetingRunIntent = nil }
-      if let automaticMinutesFailures {
-        $0.markAutomaticMinutesAttempted()
-        $0.partialArtifactFailures = automaticMinutesFailures.isEmpty ? nil : automaticMinutesFailures
-      } else if let manualEnglishFailure {
+      if let manualEnglishFailure {
         $0.partialArtifactFailures = [manualEnglishFailure]
       }
       if !$0.finalized {
@@ -1720,6 +1874,17 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
+  /// 单独生成纪要失败时记下原因，重开后还说得出来。已有纪要可看的不记：旧纪要还能用，当次提示就够了。
+  func recordMinutesFailure(_ failure: MinutesFailure, meetingID: UUID?, at paths: MeetingPaths) throws {
+    try synchronized {
+      var metadata = try read(from: paths)
+      guard !metadata.finalized, meetingID == nil || metadata.id == meetingID, !paths.hasFormalMinutes
+      else { return }
+      metadata.minutesFailure = failure
+      try write(metadata, to: paths)
+    }
+  }
+
   /// 散会时把会中出过的问题并进 meeting.json(按类别加原因合并,次数相加)。
   /// 已定稿的会议也照写:这是事实留痕,不改纪要。
   @discardableResult
@@ -1742,14 +1907,12 @@ public final class MeetingStore: @unchecked Sendable {
     failedAt: Date = Date(),
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
-    ifCurrentRun run: PostMeetingRecoveryRun? = nil,
-    automaticMinutesAttempted: Bool = false
+    ifCurrentRun run: PostMeetingRecoveryRun? = nil
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
       try Self.requireCurrentRecovery(expected, in: $0)
       try Self.requireCurrentRun(run, in: $0)
       guard !$0.finalized else { return }
-      if automaticMinutesAttempted { $0.markAutomaticMinutesAttempted() }
       Self.markPostMeetingFailed(&$0, reason: reason, cause: cause, at: failedAt)
       if (run != nil || expected?.run != nil),
         $0.hasTerminalFailureForCurrentPostMeetingJobs
@@ -1768,7 +1931,9 @@ public final class MeetingStore: @unchecked Sendable {
       metadata.postMeetingFailureReason == reason && metadata.postMeetingFailureCause != nil
     if !keepsRecordedCause { metadata.postMeetingFailureCause = cause }
     metadata.status = .failed
-    metadata.postMeetingFailureReason = reason
+    // 混了两场会这句不落盘：分开以后没有东西会来改它。
+    metadata.postMeetingFailureReason =
+      reason == MeetingStoreError.mixedMeetings.localizedDescription ? nil : reason
     metadata.postMeetingFailureLogID = Self.logID(in: reason)
     metadata.postMeetingFailedAt = failedAt
     if metadata.postMeetingStageHistory != nil {
@@ -1808,6 +1973,7 @@ public final class MeetingStore: @unchecked Sendable {
     expectedQuickDraft: String,
     structuredSidecar: Data? = nil,
     inputTranscriptFingerprint: String? = nil,
+    inputExcludedLines: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> Bool {
@@ -1855,7 +2021,8 @@ public final class MeetingStore: @unchecked Sendable {
       }
       try recordMinutesInputs(
         content: content, target: target, structuredSidecar: structuredSidecar,
-        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
+        transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
+        metadata: metadata, at: paths)
       return wroteMinutesFull
     }
   }
@@ -1863,6 +2030,7 @@ public final class MeetingStore: @unchecked Sendable {
   public func commitEnglishMinutes(
     _ content: String,
     inputTranscriptFingerprint: String? = nil,
+    inputExcludedLines: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
@@ -1875,7 +2043,8 @@ public final class MeetingStore: @unchecked Sendable {
       try Data(content.utf8).write(to: paths.minutesEnglish, options: .atomic)
       try recordMinutesInputs(
         content: content, target: paths.minutesEnglish,
-        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
+        transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
+        metadata: metadata, at: paths)
     }
   }
 
@@ -1916,6 +2085,7 @@ public final class MeetingStore: @unchecked Sendable {
     _ content: String,
     partialURL: URL,
     inputTranscriptFingerprint: String? = nil,
+    inputExcludedLines: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
@@ -1928,7 +2098,8 @@ public final class MeetingStore: @unchecked Sendable {
       try Data(content.utf8).write(to: paths.minutesEnglish, options: .atomic)
       try recordMinutesInputs(
         content: content, target: paths.minutesEnglish,
-        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
+        transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
+        metadata: metadata, at: paths)
       try? fileManager.removeItem(at: partialURL)
     }
   }
@@ -1941,6 +2112,7 @@ public final class MeetingStore: @unchecked Sendable {
     structuredSidecar: Data?,
     document: MeetingMinutesDocument?,
     inputTranscriptFingerprint: String? = nil,
+    inputExcludedLines: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
     now: Date = Date()
@@ -1974,7 +2146,8 @@ public final class MeetingStore: @unchecked Sendable {
       }
       try recordMinutesInputs(
         content: content, target: paths.minutes, structuredSidecar: structuredSidecar,
-        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
+        transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
+        metadata: metadata, at: paths)
     }
   }
 
@@ -2021,6 +2194,7 @@ public final class MeetingStore: @unchecked Sendable {
     structuredSidecar: Data?,
     document: MeetingMinutesDocument?,
     inputTranscriptFingerprint: String? = nil,
+    inputExcludedLines: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
@@ -2046,27 +2220,31 @@ public final class MeetingStore: @unchecked Sendable {
       }
       try recordMinutesInputs(
         content: content, target: paths.minutes, structuredSidecar: structuredSidecar,
-        transcriptFingerprint: inputTranscriptFingerprint, metadata: metadata, at: paths)
+        transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
+        metadata: metadata, at: paths)
     }
   }
 
   private func recordMinutesInputs(
     content: String, target: URL, structuredSidecar: Data? = nil,
-    transcriptFingerprint: String?, metadata: MeetingMetadata, at paths: MeetingPaths
+    transcriptFingerprint: String?, excludedLines: String?, metadata: MeetingMetadata, at paths: MeetingPaths
   ) throws {
     var updated = metadata
+    // 写纪要的路径都经过这里：有纪要可看了，上次为什么没成就不再说。
+    updated.minutesFailure = nil
     var inputs = metadata.minutesInputFingerprints ?? [:]
     func record(_ data: Data, for url: URL) {
       // 纪要只由 `PostMeetingPipeline.generateMinutes` 产出,它的请求经出站闸门、不带称呼,所以一律记标记。
       inputs[url.lastPathComponent] = transcriptFingerprint.map {
         MinutesInputFingerprint(
-          transcript: $0, artifact: MinutesFingerprint.hex(of: data), speakerNamesWithheld: true)
+          transcript: $0, artifact: MinutesFingerprint.hex(of: data), speakerNamesWithheld: true,
+          excludedLines: excludedLines)
       }
     }
     record(Data(content.utf8), for: target)
     if let structuredSidecar { record(structuredSidecar, for: paths.minutesStructured) }
     updated.minutesInputFingerprints = inputs.isEmpty ? nil : inputs
-    if updated.minutesInputFingerprints != metadata.minutesInputFingerprints {
+    if updated != metadata {
       try write(updated, to: paths)
     }
   }
@@ -2179,6 +2357,7 @@ public final class MeetingStore: @unchecked Sendable {
       var metadata = try read(from: paths)
       try Self.requireCurrentRecovery(expected, in: metadata)
       guard !metadata.finalized else { throw MeetingStoreError.finalized }
+      try requireSingleMeeting(at: paths)
       let history = TranscriptHistoryWriter(paths: paths, fileManager: fileManager)
       try history.requireDirectory(paths.directory)
       let oldMetadata = try history.readRegularIfPresent(paths.metadata)
@@ -2329,13 +2508,16 @@ public final class MeetingStore: @unchecked Sendable {
     return MeetingRecord(paths: record.paths, metadata: metadata)
   }
 
-  private func uniqueMeetingDirectory(title: String, date: Date) -> URL {
+  /// 「日期-会名-短码」,短码是会议编号的前 8 位:两台没同步的电脑看不见对方的文件夹,光靠本机查重名
+  /// 会起出同一个名字。已有的文件夹不改名,没有代码从名字里解析东西。
+  private func uniqueMeetingDirectory(title: String, date: Date, id: UUID) -> URL {
     let dateFormatter = DateFormatter()
     dateFormatter.calendar = Calendar(identifier: .gregorian)
     dateFormatter.locale = Locale(identifier: "en_US_POSIX")
     dateFormatter.dateFormat = "yyyy-MM-dd"
 
-    let baseName = "\(dateFormatter.string(from: date))-\(slug(from: title))"
+    let code = id.uuidString.prefix(8).lowercased()
+    let baseName = "\(dateFormatter.string(from: date))-\(slug(from: title))-\(code)"
     let root = Self.physicalDirectory(rootDirectory)
     var candidate = root.appendingPathComponent(baseName, isDirectory: true)
     var suffix = 2

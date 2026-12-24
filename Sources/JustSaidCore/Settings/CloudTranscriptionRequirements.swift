@@ -60,14 +60,14 @@ struct CloudStorageRequirements {
     switch storage.selectedKind {
     case .volcengineTOS:
       location = try .tos(
-        bucket: required(storage.tosBucket, field: "TOS 桶"),
-        region: required(storage.tosRegion, field: "TOS 区域"))
+        bucket: required(storage.tosBucket, field: "存储桶"),
+        region: required(storage.tosRegion, field: "区域"))
     case .cloudflareR2:
       location = try .r2(
-        accountID: required(storage.r2AccountID, field: "R2 Account ID"),
-        bucket: required(storage.r2Bucket, field: "R2 Bucket"))
+        accountID: required(storage.r2AccountID, field: "Account ID"),
+        bucket: required(storage.r2Bucket, field: "存储桶"))
     case .azureBlob:
-      let containerURLText = try required(storage.azureContainerURL, field: "Azure 容器 URL")
+      let containerURLText = try required(storage.azureContainerURL, field: "容器地址")
       guard
         let components = URLComponents(string: containerURLText),
         components.query == nil,
@@ -78,7 +78,7 @@ struct CloudStorageRequirements {
         containerURL.scheme?.lowercased() == "https",
         containerURL.host != nil
       else {
-        throw ProviderRuntimeConfigurationError.invalidField("Azure 容器 URL")
+        throw ProviderRuntimeConfigurationError.invalidField("容器地址")
       }
       location = .azure(containerURL)
     }

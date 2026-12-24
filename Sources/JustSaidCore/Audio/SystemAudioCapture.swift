@@ -79,6 +79,8 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     return writer
   }
 
+  public var recordingWriteFailure: (error: any Error, at: Date)? { failureBox.writeFailure }
+
   public var pendingInputFailureAt: Date? {
     inputFailureBox.pendingFailure?.at
   }

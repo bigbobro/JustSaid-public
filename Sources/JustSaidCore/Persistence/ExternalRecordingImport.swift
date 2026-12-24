@@ -167,10 +167,12 @@ public enum ExternalRecordingImport {
       return request.startedAt.addingTimeInterval(duration)
     }()
 
+    let id = UUID()
     // 先建目录(尚无 meeting.json → listMeetings 看不见)。
     let directory = meetingStore.allocateMeetingDirectory(
       title: title,
-      date: request.startedAt
+      date: request.startedAt,
+      id: id
     )
     let paths = MeetingPaths(directory: directory)
     do {
@@ -195,6 +197,7 @@ public enum ExternalRecordingImport {
 
       // 最后写 meeting.json —— 半截拷贝的残目录不会进列表(R9)。
       var metadata = MeetingMetadata(
+        id: id,
         title: title,
         startedAt: request.startedAt,
         endedAt: endedAt,

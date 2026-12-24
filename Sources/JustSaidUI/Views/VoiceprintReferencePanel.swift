@@ -137,6 +137,7 @@ struct VoiceprintReferencePanel: View {
       switch state {
       case .hidden:
         Button("查看声音参考", action: open).buttonStyle(.v1Quiet)
+          .padding(.leading, -Tokens.V1.Space.sm)
           .disabled(!available)
           .runtimeAccessibilityIdentifier("voiceprint.reference.open")
           .onAppear { showsDetails = false }
@@ -181,6 +182,7 @@ struct VoiceprintReferencePanel: View {
         if summary.counted {
           Button(showsDetails ? "收起详情" : "详情") { showsDetails.toggle() }
             .buttonStyle(.v1Quiet)
+            .padding(.leading, -Tokens.V1.Space.sm)
             .runtimeAccessibilityIdentifier("voiceprint.reference.details")
           if showsDetails { details(summary) }
         }
@@ -189,6 +191,7 @@ struct VoiceprintReferencePanel: View {
         Text(message).font(Tokens.V1.Text.meta.font)
           .fixedSize(horizontal: false, vertical: true)
         Button("重试", action: open).buttonStyle(.v1Quiet)
+          .padding(.leading, -Tokens.V1.Space.sm)
           .disabled(!available)
           .runtimeAccessibilityIdentifier("voiceprint.reference.retry")
       }
@@ -230,6 +233,7 @@ struct VoiceprintReferencePanel: View {
       Text("声音参考").font(Tokens.V1.Text.label.font)
       Spacer(minLength: Tokens.V1.Space.xs)
       Button("收起", action: hide).buttonStyle(.v1Quiet)
+        .padding(.trailing, -Tokens.V1.Space.sm)
         .runtimeAccessibilityIdentifier("voiceprint.reference.hide")
     }
   }

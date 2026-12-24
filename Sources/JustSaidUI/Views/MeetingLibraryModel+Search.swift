@@ -149,20 +149,24 @@ extension MeetingLibraryModel {
       titleError = nil
       return metadata.title
     } catch {
-      titleError = "会议名称没能保存：\(error.localizedDescription)"
+      titleError = "会议名称没能保存："
+        + FailureReason.text(of: error, what: "改会议名", other: "无法写入会议信息")
       return item.title
     }
   }
 
   /// 客户/项目标签编辑(08-17 R-b):trim 与空归 nil 收在 Store;成功后就地更新条目,
   /// 不整表 reload(与 `speakerNames` 同理:填个标签不该赔上页签与滚动位置)。
+  /// 同一个目录可能已经换成另一场会,和改名一样核对会议身份,对不上就不写。
   /// 空值提交即清除标签。public:探针驱动断言写盘与就地更新。
   public func updateTag(
     _ kind: MeetingTagKind,
     to value: String,
     of item: MeetingLibraryItem
   ) {
-    guard let current = meetings.first(where: { $0.id == item.id }) else { return }
+    guard let current = meetings.first(where: { $0.id == item.id && $0.meetingID == item.meetingID }) else {
+      return
+    }
     updateTags(
       client: kind == .client ? value : current.client ?? "",
       project: kind == .project ? value : current.project ?? "", of: current)
@@ -172,7 +176,9 @@ extension MeetingLibraryModel {
     _ kind: MeetingTagKind, value: String, of item: MeetingLibraryItem,
     directory: ClientProjectDirectory
   ) {
-    guard let current = meetings.first(where: { $0.id == item.id }) else { return }
+    guard let current = meetings.first(where: { $0.id == item.id && $0.meetingID == item.meetingID }) else {
+      return
+    }
     let pair =
       kind == .client
       ? directory.selectingClient(value, project: current.project ?? "")
@@ -184,14 +190,17 @@ extension MeetingLibraryModel {
   private func updateTags(client: String, project: String, of item: MeetingLibraryItem) {
     guard let index = meetings.firstIndex(where: { $0.id == item.id }) else { return }
     do {
-      let metadata = try meetingStore.updateTags(client: client, project: project, at: item.paths)
+      // 只写变了的那个：列表里另一个可能已经过时（正在改名、别处刚改过），一起写会把旧名写回去。
+      let metadata = try meetingStore.updateTags(
+        client: client == item.client ?? "" ? nil : client, project: project == item.project ?? "" ? nil : project,
+        at: item.paths)
       meetings[index].client = metadata.client
       meetings[index].project = metadata.project
       tagDirectory.replaceMeetings(meetings)
       onSnapshotApplied?(meetings)
       tagError = nil
     } catch {
-      tagError = "标签没能保存：\(error.localizedDescription)"
+      tagError = .tags(error, of: item.title)
     }
   }
 
@@ -283,7 +292,7 @@ extension MeetingLibraryModel {
       } catch {
         guard let self, self.exportGeneration == generation else { return }
         self.exportNotice = nil
-        self.exportError = "导出失败：\(error.localizedDescription)"
+        self.exportError = .package(error, of: item.title)
         self.finishExport(generation: generation)
       }
     }
@@ -326,7 +335,7 @@ extension MeetingLibraryModel {
       } catch {
         guard let self, self.exportGeneration == generation else { return }
         self.exportNotice = nil
-        self.exportError = "本场诊断包导出失败：" + error.localizedDescription
+        self.exportError = .diagnostics(error, of: item.title)
         self.finishExport(generation: generation)
       }
     }

@@ -2,48 +2,115 @@ import JustSaidCore
 import SwiftUI
 
 extension MeetingLibraryView {
-  /// 会中记录页:会开的时候留下了什么。两样东西——机器边听边总结的「会中总结」,
-  /// 和你自己随手记的「补充记录」。两段功能(版本回看、时间戳回跳)不丢。
+  /// 会中记录交给外框的东西。目录、右栏入口和正文认的是同一份话题。
+  func inMeetingParts(_ item: MeetingLibraryItem) -> MeetingDetailParts {
+    let focus = meetingPageMemory.contents
+    let topics = model.selectedHistoryTopics
+    let notes = model.noteEntries(for: item)
+    let count = notes.isEmpty ? nil : notes.count
+    return MeetingDetailParts(
+      contents: inMeetingContents(item, topics: topics, notes: notes),
+      rail: MeetingDetailRail(
+        title: "补充记录", symbol: "note.text", count: count,
+        // 处理待办时没有记录可看，就不出换栏的入口。
+        showsEntry: !notes.isEmpty || !isProcessingCandidates(item),
+        reveal: { focus.request = .section(Self.notesSection) },
+        panel: { AnyView(inMeetingNotesRail(item, notes: notes, width: $0)) }),
+      body: { columns in
+        // 补充记录画在右栏里时正文不重复；右栏收起、放不下或被别的占着时，排在会中总结后面。
+        let showsNotes = columns.railWidth == 0 || columns.railEntry != .hidden || columns.mode == .form
+        return AnyView(
+          inMeetingPage(
+            item, topics: topics, notes: showsNotes ? notes : nil,
+            showsFocus: showsNotes || columns.railWidth < Self.focusRailMinWidth
+          )
+          .id(item.id))
+      })
+  }
+
+  private static var notesSection: String { "notes" }
+  private static var focusSection: String { "focus" }
+  /// 「我的视角」里有表格，右栏到这个宽才放得开。
+  private static var focusRailMinWidth: CGFloat { 640 }
+  private static func topicSection(_ index: Int) -> String { "record-\(index)" }
+
+  /// 目录：话题按先后编号，线下是你自己留下的两样。
+  private func inMeetingContents(
+    _ item: MeetingLibraryItem, topics: [SummaryTopic], notes: [MeetingNoteEntry]
+  ) -> MeetingContents {
+    let focus = meetingPageMemory.contents
+    var contents = MeetingContents(
+      emptyHint: model.isArtifactsLoading(for: item) || model.hidesAllHistoryTopics ? nil : "还没有归纳出话题",
+      onSelect: { focus.request = .section($0) })
+    // 键用先后序号：旧留痕每次读都换话题 ID。也不和完整转写的章共用键，那边另有自己的当前章。
+    contents.entries = topicEntries(topics).enumerated().map { index, entry in
+      .init(
+        id: Self.topicSection(index), number: entry.number, title: entry.title, help: entry.help,
+        identifier: entry.identifier)
+    }
+    let topicCount = contents.entries.count
+    if !topics.isEmpty || !notes.isEmpty {
+      contents.entries.append(
+        .init(
+          id: Self.notesSection, title: "补充记录", help: "补充记录", identifier: "meeting.contents.notes"))
+    }
+    if hasFocusSection(item) {
+      contents.entries.append(
+        .init(
+          id: Self.focusSection, title: "我的视角", help: "我的视角", identifier: "meeting.contents.focus"))
+    }
+    if topicCount > 0, contents.entries.count > topicCount {
+      contents.dividerBefore = contents.entries[topicCount].id
+    }
+    return contents
+  }
+
+  /// 会中记录页:会开的时候留下了什么。中间是机器边听边总结的「会中总结」,
+  /// 你自己随手记的「补充记录」和「我的视角」看右栏多宽:放得下就在右栏,放不下接在后面。
   ///
-  /// 正文套「这场会」的居中阅读列(ui-polish Q3),三个页签左缘对齐;分区标题和「这场会」
-  /// 用同一个 `RecapSectionHeader`,不带数量、不加线(ui-polish B-24、F-12)。
-  func inMeetingPage(_ item: MeetingLibraryItem) -> some View {
-    ScrollViewReader { proxy in
-      ScrollView {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-          if unreadableFocusMeeting == item.meetingID {
-            Text("未能读取本场个人视角").foregroundStyle(Tokens.V1.Color.warn)
-          }
-          ForEach(personalViews(item)) { focus in
-            MeetingFocusReader(
-              item: focus, archived: true, onJump: model.jumpToTranscript, held: .constant(nil))
-              .id(focus.id)
-            Divider()
-          }
+  /// 正文和「这场会」同一个阅读列,三个页签左缘对齐;分区标题和「这场会」
+  /// 用同一个 `RecapSectionHeader`,不带数量(ui-polish B-24、F-12)。
+  func inMeetingPage(
+    _ item: MeetingLibraryItem, topics: [SummaryTopic], notes: [MeetingNoteEntry]?, showsFocus: Bool
+  ) -> some View {
+    let showsFocus = showsFocus && hasFocusSection(item)
+    return TrackedReadingScroll(
+      sections: topics.indices.map(Self.topicSection)
+        + (notes == nil ? [] : [Self.notesSection]) + (showsFocus ? [Self.focusSection] : []),
+      focus: meetingPageMemory.contents, offset: tabScrollBinding(for: .inMeeting)
+    ) {
+      VStack(alignment: .leading, spacing: .zero) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
           if foldsSummaryHistory(item) {
             SummaryUpdateHistory(records: item.inMeetingFailures.filter { $0.kind == .liveSummary })
               .id(item.id)
           }
-          RecapSectionHeader(title: "会中总结")
+          RecapSectionHeader(title: "会中总结", textStyle: Tokens.V1.Text.chapter)
             // 截图检查用它量会中记录阅读列的左缘(MeetingRecapShots.readingLeft)。
             .runtimeAccessibilityIdentifier("library.in-meeting.summary-header")
-          SummaryTopicCardsDocumentView(
-            topics: model.selectedHistoryTopics,
-            emptyHint: model.inMeetingHistoryEmptyHint(),
-            onJumpToTranscript: model.jumpToTranscript,
-            embedded: true
-          )
+          if topics.isEmpty {
+            inMeetingEmptyLine(model.inMeetingHistoryEmptyHint())
+          } else {
+            SummaryTopicCardsDocumentView(
+              topics: topics, section: Self.topicSection, onJumpToTranscript: model.jumpToTranscript)
+              .environment(\.liveReferenceNames, model.liveTopicReferences(for: item))
+          }
         }
-        .padding(.vertical, Tokens.V1.Space.md)
-        .readingColumn()
-      }
-      .rememberedScrollOffset(tabScrollBinding(for: .inMeeting))
-      .onChange(of: focusJump) { _, target in
-        if let target {
-          proxy.scrollTo(target, anchor: .top)
-          focusJump = nil
+        if let notes {
+          inMeetingSection("补充记录", key: Self.notesSection) {
+            if notes.isEmpty {
+              inMeetingEmptyLine(model.inMeetingNotesEmptyHint())
+            } else {
+              MeetingNotesDocumentView(entries: notes, onJumpToTranscript: model.jumpToTranscript)
+            }
+          }
+        }
+        if showsFocus {
+          inMeetingSection("我的视角", key: Self.focusSection) { focusReaders(item) }
         }
       }
+      .padding(.vertical, Tokens.V1.Space.lg)
+      .leadingReadingColumn()
     }
     .task(id: item.id) {
       let store = model.meetingStore
@@ -68,6 +135,55 @@ extension MeetingLibraryView {
     .runtimeAccessibilityIdentifier("library.in-meeting")
   }
 
+  /// 接在会中总结后面的一节，和「这场会」各节一样用一条细线隔开。
+  private func inMeetingSection<Content: View>(
+    _ title: String, key: String, @ViewBuilder content: () -> Content
+  ) -> some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+      RecapSectionHeader(title: title, textStyle: Tokens.V1.Text.chapter)
+      content()
+    }
+    .padding(.top, Tokens.V1.Space.xl)
+    .readingSection(key)
+    // 细线不算在这一节里，点目录跳过来时不会和页头那条线叠成两条。
+    .padding(.top, Tokens.V1.Size.controlRuleWidth)
+    .overlay(alignment: .top) {
+      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+    }
+    .padding(.top, Tokens.V1.Space.xl)
+  }
+
+  private func inMeetingEmptyLine(_ text: String) -> some View {
+    Text(text)
+      .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+      .foregroundStyle(Tokens.V1.Color.ink3)
+      .fixedSize(horizontal: false, vertical: true)
+      .runtimeAccessibilityIdentifier("library.in-meeting.empty", probeLabel: text)
+  }
+
+  /// 读不到时这一节也在，写明读不到。
+  private func hasFocusSection(_ item: MeetingLibraryItem) -> Bool {
+    unreadableFocusMeeting == item.meetingID || !personalViews(item).isEmpty
+  }
+
+  /// 每个视角的全文，正文和右栏同一份画法。
+  @ViewBuilder
+  private func focusReaders(_ item: MeetingLibraryItem) -> some View {
+    if unreadableFocusMeeting == item.meetingID {
+      inMeetingEmptyLine("未能读取本场个人视角")
+    } else {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xl) {
+        ForEach(personalViews(item)) { focus in
+          MeetingFocusReader(
+            item: focus, archived: true, onJump: model.jumpToTranscript, held: .constant(nil)
+          )
+          .runtimeAccessibilityIdentifier("focus.archive.\(focus.id)")
+        }
+      }
+      .environment(\.liveReferenceNames, model.liveTopicReferences(for: item))
+    }
+  }
+
   private func personalViews(_ item: MeetingLibraryItem) -> [MeetingFocus] {
     guard let focusArchive, focusArchive.meetingID == item.meetingID else { return [] }
     return focusArchive.items
@@ -78,12 +194,7 @@ extension MeetingLibraryView {
   @ViewBuilder
   func inMeetingRevisionPicker() -> some View {
     if model.snapshots.count > 1 {
-      Picker("看哪一版", selection: $model.snapshotID) {
-        Text("全部").tag(nil as String?)
-        ForEach(model.snapshots) { snapshot in
-          Text(snapshot.label).tag(snapshot.id as String?)
-        }
-      }
+      revisionPicker
       .labelsHidden()
       .pickerStyle(.menu)
       // 按自己的内容取宽。原来借了会议库客户列的宽度(140),客户列收窄后跟着变形。
@@ -93,52 +204,78 @@ extension MeetingLibraryView {
     }
   }
 
-  /// 补充记录。2026-09-20 从正文搬到右栏:左边是机器边听边记的,右边是你自己写的,
-  /// 并排看才对得上号——原来它排在总结留痕**下面**,要一直滚到底才看得见自己写过什么。
-  /// `item` 传进来是因为记录按会议读盘,不从当前选中推。
-  func inMeetingNotesRail(_ item: MeetingLibraryItem) -> some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-        let views = personalViews(item)
-        if !views.isEmpty {
-          RecapSectionHeader(title: "我的视角")
-          ForEach(views) { view in
-            Button {
-              focusJump = view.id
-            } label: {
-              HStack {
-                Text(view.title).lineLimit(2)
-                Spacer()
-                Image(systemName: "chevron.right").font(Tokens.V1.Text.micro.font)
-              }
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .font(Tokens.V1.Text.label.font)
-            .runtimeAccessibilityIdentifier("focus.archive.\(view.id)")
-          }
-          Divider().padding(.vertical, Tokens.V1.Space.xs)
-        }
-        RecapSectionHeader(title: "补充记录")
-        MeetingNotesDocumentView(
-          entries: model.noteEntries(for: item),
-          emptyHint: model.inMeetingNotesEmptyHint(),
-          onJumpToTranscript: model.jumpToTranscript,
-          embedded: true,
-          compact: true
-        )
-      }
-      .padding(.horizontal, Tokens.V1.Space.md)
-      .padding(.vertical, Tokens.V1.Space.sm)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Tokens.V1.Color.panel, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
+  /// 分页那一行放不下时，同一个选择收进「⋯」。
+  @ViewBuilder
+  func inMeetingRevisionMenu() -> some View {
+    if model.snapshots.count > 1 {
+      Menu("看哪一版") { revisionPicker.pickerStyle(.inline).labelsHidden() }
+        .runtimeAccessibilityIdentifier("library.overflow.history-revision")
     }
-    .scrollBounceBehavior(.basedOnSize)
-    .frame(width: Tokens.V1.Size.meetingRailWidth - Tokens.V1.Space.md, alignment: .leading)
-    .frame(maxHeight: .infinity, alignment: .top)
-    .padding(.vertical, Tokens.V1.Space.sm)
-    .padding(.trailing, Tokens.V1.Space.md)
+  }
+
+  private var revisionPicker: some View {
+    Picker("看哪一版", selection: $model.snapshotID) {
+      Text("全部").tag(nil as String?)
+      ForEach(model.snapshots) { snapshot in
+        Text(snapshot.label).tag(snapshot.id as String?)
+      }
+    }
+  }
+
+  /// 右栏：你自己写的。左边是机器边听边记的，并排看才对得上号。栏够宽时「我的视角」全文接在后面，
+  /// 两节一起滚。`item` 传进来是因为记录按会议读盘,不从当前选中推。
+  private func inMeetingNotesRail(
+    _ item: MeetingLibraryItem, notes: [MeetingNoteEntry], width: CGFloat
+  ) -> some View {
+    let showsFocus = width >= Self.focusRailMinWidth && hasFocusSection(item)
+    return V1DetailPanel(
+      title: "补充记录", count: notes.isEmpty ? nil : notes.count, width: width,
+      onCollapse: { meetingPageMemory.railCollapsed = true }, collapseIdentifier: "meeting.notes.collapse"
+    ) {
+      EmptyView()
+    } content: {
+      TrackedReadingScroll(
+        sections: [Self.notesSection] + (showsFocus ? [Self.focusSection] : []),
+        focus: meetingPageMemory.contents, reportsCurrent: false,
+        offset: meetingPageMemory.offset(for: .init(directory: item.id, edition: nil, block: .notes))
+      ) {
+        VStack(alignment: .leading, spacing: .zero) {
+          Group {
+            if notes.isEmpty {
+              V1EmptyState(inline: model.inMeetingNotesEmptyHint()).padding(.vertical, Tokens.V1.Space.xs)
+                .runtimeAccessibilityIdentifier("library.in-meeting.empty", probeLabel: model.inMeetingNotesEmptyHint())
+            } else {
+              MeetingNotesDocumentView(entries: notes, onJumpToTranscript: model.jumpToTranscript)
+            }
+          }
+          .padding(.top, Tokens.V1.Space.s2xs)
+          .readingSection(Self.notesSection)
+          if showsFocus {
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+              RecapSectionHeader(title: "我的视角", textStyle: Tokens.V1.Text.title)
+              focusReaders(item)
+            }
+            .padding(.top, Tokens.V1.Space.xl)
+            .readingSection(Self.focusSection)
+          }
+        }
+        .padding(.horizontal, Tokens.V1.Space.md)
+        .padding(.bottom, Tokens.V1.Space.lg)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      .scrollBounceBehavior(.basedOnSize)
+      .id(item.id)
+    }
     .runtimeAccessibilityIdentifier("meeting.notes-rail")
+  }
+}
+
+extension Tokens.V1.TextStyle {
+  /// 会议内容里的标题跟着阅读字号一起放大，不然大字下正文会盖过标题。
+  func scaled(_ scale: TextScale) -> Self {
+    .init(
+      size: scale.size(size), lineHeight: scale.size(lineHeight), weight: weight, family: family,
+      tracking: scale.size(tracking))
   }
 }
 

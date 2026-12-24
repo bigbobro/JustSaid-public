@@ -107,16 +107,30 @@ enum TrialSettingsSheets {
     manager: LocalModelAssetManager, isRecording: Bool,
     dependencies: VoiceprintTrialDependencies, onDone: @escaping () -> Void
   ) -> some View {
-    SettingsSheetShell("声纹管理", fitsContent: true, onDone: onDone) {
-      VoiceprintTrialManagementPanel(
-        manager: manager, isRecording: isRecording, dependencies: dependencies)
-    }
+    VoiceprintTrialSheet(
+      manager: manager, isRecording: isRecording, dependencies: dependencies, onDone: onDone)
   }
 
   @MainActor static func models(card: LocalModelsSettingsCard, onDone: @escaping () -> Void)
     -> some View
   {
-    SettingsSheetShell("本机模型", fitsContent: true, onDone: onDone) { card }
+    SettingsSheetShell("本机模型", done: .manage, onDone: onDone) { card }
+  }
+}
+
+/// 正在录登记的声音时，「关闭」点不动，回车归登记的「完成」；要放弃点「取消」。
+private struct VoiceprintTrialSheet: View {
+  @ObservedObject var manager: LocalModelAssetManager
+  let isRecording: Bool
+  let dependencies: VoiceprintTrialDependencies
+  let onDone: () -> Void
+  @State private var isReading = false
+
+  var body: some View {
+    SettingsSheetShell("声纹管理", done: .manage, isHeld: isReading, onDone: onDone) {
+      VoiceprintTrialManagementPanel(
+        manager: manager, isRecording: isRecording, dependencies: dependencies, isReading: $isReading)
+    }
   }
 }
 
@@ -178,6 +192,7 @@ struct VoiceprintTrialManagementPanel: View {
   @ObservedObject var manager: LocalModelAssetManager
   let isRecording: Bool
   let dependencies: VoiceprintTrialDependencies
+  @Binding var isReading: Bool
   @State private var profiles = [VoiceprintProfile]()
   @State private var loaded = false
   @State private var damaged = false
@@ -188,6 +203,8 @@ struct VoiceprintTrialManagementPanel: View {
   @State private var query = ""
   @State private var renaming: UUID?
   @State private var draft = ""
+  @State private var hoveredRow: UUID?
+  @FocusState private var focusedMenu: UUID?
   /// 查找期间面板不比开始查找时矮，结果变少也不跳高、不丢焦点。
   @State private var height: CGFloat = 0
   @State private var searchFloor: CGFloat?
@@ -218,21 +235,20 @@ struct VoiceprintTrialManagementPanel: View {
   private var modelReady: Bool { modelSnapshot?.isReady == true }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
       if !modelReady, modelSnapshot != nil, modelSnapshot?.status != .checking {
         SettingsFormNote(
-          "声纹模型未就绪。到「本机模型 › 管理…」下载后才能登记和识别，已有档案仍可管理。",
-          tone: .warn, isFirst: true
+          "声纹模型未就绪。到「本机模型 › 管理…」下载后才能登记和识别，\n已有档案仍可管理。",
+          tone: .warn
         )
-        .modifier(ModelsListBox())
         .runtimeAccessibilityIdentifier("voiceprint.model-missing")
       }
       if !loaded {
         Text("正在读取…").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
       } else if damaged {
-        HStack { VoiceprintRepairPrompt { clear = true } }
-          .modifier(ModelsListRowFrame(isFirst: true))
-          .modifier(ModelsListBox())
+        VoiceprintRepairPrompt { clear = true }
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.warn)
       } else {
         SettingsFormGroup("本人") {
           enrollment
@@ -253,6 +269,8 @@ struct VoiceprintTrialManagementPanel: View {
         HStack {
           Button("全部清空…") { clear = true }
             .buttonStyle(.v1DestructiveText)
+            // 无框文字的字和名单左缘对齐。
+            .padding(.leading, -Tokens.V1.Space.sm)
             .help("忘记所有已登记的声音，包括你自己")
             .runtimeAccessibilityIdentifier("voiceprint.clear")
           Spacer(minLength: .zero)
@@ -269,13 +287,14 @@ struct VoiceprintTrialManagementPanel: View {
     }
     .confirmationDialog(
       removalTitle,
-      isPresented: Binding(get: { showDialog }, set: { if !$0 { dismissRemoval() } }),
+      isPresented: isConfirmingRemoval,
       titleVisibility: .visible
     ) {
       removalButtons
     } message: {
       Text(removalMessage)
     }
+    .escapeDismissesDialog(isConfirmingRemoval)
   }
 
   // MARK: 本人
@@ -287,6 +306,7 @@ struct VoiceprintTrialManagementPanel: View {
       makeExtractor: dependencies.makeExtractor)
     view.selfProfile = me
     view.modelReady = modelReady
+    view.isReading = $isReading
     view.menu = me.map { AnyView(actions(for: $0)) }
     #if DEBUG
       view.verificationMenu = dependencies.verificationMenu
@@ -302,13 +322,15 @@ struct VoiceprintTrialManagementPanel: View {
         .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
         .fixedSize(horizontal: false, vertical: true)
-        .modifier(ModelsListRowFrame(isFirst: true))
+        .padding(.vertical, Tokens.V1.Space.xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .runtimeAccessibilityIdentifier("voiceprint.empty")
     } else if matches.isEmpty {
       Text("没有昵称包含「\(query)」的熟人。")
         .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
-        .modifier(ModelsListRowFrame(isFirst: true))
+        .padding(.vertical, Tokens.V1.Space.xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .runtimeAccessibilityIdentifier("voiceprint.search.empty")
     } else {
       ForEach(Array(matches.enumerated()), id: \.element.id) { index, profile in
@@ -353,41 +375,48 @@ struct VoiceprintTrialManagementPanel: View {
     let name = label(profile)
     let distinction = names[profile.id]?.distinction
     let state = VoiceprintProfileText.state(profile)
-    return HStack(alignment: .center, spacing: Tokens.V1.Space.sm) {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-        if renaming == profile.id {
-          V1TextField(
-            placeholder: "昵称", text: $draft, size: .compact, focusRequested: true,
-            identifier: "voiceprint.rename.field", onCommit: { commitRename(profile) }
-          )
-          .onExitCommand { renaming = nil }
-        } else {
-          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-            Text(name)
-              .font(Tokens.V1.Text.label.font)
-              .foregroundStyle(profile.enabled ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3)
-              .lineLimit(1)
-              .truncationMode(.middle)
-            if let state {
-              Text(state.text)
-                .font(Tokens.V1.Text.meta.font)
-                .foregroundStyle(state.warn ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
-                .fixedSize()
-            }
+    return SettingsSheetRow(isFirst: isFirst) {
+      if renaming == profile.id {
+        V1TextField(
+          placeholder: "昵称", text: $draft, size: .compact, focusRequested: true,
+          identifier: "voiceprint.rename.field", onCommit: { commitRename(profile) }
+        )
+        .onExitCommand { renaming = nil }
+      } else {
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+          Text(name)
+            .font(Tokens.V1.Text.label.font)
+            .foregroundStyle(profile.enabled ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3)
+            .lineLimit(1)
+            .truncationMode(.middle)
+          if let state {
+            Text(state.text)
+              .font(Tokens.V1.Text.meta.font)
+              .foregroundStyle(state.warn ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+              .fixedSize()
           }
         }
-        // 只有重名才多这一行，别的来源、时间在「⋯」里。
-        if let distinction, renaming != profile.id {
-          Text(distinction)
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .lineLimit(1)
-        }
       }
-      Spacer(minLength: Tokens.V1.Space.xs)
+      // 只有重名才多这一行，别的来源、时间在「⋯」里。
+      if let distinction, renaming != profile.id {
+        Text(distinction)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .lineLimit(1)
+      }
+    } actions: {
       actions(for: profile)
+    } below: {
+      EmptyView()
     }
-    .modifier(ModelsListRowFrame(isFirst: isFirst))
+    .contentShape(Rectangle())
+    .onHover { hovering in
+      if hovering {
+        hoveredRow = profile.id
+      } else if hoveredRow == profile.id {
+        hoveredRow = nil
+      }
+    }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(name)
     .runtimeAccessibilityIdentifier("voiceprint.profile.\(profile.id)", probeLabel: name)
@@ -409,19 +438,28 @@ struct VoiceprintTrialManagementPanel: View {
     #endif
   }
 
-  /// 「⋯」不画外框（安静按钮），热区仍是一枚 `control-h` 见方，可 Tab 聚焦、空格打开。
+  /// 熟人的「⋯」平时藏着，悬停、键盘走到或改名时出现；本人的和要处理的一直在。
+  private func showsMenu(_ profile: VoiceprintProfile) -> Bool {
+    profile.isSelf || VoiceprintProfileText.state(profile)?.warn == true
+      || hoveredRow == profile.id || focusedMenu == profile.id || renaming == profile.id
+  }
+
+  /// 「⋯」不画外框，热区是一枚 `control-h` 见方，可 Tab 聚焦、空格打开。
   private func actionMenu(_ profile: VoiceprintProfile) -> some View {
     let name = label(profile)
     return Menu {
       Section(VoiceprintProfileText.detail(profile)) { menuItems(profile) }
     } label: {
+      // 只把字形画成透明。整颗按钮透明度为 0 时 Tab 会跳过它，读屏也找不到。
       Image(systemName: "ellipsis")
+        .foregroundStyle(showsMenu(profile) ? AnyShapeStyle(.control(Tokens.V1.Color.ink2)) : AnyShapeStyle(.clear))
         .frame(width: Tokens.V1.Size.control, height: Tokens.V1.Size.control)
         .contentShape(Rectangle())
     }
     .menuStyle(.button).menuIndicator(.hidden)
-    .buttonStyle(.v1Quiet)
+    .buttonStyle(.v1Icon)
     .fixedSize()
+    .focused($focusedMenu, equals: profile.id)
     .accessibilityLabel("\(name)的声音选项")
     .runtimeAccessibilityIdentifier("voiceprint.menu.\(profile.id)")
   }
@@ -468,6 +506,10 @@ struct VoiceprintTrialManagementPanel: View {
   }
 
   // MARK: 忘记与清空
+
+  private var isConfirmingRemoval: Binding<Bool> {
+    Binding(get: { showDialog }, set: { if !$0 { dismissRemoval() } })
+  }
 
   private var showDialog: Bool {
     #if DEBUG

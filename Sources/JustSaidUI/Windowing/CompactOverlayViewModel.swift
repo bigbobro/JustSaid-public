@@ -25,6 +25,8 @@ public final class CompactOverlayViewModel: ObservableObject {
   /// 整场暂停(录音中电脑睡眠)时暂停带的那一句;nil = 没有暂停。由呈现控制器从
   /// `RecordingSession.sleepPause` 同步,视图不自己推断。
   @Published public var recordingPauseTitle: String?
+  /// 录音没存上;头行只在 `stoppedAt` 有值(两路都没存上)时换字形、停计时。
+  @Published var saveFailure: RecordingSaveFailure?
   /// 暂停带「继续记录」已点、两路还在起采集源:按钮不可点,文字不变。
   @Published var isResumingRecording = false
   /// 正在展示的未确认点名;「知道了」绑定渲染时的事件 id。
@@ -73,9 +75,12 @@ public final class CompactOverlayViewModel: ObservableObject {
   }
 
   /// 总结 feed 的任何发布都会走到这里;内容没变不重新发布,避免悬浮面板无谓重排。
-  public func update(from state: SummaryNowState) {
-    let nextLines = Array(state.lines.suffix(2))
-    if topicTitle != state.context?.topicTitle { topicTitle = state.context?.topicTitle }
+  public func update(from state: SummaryNowState, names: [String: String] = [:]) {
+    let nextLines = state.lines.suffix(2).map { SummaryNowLine(id: $0.id, text: $0.text.renderingSpeakers(names)) }
+    let nextTitle = (state.context?.topicTitle).map {
+      MeetingTranscriptSnapshot.renderSpeakerReferences($0, names: names)
+    }
+    if topicTitle != nextTitle { topicTitle = nextTitle }
     if lines != nextLines {
       lines = nextLines
     }

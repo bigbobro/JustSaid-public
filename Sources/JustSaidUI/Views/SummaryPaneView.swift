@@ -47,7 +47,15 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
   var onRemoveExclusion: ((UUID) -> Void)? = nil
   /// 会中问答(10-09 实验性):nil 或开关关着时右栏与原来一样。
   var meetingQA: MeetingQAHost? = nil
-  @AppStorage(MeetingQASettings.defaultsKey) private var meetingQAEnabled = false
+  /// 放在实时转写标题行右端的动作（闲聊），由工作台给；转写收起后跟着到底部那一条上。
+  var transcriptActions: AnyView? = nil
+  /// 右键排除以后的回执，由工作台给。
+  var receipt: AnyView? = nil
+  /// 会话级系统提示条，由工作台给；排在主列最上面，记录栏不动。
+  var notices: AnyView? = nil
+  /// 转写是不是单独一列。只有排布层知道，工作台要用就从这里收。
+  var onSplitsChange: ((Bool) -> Void)? = nil
+  @AppStorage(MeetingQASettings.defaultsKey) private var meetingQAEnabled = MeetingQASettings.enabledByDefault
 
   var body: some View {
     LiveTranscriptPresentation(
@@ -58,11 +66,13 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
       transcriptSleepPauses: transcriptSleepPauses,
       onMarkChatFrom: onMarkChatFrom,
       onRemoveExclusion: onRemoveExclusion,
+      onSplitsChange: onSplitsChange,
+      transcriptActions: transcriptActions, receipt: receipt,
       organizerHeader: {
-        SummaryDegradedBanner(status: feed.engineStatus, onRetry: feed.retry)
-        if let nameAlerts {
-          NameAlertStageOverlay(session: nameAlerts)
-            .fixedSize(horizontal: false, vertical: true)
+        NoticeStack {
+          notices
+          SummaryDegradedBanner(status: feed.engineStatus, onRetry: feed.retry)
+          if let nameAlerts { NameAlertStageOverlay(session: nameAlerts) }
         }
       },
       organizer: { organizer },
@@ -94,21 +104,19 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
   }
 
   private var recordsSidebar: some View {
-    VStack(spacing: Tokens.V1.Space.md) {
+    RecordsLayout {
       NotesPaneView(
-        controller: notesController, draft: noteDraft, onJumpToTranscript: onJumpToTranscript
+        controller: notesController, draft: noteDraft,
+        exclusions: ExclusionPolicy(excludedRanges: transcriptExcludedRanges),
+        onJumpToTranscript: onJumpToTranscript
       )
-      .frame(minHeight: Tokens.V1.Size.liveNotesMinHeight,
-             maxHeight: notesController.items.isEmpty && notesController.persistenceWarning == nil
-               ? Tokens.V1.Size.liveNotesMinHeight : .infinity,
-             alignment: .topLeading)
       .runtimeAccessibilityIdentifier("dashboard.notes")
       ActionItemsPaneView(items: feed.actionItems, onJumpToTranscript: onJumpToTranscript)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .runtimeAccessibilityIdentifier("dashboard.actions")
     }
     .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.vertical, Tokens.V1.Space.sm)
+    .padding(.top, Tokens.V1.Space.sm)
   }
 
   private var organizer: some View {
@@ -142,6 +150,25 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
       guard owners.count == 1 else { return nil }
       return (owners[0].id, live)
     }
+  }
+}
+
+/// 补充记录按内容长高，最多占一半；替你记接在后面，占其余。两块各自滚动。
+private struct RecordsLayout: Layout {
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    proposal.replacingUnspecifiedDimensions()
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    guard subviews.count == 2 else { return }
+    let gap = Tokens.V1.Space.lg
+    let content = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height
+    let notes = min(content, max(0, (bounds.height - gap) / 2))
+    subviews[0].place(
+      at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: notes))
+    subviews[1].place(
+      at: CGPoint(x: bounds.minX, y: bounds.minY + notes + gap),
+      proposal: ProposedViewSize(width: bounds.width, height: max(0, bounds.height - notes - gap)))
   }
 }
 

@@ -90,8 +90,9 @@ struct ChatGPTAccountSection: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       Text("ChatGPT 账户")
-        .font(Tokens.V1.Text.strong.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .font(Tokens.V1.Text.heading.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .accessibilityAddTraits(.isHeader)
       if let statusText {
         Text(statusText)
           .font(Tokens.V1.Text.meta.font)
@@ -99,7 +100,7 @@ struct ChatGPTAccountSection: View {
           .runtimeAccessibilityIdentifier("settings.chatgpt.status")
       }
       if needsAction, snapshot?.state == .reauthRequired {
-        SettingsFormNote("授权已失效，需要重新登录", tone: .warn, isFirst: true) {
+        SettingsFormNote("授权已失效，需要重新登录", tone: .warn) {
           Button("重新登录") { signIn() }
             .buttonStyle(.v1Outline)
             .disabled(isSigningIn)
@@ -107,7 +108,7 @@ struct ChatGPTAccountSection: View {
         }
         .runtimeAccessibilityIdentifier("settings.chatgpt.reauth-required")
       } else if needsAction, snapshot?.state == .cleanupPending {
-        SettingsFormNote("本机授权待清理，请重试退出", tone: .warn, isFirst: true) {
+        SettingsFormNote("本机授权待清理，请重试退出", tone: .warn) {
           Button("重试退出") { signOut() }
             .buttonStyle(.v1Outline)
             .runtimeAccessibilityIdentifier("settings.chatgpt.sign-out")
@@ -266,15 +267,14 @@ extension EnvironmentValues {
   }
 }
 
-/// 角色卡里选了 ChatGPT 渠道时的一行:说明用量来源并给「管理用量」入口。不写金额或余额。
+/// 角色卡里选了 ChatGPT 渠道时的一行:「管理用量」入口。用量来源写在渠道行,不写金额或余额。
 struct ChatGPTUsageRow: View {
   var body: some View {
     SettingsFormRow("用量") {
-      Text("使用 ChatGPT 计划用量")
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
+      // 无框按钮的字右缘和别的行对齐。
       Button("管理用量") { NSWorkspace.shared.open(ChatGPTPlanContract.usageSettingsURL) }
         .buttonStyle(.v1Quiet)
+        .padding(.trailing, -Tokens.V1.Space.sm)
         .runtimeAccessibilityIdentifier("settings.role.chatgpt.manage-usage")
     }
   }

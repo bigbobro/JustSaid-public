@@ -81,7 +81,7 @@ struct TodoMovePopover: View {
         Text("高优先级算重要，明天及以前到期算紧急")
           .font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
-        HStack(spacing: Tokens.V1.Space.s2xs) {
+        HStack(spacing: Tokens.V1.Space.xs) {
           Spacer(minLength: 0)
           Button("取消") { model.cancelMove() }
             .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))

@@ -862,6 +862,8 @@ public final class MicrophoneCapture: NSObject, MicrophoneAudioCapturing,
     failureBox.firstFailure
   }
 
+  public var recordingWriteFailure: (error: any Error, at: Date)? { failureBox.writeFailure }
+
   public var activeCaptureRouteDescription: String? {
     routeLock.lock()
     defer { routeLock.unlock() }
@@ -1564,6 +1566,8 @@ var confirmedReadingDevice: MicrophoneInputDevice? {
         )
       } catch {
         try? inputNode?.setVoiceProcessingEnabled(false)
+        // 盘满要带着原始错误码出去,开录失败才说得出「磁盘空间不足」。
+        if RecordingSaveFailure.isOutOfDiskSpace(error) { throw error }
         throw AudioCaptureError.audioWriteFailed(error.localizedDescription)
       }
     }
@@ -1738,6 +1742,8 @@ var confirmedReadingDevice: MicrophoneInputDevice? {
           }
         )
       } catch {
+        // 盘满要带着原始错误码出去,开录失败才说得出「磁盘空间不足」。
+        if RecordingSaveFailure.isOutOfDiskSpace(error) { throw error }
         throw AudioCaptureError.audioWriteFailed(error.localizedDescription)
       }
     }

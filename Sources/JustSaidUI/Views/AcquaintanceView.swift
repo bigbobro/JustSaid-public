@@ -17,6 +17,8 @@ package struct RememberVoiceToggle: View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       Toggle("记住此人的声音，下次自动识别", isOn: $selected)
         .toggleStyle(.checkbox).disabled(!audioAvailable)
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
         .runtimeAccessibilityIdentifier("voiceprint.remember")
       if !audioAvailable || selected {
         Text(audioAvailable ? "保存前请确认对方知情。" : "录音已删除，无法记住声音。")
@@ -135,8 +137,13 @@ struct AcquaintanceView: View {
       }
       if nickname.isEmpty {
         Text("先填昵称。")
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
       } else {
         Text("这些片段都是\(nickname)一个人的声音吗？")
+          .font(Tokens.V1.Text.body.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .fixedSize(horizontal: false, vertical: true)
         Button("确认并新建档案") { confirm(source, id: nil) }.buttonStyle(.v1Outline)
           .runtimeAccessibilityIdentifier("voiceprint.new")
         let names = snapshot.displayNames
@@ -151,8 +158,12 @@ struct AcquaintanceView: View {
         }
       }
     }
-    if selected, screening { Text("正在挑选可听的片段…").font(Tokens.V1.Text.meta.font) }
-    if let message { Text(message).font(Tokens.V1.Text.meta.font) }
+    Group {
+      if selected, screening { Text("正在挑选可听的片段…") }
+      if let message { Text(message).fixedSize(horizontal: false, vertical: true) }
+    }
+    .font(Tokens.V1.Text.meta.font)
+    .foregroundStyle(Tokens.V1.Color.ink2)
   }
 
   private var taskKey: String {

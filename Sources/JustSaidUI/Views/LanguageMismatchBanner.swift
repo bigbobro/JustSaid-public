@@ -97,17 +97,13 @@ public struct LanguageMismatchBanner: View {
       systemImage: "waveform.badge.exclamationmark",
       text: "速记听到的更像\(Self.shortName(detected))，本场语言选的是\(Self.shortName(selected))"
     ) {
-      // 中性底上 `.textAction` 不自带颜色(原来靠父级的警示色染),不显式上色就看不出可点。
       Button(switchTitle, action: onSwitch)
-        .buttonStyle(.textAction)
-        .fontWeight(.semibold)
-        .foregroundStyle(Tokens.V1.Color.accent)
+        .buttonStyle(.v1Outline)
         .help(LiveLanguageSwitchCopy.help(switchesThisMeeting: switchesThisMeeting))
         .runtimeAccessibilityIdentifier("language-mismatch.switch")
 
       Button("本场忽略", action: onIgnore)
-        .buttonStyle(.textAction)
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .buttonStyle(.v1Quiet)
         .runtimeAccessibilityIdentifier("language-mismatch.ignore")
     }
     .runtimeAccessibilityIdentifier("banner.language-mismatch")
@@ -161,15 +157,12 @@ public struct LowRecognitionBanner: View {
         + "可能选错了，或者麦克风没有进声"
     ) {
       Button(switchTitle, action: onSwitch)
-        .buttonStyle(.textAction)
-        .fontWeight(.semibold)
-        .foregroundStyle(Tokens.V1.Color.warn)
+        .buttonStyle(.v1Outline)
         .help(LiveLanguageSwitchCopy.help(switchesThisMeeting: switchesThisMeeting))
         .runtimeAccessibilityIdentifier("low-recognition.switch")
 
       Button("本场忽略", action: onIgnore)
-        .buttonStyle(.textAction)
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .buttonStyle(.v1Quiet)
         .runtimeAccessibilityIdentifier("low-recognition.ignore")
     }
     .runtimeAccessibilityIdentifier("banner.low-recognition")

@@ -15,15 +15,18 @@ public struct LiveTranscriptPresentationState: Equatable {
 
   public init(isExpanded: Bool = false) { mode = isExpanded ? .quick : .closed }
   public var isExpanded: Bool { mode != .closed }
-  public var toggleLabel: String { isExpanded ? "收起实时转写" : "展开实时转写" }
+  static let openLabel = "展开实时转写"
+  public var toggleLabel: String { isExpanded ? "收起实时转写" : Self.openLabel }
 
   public mutating func toggle() {
-    if isExpanded {
-      close()
-    } else {
-      mode = lastVisibleMode
-      returnToLatest()
-    }
+    if isExpanded { close() } else { open() }
+  }
+
+  /// 已经开着就不动，读到哪也留着。
+  public mutating func open() {
+    guard !isExpanded else { return }
+    mode = lastVisibleMode
+    returnToLatest()
   }
 
   public mutating func close() {
@@ -86,7 +89,33 @@ public struct LiveTranscriptPresentationState: Equatable {
   }
 }
 
-/// 转写与小结分别占据阅读列的实际高度。固定只改变比例，保持同一份滚动意图。
+/// 会中主列这一刻的排法。只在 `LiveTranscriptPresentation` 按尺寸算一次，里面的视图从环境读。
+struct LiveColumns: Equatable {
+  /// 够宽，转写打开时在右边单独一列；否则排在整理区下面。
+  var splits = false
+  /// 左右分的宽度，但转写收起了，整理区占满：文字仍封顶，表格和图可以更宽。
+  var organizerIsAlone = false
+  /// 分段小结没被用户动过时，是展开还是只列标题。转写排在下面、又开着时地方小，只列标题。
+  var opensTopics = false
+  /// 窗口本身很矮，整场进展收成一行。只看窗口高度，不看内容多少。
+  var isShort = false
+
+  static let shortHeight: CGFloat = 640
+}
+
+private struct LiveColumnsKey: EnvironmentKey {
+  static let defaultValue = LiveColumns()
+}
+
+extension EnvironmentValues {
+  var liveColumns: LiveColumns {
+    get { self[LiveColumnsKey.self] }
+    set { self[LiveColumnsKey.self] = newValue }
+  }
+}
+
+/// 会中的主列和记录栏。主列够宽时小结和转写左右分，否则上下排；两种排法是同一棵视图，
+/// 换排法不重建，回看、打开的图和阅读位置都留着。固定只改变转写的高度，保持同一份滚动意图。
 public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar: View>: View {
   @Binding var presentation: LiveTranscriptPresentationState
   var transcriptSegments: [TranscriptSegment]
@@ -95,6 +124,10 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
   var transcriptSleepPauses: [SleepPause]
   var onMarkChatFrom: ((TimeInterval) -> Void)?
   var onRemoveExclusion: ((UUID) -> Void)?
+  var onSplitsChange: ((Bool) -> Void)?
+  var transcriptActions: AnyView?
+  /// 贴在整理列右下，转写和记录栏都不压。
+  var receipt: AnyView?
   let organizerHeader: Header
   let organizer: Organizer
   let sidebar: Sidebar
@@ -107,6 +140,9 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
     transcriptSleepPauses: [SleepPause] = [],
     onMarkChatFrom: ((TimeInterval) -> Void)? = nil,
     onRemoveExclusion: ((UUID) -> Void)? = nil,
+    onSplitsChange: ((Bool) -> Void)? = nil,
+    transcriptActions: AnyView? = nil,
+    receipt: AnyView? = nil,
     @ViewBuilder organizerHeader: () -> Header,
     @ViewBuilder organizer: () -> Organizer,
     @ViewBuilder sidebar: () -> Sidebar
@@ -118,6 +154,9 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
     self.transcriptSleepPauses = transcriptSleepPauses
     self.onMarkChatFrom = onMarkChatFrom
     self.onRemoveExclusion = onRemoveExclusion
+    self.onSplitsChange = onSplitsChange
+    self.transcriptActions = transcriptActions
+    self.receipt = receipt
     self.organizerHeader = organizerHeader()
     self.organizer = organizer()
     self.sidebar = sidebar()
@@ -125,21 +164,49 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
 
   public var body: some View {
     GeometryReader { bounds in
-      let width = min(
+      let side = Sidebar.self == EmptyView.self ? 0 : min(
         Tokens.V1.Size.liveSideMax,
         max(Tokens.V1.Size.liveSideMin, bounds.size.width * Tokens.V1.Size.liveSideFraction))
+      let main = bounds.size.width - side
+      let expanded = presentation.isExpanded
+      let columns = LiveColumns(
+        splits: main >= Tokens.V1.Size.liveSplitMin,
+        organizerIsAlone: main >= Tokens.V1.Size.liveSplitMin && !expanded,
+        opensTopics: main >= Tokens.V1.Size.liveSplitMin || !expanded,
+        isShort: bounds.size.height < LiveColumns.shortHeight)
+      // 左右分时整理列是正文宽加两侧边距，其余给转写；别的时候整理区占满。
+      let beside = columns.splits && expanded
+      let organizerWidth: CGFloat? = beside
+        ? min(
+          Tokens.V1.Size.readingMeasure + Tokens.V1.Size.pagePad * 2,
+          main - Tokens.V1.Size.liveTranscriptMinWidth)
+        : nil
+      // 收起后两种宽度一样：底部一条「实时转写」和最新一句。
+      let arrangement = beside
+        ? AnyLayout(HStackLayout(alignment: .top, spacing: 0))
+        : AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
       HStack(alignment: .top, spacing: 0) {
-        VStack(spacing: 0) {
-          organizerHeader
-          organizer
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .runtimeAccessibilityIdentifier("dashboard.organizer")
-          Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-          if presentation.isExpanded {
+        arrangement {
+          VStack(spacing: 0) {
+            // 提示条和小结同宽、同左右缘。
+            organizerHeader
+              .frame(maxWidth: Tokens.V1.Size.readingMeasure)
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .padding(.horizontal, Tokens.V1.Size.pagePad)
+            organizer
+              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+              .runtimeAccessibilityIdentifier("dashboard.organizer")
+          }
+          .receiptCorner { receipt }
+          .frame(width: organizerWidth)
+          Rectangle().fill(Tokens.V1.Color.rule)
+            .frame(
+              width: beside ? Tokens.V1.Size.controlRuleWidth : nil,
+              height: beside ? nil : Tokens.V1.Size.controlRuleWidth)
+          if expanded {
             let pinned = presentation.mode == .pinned
             transcript
-              .frame(maxWidth: Tokens.V1.Size.liveMeasure + Tokens.V1.Space.xl)
-              .frame(height: pinned
+              .frame(height: columns.splits ? nil : pinned
                 ? bounds.size.height * Tokens.V1.Size.livePinnedFraction
                 : min(Tokens.V1.Size.liveTranscriptMaxHeight,
                       bounds.size.height * Tokens.V1.Size.liveTranscriptFraction))
@@ -148,26 +215,25 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
           } else {
             TranscriptStripView(
               segments: transcriptSegments, speakerLabels: transcriptSpeakerLabels,
-              presentation: $presentation)
-              .frame(maxWidth: Tokens.V1.Size.liveMeasure + Tokens.V1.Space.xl)
+              presentation: $presentation, actions: transcriptActions)
           }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Tokens.V1.Color.paper)
+        .surfaceBackground(Tokens.V1.Color.paper)
         if Sidebar.self != EmptyView.self {
           sidebar
-            .frame(width: width)
+            .frame(width: side)
             .frame(maxHeight: .infinity, alignment: .topLeading)
             .background(Tokens.V1.Color.panel)
-            .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel, style: .continuous))
-            .overlay {
-              RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel, style: .continuous)
-                .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+            .overlay(alignment: .leading) {
+              Rectangle().fill(Tokens.V1.Color.rule)
+                .frame(width: Tokens.V1.Size.controlRuleWidth)
                 .allowsHitTesting(false)
             }
-            .padding([.trailing, .bottom], Tokens.V1.Space.sm)
         }
       }
+      .environment(\.liveColumns, columns)
+      .onChange(of: columns.splits, initial: true) { _, splits in onSplitsChange?(splits) }
     }
     .runtimeAccessibilityIdentifier("dashboard.two-column")
   }
@@ -178,7 +244,8 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
       presentation: $presentation,
       excludedRanges: transcriptExcludedRanges,
       sleepPauses: transcriptSleepPauses,
-      onMarkChatFrom: onMarkChatFrom, onRemoveExclusion: onRemoveExclusion
+      onMarkChatFrom: onMarkChatFrom, onRemoveExclusion: onRemoveExclusion,
+      actions: transcriptActions
     )
   }
 }
@@ -186,18 +253,28 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
 /// 实际控制轨按钮也用于无服务呈现验证，避免另造一套测试动作。
 public struct LiveTranscriptRailButton: View {
   @Binding var presentation: LiveTranscriptPresentationState
+  /// 人在会中页。不在时转写看不见，点它是要回去看，不能把它收起。
+  let isOnMeetingPage: Bool
 
-  public init(presentation: Binding<LiveTranscriptPresentationState>) {
+  public init(presentation: Binding<LiveTranscriptPresentationState>, isOnMeetingPage: Bool = true) {
     _presentation = presentation
+    self.isOnMeetingPage = isOnMeetingPage
+  }
+
+  private var label: String {
+    isOnMeetingPage ? presentation.toggleLabel : LiveTranscriptPresentationState.openLabel
   }
 
   public var body: some View {
     RailButton(
-      systemImage: "text.quote", label: "转写", isOn: presentation.isExpanded,
+      // 不画选中底，免得和「当前页」混淆；开着没有由读屏名说。
+      systemImage: "text.quote", label: "转写", isOn: false,
       statusDotIdentifier: nil
-    ) { presentation.toggle() }
-    .help(presentation.toggleLabel)
-    .accessibilityLabel(presentation.toggleLabel)
+    ) {
+      if isOnMeetingPage { presentation.toggle() } else { presentation.open() }
+    }
+    .help(label)
+    .accessibilityLabel(label)
     .runtimeAccessibilityIdentifier("cockpit.rail.transcript")
   }
 }

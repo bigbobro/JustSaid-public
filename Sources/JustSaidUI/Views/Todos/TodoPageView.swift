@@ -23,26 +23,17 @@ public struct TodoPageView: View {
 
   public var body: some View {
     GeometryReader { geometry in
-      VStack(spacing: 0) {
-        bar
-        if model.failure != nil { failureBanner }
-        ZStack(alignment: .bottomTrailing) {
-          if model.phase == .ready {
-            workspace(width: geometry.size.width)
-          } else {
-            browse
-          }
-          if let undo = model.undo, model.phase == .ready {
-            receipt(undo.message, undoable: true)
-          } else if let message = model.transientMessage {
-            receipt(message, undoable: false)
-          }
-          panels
+      ZStack {
+        if model.phase == .ready {
+          workspace(width: geometry.size.width)
+        } else {
+          unavailable.receiptCorner { receipt }
         }
+        panels
       }
       .frame(width: geometry.size.width, height: geometry.size.height)
     }
-    .background(Tokens.V1.Color.paper)
+    .surfaceBackground(Tokens.V1.Color.paper)
     .background {
       // 各待办按自己的时区到期。可见时在整分钟检查，跨日才刷新分组和相对日期。
       TimelineView(.everyMinute) { _ in
@@ -71,6 +62,9 @@ public struct TodoPageView: View {
         model.closeLayer()
       }
     }
+    // 页名由图标轨表达，画面上不写；读屏仍读得到。
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("我的待办")
     .runtimeAccessibilityIdentifier("todos.page")
   }
 
@@ -91,22 +85,16 @@ public struct TodoPageView: View {
     .accessibilityHidden(true).runtimeAccessibilityIdentifier(identifier)
   }
 
-  private var bar: some View {
-    WorkspaceTopBar("我的待办") {
-      HStack(spacing: Tokens.V1.Space.sm) {
-        searchField
-        Button {
-          model.beginCreate()
-        } label: {
-          Label("新增待办", systemImage: "plus")
-        }
-        // 新增表单打开时降成描边，一屏只留表单里那颗主按钮（ui-polish C-11）。
-        .buttonStyle(model.isCreating ? V1ButtonStyle.v1Outline : .v1Primary)
-        .disabled(!model.canMutate)
-        .runtimeAccessibilityIdentifier(model.canMutate ? "todos.add" : "todos.add.disabled")
-      }
+  private var addButton: some View {
+    Button {
+      model.beginCreate()
+    } label: {
+      Label("新增待办", systemImage: "plus")
     }
-    .runtimeAccessibilityIdentifier("todos.top-bar")
+    // 新增表单打开时降成描边，一屏只留表单里那颗主按钮（ui-polish C-11）。
+    .buttonStyle(model.isCreating ? V1ButtonStyle.v1Outline : .v1Primary)
+    .disabled(!model.canMutate)
+    .runtimeAccessibilityIdentifier(model.canMutate ? "todos.add" : "todos.add.disabled")
   }
 
   private var searchField: some View {
@@ -145,7 +133,8 @@ public struct TodoPageView: View {
             {
               Button("关闭") { model.actionError = nil }.buttonStyle(.v1Quiet)
             }
-            .padding(Tokens.V1.Space.sm)
+            .padding(.horizontal, Tokens.V1.Size.pagePad)
+            .padding(.bottom, Tokens.V1.Space.sm)
             .runtimeAccessibilityIdentifier("todos.action-error")
           }
           browse
@@ -154,6 +143,8 @@ public struct TodoPageView: View {
               model.popoverID == nil ? 0 : Tokens.V1.Size.todoPopoverWidth + Tokens.V1.Space.lg)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // 挂在中栏上，不压右侧的详情和新增表单。
+        .receiptCorner { receipt }
         if model.inspectorShown {
           inspector.runtimeAccessibilityIdentifier("todos.inspector.docked")
         }
@@ -161,46 +152,85 @@ public struct TodoPageView: View {
     }
   }
 
+  /// 中栏第一行：左边视图名和计数，右边找、排、新增。放不下时搜索框先缩到 120，再把分段收成
+  /// 只有图标，最后「智能视图」也只留图标；视图名和「新增待办」一直完整。
+  /// 搜索框不放进 `ViewThatFits`：边输入边换排法会丢掉焦点。
   private func middleHeader(sidebarVisible: Bool, width: CGFloat) -> some View {
+    HStack(spacing: Tokens.V1.Space.sm) {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        Text(model.summaryText).font(Tokens.V1.Text.title.font).foregroundStyle(Tokens.V1.Color.ink)
+          .fixedSize().allowsHitTesting(false)
+          .accessibilityAddTraits(.isHeader)
+          .runtimeAccessibilityIdentifier("todos.heading")
+        V1CountText(model.visibleItems.count).runtimeAccessibilityIdentifier("todos.count")
+      }
+      .layoutPriority(1)
+      searchField
+        .frame(minWidth: Self.searchMinWidth, maxWidth: Tokens.V1.Size.searchFieldWidth)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+      ViewThatFits(in: .horizontal) {
+        headerTools(sidebarVisible: sidebarVisible, width: width)
+        headerTools(sidebarVisible: sidebarVisible, width: width, iconPicker: true)
+        headerTools(sidebarVisible: sidebarVisible, width: width, iconPicker: true, entry: .title)
+        headerTools(sidebarVisible: sidebarVisible, width: width, iconPicker: true, entry: .icon)
+      }
+      .layoutPriority(1)
+    }
+    .padding(.horizontal, Tokens.V1.Size.pagePad)
+    .frame(height: Tokens.V1.Size.barHeight)
+    .background { WindowDragArea() }
+    .runtimeAccessibilityIdentifier("todos.middle-header")
+  }
+
+  /// 最小窗口开着详情、计数到三位数时仍放得下。
+  private static let searchMinWidth: CGFloat = 120
+
+  /// 左栏入口画多少。放不下先省图标、留字，再才只剩图标，和会议页分页右端的工具一样。
+  private enum SidebarEntryFit { case full, title, icon }
+
+  private func headerTools(
+    sidebarVisible: Bool, width: CGFloat, iconPicker: Bool = false, entry: SidebarEntryFit = .full
+  ) -> some View {
     HStack(spacing: Tokens.V1.Space.xs) {
-      if !sidebarVisible {
-        Button {
-          model.toggleSidebar(contentWidth: width)
-        } label: {
-          Image(systemName: "sidebar.left")
-        }
-        .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
-        .help("展开侧栏").accessibilityLabel("展开侧栏")
-        .runtimeAccessibilityIdentifier("todos.sidebar.toggle")
-      }
-      Text(model.summaryText).font(Tokens.V1.Text.title.font).foregroundStyle(Tokens.V1.Color.ink)
-        .lineLimit(1).runtimeAccessibilityIdentifier("todos.heading")
-      if !model.isSearching {
-        Text("\(model.visibleItems.count)")
-          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-          .runtimeAccessibilityIdentifier("todos.count")
-      }
-      Spacer(minLength: Tokens.V1.Space.xs)
       if model.isShowingRecycleBin {
         Button("清空回收箱…") { model.requestEmptyRecycleBin() }
           .buttonStyle(.v1DestructiveText).disabled(model.removedItems.isEmpty)
           .runtimeAccessibilityIdentifier("todos.trash.empty")
       } else {
-        layoutPicker
+        layoutPicker(iconOnly: iconPicker)
+      }
+      addButton
+      if !sidebarVisible {
+        sidebarEntry(entry) { model.toggleSidebar(contentWidth: width) }
       }
     }
-    .padding(.horizontal, Tokens.V1.Space.lg)
-    .frame(height: Tokens.V1.Size.barHeight)
-    .runtimeAccessibilityIdentifier("todos.middle-header")
+    .fixedSize()
   }
 
-  private var layoutPicker: some View {
+  /// 左栏收起后的入口。带名字，免得和图标轨底部同一个图形的「展开侧栏」混淆。
+  private func sidebarEntry(_ fit: SidebarEntryFit, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      switch fit {
+      case .full: Label("智能视图", systemImage: "sidebar.left")
+      case .title: Text("智能视图")
+      case .icon: Image(systemName: "sidebar.left")
+      }
+    }
+    .buttonStyle(fit == .icon ? V1ButtonStyle.v1Icon : .v1Quiet)
+    // 没有框，让出自带的内距，字的右缘和列表对齐。
+    .padding(.trailing, fit == .icon ? -Tokens.V1.Space.xs : -Tokens.V1.Space.sm)
+    .help("展开智能视图").accessibilityLabel("展开智能视图")
+    .runtimeAccessibilityIdentifier("todos.sidebar.toggle")
+  }
+
+  private func layoutPicker(iconOnly: Bool) -> some View {
     V1SegmentedPicker(
       "待办布局",
       selection: Binding(get: { model.displayedLayout }, set: { model.chooseLayout($0) }),
       options: TodoLayout.allCases.map {
         .init($0, $0.title, systemImage: $0 == .list ? "list.bullet" : "square.grid.2x2")
       },
+      iconOnly: iconOnly,
       segmentHeight: Tokens.V1.Space.lg,
       optionIdentifier: { "todos.layout.\($0.rawValue)" },
       optionEnabled: { $0 == .list || (model.scope != .done && !model.isSearching) },
@@ -221,38 +251,39 @@ public struct TodoPageView: View {
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .background(Tokens.V1.Color.panel)
-    .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel))
-    .overlay {
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel)
-        .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+    .surfaceBackground(Tokens.V1.Color.panel)
+    .overlay(alignment: .leading) {
+      Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.controlRuleWidth)
         .allowsHitTesting(false)
     }
-    .padding([.trailing, .bottom], Tokens.V1.Space.sm)
-    .frame(width: Tokens.V1.Size.todoDetailWidth)
+    .frame(width: Tokens.V1.Size.detailPanelWidth)
     .runtimeAccessibilityIdentifier("todos.inspector")
   }
 
   @ViewBuilder private var browse: some View {
-    switch model.phase {
-    case .loading:
-      loadingState
-    case .failed(let error): failureContent(error)
-    case .ready:
-      if model.isShowingRecycleBin {
-        removedList
-      } else if let kind = model.emptyKind {
-        empty(kind)
-      } else if model.displayedLayout == .matrix {
-        TodoMatrixView(model: model, onOpenSource: onOpenSource)
-      } else {
-        TodoListView(model: model, onOpenSource: onOpenSource)
-      }
+    if model.isShowingRecycleBin {
+      removedList
+    } else if let kind = model.emptyKind {
+      empty(kind)
+    } else if model.displayedLayout == .matrix {
+      TodoMatrixView(model: model, onOpenSource: onOpenSource)
+    } else {
+      TodoListView(model: model, onOpenSource: onOpenSource)
     }
   }
 
+  /// 还没读出待办：没有能用的工具，不画第一行，顶带留给拖动窗口。
+  private var unavailable: some View {
+    Group {
+      if model.failure != nil { failureContent } else { loadingState }
+    }
+    .padding(.horizontal, Tokens.V1.Size.pagePad)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .background(alignment: .top) { WindowDragArea().frame(height: Tokens.V1.Size.barHeight) }
+  }
+
   /// 空态都用设计系统的主区档，不放字形（README「空态」，ui-polish E-09）。搜索无结果不放
-  /// 「清除搜索」：顶栏搜索框里已经有同一个 ✕。
+  /// 「清除搜索」：第一行的搜索框里已经有同一个 ✕。
   @ViewBuilder private func empty(_ kind: TodoEmptyKind) -> some View {
     switch kind {
     case .noneYet:
@@ -286,64 +317,57 @@ public struct TodoPageView: View {
         V1EmptyState.Action($0.0, accessibilityIdentifier: "\(identifier).action", perform: $0.1)
       }
     )
-    .padding(Tokens.V1.Space.lg)
+    .padding(.horizontal, Tokens.V1.Size.pagePad)
+    .padding(.top, Tokens.V1.Space.lg)
     .runtimeAccessibilityIdentifier(identifier)
   }
 
   private var loadingState: some View {
-    VStack(spacing: Tokens.V1.Space.sm) {
-      Image(systemName: "checkmark.circle").font(.system(size: Tokens.V1.Size.railIcon))
-        .foregroundStyle(Tokens.V1.Color.ink3)
-      Text(TodoText.loading).font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink)
-    }
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .runtimeAccessibilityIdentifier("todos.state.loading")
+    V1EmptyState(title: TodoText.loading)
+      .padding(.top, Tokens.V1.Size.pagePad)
+      .runtimeAccessibilityIdentifier("todos.state.loading")
   }
 
-  private var failureBanner: some View {
-    NoticeShell(
-      level: .warn, systemImage: "exclamationmark.triangle", text: TodoText.readFailureBanner
-    ) {
-      Button("重试") {
-        model.usesDisk = true
-        model.reloadSynchronously()
-        refreshMeetingIndex()
+  /// 提示条已经写了读不出来，下面只补原因和文件位置。
+  private var failureContent: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+      NoticeShell(
+        level: .warn, systemImage: "exclamationmark.triangle", text: TodoText.readFailureBanner
+      ) {
+        Button("重试") {
+          model.usesDisk = true
+          model.reloadSynchronously()
+          refreshMeetingIndex()
+        }
+        .buttonStyle(.v1Outline).runtimeAccessibilityIdentifier("todos.failure.retry")
       }
-      .buttonStyle(.v1Outline).runtimeAccessibilityIdentifier("todos.failure.retry")
+      .runtimeAccessibilityIdentifier("todos.failure.banner")
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        Text(TodoText.readFailureDetail)
+          .font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink)
+        TextField("待办文件", text: .constant(model.store.fileURL.path), axis: .vertical)
+          .textFieldStyle(.plain).font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3).disabled(true)
+          .fixedSize(horizontal: false, vertical: true)
+          .help(model.store.fileURL.path)
+          .runtimeAccessibilityIdentifier("todos.failure.path")
+      }
+      .runtimeAccessibilityIdentifier("todos.state.failed")
     }
-    .padding(Tokens.V1.Space.sm).runtimeAccessibilityIdentifier("todos.failure.banner")
+    .padding(.top, Tokens.V1.Space.md)
   }
 
-  private func failureContent(_ error: TodoStoreError) -> some View {
-    VStack(spacing: Tokens.V1.Space.sm) {
-      Text(TodoText.readFailureTitle).font(Tokens.V1.Text.heading.font)
-      Text(TodoText.readFailureDetail).font(Tokens.V1.Text.meta.font).foregroundStyle(
-        Tokens.V1.Color.ink3)
-      TextField("待办文件", text: .constant(model.store.fileURL.path))
-        .textFieldStyle(.plain).font(Tokens.V1.Text.meta.font).disabled(true)
-        .runtimeAccessibilityIdentifier("todos.failure.path")
-    }
-    .padding(Tokens.V1.Space.lg)
-    .frame(maxWidth: .infinity, maxHeight: .infinity)
-    .runtimeAccessibilityIdentifier("todos.state.failed")
-  }
-
-  private func receipt(_ text: String, undoable: Bool) -> some View {
-    HStack(spacing: Tokens.V1.Space.sm) {
-      Text(text).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink).lineLimit(1)
-      if undoable {
-        Button("撤销") { model.performUndo() }.buttonStyle(.v1Quiet)
+  @ViewBuilder private var receipt: some View {
+    if let undo = model.undo, model.phase == .ready {
+      V1Receipt(message: undo.message) {
+        Button("撤销") { model.performUndo() }
           .runtimeAccessibilityIdentifier("todos.undo.action")
       }
+      .runtimeAccessibilityIdentifier("todos.undo")
+    } else if let message = model.transientMessage {
+      V1Receipt(message: message) {}
+        .runtimeAccessibilityIdentifier("todos.receipt")
     }
-    .padding(.horizontal, Tokens.V1.Space.sm).padding(.vertical, Tokens.V1.Space.s2xs)
-    .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md).strokeBorder(
-        Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-    )
-    .padding(Tokens.V1.Space.md)
-    .runtimeAccessibilityIdentifier(undoable ? "todos.undo" : "todos.receipt")
   }
 
   /// 回收箱的行就是清单行（第二行提醒、内容、出处会名），行尾换成「恢复」（ui-polish C-18）。
@@ -360,8 +384,13 @@ public struct TodoPageView: View {
             TodoRowView(model: model, item: item, onOpenSource: onOpenSource)
           }
         }
-      }.padding(Tokens.V1.Space.lg)
-    }.runtimeAccessibilityIdentifier("todos.removed.list")
+      }
+      .padding(.horizontal, Tokens.V1.Size.pagePad)
+      .padding(.top, Tokens.V1.Space.xs)
+      .padding(.bottom, V1ReceiptMetrics.listBottomRoom)
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .runtimeAccessibilityIdentifier("todos.removed.list")
   }
 
   @ViewBuilder private var panels: some View {
@@ -464,12 +493,13 @@ public struct TodoDestinationView: View {
         postMeetingTasks: coordinator.postMeetingTasks,
         dictionaryStore: dictionaryStore,
         transcriptJumpSeconds: session.seconds,
-        returnsToTodos: true,
-        onReturnToTodos: { coordinator.closeTodoSource() },
+        returnTarget: .todos,
+        onReturn: { coordinator.returnFromMeeting(to: $0) },
         deletedMeetingLedger: coordinator.deletedMeetings,
         todoPage: coordinator.todoPage,
         onShowTodos: { coordinator.showTodos() }
       )
+      .environment(coordinator.tagRename)
       .id(session.directory.path)
     } else {
       TodoPageView(

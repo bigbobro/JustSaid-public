@@ -343,6 +343,12 @@ public struct SummaryActionItem: Identifiable, Codable, Equatable, Sendable {
     self.origin = origin
   }
 
+  func replacingTopicTitle(_ title: String?) -> Self {
+    Self(
+      id: id, text: text, owner: owner, deadline: deadline, topicTitle: title, kind: kind, ownership: ownership,
+      recordedAt: recordedAt, updates: updates, evidence: evidence, origin: origin)
+  }
+
   /// 勾掉这条待办时存进 `MeetingMetadata.completedActionItems` 的键:正文去首尾空白、连续空白并成一个。
   /// 不用 `id`:纪要里没写 id 的条目每读一次就新生成一个 UUID,勾选会丢。
   public var completionKey: String {
@@ -1130,7 +1136,7 @@ public struct SummaryDegradationIssue: Equatable, Sendable {
       parts.append(retryText)
     }
     if consecutiveFailures >= SummaryDegradation.escalationThreshold {
-      parts.append("已连续失败 \(consecutiveFailures) 次，不像是临时抖动")
+      parts.append("已连续失败 \(consecutiveFailures) 次")
     }
     return parts.joined(separator: " · ")
   }

@@ -1,25 +1,24 @@
 import JustSaidCore
 import SwiftUI
 
-/// 通用设置里的会中问答开关(10-09 实验性,默认关)。撤回时连同 `GeneralSettingsPane` 里的一行引用删除。
+/// 通用设置里的会中问答开关。
 struct MeetingQASettingsCard: View {
-  // 默认值与 `MeetingQASettings.isEnabled` 键缺失分支一致(默认关)。
-  @AppStorage(MeetingQASettings.defaultsKey) private var enabled = false
+  @AppStorage(MeetingQASettings.defaultsKey) private var enabled = MeetingQASettings.enabledByDefault
 
   var body: some View {
-    // 只有一行的组不写组说明;「实验」是类型小标签,去哪里换模型留在行说明里(ui-polish D-07)。
-    SettingsFormGroup("会中问答") {
-      SettingsFormRow(
-        "会中问答", labelDetail: "开启后可在会中添加个人视角。模型在「模型与服务」里选。", tag: "实验", isFirst: true
-      ) {
-        Toggle("会中问答", isOn: $enabled)
-          .toggleStyle(.v1Switch)
-          .labelsHidden()
-          .onChange(of: enabled) { _, value in
-            if !value { MeetingQAControllerRegistry.shared.suspendPersonalViews() }
-          }
-          .runtimeAccessibilityIdentifier("settings.meeting-qa")
-      }
+    // 整组只有这一个开关,和组名排在一行,不再写一遍行名。
+    SettingsFormGroup(
+      oneLine: "会中问答",
+      hint: "开会时随时提问，也可以添加视角，让它从你关心的角度一直看着这场会。\n"
+        + "提问时，转写、话题、补充记录、最近几轮问答和同项目之前的纪要会发给「模型与服务」里选的问答模型。"
+    ) {
+      Toggle("会中问答", isOn: $enabled)
+        .toggleStyle(.v1Switch)
+        .labelsHidden()
+        .onChange(of: enabled) { _, value in
+          if !value { MeetingQAControllerRegistry.shared.suspendPersonalViews() }
+        }
+        .runtimeAccessibilityIdentifier("settings.meeting-qa")
     }
     .runtimeAccessibilityIdentifier("settings.meeting-qa.card")
   }

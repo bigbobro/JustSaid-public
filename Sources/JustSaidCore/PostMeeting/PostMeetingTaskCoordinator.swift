@@ -152,7 +152,6 @@ public final class PostMeetingTaskCoordinator {
   private let meetingStore: MeetingStore
   private let offline = LocalOfflineQueue()
   private let pipelineResolver: PipelineResolver?
-  private let recoveryPipelineResolver: PipelineResolver?
   private let minutesPipelineResolver: PipelineResolver?
   private let liveNamingClientResolver: (@MainActor () async -> (any LLMClient)?)?
   private let providerVersion: (ProviderRole) -> Int
@@ -214,7 +213,6 @@ public final class PostMeetingTaskCoordinator {
   public init(
     meetingStore: MeetingStore = MeetingStore(),
     pipelineResolver: PipelineResolver? = nil,
-    recoveryPipelineResolver: PipelineResolver? = nil,
     minutesPipelineResolver: PipelineResolver? = nil,
     liveNamingClientResolver: (@MainActor () async -> (any LLMClient)?)? = nil,
     providerVersion: @escaping (ProviderRole) -> Int = { _ in 0 },
@@ -231,7 +229,6 @@ public final class PostMeetingTaskCoordinator {
     self.clock = clock
     self.meetingStore = meetingStore
     self.pipelineResolver = pipelineResolver
-    self.recoveryPipelineResolver = recoveryPipelineResolver
     self.minutesPipelineResolver = minutesPipelineResolver
     self.liveNamingClientResolver = liveNamingClientResolver
     self.providerVersion = providerVersion
@@ -522,6 +519,7 @@ public final class PostMeetingTaskCoordinator {
       return .rejected(.meetingChanged)
     }
     if let rejection = LiveTranscriptRoute.rejection(in: snapshot) { return .rejected(rejection) }
+    guard !refusesMixedMeetings(at: paths) else { return .rejected(.meetingChanged) }
     let expected = PostMeetingRecoveryRun(snapshot.metadata)
     let namingIsCurrent = namingValidation()
     let runID = launchRun(
@@ -580,6 +578,7 @@ public final class PostMeetingTaskCoordinator {
     let identity = Self.identity(for: paths.directory)
     guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil else { return .busy }
     guard offline.plan != nil else { return .rejected(.missingLiveEngine) }
+    guard !refusesMixedMeetings(at: paths) else { return .rejected(.meetingChanged) }
     let request: LocalOfflineRoute.Request
     do {
       request = try meetingStore.synchronized {
@@ -650,7 +649,8 @@ public final class PostMeetingTaskCoordinator {
       defer { offline.endRecovery() }
       let pending = await Task.detached(priority: .utility) {
         store.listMeetings().filter { record in
-          guard record.metadata.importedRecording == true else { return false }
+          guard record.metadata.importedRecording == true,
+            store.fileOfAnotherMeeting(at: record.paths) == nil else { return false }
           LocalOfflineRoute.cleanOrphanStages(record, store: store)
           return record.metadata.localOfflinePending != nil
         }.sorted {
@@ -711,6 +711,7 @@ public final class PostMeetingTaskCoordinator {
   func startCloudPostMeeting(_ input: PostMeetingInput, retrying: Bool = false) -> Bool {
     let paths = input.paths
     let identity = Self.identity(for: paths.directory)
+    guard !refusesMixedMeetings(at: paths) else { return false }
     let audioLease: MeetingAudioReadLease?
     let admission: UUID?
     if retrying {
@@ -755,7 +756,8 @@ public final class PostMeetingTaskCoordinator {
   public func startRetranscription(at paths: MeetingPaths) -> Bool {
     let identity = Self.identity(for: paths.directory)
     guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil,
-      let snapshot = try? meetingStore.readTranscriptSnapshot(at: paths), !snapshot.metadata.finalized
+      let snapshot = try? meetingStore.readTranscriptSnapshot(at: paths), !snapshot.metadata.finalized,
+      !refusesMixedMeetings(at: paths)
     else { return false }
     if let candidate = meetingStore.pendingPostMeetingRecoveries().first(where: {
       Self.identity(for: $0.paths.directory) == identity
@@ -775,7 +777,7 @@ public final class PostMeetingTaskCoordinator {
   /// 会议库「重新精转」与手动继续 D3 共用这一条路径。
   private func startFullRerun(
     at paths: MeetingPaths, identity: String, metadata: MeetingMetadata, intent: String?,
-    recovery: PostMeetingRecoveryBinding? = nil
+    recovery: PostMeetingRecoveryBinding? = nil, reusingRequestIDs: [AudioSource: String] = [:]
   ) -> PostMeetingRecoveryStart {
     let lease: MeetingAudioReadLease
     let admission: UUID?
@@ -816,10 +818,23 @@ public final class PostMeetingTaskCoordinator {
         )
         return try await pipeline.runCloudRerun(
           input, intent: intent, replacingRecovery: recovery, audioLease: lease,
-          cloudRerunAdmission: admission).notice
+          cloudRerunAdmission: admission, reusingRequestIDs: reusingRequestIDs).notice
       }
     )
     return started ? .started : .unavailable
+  }
+
+  /// 只有系统声一条任务号时,它多半是两路合成的那一单。录音还没同步齐、只到了一路,拿它去交单声道,
+  /// 另一台电脑会把缺了一侧的结果当成整场收下,所以这时不沿用。导入的录音本来就只有一路。
+  private func reusableRequestIDs(
+    _ jobs: [PostMeetingRecoveryJob], metadata: MeetingMetadata, at paths: MeetingPaths
+  ) -> [AudioSource: String] {
+    let hasBothFiles = [paths.microphoneAudio, paths.systemAudio].allSatisfy {
+      FileManager.default.fileExists(atPath: $0.path)
+    }
+    guard hasBothFiles || metadata.importedRecording == true || jobs.contains(where: { $0.source == .me })
+    else { return [:] }
+    return Dictionary(jobs.map { ($0.source, $0.requestID) }, uniquingKeysWith: { first, _ in first })
   }
 
   /// 启动续查。`beginPostMeetingRecovery` 的抢占语义留在这里:
@@ -834,29 +849,32 @@ public final class PostMeetingTaskCoordinator {
   /// - **从未提交**(D3,`hasNeverSubmittedPostMeetingJob`):合成或上传窗口里死掉,火山从没收到过
   ///   请求,走全量重跑(重新上传+提交,新 request_id)。
   /// - 其余候选(旧档、或阶段史含供应商侧阶段)一律当作已提交,只许 query。
+  ///
+  /// `automatic`:App 自己发起的(启动扫描)。从未提交的那一类沿用盘上的 request_id,两台电脑先后重跑
+  /// 同一场会时,后交的那次会被火山认成重复,转成续查,不收第二次钱。用户点的照旧换新 request_id。
   @discardableResult
-  public func startRecovery(_ candidate: PostMeetingRecoveryCandidate) -> Bool {
+  public func startRecovery(_ candidate: PostMeetingRecoveryCandidate, automatic: Bool = false) -> Bool {
     if let expected = candidate.binding {
-      return startRecovery(at: candidate.paths, expecting: expected) == .started
+      return startRecovery(at: candidate.paths, expecting: expected, automatic: automatic) == .started
     }
     guard let metadata = try? meetingStore.read(from: candidate.paths),
       let expected = PostMeetingRecoveryBinding(metadata: metadata), expected.jobs == candidate.jobs
     else { return false }
-    return startRecovery(at: candidate.paths, expecting: expected) == .started
+    return startRecovery(at: candidate.paths, expecting: expected, automatic: automatic) == .started
   }
 
   /// A recovery button carries the snapshot it displayed. A stale click only requests a refresh.
   @discardableResult
   public func startRecovery(
-    at paths: MeetingPaths, expecting expected: PostMeetingRecoveryBinding
+    at paths: MeetingPaths, expecting expected: PostMeetingRecoveryBinding, automatic: Bool = false
   ) -> PostMeetingRecoveryStart {
     guard let metadata = try? meetingStore.read(from: paths),
       PostMeetingRecoveryBinding(metadata: metadata) == expected
     else { return .changed }
 
     let identity = Self.identity(for: paths.directory)
-    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil,
-      recoveryPipelineResolver != nil || pipelineResolver != nil
+    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil,
+      !refusesMixedMeetings(at: paths)
     else { return .unavailable }
     let store = meetingStore
     if expected.action == .resubmit,
@@ -864,7 +882,8 @@ public final class PostMeetingTaskCoordinator {
     {
       return startFullRerun(
         at: paths, identity: identity, metadata: metadata, intent: metadata.postMeetingRunIntent,
-        recovery: expected)
+        recovery: expected,
+        reusingRequestIDs: automatic ? reusableRequestIDs(expected.jobs, metadata: metadata, at: paths) : [:])
     }
     let candidate = PostMeetingRecoveryCandidate(paths: paths, binding: expected)
     do {
@@ -907,7 +926,8 @@ public final class PostMeetingTaskCoordinator {
 
   /// 独立生成纪要:只读盘上的 `transcript.md` + `notes.md`,不上传、不 submit、
   /// 不追加 batchASR 用量。失败**不写** `failed` 状态——附加/独立产物的局部失败
-  /// 不得把整场会议标成失败(08-07 代价实证)。
+  /// 不得把整场会议标成失败(08-07 代价实证)。还没有纪要可看时只记原因(`minutesFailure`),
+  /// 进会议库收掉快照、重开 App 之后仍说得出来。
   @discardableResult
   public func startMinutes(
     at paths: MeetingPaths,
@@ -916,12 +936,18 @@ public final class PostMeetingTaskCoordinator {
     successNotice: String? = nil,
     expecting version: (meetingID: UUID, fingerprint: String)? = nil
   ) -> Bool {
-    launch(
+    guard !refusesMixedMeetings(at: paths) else { return false }
+    let recordFailure: @MainActor (String, PostMeetingFailureCause?) -> Void = { _, _ in
+      let advice = self.recoveryAdvice(for: paths.directory, feature: .minutes) ?? .history(feature: .minutes)
+      try? self.meetingStore.recordMinutesFailure(
+        MinutesFailure(advice, failedAt: self.clock()), meetingID: version?.meetingID, at: paths)
+    }
+    return launch(
       identity: Self.identity(for: paths.directory),
       directory: paths.directory,
       kind: kind,
       broadcastsRecovery: false,
-      onFailureWriteDisk: nil,
+      onFailureWriteDisk: kind == .minutes ? recordFailure : nil,
       body: { pipeline in
         let result = try await pipeline.regenerateMinutes(
           at: paths, languages: languages, expecting: version)
@@ -1223,9 +1249,6 @@ public final class PostMeetingTaskCoordinator {
     let resolver =
       switch kind {
       case .minutes, .englishMinutes: minutesPipelineResolver ?? pipelineResolver
-      case .recovery: recoveryPipelineResolver ?? pipelineResolver
-      case .fullPostMeeting where restoringInterruptedRun:
-        recoveryPipelineResolver ?? pipelineResolver
       default: pipelineResolver
       }
     // 重新精转、续查会重传或依赖同名对象,不能和正在进行的删除交叉。
@@ -1243,7 +1266,6 @@ public final class PostMeetingTaskCoordinator {
     let paths = directory.map { MeetingPaths(directory: $0) }
     let owner = paths.flatMap { try? PipelineOwner(meetingStore.read(from: $0)) }
     let namingIsCurrent = namingValidation()
-    let minutesVersion = providerVersion(.minutesLLM)
     return launchRun(
       identity: identity, directory: directory, kind: kind,
       broadcastsRecovery: broadcastsRecovery, cloudRerunAdmission: cloudRerunAdmission,
@@ -1273,9 +1295,6 @@ public final class PostMeetingTaskCoordinator {
       guard self.providerVersion(role) == requiredVersion else { throw PostMeetingSettingsChanged() }
       var pipeline = try result.get().reportingProgress { channel.yield($0) }
       pipeline.namingIsCurrent = namingIsCurrent
-      if role == .batchASR, self.providerVersion(.minutesLLM) != minutesVersion {
-        pipeline = pipeline.resolvingMinutesWith { throw PostMeetingSettingsChanged() }
-      }
       return try await body(pipeline)
     } != nil
   }
@@ -1505,6 +1524,38 @@ public final class PostMeetingTaskCoordinator {
   }
 
   /// 尚未起任务就失败(如清诊断写盘失败)时,直接发布终态快照。
+  /// 文件夹里混了两场会:不写盘、不花钱,只在这场会的失败提示里说原因。每个启动入口在动手前都先问它。
+  private func refusesMixedMeetings(at paths: MeetingPaths) -> Bool {
+    let identity = Self.identity(for: paths.directory)
+    guard tasks[identity] == nil else { return false }
+    do {
+      try meetingStore.requireSingleMeeting(at: paths, ledger: liveTranscriptDiagnostics)
+      return false
+    } catch {
+      transcriptionFailureCauseByIdentity[identity] = nil
+      publishTerminalStage(
+        identity: identity, kind: .fullPostMeeting, stage: .failed(reason: error.localizedDescription))
+      return true
+    }
+  }
+
+  private func saysMixedMeetings(_ snapshot: PostMeetingTaskSnapshot) -> Bool {
+    snapshot.stage == .failed(reason: MeetingStoreError.mixedMeetings.localizedDescription)
+  }
+
+  /// 眼下有没有哪一场挂着「混进了另一场会」。
+  package var showsMixedMeetings: Bool { snapshots.values.contains(where: saysMixedMeetings) }
+
+  /// 会议库重新扫描时再看一遍，分开了就收掉那句话。它只在内存里，没有别的动作会带走它。
+  package func recheckMixedMeetings() {
+    for (identity, snapshot) in snapshots where saysMixedMeetings(snapshot) {
+      let paths = MeetingPaths(directory: URL(fileURLWithPath: identity, isDirectory: true))
+      guard meetingStore.fileOfAnotherMeeting(at: paths) == nil else { continue }
+      snapshots[identity] = nil
+      changes.send(.stateChanged(identity: identity))
+    }
+  }
+
   private func publishTerminalStage(
     identity: String,
     kind: PostMeetingOperationKind,

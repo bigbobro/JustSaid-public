@@ -15,13 +15,16 @@ public struct MinutesDocumentPane: View {
   private let scrollOffset: Binding<CGFloat>?
   @Binding private var showsRaw: Bool
   /// 核对工作台上下文(08-17 R-a)。nil = 调用点没有核对能力(纯布局探针/截图),
-  /// 入口整行缺席;显隐仍由本视图裁决(生成态/无等价 sidecar 一律不出现)。
+  /// 工作台不出;显隐仍由本视图裁决(生成态/无等价 sidecar 一律不出现)。开关在「⋯」里。
   private let checkContext: MinutesCheckContext?
   @Binding private var showsCheck: Bool
-  /// false = 核对开关已在纪要页工具行,本 pane 不再画一份。
-  private let embedsCheckToggle: Bool
+  /// 本场的提示，排在滚动内容最上面。
+  private let notice: AnyView?
+  /// 和目录共用：读到哪一节、要跳到哪一节。
+  private let focus: MeetingContentsFocus?
 
   @Environment(\.textScale) private var textScale
+  @State private var progressHeight: CGFloat = 0
 
   public init(
     language: MeetingLanguage,
@@ -31,7 +34,23 @@ public struct MinutesDocumentPane: View {
     scrollOffset: Binding<CGFloat>? = nil,
     checkContext: MinutesCheckContext? = nil,
     showsCheck: Binding<Bool> = .constant(false),
-    embedsCheckToggle: Bool = true
+    notice: AnyView? = nil
+  ) {
+    self.init(
+      language: language, liveBuffer: liveBuffer, document: document, showsRaw: showsRaw,
+      scrollOffset: scrollOffset, checkContext: checkContext, showsCheck: showsCheck, notice: notice, focus: nil)
+  }
+
+  init(
+    language: MeetingLanguage,
+    liveBuffer: String?,
+    document: MeetingDocument,
+    showsRaw: Binding<Bool>,
+    scrollOffset: Binding<CGFloat>?,
+    checkContext: MinutesCheckContext?,
+    showsCheck: Binding<Bool>,
+    notice: AnyView?,
+    focus: MeetingContentsFocus?
   ) {
     self.language = language
     self.liveBuffer = liveBuffer
@@ -40,40 +59,38 @@ public struct MinutesDocumentPane: View {
     self._showsRaw = showsRaw
     self.checkContext = checkContext
     self._showsCheck = showsCheck
-    self.embedsCheckToggle = embedsCheckToggle
+    self.notice = notice
+    self.focus = focus
   }
 
   public var body: some View {
     if let liveBuffer {
       let snapshot = PartialMinutesScanner.scan(liveBuffer)
-      VStack(alignment: .leading, spacing: 0) {
-        toolbar(snapshot)
-        Divider()
+      Group {
         if showsRaw {
           rawView(liveBuffer)
         } else {
           progressiveView(snapshot)
         }
       }
-    } else if let checkContext, isCheckEligible {
-      VStack(alignment: .leading, spacing: 0) {
-        if embedsCheckToggle {
-          checkToolbar
-          Divider()
-        }
-        if showsCheck {
-          VerifyWorkbenchView(
-            context: checkContext,
-            onJumpToTranscript: document.onJumpToTranscript
-          )
-          // 换场/纪要再生都要重置工作台内部状态(判定记录随指纹走)。
-          .id("\(checkContext.meetingID)#\(checkContext.currentFingerprint)")
-        } else {
-          MeetingDocumentView(document: document, scrollOffset: scrollOffset)
-        }
+      .meetingHeaderScrollIndicators()
+      .overlay(alignment: .top) {
+        progressRow(snapshot)
+          .background(Tokens.V1.Color.paper)
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { progressHeight = $0 }
+          .belowMeetingHeader()
       }
+    } else if let checkContext, showsCheck, isCheckEligible {
+      VerifyWorkbenchView(
+        context: checkContext,
+        onJumpToTranscript: document.onJumpToTranscript,
+        notice: notice
+      )
+      .clearOfMeetingHeader()
+      // 换场/纪要再生都要重置工作台内部状态(判定记录随指纹走)。
+      .id("\(checkContext.meetingID)#\(checkContext.currentFingerprint)")
     } else {
-      MeetingDocumentView(document: document, scrollOffset: scrollOffset)
+      MeetingDocumentView(document: document, scrollOffset: scrollOffset, notice: notice, focus: focus)
     }
   }
 
@@ -93,46 +110,37 @@ public struct MinutesDocumentPane: View {
     )
   }
 
-  /// 「核对」开关行:开启后正文区切换为核对工作台;关闭回到结构化纪要。
-  /// 呈现态不落盘,重开默认关(由窗口级 model 持有并在换场时复位)。
-  private var checkToolbar: some View {
-    HStack(spacing: Tokens.Spacing.sm) {
-      Spacer()
-      Toggle("核对", isOn: $showsCheck)
-        .toggleStyle(.checkbox)
-        .font(.system(size: Tokens.FontSize.secondary))
-        .foregroundStyle(Tokens.Color.ink3)
-        .help(
-          "把待核数字、决定与待办列成核对队列，与转写原话并排逐条判定；"
-            + "判定只写 check.json，纪要与转写产物一个字节不动"
-        )
-        .runtimeAccessibilityIdentifier("library.minutes.check-toggle")
-    }
-    .padding(.horizontal, Tokens.Spacing.lg)
-    .padding(.vertical, Tokens.Spacing.xxs)
-    .background(Tokens.Color.pane)
-  }
-
-  /// 工具行:真实计数(D4,只报解析出的完整条目) + 「查看原始数据」开关(D3)。
-  private func toolbar(_ snapshot: PartialMinutesSnapshot) -> some View {
-    HStack(spacing: Tokens.Spacing.sm) {
+  /// 正文第一行:真实计数(D4,只报解析出的完整条目) + 「查看原始数据」开关(D3)。
+  /// 正文写出时一直滚到底,这一行留在上面不跟着滚,开关随时点得到。
+  private func progressRow(_ snapshot: PartialMinutesSnapshot) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
       if let summary = snapshot.progressSummary(language: language) {
         Text(summary)
-          .font(.system(size: Tokens.FontSize.secondary))
-          .foregroundStyle(Tokens.Color.ink3)
+          .font(Tokens.V1.Text.meta.font)
+          .monospacedDigit()
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
           .runtimeAccessibilityIdentifier("library.live-minutes-counts")
       }
-      Spacer()
-      Toggle("查看原始数据", isOn: $showsRaw)
-        .toggleStyle(.checkbox)
-        .font(.system(size: Tokens.FontSize.secondary))
-        .foregroundStyle(Tokens.Color.ink3)
-        .help("切到模型返回的逐字节原文：与排版视图是同一份内容，也与盘上的半成品文件一致")
-        .runtimeAccessibilityIdentifier("library.live-minutes-raw-toggle")
+      Spacer(minLength: Tokens.V1.Space.xs)
+      Button {
+        showsRaw.toggle()
+      } label: {
+        HStack(spacing: Tokens.V1.Space.xs) {
+          V1CheckboxMark(isOn: showsRaw)
+          Text("查看原始数据").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink2)
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .fixedSize()
+      .help("切到模型返回的逐字节原文：与排版视图是同一份内容，也与盘上的半成品文件一致")
+      .accessibilityAddTraits(showsRaw ? [.isToggle, .isSelected] : .isToggle)
+      .runtimeAccessibilityIdentifier("library.live-minutes-raw-toggle")
     }
-    .padding(.horizontal, Tokens.Spacing.lg)
-    .padding(.vertical, Tokens.Spacing.xxs)
-    .background(Tokens.Color.pane)
+    .padding(.top, Tokens.V1.Space.md)
+    .padding(.bottom, Tokens.V1.Space.xs)
+    .leadingReadingColumn()
   }
 
   /// 排版视图:正文只能从缓冲区切出(`rendering.text(for:)`),装饰仅限
@@ -141,28 +149,39 @@ public struct MinutesDocumentPane: View {
     let rendering = PartialMinutesRenderer.render(snapshot)
     return ScrollViewReader { proxy in
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 0) {
-          if rendering.lines.isEmpty {
-            // 状态提示,不是纪要内容:模型还在写结构前奏(标题/路径),没有可投影的条目。
-            Text(language == .english ? "Drafting…" : "正在起草，正文马上开始写出…")
-              .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-              .foregroundStyle(Tokens.Color.ink3)
+        draftColumn {
+          LazyVStack(alignment: .leading, spacing: 0) {
+            if rendering.lines.isEmpty {
+              // 状态提示,不是纪要内容:模型还在写结构前奏(标题/路径),没有可投影的条目。
+              Text(language == .english ? "Drafting…" : "正在起草，正文马上开始写出…")
+                .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+                .foregroundStyle(Tokens.V1.Color.ink3)
+            }
+            ForEach(Array(rendering.lines.enumerated()), id: \.offset) { _, line in
+              lineView(line, rendering: rendering)
+            }
+            Color.clear.frame(height: 1).id("live-minutes-bottom")
           }
-          ForEach(Array(rendering.lines.enumerated()), id: \.offset) { _, line in
-            lineView(line, rendering: rendering)
-          }
-          Color.clear.frame(height: 1).id("live-minutes-bottom")
+          .padding(.bottom, Tokens.V1.Space.lg)
+          .leadingReadingColumn()
         }
-        .frame(maxWidth: Tokens.Layout.readingContentWidth, alignment: .leading)
-        .padding(.horizontal, Tokens.Spacing.lg)
-        .padding(.vertical, Tokens.Spacing.md)
-        .frame(maxWidth: .infinity, alignment: .leading)
       }
       .onChange(of: snapshot.source) {
         proxy.scrollTo("live-minutes-bottom", anchor: .bottom)
       }
     }
     .runtimeAccessibilityIdentifier("library.live-minutes-preview")
+  }
+
+  /// 起草时滚动的内容：最前面给钉着的那一行让位，再是本场的提示。
+  private func draftColumn<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    MeetingHeaderScrollContent {
+      VStack(alignment: .leading, spacing: .zero) {
+        Color.clear.frame(height: progressHeight)
+        if let notice { notice.leadingReadingColumn() }
+        content()
+      }
+    }
   }
 
   @ViewBuilder
@@ -173,36 +192,36 @@ public struct MinutesDocumentPane: View {
     switch line {
     case .sectionHeading(let kind):
       Text(kind.title(for: language))
-        .font(.system(size: textScale.size(Tokens.FontSize.headingCompact), weight: .bold))
-        .foregroundStyle(Tokens.Color.ink)
-        .padding(.top, Tokens.Spacing.smd)
-        .padding(.bottom, Tokens.Spacing.hairline)
+        .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .padding(.top, Tokens.V1.Space.md)
+        .padding(.bottom, Tokens.V1.Space.s2xs)
     case .item:
-      HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Circle()
-          .fill(Tokens.Color.ink4)
-          .frame(width: 4, height: 4)
-          .padding(.top, textScale.size(Tokens.FontSize.body) * 0.5)
+          .fill(Tokens.V1.Color.ink4)
+          .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
+          .firstLineBullet(fontSize: textScale.size(Tokens.V1.Text.body.size))
         Text(rendering.text(for: line) ?? "")
-          .font(.system(size: textScale.size(Tokens.FontSize.body)))
-          .foregroundStyle(Tokens.Color.ink2)
+          .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+          .foregroundStyle(Tokens.V1.Color.ink2)
           .fixedSize(horizontal: false, vertical: true)
       }
-      .padding(.vertical, Tokens.Spacing.hairline)
+      .padding(.vertical, Tokens.V1.Space.s3xs)
     case .inFlight:
       // 未完成标记:空心圆点 + 光标,与完成条目在视觉上可区分(R1)。
-      HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Circle()
-          .stroke(Tokens.Color.ink4, lineWidth: 1)
-          .frame(width: 4, height: 4)
-          .padding(.top, textScale.size(Tokens.FontSize.body) * 0.5)
+          .stroke(Tokens.V1.Color.ink4, lineWidth: 1)
+          .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
+          .firstLineBullet(fontSize: textScale.size(Tokens.V1.Text.body.size))
         (Text(rendering.text(for: line) ?? "")
-          + Text("▌").foregroundStyle(Tokens.Color.acDeep))
-          .font(.system(size: textScale.size(Tokens.FontSize.body)))
-          .foregroundStyle(Tokens.Color.ink3)
+          + Text("▌").foregroundStyle(Tokens.V1.Color.accent))
+          .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+          .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
       }
-      .padding(.vertical, Tokens.Spacing.hairline)
+      .padding(.vertical, Tokens.V1.Space.s3xs)
     }
   }
 
@@ -210,13 +229,15 @@ public struct MinutesDocumentPane: View {
   /// 也就是与盘上 `.md.partial` 同一份(AC3 既有断言看护)。
   private func rawView(_ buffer: String) -> some View {
     ScrollView {
-      Text(buffer)
-        .font(.system(size: textScale.size(Tokens.FontSize.ui), design: .monospaced))
-        .foregroundStyle(Tokens.Color.ink2)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, Tokens.Spacing.lg)
-        .padding(.vertical, Tokens.Spacing.md)
+      draftColumn {
+        Text(buffer)
+          .font(.system(size: textScale.size(Tokens.V1.Text.micro.size), design: .monospaced))
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.vertical, Tokens.V1.Space.md)
+          .leadingReadingColumn()
+      }
     }
     .runtimeAccessibilityIdentifier("library.live-minutes-raw")
   }

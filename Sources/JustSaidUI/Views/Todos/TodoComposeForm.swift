@@ -1,10 +1,17 @@
 import JustSaidCore
 import SwiftUI
 
-/// 会议原话：表单「来源与事项」组里的一行引用。手工新增没有来源。
+/// 从会议来的事项在纪要里的原样，方便对着填。手工新增没有来源。
 struct TodoComposeSource {
+  /// 纪要整理出的原句。
   var text: String
+  /// 会上原来的负责人和时限，缺了写「负责人待确认」「时限未提及」。
+  var owner: String?
+  var deadline: String?
+  var topicTitle: String? = nil
   var anchor: String?
+  var isWithdrawn = false
+  /// 旧勾选带入时，负责人、截止和位置都恢复不了。
   var missingContext: Bool
   var identifier: String
 }
@@ -35,13 +42,12 @@ struct TodoComposeIdentifiers {
 }
 
 /// 「加入待办表单」（docs/features/todos/prd.md › 加入待办表单）。
-/// 会议右栏「加入待办」与我的待办「新增待办」共用；容器只管顶栏、滚动和确认条。
-/// 会议独有的部分（歧义日期、负责人冲突、取消这一条、旧勾选的完成状态）由调用方从插槽传入。
-struct TodoComposeForm<SourceAccessory: View, Followup: View, Trailing: View>: View {
+/// 会议右栏「加入待办」与我的待办「新增待办」共用；容器管顶栏、底色、滚动和确认条。
+/// 会议独有的部分（歧义日期、负责人冲突、旧勾选的完成状态）由调用方从插槽传入。
+struct TodoComposeForm<Followup: View, Trailing: View>: View {
   @Binding var draft: TodoEditorDraft
   @Binding var due: TodoDue
   var source: TodoComposeSource?
-  var onJump: ((TimeInterval) -> Void)?
   var identifiers: TodoComposeIdentifiers
   var assigneeSuggestions: [String]
   var clients: [String]
@@ -56,67 +62,65 @@ struct TodoComposeForm<SourceAccessory: View, Followup: View, Trailing: View>: V
   var spokenAssignee: String?
   /// 在负责人框里亲手选了或新建了名字之后调用（会议里据此视为已确认，不再追问冲突）。
   var onAssigneeChosen: () -> Void = {}
-  @ViewBuilder var sourceAccessory: () -> SourceAccessory
   @ViewBuilder var followup: () -> Followup
   @ViewBuilder var trailing: () -> Trailing
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-      TodoComposeGroup(source == nil ? "事项" : "来源与事项") {
-        HStack(spacing: Tokens.V1.Space.sm) {
-          // 原话和事项一字不差时不重复画一遍，只在组标题右端留「原话」（C-23）。
-          if let source, !showsSourceText(source) { quoteButton(source) }
-          sourceAccessory()
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+      if let source, !source.missingContext {
+        TodoComposeField("纪要事项") {
+          Text(source.text)
+            .font(Tokens.V1.Text.body.font)
+            .foregroundStyle(Tokens.V1.Color.ink)
+            .fixedSize(horizontal: false, vertical: true)
+            .runtimeAccessibilityIdentifier(source.identifier)
         }
-      } content: {
-        if let source { sourceLine(source) }
+      }
+      TodoComposeField("事项") {
         V1TextField(
           placeholder: "写下要跟进的事", text: $draft.title, multiline: true, minimumLines: 2,
           focusRequested: focusTitle, identifier: identifiers.title)
+        if let source { TodoComposeSourceLine(source: source) }
       }
-      TodoComposeGroup("执行与归属") {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-          HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
-            TodoComposeField("负责人") {
-              TodoAssigneeComboBox(
-                draft: $draft, suggestions: assigneeSuggestions,
-                details: spokenAssignee.map { [$0: "会议里说的"] } ?? [:],
-                identifier: identifiers.assignee, onCommit: onAssigneeChosen)
-            }
-            TodoComposeField("截止") {
-              TodoDeadlinePicker(
-                due: $due, referenceTime: referenceTime, timeZoneIdentifier: draft.timeZoneIdentifier,
-                identifier: identifiers.due, basis: dueBasis)
-              if let dueHint {
-                Text(dueHint)
-                  .font(Tokens.V1.Text.meta.font)
-                  .foregroundStyle(Tokens.V1.Color.ink3)
-                  .fixedSize(horizontal: false, vertical: true)
-              }
-            }
+      HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
+        TodoComposeField("负责人") {
+          TodoAssigneeComboBox(
+            draft: $draft, suggestions: assigneeSuggestions,
+            details: spokenAssignee.map { [$0: "会议里说的"] } ?? [:],
+            identifier: identifiers.assignee, onCommit: onAssigneeChosen)
+        }
+        TodoComposeField("截止") {
+          TodoDeadlinePicker(
+            due: $due, referenceTime: referenceTime, timeZoneIdentifier: draft.timeZoneIdentifier,
+            identifier: identifiers.due, basis: dueBasis)
+          if let dueHint {
+            Text(dueHint)
+              .font(Tokens.V1.Text.meta.font)
+              .foregroundStyle(Tokens.V1.Color.ink3)
+              .fixedSize(horizontal: false, vertical: true)
           }
-          followup()
-          TodoComposeField("优先级") {
-            V1SegmentedPicker(
-              "优先级", selection: $draft.priority,
-              options: [TodoPriority.high, .normal, .low].map { .init($0, TodoText.priority($0)) },
-              fills: true,
-              optionIdentifier: { "\(identifiers.priority).\($0.rawValue)" }
-            )
-            .runtimeAccessibilityIdentifier(identifiers.priority)
-          }
-          HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
-            TodoComposeField("客户") {
-              V1ComboBox(
-                label: "客户", value: draft.client, suggestions: clients,
-                identifier: identifiers.client, onSelect: onSelectClient)
-            }
-            TodoComposeField("项目") {
-              V1ComboBox(
-                label: "项目", value: draft.project, suggestions: projects,
-                identifier: identifiers.project, onSelect: onSelectProject)
-            }
-          }
+        }
+      }
+      followup()
+      TodoComposeField("优先级") {
+        V1SegmentedPicker(
+          "优先级", selection: $draft.priority,
+          options: [TodoPriority.high, .normal, .low].map { .init($0, TodoText.priority($0)) },
+          fills: true,
+          optionIdentifier: { "\(identifiers.priority).\($0.rawValue)" }
+        )
+        .runtimeAccessibilityIdentifier(identifiers.priority)
+      }
+      HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
+        TodoComposeField("客户") {
+          V1ComboBox(
+            label: "客户", value: draft.client, suggestions: clients,
+            identifier: identifiers.client, onSelect: onSelectClient)
+        }
+        TodoComposeField("项目") {
+          V1ComboBox(
+            label: "项目", value: draft.project, suggestions: projects,
+            identifier: identifiers.project, onSelect: onSelectProject)
         }
       }
       TodoComposeField("备注") {
@@ -128,60 +132,9 @@ struct TodoComposeForm<SourceAccessory: View, Followup: View, Trailing: View>: V
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }
-
-  private func showsSourceText(_ source: TodoComposeSource) -> Bool {
-    let trimmed = { (text: String) in text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    return trimmed(source.text) != trimmed(draft.title)
-  }
-
-  /// 原话不同于事项时照旧引用一行，行尾不写裸时间码，换成「原话」：点了左边转写跳到那句，
-  /// 表单留在原处（C-23）。
-  @ViewBuilder
-  private func sourceLine(_ source: TodoComposeSource) -> some View {
-    let showsText = showsSourceText(source)
-    if showsText || source.missingContext {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        if showsText {
-          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-            if !canJump(source) { Text("原话").foregroundStyle(Tokens.V1.Color.ink3) }
-            Text(source.text)
-              .foregroundStyle(Tokens.V1.Color.ink2)
-              .fixedSize(horizontal: false, vertical: true)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .runtimeAccessibilityIdentifier(source.identifier)
-            quoteButton(source)
-          }
-        }
-        if source.missingContext {
-          Text("原负责人、截止和位置无法恢复").foregroundStyle(Tokens.V1.Color.ink2)
-        }
-      }
-      .font(Tokens.V1.Text.meta.font)
-    }
-  }
-
-  private func canJump(_ source: TodoComposeSource) -> Bool {
-    TranscriptAnchorButton.canRender(source.anchor.map(TranscriptAnchor.init(timecode:)), onJump: onJump)
-  }
-
-  @ViewBuilder
-  private func quoteButton(_ source: TodoComposeSource) -> some View {
-    if let anchor = source.anchor, let seconds = TranscriptAnchor(timecode: anchor).seconds,
-      let onJump
-    {
-      Button("原话") { onJump(seconds) }
-        .buttonStyle(.textAction)
-        .font(Tokens.V1.Text.meta.font)
-        .fontWeight(Tokens.V1.Text.strong.weight)
-        .foregroundStyle(Tokens.V1.Color.accent)
-        .accessibilityLabel("回跳转写 \(anchor)")
-        .runtimeAccessibilityIdentifier("\(source.identifier).quote")
-    }
-  }
 }
 
-extension TodoComposeForm
-where SourceAccessory == EmptyView, Followup == EmptyView, Trailing == EmptyView {
+extension TodoComposeForm where Followup == EmptyView, Trailing == EmptyView {
   init(
     draft: Binding<TodoEditorDraft>, due: Binding<TodoDue>, identifiers: TodoComposeIdentifiers,
     assigneeSuggestions: [String], clients: [String], projects: [String],
@@ -189,61 +142,65 @@ where SourceAccessory == EmptyView, Followup == EmptyView, Trailing == EmptyView
     referenceTime: @escaping () -> Date, focusTitle: Bool
   ) {
     self.init(
-      draft: draft, due: due, source: nil, onJump: nil, identifiers: identifiers,
+      draft: draft, due: due, source: nil, identifiers: identifiers,
       assigneeSuggestions: assigneeSuggestions, clients: clients, projects: projects,
       onSelectClient: onSelectClient, onSelectProject: onSelectProject,
       referenceTime: referenceTime, dueHint: nil,
       dueBasis: nil, focusTitle: focusTitle, spokenAssignee: nil, onAssigneeChosen: {},
-      sourceAccessory: { EmptyView() },
       followup: { EmptyView() }, trailing: { EmptyView() })
   }
 }
 
-/// 表单里的一组：组标题加 raised 底、rule 细边、radius-lg 的框，无投影。详情栏的属性组也用它。
-struct TodoComposeGroup<Accessory: View, Content: View>: View {
-  let title: String
-  @ViewBuilder var accessory: () -> Accessory
-  @ViewBuilder var content: () -> Content
+/// 事项框下面一行「负责人 · 时限 · 题名 · 原话」，放不下就折行。「原话」是句旁弹窗，表单不动。
+private struct TodoComposeSourceLine: View {
+  let source: TodoComposeSource
+  @Environment(\.originalQuoteContext) private var quoteContext
 
-  init(
-    _ title: String, @ViewBuilder accessory: @escaping () -> Accessory,
-    @ViewBuilder content: @escaping () -> Content
-  ) {
-    self.title = title
-    self.accessory = accessory
-    self.content = content
+  private var facts: [(text: String, color: Color)] {
+    var facts = [
+      source.owner.map { ($0, Tokens.V1.Color.ink2) } ?? ("负责人待确认", Tokens.V1.Color.warn),
+      source.deadline.map { ($0, Tokens.V1.Color.ink2) } ?? ("时限未提及", Tokens.V1.Color.ink3),
+    ]
+    if let topic = source.topicTitle { facts.append((topic, Tokens.V1.Color.ink2)) }
+    return facts
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-      HStack(alignment: .center) {
-        Text(title)
-          .font(Tokens.V1.Text.strong.font)
-          .fontWeight(Tokens.V1.Text.strong.weight)
-          .foregroundStyle(Tokens.V1.Color.ink)
-        Spacer(minLength: Tokens.V1.Space.sm)
-        accessory()
+    Group {
+      if source.missingContext {
+        Text("原负责人、截止和位置无法恢复")
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .fixedSize(horizontal: false, vertical: true)
+      } else {
+        let quoted = quoteContext != nil && source.anchor != nil
+        let facts = facts
+        DottedFlow {
+          ForEach(facts.indices, id: \.self) { index in
+            if index > 0 { dot }
+            Text(facts[index].text).foregroundStyle(facts[index].color)
+          }
+          if quoted {
+            dot
+            OriginalQuoteButton(
+              anchor: source.anchor.map(TranscriptAnchor.init(timecode:)), isWithdrawn: source.isWithdrawn
+            )
+            .environment(\.originalQuoteInlineReveal, true)
+            // 右栏不在正文的环境里，时码写法自己跟会长走，和正文一致。
+            .environment(\.meetingClockUsesHours, (quoteContext?.recordedDuration ?? 0) >= 3_600)
+            .runtimeAccessibilityIdentifier("\(source.identifier).quote")
+          }
+        }
       }
-      .frame(minHeight: Tokens.V1.Size.controlSm)
-      content()
     }
-    .padding(Tokens.V1.Space.md)
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
-        .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-    )
+    .font(Tokens.V1.Text.meta.font)
+  }
+
+  private var dot: some View {
+    Text("·").foregroundStyle(Tokens.V1.Color.ink3).accessibilityHidden(true)
   }
 }
 
-extension TodoComposeGroup where Accessory == EmptyView {
-  init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
-    self.init(title, accessory: { EmptyView() }, content: content)
-  }
-}
-
-/// 标签在框上：meta 字 ink-3，与框距 space-xs。两列并排时各占一半，框顶框底对齐。
+/// 标签在框上：meta 字 ink-2，与框距 4；框下的说明也距框 4。两列并排时各占一半，框顶框底对齐。
 struct TodoComposeField<Content: View>: View {
   let label: String
   @ViewBuilder var content: () -> Content
@@ -254,10 +211,10 @@ struct TodoComposeField<Content: View>: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       Text(label)
         .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .foregroundStyle(Tokens.V1.Color.ink2)
       content()
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -281,36 +238,53 @@ struct TodoComposeNotice<Actions: View>: View {
   var body: some View {
     Group {
       if stacked {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-            Image(systemName: systemImage)
-              .foregroundStyle(noticeLevel.iconColor)
-              .accessibilityHidden(true)
-            Text(text)
-              .foregroundStyle(noticeLevel.textColor)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          HStack(spacing: Tokens.V1.Space.xs) { actions() }
-        }
-        .font(Tokens.V1.Text.meta.font)
-        .padding(.horizontal, Tokens.V1.Space.xs)
-        .padding(.vertical, Tokens.V1.Space.xs)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(noticeLevel.background, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+        below { HStack(spacing: Tokens.V1.Space.xs) { actions() } }
       } else {
-        NoticeShell(
-          level: noticeLevel, systemImage: systemImage, text: text,
-          density: .compact
-        ) {
-          HStack(spacing: Tokens.V1.Space.xs) {
-            Spacer(minLength: 0)
-            // 按钮不省略；放不下时让左边那句话换行。
-            HStack(spacing: Tokens.V1.Space.xs) { actions() }.fixedSize()
+        // 名字很长时按钮先挪到下一行，再放不下就各占一行、中间省略，不把表单撑宽。
+        ViewThatFits(in: .horizontal) {
+          NoticeShell(
+            level: noticeLevel, systemImage: systemImage, text: text,
+            density: .compact
+          ) {
+            HStack(spacing: Tokens.V1.Space.xs) {
+              Spacer(minLength: 0)
+              HStack(spacing: Tokens.V1.Space.xs) { actions() }.fixedSize()
+            }
+          }
+          below {
+            HStack(spacing: Tokens.V1.Space.xs) {
+              Spacer(minLength: 0)
+              HStack(spacing: Tokens.V1.Space.xs) { actions() }.fixedSize()
+            }
+          }
+          below {
+            VStack(alignment: .trailing, spacing: Tokens.V1.Space.xs) { actions() }
+              .truncationMode(.middle)
+              .frame(maxWidth: .infinity, alignment: .trailing)
           }
         }
       }
     }
     .runtimeAccessibilityIdentifier(identifier)
+  }
+
+  private func below(@ViewBuilder _ buttons: () -> some View) -> some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        Image(systemName: systemImage)
+          .foregroundStyle(noticeLevel.iconColor)
+          .accessibilityHidden(true)
+        Text(text)
+          .foregroundStyle(noticeLevel.textColor)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+      buttons()
+    }
+    .font(Tokens.V1.Text.meta.font)
+    .padding(.horizontal, Tokens.V1.Space.xs)
+    .padding(.vertical, Tokens.V1.Space.xs)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(noticeLevel.background, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
   }
 
   /// 两种画法同取 `NoticeLevel` 的底色、图标色和字色，不另写颜色。
@@ -372,7 +346,7 @@ extension TodoEditorDraft {
   }
 }
 
-/// 表单确认条：钉在栏底，错误原因紧贴按钮上方；按钮上不写快捷键字样，提示放悬停。
+/// 表单确认条：钉在栏底，不带底色，跟所在的栏一样；错误原因紧贴按钮上方；按钮上不写快捷键字样，提示放悬停。
 struct TodoComposeFooter: View {
   var error: String?
   var errorIdentifier: String
@@ -388,12 +362,13 @@ struct TodoComposeFooter: View {
   var onSave: () -> Void
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+    VStack(alignment: .leading, spacing: 0) {
       if let error {
         Text(error)
           .font(Tokens.V1.Text.body.font)
           .foregroundStyle(Tokens.V1.Color.ink)
           .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, Tokens.V1.Space.sm)
           .runtimeAccessibilityIdentifier(errorIdentifier)
       }
       HStack(spacing: Tokens.V1.Space.sm) {
@@ -405,24 +380,25 @@ struct TodoComposeFooter: View {
             .runtimeAccessibilityIdentifier("\(saveIdentifier).pending")
         }
         Spacer()
-        Button("取消", action: onCancel)
-          .buttonStyle(.v1Quiet)
-          .keyboardShortcut(.cancelAction)
-          .help("Esc")
-          .runtimeAccessibilityIdentifier(cancelIdentifier)
-        Button(saveTitle, action: onSave)
-          .buttonStyle(.v1Primary)
-          .keyboardShortcut(.return, modifiers: .command)
-          .disabled(!saveEnabled)
-          .help("⌘↩")
-          .runtimeAccessibilityIdentifier(
-            saveEnabled ? saveIdentifier : (disabledSaveIdentifier ?? saveIdentifier))
+        HStack(spacing: Tokens.V1.Space.xs) {
+          Button("取消", action: onCancel)
+            .buttonStyle(.v1Outline)
+            .keyboardShortcut(.cancelAction)
+            .help("Esc")
+            .runtimeAccessibilityIdentifier(cancelIdentifier)
+          Button(saveTitle, action: onSave)
+            .buttonStyle(.v1Primary)
+            .keyboardShortcut(.return, modifiers: .command)
+            .disabled(!saveEnabled)
+            .help("⌘↩")
+            .runtimeAccessibilityIdentifier(
+              saveEnabled ? saveIdentifier : (disabledSaveIdentifier ?? saveIdentifier))
+        }
       }
+      .frame(height: Tokens.V1.Size.barHeight)
     }
     .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.vertical, Tokens.V1.Space.sm)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Tokens.V1.Color.paper2)
     .overlay(alignment: .top) {
       Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
     }

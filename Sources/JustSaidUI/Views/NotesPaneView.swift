@@ -1,3 +1,4 @@
+import JustSaidCore
 import SwiftUI
 
 /// 补充记录区：自由文本 + 自动会议时间戳（B6），回车即记、零选择零格式；
@@ -8,6 +9,7 @@ import SwiftUI
 struct NotesPaneView: View {
   @ObservedObject var controller: NotesController
   @Binding var draft: String
+  var exclusions = ExclusionPolicy.none
   var onJumpToTranscript: (TimeInterval) -> Void = { _ in }
   @Environment(\.textScale) private var textScale
   @FocusState private var isInputFocused: Bool
@@ -18,29 +20,34 @@ struct NotesPaneView: View {
       inputRow
       if let warning = controller.persistenceWarning {
         DegradedBanner(text: warning)
+          .padding(.top, Tokens.V1.Space.xs)
       }
       list
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
-  /// 栏头:名字、条数,右端「标记重点」。2026-11-11 设计走查(截图「驾驶舱-细条」):
+  /// 栏头:名字,右端「标记重点」。条数只给读屏,条目就在下面。2026-11-11 设计走查(截图「驾驶舱-细条」):
   /// 「标记重点」原来是输入框右边一颗墨青渐变、带投影、画着键帽的按钮,是右栏里最重的东西;
   /// 按 `live.html` 改成栏头右端的描边小按钮,快捷键写进悬停提示(README:按钮上不画键帽)。
+  /// 全在闲聊里的标记重点不显示；手写的、还没提炼好的照旧。
+  static func visible(
+    _ items: [NotesController.NoteItem], under exclusions: ExclusionPolicy
+  ) -> [NotesController.NoteItem] {
+    items.filter {
+      $0.suffixTag != NotesWriter.markSuffix || exclusions.exclusion(ofMarkPressedAt: $0.elapsed) != .full
+    }
+  }
+
+  private var items: [NotesController.NoteItem] { Self.visible(controller.items, under: exclusions) }
+
   private var header: some View {
     HStack(spacing: Tokens.V1.Space.sm) {
-      HStack(spacing: Tokens.V1.Space.sm) {
-        Text("补充记录")
-          .font(Tokens.V1.Text.heading.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
-        if !controller.items.isEmpty {
-          Text("\(controller.items.count)")
-            .font(Tokens.V1.Text.meta.font.monospacedDigit())
-            .foregroundStyle(Tokens.V1.Color.ink3)
-        }
-      }
-      .accessibilityElement(children: .combine)
-      .accessibilityLabel("补充记录 \(controller.items.count) 条")
+      Text("补充记录")
+        .font(Tokens.V1.Text.title.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .fixedSize()
+        .accessibilityLabel("补充记录 \(items.count) 条")
       Spacer()
       Button {
         // 与全局热键共用 220ms 门:Carbon 与 SwiftUI keyboardShortcut 偶发双投时只落一记。
@@ -62,26 +69,29 @@ struct NotesPaneView: View {
   }
 
   private var inputRow: some View {
-    HStack(alignment: .bottom, spacing: Tokens.V1.Space.s2xs) {
-      TextField(
-        "补充需要保留的重点", text: $draft,
-        prompt: Text("补充需要保留的重点").foregroundColor(Tokens.V1.Color.ink3),
-        axis: .vertical
-      )
-      .lineLimit(1...3)
-      .textFieldStyle(.plain)
-      .font(.system(size: textScale.size(Tokens.V1.Text.label.size)))
-      .foregroundStyle(Tokens.V1.Color.content)
-      .focused($isInputFocused)
-      .onSubmit(submitDraft)
-      .runtimeAccessibilityIdentifier("notes.draft")
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-      V1SubmitButton(title: "保存补充记录", enabled: !draftIsEmpty, action: submitDraft)
-        .runtimeAccessibilityIdentifier("notes.submit")
-    }
+    TextField(
+      "补充需要保留的重点", text: $draft,
+      prompt: Text("补充需要保留的重点").foregroundColor(Tokens.V1.Color.ink3),
+      axis: .vertical
+    )
+    .lineLimit(1...3)
+    .textFieldStyle(.plain)
+    .font(.system(size: textScale.size(Tokens.V1.Text.label.size)))
+    .foregroundStyle(Tokens.V1.Color.content)
+    .focused($isInputFocused)
+    .onSubmit(submitDraft)
+    .runtimeAccessibilityIdentifier("notes.draft")
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .padding(.trailing, Tokens.V1.Size.controlSm + Tokens.V1.Space.s2xs)
     .padding(Tokens.V1.Space.sm)
     .frame(height: Tokens.V1.Size.liveNoteFieldHeight)
     .modifier(V1FormSurface(focused: isInputFocused))
+    // 放在框的外层：框置灰时整块降透明度，里面的箭头会淡两次。
+    .overlay(alignment: .bottomTrailing) {
+      V1SubmitButton(title: "保存补充记录", enabled: !draftIsEmpty, action: submitDraft)
+        .runtimeAccessibilityIdentifier("notes.submit")
+        .padding(Tokens.V1.Space.sm)
+    }
     .notesEntryAvailability(controller.availability)
     .padding(.bottom, Tokens.V1.Space.xs)
   }
@@ -94,18 +104,15 @@ struct NotesPaneView: View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 0) {
         // 空着时不写说明:栏头「标记重点」和输入框占位已经说了这里记重点(ui-polish A-13)。
-        if !controller.items.isEmpty {
+        ForEach(items) { item in
+          NoteRow(
+            item: item,
+            fontSize: textScale.size(Tokens.V1.Text.body.size),
+            availability: controller.availability,
+            onJump: { onJumpToTranscript(item.elapsed) },
+            onRetry: { controller.retryMark(item.id) }
+          )
           rowRule
-          ForEach(controller.items) { item in
-            NoteRow(
-              item: item,
-              fontSize: textScale.size(Tokens.V1.Text.body.size),
-              availability: controller.availability,
-              onJump: { onJumpToTranscript(item.elapsed) },
-              onRetry: { controller.retryMark(item.id) }
-            )
-            rowRule
-          }
         }
       }
     }
@@ -142,11 +149,13 @@ private struct NoteRow: View {
     Group {
       switch item.kind {
       case .normal:
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        HStack(alignment: .firstTextBaseline, spacing: 0) {
           Button(action: onJump) {
             TranscriptAnchorChip(label: timeLabel)
           }
           .buttonStyle(.plain)
+          .fixedSize()
+          .frame(width: Tokens.V1.Size.transcriptColTime, alignment: .leading)
           .accessibilityLabel("回跳到补充记录时刻 \(timeLabel)")
           Text(item.text)
             .readingText(size: fontSize)
@@ -154,14 +163,9 @@ private struct NoteRow: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
           if let suffixTag = item.suffixTag {
-            Text(suffixTag)
-              .font(Tokens.V1.Text.micro.font)
-              .foregroundStyle(Tokens.V1.Color.ink2)
-              .lineLimit(1)
+            RecapTypeTag(label: suffixTag)
               .fixedSize()
-              .padding(.horizontal, Tokens.V1.Space.xs)
-              .padding(.vertical, Tokens.V1.Space.s3xs)
-              .background(Tokens.V1.Color.paper3, in: Capsule())
+              .padding(.leading, Tokens.V1.Space.xs)
           }
         }
         .accessibilityElement(children: .combine)
@@ -179,18 +183,22 @@ private struct NoteRow: View {
         .runtimeAccessibilityIdentifier("notes.mark-pending")
 
       case .markFailed:
-        Button(action: onRetry) {
-          Text("标记于 \(timeLabel)（提炼失败，可重试）")
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+          Text("标记于 \(timeLabel)（提炼失败）")
             .readingText(size: fontSize)
             .foregroundStyle(Tokens.V1.Color.warn)
+            .fixedSize(horizontal: false, vertical: true)
+            .runtimeAccessibilityIdentifier("notes.mark-failed")
+          Button("重试", action: onRetry)
+            .buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm))
+            .fixedSize()
+            .notesEntryAvailability(availability)
+            .runtimeAccessibilityIdentifier("notes.mark-retry")
+            .accessibilityHint("重新提炼这条标记")
         }
-        .buttonStyle(.textAction)
-        .notesEntryAvailability(availability)
-        .runtimeAccessibilityIdentifier("notes.mark-retry")
-        .accessibilityHint("点击重试提炼")
       }
     }
-    .padding(.vertical, Tokens.V1.Space.xs)
+    .padding(.vertical, Tokens.V1.Space.sm)
   }
 }
 

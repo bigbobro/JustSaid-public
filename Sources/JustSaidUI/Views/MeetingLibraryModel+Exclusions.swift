@@ -133,8 +133,8 @@ extension MeetingLibraryModel {
     transcriptViewportSeconds = suspended.seconds
     speakerHighlight = suspended.highlight
     speakerFilters = suspended.filters
-    alignSpeakerHighlight(of: item, jump: true)
-    if speakerHighlight == nil { restoreReviewAnchor(of: item) }
+    // 正文自己回到读到的那句，这里不再跳转。
+    alignSpeakerHighlight(of: item, jump: false)
   }
 
   /// Called only with an actual viewport anchor; it does not switch the naming target.
@@ -259,7 +259,7 @@ extension MeetingLibraryModel {
       // 刻意不让筛选跟着改后的人跑:典型动作是「只看张三 → 挑出不是他的那几段改掉」,
       // 每改一段就把视图甩到另一个人身上,等于每次都把人从复核队列里踢出去。
     } catch {
-      speakerNameError = "这一段的更正没能保存：\(error.localizedDescription)"
+      speakerNameError = "这一段的更正没能保存：\(FailureReason.speakerNames(error))"
     }
   }
 
@@ -304,7 +304,7 @@ extension MeetingLibraryModel {
       applySpeakerNaming(metadata, at: index, of: item, label: label,
         from: oldDisplayName, to: newDisplayName)
     } catch {
-      speakerNameError = "这个名字没能保存：\(error.localizedDescription)"
+      speakerNameError = "这个名字没能保存：\(FailureReason.speakerNames(error))"
     }
   }
 
@@ -363,7 +363,7 @@ extension MeetingLibraryModel {
       appendDetailExcludedRange(range, for: item)
       exclusionError = nil
     } catch {
-      exclusionError = "这段排除没能保存：\(error.localizedDescription)"
+      exclusionError = "这段排除没能保存：\(FailureReason.meetingInfo(error, what: "排除"))"
     }
   }
 
@@ -419,7 +419,7 @@ extension MeetingLibraryModel {
         cancelTranscriptBatch()
         clearSpeakerReview()
       }
-      exclusionError = "这段排除没能保存：\(error.localizedDescription)"
+      exclusionError = "这段排除没能保存：\(FailureReason.meetingInfo(error, what: "排除"))"
     }
   }
 
@@ -440,7 +440,7 @@ extension MeetingLibraryModel {
       updateExclusionMetadata(metadata, for: item)
       exclusionError = nil
     } catch {
-      exclusionError = "撤销排除没能保存：\(error.localizedDescription)"
+      exclusionError = "撤销排除没能保存：\(FailureReason.meetingInfo(error, what: "撤销排除"))"
     }
   }
 
@@ -459,7 +459,7 @@ extension MeetingLibraryModel {
       updateExclusionMetadata(metadata, for: item)
       exclusionError = nil
     } catch {
-      exclusionError = "发言人排除状态没能保存：\(error.localizedDescription)"
+      exclusionError = "发言人排除状态没能保存：\(FailureReason.meetingInfo(error, what: "排除发言人"))"
     }
   }
 
@@ -508,10 +508,12 @@ extension MeetingLibraryModel {
         emptyHint: "这场会的结构会在中文版纪要生成后出现；拿不准会议骨架时会直接显示要点列表。"
       )
     case .minutes:
+      let snapshot = artifactCache[item.id]?.transcript
       let references = minutesRevisionID == nil && minutesFreshnessNotice(for: item) == nil
         ? artifactCache[item.id]?.transcript.referenceNames ?? [:] : [:]
       func render(_ text: String) -> String {
-        MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: references)
+        snapshot?.renderMinutes(text, names: references)
+          ?? MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: references)
       }
       // AC13:正在生成的那一版直接铺实时正文,让用户看见"在生成什么"。
       // 排版投影由 `MinutesDocumentPane` 做;这里保留 body = 缓冲区原文,
@@ -584,10 +586,15 @@ extension MeetingLibraryModel {
         artifacts.summarySnapshots.first { $0.id == snapshotID }
         ?? artifacts.summarySnapshots.last
       var parts: [String] = []
-      if let history = selectedSnapshot?.content, !history.isEmpty {
-        parts.append(history)
+      // 和页面一样去掉闲聊（Shaobo 2026-12-23 定）。
+      let exclusions = exclusions(for: item)
+      if let history = selectedSnapshot.map({ SummaryMarkdownRenderer.content(of: $0, excluding: exclusions) }),
+        !history.isEmpty
+      {
+        parts.append(
+          MeetingTranscriptSnapshot.renderSpeakerReferences(history, names: liveTopicReferences(for: item)))
       }
-      if let notes = artifacts.notes, !notes.isEmpty {
+      if let notes = artifacts.notes.map({ exclusions.filterNotes($0, forModel: false) }), !notes.isEmpty {
         parts.append(notes)
       }
       return MeetingDocument(
@@ -655,11 +662,15 @@ extension MeetingLibraryModel {
   }
 
   func inMeetingNotesEmptyHint() -> String {
-    "这场会议没有补充记录。"
+    let hidesAll = selectedItem.map { item in
+      noteEntries(for: item).isEmpty
+        && artifacts(for: item).notes?.contains(where: { !$0.isWhitespace }) == true
+    } ?? false
+    return hidesAll ? "补充记录都来自不进纪要的内容，没有显示。" : "这场会议没有补充记录。"
   }
 
   func inMeetingHistoryEmptyHint() -> String {
-    "这场会议没有留下会中总结。"
+    hidesAllHistoryTopics ? "会中总结都来自不进纪要的内容，没有显示。" : "这场会议没有留下会中总结。"
   }
 
   /// 核对入口门:有规范化 minutes.json 且结构化视图真能构造。与 MinutesDocumentPane 同一口径。
@@ -675,6 +686,13 @@ extension MeetingLibraryModel {
       document: structuredMinutes,
       minutesMarkdown: body
     )
+  }
+
+  /// 「⋯」里出不出「核对」：内部开关开着、不在生成中、结构化视图能构造。
+  func offersCheckWorkbench(for item: MeetingLibraryItem) -> Bool {
+    verifyWorkbenchEnabled
+      && activeLiveMinutesDraft(for: item) == nil
+      && canOpenCheckWorkbench(for: item)
   }
 
   /// 核对工作台上下文(08-17 R-a):队列/指纹/已存判定/转写行/台账上下文一次备齐。
@@ -714,7 +732,7 @@ extension MeetingLibraryModel {
           try store.saveCheckRecord(record, at: paths)
           return nil
         } catch {
-          return "判定没能存进 check.json:\(error.localizedDescription)"
+          return "判定没能保存：\(FailureReason.meetingInfo(error, what: "存核对判定"))"
         }
       },
       reportCopy: { [weak self] notice in
@@ -751,11 +769,20 @@ extension MeetingLibraryModel {
     return (item.meetingID, fingerprint)
   }
 
-  /// 纪要生成阶段只读协调者快照(app 生命周期,关窗/remount 都还在)。
-  /// 刻意**不**做磁盘兜底:重启后盘上留着的 `.md.partial` 只说明"上一轮没跑完",
-  /// 把它读成"正在跑"是编造进行中状态。
+  /// 纪要生成阶段:协调者快照优先(app 生命周期,关窗/remount 都还在),收掉或重开以后只兜底**失败**
+  /// ——没有纪要可看的会，盘上记着上次为什么没成。进行中不兜底:重启后留着的 `.md.partial`
+  /// 只说明"上一轮没跑完",把它读成"正在跑"是编造进行中状态。
   func minutesGenerationStage(for item: MeetingLibraryItem) -> PostMeetingStage {
-    postMeetingTasks.stage(for: item.paths.directory, kinds: [.minutes]) ?? .none
+    if let stage = postMeetingTasks.stage(for: item.paths.directory, kinds: [.minutes]) { return stage }
+    // 正在重新转写时，说转写的进度；换了新稿，这条记录也就清了。
+    guard let failure = item.minutesFailure, !postMeetingStage(for: item).isRunning else { return .none }
+    return .failed(reason: failure.advice.message)
+  }
+
+  /// 纪要失败条说的原因。来源顺序同上。
+  func minutesFailureAdvice(for item: MeetingLibraryItem) -> LLMRecoveryAdvice {
+    postMeetingTasks.recoveryAdvice(for: item.paths.directory, feature: .minutes)
+      ?? item.minutesFailure?.advice ?? .history(feature: .minutes)
   }
 
   /// 独立生成纪要:复用 `regenerateMinutes`,不上传、不 submit、不追加 batchASR。
@@ -792,7 +819,8 @@ extension MeetingLibraryModel {
       return "这场会议已定稿，英文版纪要(minutes-en.md)不会再被自动生成覆盖。"
     }
     if item.englishMinutesPartialFailure != nil {
-      return "英文版纪要上次未生成，请查看上方处理建议。单独重试英文版不会重新精转。"
+      return "英文版纪要上次未生成，请查看上方处理建议。"
+        + (retriesEnglishInline(for: item) ? "单独重试英文版不会重新精转。" : "")
     }
     return item.status == .failed
       ? failedMinutesHint(for: item)
@@ -806,6 +834,22 @@ extension MeetingLibraryModel {
   func offersEnglishRetry(for item: MeetingLibraryItem) -> Bool {
     item.canRetryEnglishMinutes && postMeetingTasks.hasPipelineResolver
       && !postMeetingTasks.isRunning(directory: item.paths.directory)
+  }
+
+  /// 这次运行里记下的原因；重开以后没有。
+  func currentEnglishFailureAdvice(for item: MeetingLibraryItem) -> LLMRecoveryAdvice? {
+    postMeetingTasks.recoveryAdvice(for: item.paths.directory, feature: .englishMinutes)
+  }
+
+  func englishFailureAdvice(for item: MeetingLibraryItem) -> LLMRecoveryAdvice {
+    currentEnglishFailureAdvice(for: item)
+      ?? .history(feature: .englishMinutes, occurredAt: item.englishMinutesPartialFailure?.failedAt)
+  }
+
+  /// 提示条上直接有「重试英文版」：现在能重试，又没有要先处理的明确原因。
+  private func retriesEnglishInline(for item: MeetingLibraryItem) -> Bool {
+    offersEnglishRetry(for: item) && canRetryEnglishMinutes(for: item)
+      && englishFailureAdvice(for: item).retryMessage != nil
   }
 
   func canRetryEnglishMinutes(for item: MeetingLibraryItem) -> Bool {
@@ -879,9 +923,9 @@ extension MeetingLibraryModel {
   /// 英文版是附加产物,08-07 契约明写「只在纪要页提示,不惊动会议库列表与状态徽章」,
   /// 所以英文重试只贡献「进行中」,不贡献「失败」。
   ///
-  /// 纪要类失败按 08-07 不写 `failed` 状态,因此它**只有协调者快照这一个来源**,
-  /// 随 ⌘L 的 `dismissSettledFeedback()` 一起结算(与 `MinutesGenerationStatusBanner`
-  /// 的既有行为一致);收掉之后回落磁盘事实 = 「未做」,不会变成假的「完成」。
+  /// 纪要类失败按 08-07 不写 `failed` 状态。快照随 ⌘L 的 `dismissSettledFeedback()` 收掉之后:
+  /// 没有纪要可看的会照盘上的 `minutesFailure` 继续写「纪要失败」,直到重试成功;
+  /// 已有纪要的不记,回到「完成」(2026-12-23 定:旧纪要还能用,不一直挂着失败)。
   func minutesProgress(for item: MeetingLibraryItem) -> MeetingArtifactProgress {
     let minutesStage = minutesGenerationStage(for: item)
     if minutesStage.isRunning || englishMinutesRetryStage(for: item).isRunning {

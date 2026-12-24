@@ -71,7 +71,7 @@ struct DiagramProposalLink: View {
             .frame(height: V1.Size.settingsSheetMinHeight)
           }
           .padding(V1.Space.lg)
-          .frame(width: V1.Size.liveMeasure)
+          .frame(width: V1.Size.readingMeasure)
           .background(V1.Color.raised)
           .runtimeAccessibilityIdentifier("summary.flow.review.sheet")
         }

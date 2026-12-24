@@ -5,6 +5,8 @@ import JustSaidCore
 public protocol StoredSecretDigest: Sendable {
   func summary(slot: ProviderSecretSlot, for binding: RoleProviderBinding) -> StoredSecretSummary
   func summary(slot: ProviderSecretSlot, forChannel channel: ProviderChannel) -> StoredSecretSummary
+  /// 删这个渠道会一起删掉的那把密钥，没有就是 `.missing`。
+  func summaryRemoved(with channel: ProviderChannel) -> StoredSecretSummary
 }
 
 public struct KeychainSecretDigest: StoredSecretDigest {
@@ -21,6 +23,10 @@ public struct KeychainSecretDigest: StoredSecretDigest {
   public func summary(slot: ProviderSecretSlot, forChannel channel: ProviderChannel) -> StoredSecretSummary {
     settingsStore.summary(slot: slot, forChannel: channel)
   }
+
+  public func summaryRemoved(with channel: ProviderChannel) -> StoredSecretSummary {
+    settingsStore.secretRemoved(with: channel)
+  }
 }
 
 public struct InMemorySecretDigest: StoredSecretDigest {
@@ -36,5 +42,9 @@ public struct InMemorySecretDigest: StoredSecretDigest {
 
   public func summary(slot: ProviderSecretSlot, forChannel channel: ProviderChannel) -> StoredSecretSummary {
     suffixes[slot].map(StoredSecretSummary.saved) ?? .missing
+  }
+
+  public func summaryRemoved(with channel: ProviderChannel) -> StoredSecretSummary {
+    suffixes.values.first.map(StoredSecretSummary.saved) ?? .missing
   }
 }

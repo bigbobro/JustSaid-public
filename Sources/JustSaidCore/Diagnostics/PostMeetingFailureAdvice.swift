@@ -40,8 +40,14 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
     cause == .configuration && reason == PostMeetingSettingsChanged.message
   }
 
+  /// 文件夹里混了两场会：没有动手，重试也没用，先去 Finder 里分开。
+  public var mixedMeetings: Bool { reason == MeetingStoreError.mixedMeetings.errorDescription }
+
+  /// 这句话自己就说完了：不接「云端精转失败」之类的话，也没有另外的处理办法。
+  public var speaksForItself: Bool { settingsChanged || mixedMeetings }
+
   public var message: String {
-    if settingsChanged { return reason }
+    if speaksForItself { return reason }
     guard let cause else { return reason }
     switch cause {
     case .offline: return "这台 Mac 没有连上网络，录音没能交给云端"
@@ -68,17 +74,17 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
   }
 
   public var steps: [String] {
-    if settingsChanged { return [] }
-    let retry = "处理好之后点「重新精转…」。"
+    if speaksForItself { return [] }
+    let retry = "处理好之后再重试。"
     let diagnostics = "仍然失败时，导出本场诊断包发给 JustSaid 开发者。"
     guard let cause else {
-      return ["这场会失败时还没有记录原因。可以直接点「重新精转…」。", diagnostics]
+      return ["这场会失败时还没有记录原因。可以直接重试。", diagnostics]
     }
     switch cause {
     case .offline:
-      return ["连上网络后点「重新精转…」。"]
+      return ["连上网络后再重试。"]
     case .network:
-      return ["检查网络和代理，再点「重新精转…」。", diagnostics]
+      return ["检查网络和代理，再重试。", diagnostics]
     case .configuration:
       return ["到「设置 › 模型与服务」检查会后精转、对象存储和纪要用的配置，各点一次「测试连接」。", retry]
     case .storageCredentials:
@@ -94,7 +100,7 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
     case .storageBucketMissing:
       return ["在「设置 › 模型与服务 › 对象存储」核对存储桶名称和区域，再点「测试连接」。", retry]
     case .storageUnavailable:
-      return ["到对象存储控制台查看服务状态，稍后点「重新精转…」。", diagnostics]
+      return ["到对象存储控制台查看服务状态，稍后再重试。", diagnostics]
     case .storageConfiguration:
       return ["在「设置 › 模型与服务 › 对象存储」补全配置，点「测试连接」确认通过。", retry]
     case .localAudioUnreadable:
@@ -108,16 +114,16 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
         "需要换密钥时，在「设置 › 模型与服务」的会后精转里重新填写。", retry,
       ]
     case .transcriptionRateLimited:
-      return ["到火山引擎控制台看并发和调用频率的限制，稍后点「重新精转…」。"]
+      return ["到火山引擎控制台看并发和调用频率的限制，稍后再重试。"]
     case .transcriptionBusy:
       return [
         "精转服务当前繁忙（查询阶段会自动重试，持续繁忙才会中断）。",
-        "若任务已提交，稍后点「重新精转…」会先续查原任务（不重复计费）；续查仍持续繁忙时会自动停止续查，之后再点「重新精转…」会重新提交并按全长计费。",
+        "若任务已提交，稍后重试会先续查原任务（不重复计费）；续查仍持续繁忙时会自动停止续查，之后再重试会重新提交并按全长计费。",
         "带上详情里的 logid 可以到火山引擎控制台提工单。",
       ]
     case .transcriptionServiceError:
       return [
-        "失败的任务火山已经计费，再点「重新精转…」会按全长再计一次。",
+        "失败的任务火山已经计费，重试会按全长再计一次。",
         "对象存储在海外区域时，火山下载大录音容易超时；反复失败可以考虑换成国内区域的存储（如火山 TOS）。",
         "带上详情里的 logid 可以到火山引擎控制台提工单。",
       ]
@@ -125,11 +131,11 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
       return ["带上详情里的状态码和 logid 到火山引擎控制台查原因。", diagnostics]
     case .transcriptionTimedOut:
       return [
-        "火山那边可能还在排队或处理。稍后点「重新精转…」。",
+        "火山那边可能还在排队或处理。稍后再重试。",
         "长会议在高峰期排队更久，这一步不代表录音有问题。",
       ]
     case .transcriptionMalformedResponse:
-      return ["稍后点「重新精转…」。", diagnostics]
+      return ["稍后再重试。", diagnostics]
     case .audioEmpty:
       return [
         "打开这场会的录音听一下，确认确实录到了声音。",
@@ -145,10 +151,10 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
       return [
         "转写已经写好，可以照常阅读。",
         "JustSaid 启动时会自动续查这场会，取回结果后再删一次云端临时录音，不需要你处理。",
-        "只为删文件不必点「重新精转…」。",
+        "只为删文件不必重试。",
       ]
     case .unknown:
-      return ["可以先点「重新精转…」再试一次。", diagnostics]
+      return ["可以先重试一次。", diagnostics]
     }
   }
 

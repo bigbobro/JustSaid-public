@@ -14,6 +14,8 @@ struct NowPaneView: View {
   var onToggleReview: (() -> Void)? = nil
   var onReturnFromChart: (() -> Void)? = nil
   var currentSource: TimeInterval? = nil
+  /// 当前话题从哪一刻开始；取不到就不写。
+  var since: TimeInterval? = nil
   var initialStatus: SummaryEngineStatus? = nil
 
   @State private var reviewStart: CGSize?
@@ -25,14 +27,14 @@ struct NowPaneView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       ViewThatFits(in: .horizontal) {
-        HStack(spacing: Tokens.V1.Space.xs) {
+        HStack(spacing: Tokens.V1.Space.sm) {
           summaryLabel
           freshness
-          Spacer(minLength: 0)
           readingActions
+          Spacer(minLength: 0)
         }
         VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-          HStack { summaryLabel; Spacer(minLength: 0); readingActions }
+          HStack(spacing: Tokens.V1.Space.sm) { summaryLabel; readingActions; Spacer(minLength: 0) }
           freshness
         }
       }
@@ -42,13 +44,16 @@ struct NowPaneView: View {
           .readingText(Tokens.V1.Text.hero, size: textScale.size(Tokens.V1.Text.hero.size))
           .foregroundStyle(Tokens.V1.Color.ink)
           .fixedSize(horizontal: false, vertical: true)
+          .padding(.top, Tokens.V1.Space.s2xs)
+        let start = since.map { "\(MeetingClock.label(seconds: $0, usesHours: usesHours)) 起" }
         if isSessionLive, !isPaused, let speaker = context.speaker, !speaker.isEmpty {
-          Text(context.speakingAbout.map { "\(display(speaker)) 正在就\(display($0))发言" }
-            ?? "\(display(speaker)) 正在发言")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .fixedSize(horizontal: false, vertical: true)
+          let speaking = context.speakingAbout.map { "\(display(speaker)) 正在就\(display($0))发言" }
+            ?? "\(display(speaker)) 正在发言"
+          contextLine([start, speaking].compactMap { $0 }.joined(separator: " · "))
             .runtimeAccessibilityIdentifier("cockpit.now.speaker")
+        } else if let start {
+          contextLine(start)
+            .runtimeAccessibilityIdentifier("cockpit.now.since")
         }
       }
       if !state.hasCurrentContent {
@@ -81,6 +86,13 @@ struct NowPaneView: View {
     .accessibilityElement(children: .contain)
   }
 
+  private func contextLine(_ text: String) -> some View {
+    Text(text)
+      .font(Tokens.V1.Text.meta.font.monospacedDigit())
+      .foregroundStyle(Tokens.V1.Color.ink3)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+
   private var showsFreshness: Bool { isSessionLive && !isPaused && state.hasCurrentContent }
 
   private var coverageLabel: String {
@@ -89,14 +101,10 @@ struct NowPaneView: View {
   }
 
   private var summaryLabel: some View {
-    HStack(spacing: Tokens.V1.Space.xs) {
-      Circle().fill(isPaused || !isSessionLive ? Tokens.V1.Color.ink3 : Tokens.V1.Color.accent)
-        .frame(width: Tokens.V1.Size.liveDot, height: Tokens.V1.Size.liveDot)
-      Text("实时小结")
-        .font(Tokens.V1.Text.strong.font)
-        .foregroundStyle(isPaused || !isSessionLive ? Tokens.V1.Color.ink2 : Tokens.V1.Color.accent)
-    }
-    .fixedSize()
+    Text("实时小结")
+      .font(Tokens.V1.Text.strong.font)
+      .foregroundStyle(isPaused || !isSessionLive ? Tokens.V1.Color.ink3 : Tokens.V1.Color.accent)
+      .fixedSize()
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
       showsFreshness && !coverageLabel.isEmpty
@@ -124,40 +132,38 @@ struct NowPaneView: View {
   @ViewBuilder
   private var readingActions: some View {
     if let onReturnFromChart {
-      Button(action: onReturnFromChart) {
-        Label("返回整理", systemImage: "arrow.left")
-          .font(Tokens.V1.Text.meta.font.weight(.medium))
-          .foregroundStyle(Tokens.V1.Color.accent)
-          .fixedSize()
-      }
-      .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
-      .runtimeAccessibilityIdentifier("cockpit.diagram.return")
+      readingAction("返回整理", symbol: "arrow.left", action: onReturnFromChart)
+        .runtimeAccessibilityIdentifier("cockpit.diagram.return")
     }
     if let onToggleReview {
-      Button(action: onToggleReview) {
-        Label(isReviewing ? "返回整理" : "回看", systemImage: "clock.arrow.circlepath")
-          .font(Tokens.V1.Text.meta.font.weight(.medium))
-          .foregroundStyle(Tokens.V1.Color.accent)
-          .fixedSize()
-      }
-      .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
-      .runtimeAccessibilityIdentifier("cockpit.moments.toggle")
+      readingAction(
+        isReviewing ? "返回整理" : "回看", symbol: isReviewing ? "arrow.left" : nil,
+        action: onToggleReview)
+        .runtimeAccessibilityIdentifier("cockpit.moments.toggle")
     }
     if let seconds = currentSource ?? state.sourceAnchorSeconds {
-      Button { onJumpToTranscript(seconds) } label: {
-        HStack(spacing: Tokens.V1.Space.s2xs) {
-          Text("原话")
-          Image(systemName: "arrow.up.right")
-        }
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink2)
-        .fixedSize()
-      }
-      .help("看这段原文")
-      .accessibilityLabel("展开转写区并查看最新原文")
-      .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
-      .runtimeAccessibilityIdentifier("cockpit.now.source")
+      readingAction("原话", symbol: nil) { onJumpToTranscript(seconds) }
+        .help("看这段原文")
+        .accessibilityLabel("展开转写区并查看最新原文")
+        .runtimeAccessibilityIdentifier("cockpit.now.source")
     }
+  }
+
+  private func readingAction(
+    _ title: String, symbol: String?, action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        if let symbol { Image(systemName: symbol).accessibilityHidden(true) }
+        Text(title)
+      }
+      .font(Tokens.V1.Text.meta.font.weight(.medium))
+      .foregroundStyle(Tokens.V1.Color.accent)
+      .frame(minHeight: Tokens.V1.Size.controlSm)
+      .contentShape(Rectangle())
+      .fixedSize()
+    }
+    .buttonStyle(.textAction)
   }
 
   @ViewBuilder
@@ -178,14 +184,6 @@ struct NowPaneView: View {
         .foregroundStyle(Tokens.V1.Color.ink3)
         .runtimeAccessibilityIdentifier("dashboard.organizer.empty-copy")
     }
-  }
-}
-
-extension SummaryRichText {
-  func renderingSpeakers(_ names: [String: String]) -> Self {
-    Self(runs: runs.map {
-      SummaryTextRun(MeetingTranscriptSnapshot.renderSpeakerReferences($0.text, names: names), style: $0.style)
-    })
   }
 }
 
@@ -222,9 +220,8 @@ private struct NowLineRow: View {
 
 /// 新鲜度文案（纯函数，验证程序直接断言）。
 ///
-/// 原先每秒跳一次「落后 N 秒」：开会时余光扫过来看到的是一只秒表在走，而不是「总结覆盖到哪了」
-/// ——那是注意力噪声，不是信息。改成 5 秒粒度、15 秒内不报数字，
-/// 只有真的开始落后（>90s）时才换成告警语气抢一次注意力。
+/// 三档：45 秒内只写「已整理到 32:10」，正常状态不多写；之后接「更新于 N 秒前」（5 秒粒度，
+/// 每秒跳一次是注意力噪声）；超过 90 秒才换成告警语气抢一次注意力。
 /// 2026-07-31 文案改判:「落后 N 秒」被读成"总结比现场慢 N 秒",实义是"距上次刷新 N 秒"
 /// (安静期没有新内容也会涨),改说「更新于 N 秒前」——数字没变,话说对了。
 /// 2026-12-16「覆盖至 16:58」改「已整理到 16:58」(ui-polish A-05):「覆盖至」跟轨上计时
@@ -232,8 +229,8 @@ private struct NowLineRow: View {
 public enum SummaryFreshness {
   /// 报数粒度：滞后秒数向下取整到 5 的倍数，同时也是刷新节拍。
   public static let granularity = 5
-  /// 低于这个滞后不报数字，直接说「刚刚更新」。
-  private static let freshThreshold = 15
+  /// 不到这个滞后只写整理到哪，不提更新。
+  private static let freshThreshold = 45
   /// 超过这个滞后转入告警语气。
   private static let staleThreshold = 90
 
@@ -249,15 +246,17 @@ public enum SummaryFreshness {
   /// G4(08-15):`allowsStaleAlert = false` 时只报时不告警——非录制态没有
   /// 「总结覆盖进度」,stale>90s 也不许换成告警语气抢注意力。
   public static func label(coveredUntil: String, lag: Int, allowsStaleAlert: Bool) -> String {
-    let prefix = "已整理到 \(coveredUntil) · "
+    let covered = "已整理到 \(coveredUntil)"
     if allowsStaleAlert && isStale(lag: lag) {
-      return prefix + "更新较慢"
+      return "\(covered) · \(staleText)"
     }
     if lag < freshThreshold {
-      return prefix + "刚刚更新"
+      return covered
     }
-    return prefix + "更新于 \(lag / granularity * granularity) 秒前"
+    return "\(covered) · 更新于 \(lag / granularity * granularity) 秒前"
   }
+
+  static let staleText = "更新较慢"
 }
 
 private struct FreshnessIndicator: View {
@@ -270,19 +269,21 @@ private struct FreshnessIndicator: View {
     TimelineView(.periodic(from: updatedAt, by: TimeInterval(SummaryFreshness.granularity))) {
       context in
       let lag = max(0, Int(context.date.timeIntervalSince(updatedAt)))
-      let stale = allowsStaleAlert && SummaryFreshness.isStale(lag: lag)
-      HStack(spacing: Tokens.V1.Space.xs) {
-        Text(
-          SummaryFreshness.label(
-            coveredUntil: coveredUntilLabel,
-            lag: lag,
-            allowsStaleAlert: allowsStaleAlert
-          )
-        )
+      Text(label(lag: lag))
         .font(Tokens.V1.Text.meta.font.monospacedDigit())
-        .foregroundStyle(stale ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
-      }
+        .foregroundStyle(Tokens.V1.Color.ink3)
     }
+  }
+
+  /// 只有「更新较慢」这几个字用警示色，整理到哪仍是灰字。
+  private func label(lag: Int) -> AttributedString {
+    var text = AttributedString(
+      SummaryFreshness.label(
+        coveredUntil: coveredUntilLabel, lag: lag, allowsStaleAlert: allowsStaleAlert))
+    if let slow = text.range(of: SummaryFreshness.staleText) {
+      text[slow].foregroundColor = Tokens.V1.Color.warn
+    }
+    return text
   }
 }
 

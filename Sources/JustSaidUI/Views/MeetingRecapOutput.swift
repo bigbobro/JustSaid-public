@@ -22,6 +22,17 @@ struct MeetingRecapOutput: Identifiable {
     return Self(title: "复制本版纪要", scope: "\(version) · 只复制下方正文，不附完整转写、补充记录或个人处理状态。", text: body)
   }
 
+  /// 会中速记拼的占位稿。只有标题和说明、没记下内容的不给复制。
+  static func quickDraft(body: String?) -> Self? {
+    guard let body,
+      body.components(separatedBy: .newlines).contains(where: { line in
+        let line = line.trimmingCharacters(in: .whitespaces)
+        return !line.isEmpty && !line.hasPrefix("#") && !line.hasPrefix(">") && line != "- 暂无稳定话题块。"
+      })
+    else { return nil }
+    return Self(title: "复制会中速记", scope: "会中总结的要点，加全部会中速记。这不是正式纪要。", text: body)
+  }
+
   static func actions(text: String?) -> Self? {
     guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
     return Self(title: "复制行动清单", scope: "来自最新中文版，包含已加入待办或已忽略的行动，不附个人处理状态。", text: text)
@@ -61,6 +72,7 @@ struct MeetingRecapOutputSheet: View {
   @State private var copyFailed = false
   @State private var verifying = false
   @State private var invalid = false
+  @State private var textHeight: CGFloat = 0
 
   func confirmCopy(write: (MeetingRecapOutput) -> Bool) -> Bool {
     guard output.text != nil, isCurrent(), write(output) else { return false }
@@ -82,8 +94,10 @@ struct MeetingRecapOutputSheet: View {
             .textSelection(.disabled)
             .runtimeAccessibilityIdentifier("recap-output.body")
             .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { textHeight = $0 }
         }
-        .frame(height: Tokens.V1.Size.dictionaryWordsMinHeight)
+        // 随内容，最高 264，超出自己滚。
+        .frame(height: min(max(textHeight, 1), Tokens.V1.Size.dictionaryWordsMinHeight))
       }
       HStack(spacing: Tokens.V1.Space.sm) {
         if copyFailed {

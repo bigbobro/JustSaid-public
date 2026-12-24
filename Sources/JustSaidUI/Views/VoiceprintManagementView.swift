@@ -169,7 +169,7 @@ package struct VoiceprintRepairPrompt: View {
     HStack {
       Text("声音档案需要修复。")
       Button("全部清空后重新登记", action: confirm)
-        .buttonStyle(.v1Quiet)
+        .buttonStyle(.v1Outline)
         .runtimeAccessibilityIdentifier("voiceprint.repair")
     }
   }

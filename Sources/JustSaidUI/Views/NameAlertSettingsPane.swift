@@ -25,7 +25,7 @@ struct NameAlertSettingsPane: View {
 
   var body: some View {
     SettingsPage {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xl) {
         remindGroup
         displayGroup
           .disabled(!remindersEnabled)
@@ -138,28 +138,26 @@ struct NameAlertSettingsPane: View {
 
   /// 「悬浮显示」管的是主窗在后时会中内容的位置,不是提醒方式的一层,单独成组(ui-polish D-15)。
   private var displayGroup: some View {
-    SettingsFormGroup("悬浮显示") {
-      SettingsFormRow("悬浮显示", labelDetail: "主窗在后时，选择内容的显示位置。", isFirst: true) {
-        V1SegmentedPicker(
-          "悬浮显示",
-          selection: Binding(
-            get: { preferences.preferences.displayMode },
-            set: { preferences.setDisplayMode($0) }
-          ),
-          options: [
-            .init(NameAlertPreferences.DisplayMode.dock, "侧边吸附"),
-            .init(NameAlertPreferences.DisplayMode.window, "悬浮小窗"),
-            .init(NameAlertPreferences.DisplayMode.off, "关闭悬浮显示"),
-          ]
-        )
-        .fixedSize()
-        .runtimeAccessibilityIdentifier("settings.name-alerts.display-mode")
-      }
+    SettingsFormGroup(oneLine: "悬浮显示", hint: "主窗在后时，选择内容的显示位置。") {
+      V1SegmentedPicker(
+        "悬浮显示",
+        selection: Binding(
+          get: { preferences.preferences.displayMode },
+          set: { preferences.setDisplayMode($0) }
+        ),
+        options: [
+          .init(NameAlertPreferences.DisplayMode.dock, "侧边吸附"),
+          .init(NameAlertPreferences.DisplayMode.window, "悬浮小窗"),
+          .init(NameAlertPreferences.DisplayMode.off, "关闭悬浮显示"),
+        ]
+      )
+      .fixedSize()
+      .runtimeAccessibilityIdentifier("settings.name-alerts.display-mode")
     }
   }
 
   private var styleGroup: some View {
-    SettingsFormGroup("显示与方式") {
+    SettingsFormGroup("提醒方式") {
       ViewThatFits(in: .horizontal) {
         // 强提醒卡多一行投屏提醒,两张卡按高的那张等高。
         HStack(alignment: .top, spacing: Tokens.V1.Space.md) {
@@ -211,9 +209,10 @@ struct NameAlertSettingsPane: View {
             .fixedSize(horizontal: false, vertical: true)
             .runtimeAccessibilityIdentifier("settings.name-alerts.screen-share-warning")
         }
-        previewScene(style)
+        // 两张卡的说明行数不同，把提醒推到底部，左右对齐。
+        Spacer(minLength: Tokens.V1.Space.sm)
+        preview(style)
           .opacity(remindersEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
-          .padding(.top, Tokens.V1.Space.sm)
       }
       .padding(Tokens.V1.Space.md)
       .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -226,33 +225,21 @@ struct NameAlertSettingsPane: View {
     .runtimeAccessibilityIdentifier("settings.name-alerts.reminder-style.\(key)")
   }
 
-  private func previewScene(_ style: NameAlertPreferences.ReminderStyle) -> some View {
+  /// 会上真正出现的那个提醒，只看不能点，读屏跳过。
+  private func preview(_ style: NameAlertPreferences.ReminderStyle) -> some View {
     Group {
       if style == .quiet {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-          placeholderLine
-          NameAlertNameZone(event: previewEvent) { _ in }
-            .padding(Tokens.V1.Space.xs)
-            .background(
-              Tokens.V1.Color.accentSoft, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
-          placeholderLine.padding(.trailing, Tokens.V1.Space.xl)
-        }
+        NameAlertNameZone(event: previewEvent) { _ in }
+          .padding(Tokens.V1.Space.xs)
+          .background(
+            Tokens.V1.Color.accentSoft, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
       } else {
         NameAlertStrongCard(event: previewEvent, onAcknowledge: { _ in }, showsShadow: false)
       }
     }
-    .padding(Tokens.V1.Space.xs)
-    .frame(maxWidth: .infinity)
-    .frame(height: Tokens.V1.Space.s2xl * 2)
-    .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+    .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.chipsRowHeight + Tokens.V1.Space.md)
     .allowsHitTesting(false)
     .accessibilityHidden(true)
-  }
-
-  private var placeholderLine: some View {
-    Capsule()
-      .fill(Tokens.V1.Color.rule)
-      .frame(height: Tokens.V1.Space.s2xs)
   }
 
   private func addDraft() {
@@ -281,7 +268,7 @@ private struct NameAlertPreviewButtonStyle: ButtonStyle {
     var body: some View {
       configuration.label
         .background(
-          isEnabled && isHovering ? Tokens.V1.Color.paper3 : Tokens.V1.Color.paper2,
+          isEnabled && isHovering ? Tokens.V1.Color.rowHover : Tokens.V1.Color.paper,
           in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
         )
         .overlay {

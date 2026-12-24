@@ -31,15 +31,15 @@ struct MinutesStructuredView: View {
 
   var body: some View {
     ScrollView {
-      LazyVStack(alignment: .leading, spacing: Tokens.Spacing.md) {
+      LazyVStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
         if let titleMarkdownLine {
           MarkdownLineView(
             line: titleMarkdownLine,
-            fontSize: textScale.size(Tokens.FontSize.body)
+            fontSize: textScale.size(Tokens.V1.Text.body.size)
           )
         }
         ForEach(Array(preambleMarkdownLines.enumerated()), id: \.offset) { _, line in
-          MarkdownLineView(line: line, fontSize: textScale.size(Tokens.FontSize.body))
+          MarkdownLineView(line: line, fontSize: textScale.size(Tokens.V1.Text.body.size))
         }
 
         MinutesSectionView(section: .coreConclusions) {
@@ -117,16 +117,14 @@ struct MinutesStructuredView: View {
             _, line in
             MarkdownLineView(
               line: line,
-              fontSize: textScale.size(Tokens.FontSize.body)
+              fontSize: textScale.size(Tokens.V1.Text.body.size)
             )
           }
         }
         .runtimeAccessibilityIdentifier("library.minutes.structured.chapters")
       }
-      .frame(maxWidth: Tokens.Layout.readingContentWidth, alignment: .leading)
-      .padding(.horizontal, Tokens.Spacing.lg)
-      .padding(.vertical, Tokens.Spacing.md)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.vertical, Tokens.V1.Space.lg)
+      .leadingReadingColumn()
     }
     .runtimeAccessibilityIdentifier("library.minutes.structured")
   }
@@ -316,11 +314,11 @@ private struct MinutesSectionView<Content: View>: View {
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       Text(section.rawValue)
-        .font(.system(size: textScale.size(Tokens.FontSize.body) + 1, weight: .bold))
-        .foregroundStyle(Tokens.Color.ink)
-        .padding(.top, Tokens.Spacing.xs)
+        .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .padding(.top, Tokens.V1.Space.xs)
       content()
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -335,18 +333,18 @@ private struct MinutesTextRow: View {
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xs) {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
       Circle()
-        .fill(Tokens.Color.ink4)
-        .frame(width: Tokens.Spacing.xxs, height: Tokens.Spacing.xxs)
-        .firstLineBullet(fontSize: textScale.size(Tokens.FontSize.body))
+        .fill(Tokens.V1.Color.ink4)
+        .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
+        .firstLineBullet(fontSize: textScale.size(Tokens.V1.Text.body.size))
       Text(text)
-        .font(.system(size: textScale.size(Tokens.FontSize.body)))
-        .foregroundStyle(Tokens.Color.ink2)
+        .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
+        .foregroundStyle(Tokens.V1.Color.ink2)
         .fixedSize(horizontal: false, vertical: true)
     }
-    .padding(.leading, isNested ? Tokens.Spacing.smd : 0)
-    .padding(.vertical, Tokens.Spacing.hairline)
+    .padding(.leading, isNested ? Tokens.V1.Space.sm : 0)
+    .padding(.vertical, Tokens.V1.Space.s3xs)
   }
 }
 
@@ -405,20 +403,20 @@ struct MinutesTraceableTextRow: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.Spacing.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         if !isResult {
           Circle()
-            .fill(Tokens.Color.ink4)
-            .frame(width: Tokens.Spacing.xxs, height: Tokens.Spacing.xxs)
-            .firstLineBullet(fontSize: textScale.size(Tokens.FontSize.body))
+            .fill(Tokens.V1.Color.ink4)
+            .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
+            .firstLineBullet(fontSize: textScale.size(Tokens.V1.Text.body.size))
         }
-        VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
           Text(text)
-            .font(.system(size: textScale.size(Tokens.FontSize.body), weight: isResult ? .semibold : .regular))
-            .foregroundStyle(isResult ? Tokens.Color.ink : Tokens.Color.ink2)
+            .font(.system(size: textScale.size(Tokens.V1.Text.body.size), weight: isResult ? .semibold : .regular))
+            .foregroundStyle(isResult ? Tokens.V1.Color.ink : Tokens.V1.Color.ink2)
             .fixedSize(horizontal: false, vertical: true)
-          HStack(spacing: Tokens.Spacing.xxs) {
+          HStack(spacing: Tokens.V1.Space.s2xs) {
             MinutesEvidenceBadge(
               mark: evidence,
               isRepresentedByRevision: revision != nil
@@ -440,7 +438,7 @@ struct MinutesTraceableTextRow: View {
           revision: revision,
           onJumpToTranscript: onJumpToTranscript
         )
-        .padding(.leading, Tokens.Spacing.smd)
+        .padding(.leading, Tokens.V1.Space.sm)
         .runtimeAccessibilityIdentifier("library.minutes.revision-trace")
       }
       if let disagreement {
@@ -448,11 +446,11 @@ struct MinutesTraceableTextRow: View {
           disagreement: disagreement,
           onJumpToTranscript: onJumpToTranscript
         )
-        .padding(.leading, Tokens.Spacing.smd)
+        .padding(.leading, Tokens.V1.Space.sm)
         .runtimeAccessibilityIdentifier("library.minutes.disagreement")
       }
     }
-    .padding(.vertical, Tokens.Spacing.hairline)
+    .padding(.vertical, Tokens.V1.Space.s3xs)
   }
 }
 
@@ -498,14 +496,14 @@ private struct MinutesDecisionView: View {
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      HStack(spacing: Tokens.Spacing.xxs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
         Text("决定 \(index)")
-          .font(.system(size: textScale.size(Tokens.FontSize.body), weight: .semibold))
-          .foregroundStyle(Tokens.Color.ink)
+          .font(.system(size: textScale.size(Tokens.V1.Text.body.size), weight: .semibold))
+          .foregroundStyle(Tokens.V1.Color.ink)
         MinutesAnchorButton(anchor: decision.anchor, onJump: onJumpToTranscript)
       }
-      .padding(.top, Tokens.Spacing.xs)
+      .padding(.top, Tokens.V1.Space.xs)
       MinutesTextRow(text: "问题：\(decision.issue)")
       MinutesTextRow(text: "讨论方案：")
       if decision.options.isEmpty {

@@ -49,6 +49,8 @@ public struct MinutesCheckContext {
 public struct VerifyWorkbenchView: View {
   let context: MinutesCheckContext
   let onJumpToTranscript: ((TimeInterval) -> Void)?
+  /// 本场的提示，排在条目最上面，随条目滚。
+  private let notice: AnyView?
 
   @Environment(\.textScale) private var textScale
   @State private var record: MeetingCheckRecord
@@ -64,10 +66,12 @@ public struct VerifyWorkbenchView: View {
 
   public init(
     context: MinutesCheckContext,
-    onJumpToTranscript: ((TimeInterval) -> Void)?
+    onJumpToTranscript: ((TimeInterval) -> Void)?,
+    notice: AnyView? = nil
   ) {
     self.context = context
     self.onJumpToTranscript = onJumpToTranscript
+    self.notice = notice
     // 指纹匹配:接着上次判;指纹不符(纪要已再生):旧判定移入 superseded 只读留存,
     // 新队列从零开始——不静默丢弃,不自动搬移(R3)。补漏是用户自己的输入,保留可删。
     let stored = context.storedRecord
@@ -100,41 +104,50 @@ public struct VerifyWorkbenchView: View {
   }
 
   public var body: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      summaryBar
-      if let saveError {
-        Text(saveError)
-          .font(.system(size: Tokens.FontSize.secondary))
-          .foregroundStyle(Tokens.Color.warn)
-          .padding(.horizontal, Tokens.Spacing.lg)
-          .padding(.bottom, Tokens.Spacing.xxs)
-          .runtimeAccessibilityIdentifier("library.minutes.check.save-error")
-      }
-      if isAddingMiss {
-        missForm
-      }
-      Divider()
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: Tokens.Spacing.sm) {
-          if !supersededItems.isEmpty {
-            staleSection
-          }
-          if !record.misses.isEmpty {
-            missesSection
-          }
-          if context.queue.isEmpty {
-            Text("这份纪要没有需要核对的条目(无待核标记、无决定/待办、无含数字条目)。")
-              .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-              .foregroundStyle(Tokens.Color.ink3)
-          }
-          ForEach(context.queue) { item in
-            queueRow(item)
-          }
+    VStack(alignment: .leading, spacing: .zero) {
+      // 汇总和补漏表单固定在顶部，下面一条细线；条目在下面滚。
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+        summaryBar
+        if let saveError {
+          Text(saveError)
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.warn)
+            .fixedSize(horizontal: false, vertical: true)
+            .runtimeAccessibilityIdentifier("library.minutes.check.save-error")
         }
-        .frame(maxWidth: Tokens.Layout.workbenchContentWidth, alignment: .leading)
-        .padding(.horizontal, Tokens.Spacing.lg)
-        .padding(.vertical, Tokens.Spacing.md)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        if isAddingMiss {
+          missForm
+        }
+      }
+      .padding(.vertical, Tokens.V1.Space.sm)
+      .modifier(WorkbenchColumn())
+      rule
+      ScrollView {
+        VStack(alignment: .leading, spacing: .zero) {
+          if let notice { notice.modifier(WorkbenchColumn()) }
+          LazyVStack(alignment: .leading, spacing: .zero) {
+            if !supersededItems.isEmpty {
+              staleSection
+              rule
+            }
+            if !record.misses.isEmpty {
+              missesSection
+              rule
+            }
+            if context.queue.isEmpty {
+              Text("这份纪要没有需要核对的条目(无待核标记、无决定/待办、无含数字条目)。")
+                .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+                .foregroundStyle(Tokens.V1.Color.ink3)
+                .padding(.vertical, Tokens.V1.Space.md)
+            }
+            ForEach(Array(context.queue.enumerated()), id: \.element.id) { index, item in
+              if index > 0 { rule }
+              queueRow(item)
+            }
+          }
+          .padding(.bottom, Tokens.V1.Space.lg)
+          .modifier(WorkbenchColumn())
+        }
       }
     }
     .runtimeAccessibilityIdentifier("library.minutes.check.workbench")
@@ -150,51 +163,44 @@ public struct VerifyWorkbenchView: View {
   // MARK: - 汇总条
 
   private var summaryBar: some View {
-    HStack(spacing: Tokens.Spacing.sm) {
+    HStack(spacing: Tokens.V1.Space.xs) {
       Text(
         "核对 \(tally.decided)/\(tally.total) · 捏造 \(tally.fabricated)"
           + " · 漏 \(tally.missed) · 存疑 \(tally.doubts)"
       )
-      .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-      .foregroundStyle(Tokens.Color.ink2)
+      .font(Tokens.V1.Text.strong.font)
+      .monospacedDigit()
+      .foregroundStyle(Tokens.V1.Color.ink)
       .runtimeAccessibilityIdentifier("library.minutes.check.summary")
-      Spacer()
+      Spacer(minLength: Tokens.V1.Space.xs)
       Button("+ 补漏") {
         isAddingMiss.toggle()
         missTimeWarning = nil
       }
-      .buttonStyle(.textAction)
-      .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-      .foregroundStyle(Tokens.Color.acDeep)
       .help("登记 JustSaid 漏掉的关键信息(计入漏关键数)；时间戳可选，不发明时间")
       .runtimeAccessibilityIdentifier("library.minutes.check.add-miss")
       Button("复制台账行") {
         copyLedgerRow()
       }
-      .buttonStyle(.textAction)
-      .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-      .foregroundStyle(Tokens.Color.acDeep)
       .help("输出与 docs/research/acceptance/ledger.md 表头同构的一行；完整单等脚本列留空不冒填")
       .runtimeAccessibilityIdentifier("library.minutes.check.copy-ledger")
     }
-    .padding(.horizontal, Tokens.Spacing.lg)
-    .padding(.vertical, Tokens.Spacing.xs)
-    .background(Tokens.Color.pane)
+    .buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm))
   }
 
   // MARK: - 补漏
 
   private var missForm: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-      HStack(spacing: Tokens.Spacing.xs) {
-        TextField("JustSaid 漏了什么(必填)", text: $missDraftText)
-          .textFieldStyle(.roundedBorder)
-          .font(.system(size: Tokens.FontSize.uiEmphasis))
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        TextField(
+          "JustSaid 漏了什么(必填)", text: $missDraftText, prompt: Text("JustSaid 漏了什么(必填)").foregroundColor(Tokens.V1.Color.ink3))
+          .modifier(WorkbenchField())
           .runtimeAccessibilityIdentifier("library.minutes.check.miss-text")
-        TextField("时间 mm:ss(可选)", text: $missDraftTime)
-          .textFieldStyle(.roundedBorder)
-          .font(.system(size: Tokens.FontSize.uiEmphasis))
-          .frame(width: 130)
+        TextField(
+          "时间 mm:ss(可选)", text: $missDraftTime, prompt: Text("时间 mm:ss(可选)").foregroundColor(Tokens.V1.Color.ink3))
+          .modifier(WorkbenchField())
+          .frame(width: Tokens.V1.Size.promptNameMaxWidth)
           .runtimeAccessibilityIdentifier("library.minutes.check.miss-time")
         Button("登记") {
           commitMiss()
@@ -209,15 +215,15 @@ public struct VerifyWorkbenchView: View {
           missDraftTime = ""
           missTimeWarning = nil
         }
+        .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
       }
+      .buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm))
       if let missTimeWarning {
         Text(missTimeWarning)
-          .font(.system(size: Tokens.FontSize.secondary))
-          .foregroundStyle(Tokens.Color.warn)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.warn)
       }
     }
-    .padding(.horizontal, Tokens.Spacing.lg)
-    .padding(.bottom, Tokens.Spacing.xs)
   }
 
   private func commitMiss() {
@@ -242,31 +248,30 @@ public struct VerifyWorkbenchView: View {
   }
 
   private var missesSection: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       ForEach(record.misses) { miss in
-        HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
           // 「漏」是这一行的类型:行首中性类型标签(ui-polish E-06)。
           RecapTypeTag(label: "漏")
           Text(missLabel(miss))
-            .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-            .foregroundStyle(Tokens.Color.ink2)
+            .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+            .foregroundStyle(Tokens.V1.Color.ink2)
             .fixedSize(horizontal: false, vertical: true)
-          Spacer()
+          Spacer(minLength: Tokens.V1.Space.xs)
           // 删的是用户自己的补漏输入,不属不可逆操作,不过确认。
           Button {
             record.misses.removeAll { $0.id == miss.id }
             persist()
           } label: {
-            Image(systemName: "xmark.circle.fill")
+            Image(systemName: "xmark")
           }
-          .buttonStyle(IconHoverButtonStyle(base: Tokens.Color.ink4, hover: Tokens.Color.ink2))
+          .buttonStyle(IconHoverButtonStyle(base: Tokens.V1.Color.ink3, hover: Tokens.V1.Color.ink))
           .help("删除这条补漏")
           .runtimeAccessibilityIdentifier("library.minutes.check.miss-remove")
         }
       }
     }
-    .padding(Tokens.Spacing.xsm)
-    .background(RoundedRectangle(cornerRadius: Tokens.Radius.widget).fill(Tokens.Color.cardWash))
+    .padding(.vertical, Tokens.V1.Space.md)
   }
 
   private func missLabel(_ miss: CheckMissEntry) -> String {
@@ -277,7 +282,7 @@ public struct VerifyWorkbenchView: View {
   // MARK: - 旧版纪要判定(只读留存)
 
   private var staleSection: some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       // 提示走 NoticeShell 细带,正文墨色、只有图标带级别色(ui-polish E-05)。
       NoticeShell(
         level: .warn, systemImage: "exclamationmark.triangle.fill",
@@ -285,70 +290,60 @@ public struct VerifyWorkbenchView: View {
       ) { EmptyView() }
         .runtimeAccessibilityIdentifier("library.minutes.check.stale-banner")
       ForEach(Array(supersededItems.enumerated()), id: \.offset) { _, item in
-        HStack(alignment: .top, spacing: Tokens.Spacing.xs) {
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
           if let sectionLabel = item.sectionLabel {
-            sectionChip(sectionLabel)
+            RecapTypeTag(label: sectionLabel)
           }
           Text(item.text ?? item.itemKey)
-            .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-            .foregroundStyle(Tokens.Color.ink3)
+            .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+            .foregroundStyle(Tokens.V1.Color.ink3)
             .fixedSize(horizontal: false, vertical: true)
           if let verdict = item.verdict {
             Text(verdictLabel(verdict))
-              .font(.system(size: Tokens.FontSize.caption, weight: .semibold))
+              .font(Tokens.V1.Text.micro.font)
               .foregroundStyle(verdictColor(verdict))
+              .fixedSize()
           }
           if let note = item.note, !note.isEmpty {
             Text(note)
-              .font(.system(size: Tokens.FontSize.caption))
-              .foregroundStyle(Tokens.Color.ink3)
+              .font(Tokens.V1.Text.meta.font)
+              .foregroundStyle(Tokens.V1.Color.ink3)
           }
         }
       }
     }
-    .padding(Tokens.Spacing.xsm)
-    .background(RoundedRectangle(cornerRadius: Tokens.Radius.widget).fill(Tokens.Color.cardWash))
+    .padding(.vertical, Tokens.V1.Space.md)
   }
 
   // MARK: - 队列行
 
+  /// 左边条目和判定，右边转写摘录，各占一半。不画卡，条目之间一条细线。
   private func queueRow(_ item: CheckQueueItem) -> some View {
     let stored = record.items.first { $0.itemKey == item.itemKey }
-    return VStack(alignment: .leading, spacing: Tokens.Spacing.xs) {
-      HStack(alignment: .top, spacing: Tokens.Spacing.md) {
-        VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
-          HStack(spacing: Tokens.Spacing.xs) {
-            if stored?.verdict != nil {
-              Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: Tokens.FontSize.caption))
-                .foregroundStyle(Tokens.Color.ink4)
-                .accessibilityLabel("已判定")
-                .runtimeAccessibilityIdentifier("library.minutes.check.decided")
-            }
-            sectionChip(item.sectionLabel)
-            evidenceBadge(item)
-            TranscriptAnchorButton(anchor: item.anchor, onJump: onJumpToTranscript)
+    return HStack(alignment: .top, spacing: Tokens.V1.Space.lg) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+        HStack(spacing: Tokens.V1.Space.xs) {
+          if stored?.verdict != nil {
+            Image(systemName: "checkmark.circle.fill")
+              .font(Tokens.V1.Text.micro.font)
+              .foregroundStyle(Tokens.V1.Color.ink4)
+              .accessibilityLabel("已判定")
+              .runtimeAccessibilityIdentifier("library.minutes.check.decided")
           }
-          Text(item.text)
-            .font(.system(size: textScale.size(Tokens.FontSize.body)))
-            .foregroundStyle(stored?.verdict == nil ? Tokens.Color.ink2 : Tokens.Color.ink3)
-            .fixedSize(horizontal: false, vertical: true)
+          RecapTypeTag(label: item.sectionLabel)
+          evidenceBadge(item)
+          TranscriptAnchorButton(anchor: item.anchor, onJump: onJumpToTranscript)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        excerptColumn(item)
+        Text(item.text)
+          .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+          .foregroundStyle(stored?.verdict == nil ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
+        verdictRow(item, stored: stored)
       }
-      verdictRow(item, stored: stored)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      excerptColumn(item)
     }
-    .padding(Tokens.Spacing.sm)
-    // 08-09 层级语义(批5 接线):队列卡是坐在 card 页底上的浮起层,用 surface2,
-    // 不再 card 叠 card(深色下倒挂成凹槽)。
-    .background(
-      RoundedRectangle(cornerRadius: Tokens.Radius.card).fill(Tokens.Color.surface2)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.Radius.card)
-        .stroke(Tokens.Color.surface2Line, lineWidth: 1)
-    )
+    .padding(.vertical, Tokens.V1.Space.md)
   }
 
   @ViewBuilder
@@ -365,35 +360,26 @@ public struct VerifyWorkbenchView: View {
   // MARK: - 转写摘录(右列)
 
   private func excerptColumn(_ item: CheckQueueItem) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.Spacing.xxs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       if let seconds = item.anchor?.seconds {
         let lines = Self.excerptLines(around: seconds, in: context.transcriptRows)
         if lines.isEmpty {
           Text("锚点附近没有转写行")
-            .font(.system(size: Tokens.FontSize.secondary))
-            .foregroundStyle(Tokens.Color.ink3)
         } else {
           ForEach(lines, id: \.overrideKey) { line in
-            (Text("[\(line.timestamp)] \(line.speaker)：")
-              .foregroundStyle(Tokens.Color.ink3)
-              + Text(line.text).foregroundStyle(Tokens.Color.ink3))
-              .font(.system(size: textScale.size(Tokens.FontSize.secondary)))
+            Text("[\(line.timestamp)] \(line.speaker)：\(line.text)")
               .fixedSize(horizontal: false, vertical: true)
           }
         }
       } else {
         // 无锚点照样可判;不发明时间(既有纪律)。
         Text("无锚点")
-          .font(.system(size: Tokens.FontSize.secondary))
-          .foregroundStyle(Tokens.Color.ink3)
           .runtimeAccessibilityIdentifier("library.minutes.check.no-anchor")
       }
     }
-    .frame(width: Tokens.Layout.workbenchExcerptWidth, alignment: .leading)
-    .padding(Tokens.Spacing.xs)
-    .background(
-      RoundedRectangle(cornerRadius: Tokens.Radius.widget).fill(Tokens.Color.cardWash)
-    )
+    .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
+    .foregroundStyle(Tokens.V1.Color.ink3)
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   /// 摘录:anchor ±20 秒内的发言行,取离锚点最近的最多 5 行(按行序展示)。
@@ -426,7 +412,7 @@ public struct VerifyWorkbenchView: View {
   // MARK: - 判定
 
   private func verdictRow(_ item: CheckQueueItem, stored: CheckItemRecord?) -> some View {
-    HStack(spacing: Tokens.Spacing.xs) {
+    HStack(spacing: Tokens.V1.Space.xs) {
       verdictButton(
         item,
         verdict: .correct,
@@ -464,23 +450,24 @@ public struct VerifyWorkbenchView: View {
       setVerdict(verdict, for: item)
     } label: {
       Text(label)
-        .font(.system(size: Tokens.FontSize.ui, weight: isActive ? .semibold : .regular))
-        .foregroundStyle(isActive ? verdictColor(verdict) : Tokens.Color.ink3)
-        .padding(.horizontal, Tokens.Spacing.sm)
-        .padding(.vertical, Tokens.Spacing.hairline)
+        .font(isActive ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
+        .foregroundStyle(isActive ? verdictColor(verdict) : Tokens.V1.Color.ink2)
+        .padding(.horizontal, Tokens.V1.Space.sm)
+        .frame(height: Tokens.V1.Size.controlSm)
         .background(
-          Capsule().fill(isActive ? verdictSoftColor(verdict) : Color.clear)
+          isActive ? verdictSoftColor(verdict) : Tokens.V1.Color.raised,
+          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
         )
-        .overlay(
-          Capsule().stroke(
-            isActive ? verdictColor(verdict) : Tokens.Color.line,
-            lineWidth: 1
-          )
-        )
+        .overlay {
+          RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+            .strokeBorder(
+              isActive ? verdictColor(verdict) : Tokens.V1.Color.controlRule,
+              lineWidth: Tokens.V1.Size.controlRuleWidth)
+        }
     }
     .buttonStyle(.plain)
-    // 已选中时描边本就是判定色,悬停只对未选中的两颗生效(与 SourceTagLabel 同口径)。
-    .hoverStrokeOutline(cornerRadius: Tokens.Radius.pill)
+    // 已选中时描边本就是判定色,悬停只对未选中的两颗生效。
+    .hoverStrokeOutline(cornerRadius: Tokens.V1.Radius.sm)
     .runtimeAccessibilityIdentifier(identifier)
   }
 
@@ -492,16 +479,11 @@ public struct VerifyWorkbenchView: View {
         set: { newValue in
           mutateItem(item, persistNow: false) { $0.note = newValue }
         }
-      )
+      ),
+      prompt: Text("备注").foregroundColor(Tokens.V1.Color.ink3)
     )
-    .textFieldStyle(.plain)
-    .font(.system(size: Tokens.FontSize.ui))
-    .foregroundStyle(Tokens.Color.ink2)
-    .padding(.horizontal, Tokens.Spacing.xs)
-    .padding(.vertical, Tokens.Spacing.hairline)
-    .background(
-      RoundedRectangle(cornerRadius: Tokens.Radius.widget).fill(Tokens.Color.cardWash)
-    )
+    .modifier(WorkbenchField(isFocused: focusedNoteKey == item.itemKey))
+    .frame(maxWidth: Tokens.V1.Size.popoverCompactWidth)
     .focused($focusedNoteKey, equals: item.itemKey)
     // 失焦即存(提交也存):不逐键写盘,也不让敲了一半的备注静默丢掉。
     .onSubmit { persist() }
@@ -572,13 +554,8 @@ public struct VerifyWorkbenchView: View {
 
   // MARK: - 小件
 
-  private func sectionChip(_ label: String) -> some View {
-    Text(label)
-      .font(.system(size: Tokens.FontSize.badge, weight: .semibold))
-      .foregroundStyle(Tokens.Color.ink3)
-      .padding(.horizontal, Tokens.Spacing.xs)
-      .padding(.vertical, Tokens.Spacing.hairline)
-      .overlay(Capsule().stroke(Tokens.Color.line, lineWidth: 1))
+  private var rule: some View {
+    Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
   }
 
   private func verdictLabel(_ verdict: CheckVerdict) -> String {
@@ -593,7 +570,7 @@ public struct VerifyWorkbenchView: View {
     switch verdict {
     case .correct: return Tokens.V1.Color.ok
     case .wrong: return Tokens.V1.Color.danger
-    case .doubt: return Tokens.Color.warn
+    case .doubt: return Tokens.V1.Color.warn
     }
   }
 
@@ -601,7 +578,30 @@ public struct VerifyWorkbenchView: View {
     switch verdict {
     case .correct: return Tokens.V1.Color.okSoft
     case .wrong: return Tokens.V1.Color.recSoft
-    case .doubt: return Tokens.Color.warnSoft
+    case .doubt: return Tokens.V1.Color.warnSoft
     }
+  }
+}
+
+/// 汇总条和条目同一列：左缘和正文对齐，铺满页面。要并排看原话，不套正文的行宽。
+private struct WorkbenchColumn: ViewModifier {
+  func body(content: Content) -> some View {
+    content
+      .padding(.horizontal, Tokens.V1.Size.pagePad)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+private struct WorkbenchField: ViewModifier {
+  var isFocused = false
+
+  func body(content: Content) -> some View {
+    content
+      .textFieldStyle(.plain)
+      .font(V1FormSize.compact.font)
+      .foregroundStyle(Tokens.V1.Color.ink)
+      .padding(.horizontal, V1FormSize.compact.inset)
+      .frame(height: V1FormSize.compact.height)
+      .modifier(V1FormSurface(focused: isFocused))
   }
 }

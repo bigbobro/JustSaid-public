@@ -187,6 +187,7 @@ public struct ChannelRoleCard<Extra: View>: View {
 
   public var body: some View {
     SettingsFormGroup(title, hint: subtitle) {
+      connectionTestResult
       channelRow
       if let selectionError { SettingsFormNote(selectionError, tone: .warn) }
 
@@ -219,14 +220,14 @@ public struct ChannelRoleCard<Extra: View>: View {
       if role.isLLMRole, channel?.supportedRoles.contains(role) == true {
         reasoningRow
       }
+      // 两句都说的是上面「推理强度」。档位被换掉要你重选,用警示;中高档的后果只是提醒,灰字。
+      if role.isLLMRole, channel != nil {
+        if let notice = reasoningFallbackNotice { SettingsFormNote(notice, tone: .warn) }
+        if let hint = reasoningHint { SettingsFormNote(hint) }
+      }
 
       if role.isLLMRole, isChatGPTChannel {
         ChatGPTUsageRow()
-      }
-
-      // 推理强度的提示是**后果**(选到中高档会中总结可能缺轮),不是解释,所以留着。
-      if role.isLLMRole, channel != nil, let hint = reasoningHint {
-        SettingsFormNote(hint, tone: .warn)
       }
 
       // 缺失引用不能让出厂渠道看起来已经生效。
@@ -234,29 +235,20 @@ public struct ChannelRoleCard<Extra: View>: View {
         SettingsFormNote(selectionIssue, tone: .warn)
       }
 
-      extraRows()
-
       // 「当前生效」只在它**和你刚选的不一样**时才说话,用警示写明差在哪(ui-polish D-11)。
       //
       // 原来每组底部都有一行「当前生效:DeepSeek · deepseek-flash · 密钥 ····ddqe」,
-      // 和正上方三个下拉一字不差。它真正该守的是下拉里看不到的落差:密钥没填、凭证读不出、
+      // 和正上方三个下拉一字不差。它真正该守的是下拉里看不到的落差:密钥没填、
       // 存的模型不在渠道列表里;没有落差就什么都不显示(设计系统:没有状态就什么都不显示)。
       // 选择失效时没有「生效中」的配置,不能拿兜底展示的渠道冒充。
+      // 说的是上面的渠道、模型和密钥,排在附加行(对象存储、本机模型)之前,免得和那几行自己的提示挨着。
       if !missingBatchChannel, selectionIssue == nil, hasEffectiveGap {
         SettingsFormNote(
           ProviderEffectiveSummary.text(segments: effectiveSegments, savedAt: lastSavedAt),
           tone: .warn)
       }
 
-      // 连接测试的**结果**整行宽:出错时是一段带原因的长文,塞不进控件行。
-      if case .recovery(let advice) = connectionState {
-        LLMRecoveryNotice(advice: advice)
-      } else if role.isLLMRole, let detail = connectionState.settingsNote {
-        SettingsFormNote(detail, tone: connectionState.isFailure ? .warn : .meta)
-      } else if isVolcengineASR, let detail = BatchASRConnectionTest.note(for: connectionState) {
-        SettingsFormNote(detail, tone: connectionState.isFailure ? .warn : .meta)
-          .runtimeAccessibilityIdentifier("settings.role-test-result.\(identifierKey)")
-      }
+      extraRows()
     } accessory: {
       if let openChannel, let channel, let descriptor, descriptor.authentication != .none {
         Button("渠道详情") { openChannel(channel) }
@@ -280,11 +272,7 @@ public struct ChannelRoleCard<Extra: View>: View {
           connectionState.isRunning || missingBatchChannel
             || (role.isLLMRole && channel?.supportedRoles.contains(role) != true))
         .runtimeAccessibilityIdentifier("settings.role-test.\(identifierKey)")
-        if connectionState.isRunning {
-          BreathingDots()
-        }
       }
-
     }
     .runtimeAccessibilityIdentifier("settings.role-card.\(identifierKey)")
     .onDisappear {
@@ -295,6 +283,18 @@ public struct ChannelRoleCard<Extra: View>: View {
     .onChange(of: connectionTestSubject) { _, _ in
       probeTask?.cancel()
       connectionState = .idle
+    }
+  }
+
+  /// 组头「测试连接」的结果:说明下、第一行上,左缘和行名对齐。
+  /// 带处理建议的失败是一整条提示,占满宽。识别测试中没有现成的句子,按钮已写着「测试中…」。
+  @ViewBuilder
+  private var connectionTestResult: some View {
+    if connectionState != .idle, !(isVolcengineASR && connectionState.isRunning) {
+      ConnectionTestResult(state: connectionState, kind: isVolcengineASR ? .recognition : .llm)
+        .runtimeAccessibilityIdentifier("settings.role-test-result.\(identifierKey)")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, Tokens.V1.Space.s2xs)
     }
   }
 
@@ -454,11 +454,12 @@ public struct ChannelRoleCard<Extra: View>: View {
     ]
   }
 
-  /// 实际生效的和下拉里看得到的不一样:凭证没有或读不出、存的模型不在渠道列表里(ui-polish D-11)。
+  /// 实际生效的和下拉里看得到的不一样:凭证没有、存的模型不在渠道列表里(ui-polish D-11)。
   /// 钥匙串还没读完时不算,免得一闪。ChatGPT 渠道的模型状态在模型下拉里已经写着。
   private var hasEffectiveGap: Bool {
     if role == .liveTranscriber, binding.usesAutomaticLanguageRouting { return false }
-    if !isChatGPTChannel, !effectiveChannel.availableModels.isEmpty,
+    // 豆包的识别版本由资源 ID 决定，模型清单里只有出厂那一版的名字，不能拿来比。
+    if !isChatGPTChannel, !isVolcengineASR, !effectiveChannel.availableModels.isEmpty,
       let model = selection?.model, !model.isEmpty,
       !effectiveChannel.availableModels.contains(model)
     {
@@ -468,7 +469,8 @@ public struct ChannelRoleCard<Extra: View>: View {
     let key = secretDigest.summary(slot: .apiKey, forChannel: effectiveChannel)
     switch key {
     case .loading: return false
-    case .unconfirmed: return true
+    // 上面渠道表里这一条已经写着「凭证待确认」，每个用途下不再各说一遍。
+    case .unconfirmed: return false
     default:
       if key.suffix != nil { return false }
       return !(isVolcengineASR && !effectiveChannel.appID.isEmpty)
@@ -593,33 +595,32 @@ public struct ChannelRoleCard<Extra: View>: View {
     )
   }
 
-  private var reasoningHint: String? {
-    let fallbackNotice =
-      lane.map { settingsStore.reasoningFallbackNotice(for: $0) }
+  /// 选的档位渠道不支持、被换成了别的档。
+  private var reasoningFallbackNotice: String? {
+    lane.map { settingsStore.reasoningFallbackNotice(for: $0) }
       ?? settingsStore.reasoningFallbackNotice(for: role)
-    let combined: (String) -> String = { warning in
-      [fallbackNotice, warning].compactMap { $0 }.joined(separator: "\n")
-    }
+  }
+
+  private var reasoningHint: String? {
     switch role {
     case .liveSummaryLLM:
       // 高档思考可能拖过会中总结的首帧墙(等不到首帧 45 秒即放弃本轮)——
       // 不拦用户选(快的渠道如 DeepSeek 用得上),但选到「中」及以上要照实提示。
       if effectiveReasoning >= .medium, lane == .meetingQA {
-        return combined("中高推理档会让回答变慢：等不到首帧 45 秒即放弃这一问。")
+        return "中高推理档会让回答变慢：等不到首帧 45 秒即放弃这一问。"
       }
       if effectiveReasoning >= .medium {
-        return combined(
-          "中高推理档会让每轮总结变慢：会中总结等不到首帧 45 秒即放弃本轮，"
-            + "高档可能导致总结延时或缺轮。")
+        return "中高推理档会让每轮总结变慢：会中总结等不到首帧 45 秒即放弃本轮，"
+          + "高档可能导致总结延时或缺轮。"
       }
-      return fallbackNotice
+      return nil
     case .minutesLLM:
       // 这里原来有一句「会后纪要不赶时间,默认取这家可用的最高档。」——
       // 它不是后果,是解释,而且挂在警告样式下像是出了事(设计系统原则 1)。
       // 当前档位下拉自己写着,不用再说一遍。
-      return fallbackNotice
+      return nil
     case .liveTranscriber, .batchASR:
-      return fallbackNotice
+      return nil
     }
   }
 
@@ -702,16 +703,6 @@ public enum BatchASRConnectionTest {
       return VolcengineBatchTranscriptionProvider.authenticationStatusCodes.contains(code)
     }
     return false
-  }
-
-  /// 卡片里结果那一行。进行中不另写一行:按钮已经是「测试中…」。
-  public static func note(for state: ConnectionTestState) -> String? {
-    switch state {
-    case .idle, .running: return nil
-    case .succeeded: return "连接成功"
-    case .failed(let message): return message
-    case .recovery(let advice): return advice.message
-    }
   }
 }
 

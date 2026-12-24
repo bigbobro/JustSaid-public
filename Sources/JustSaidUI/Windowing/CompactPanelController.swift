@@ -172,7 +172,7 @@ final class CompactPanelController {
   /// 呈现控制器每次状态变化后调用;只改显隐与几何。
   func apply(
     surface newSurface: MeetingPresenceSurface, isPending pending: Bool, isRecording recording: Bool,
-    isRecordingPaused paused: Bool = false
+    isRecordingPaused paused: Bool = false, isRecordingStopped stopped: Bool = false
   ) {
     let previous = surface
     surface = newSurface
@@ -182,6 +182,8 @@ final class CompactPanelController {
     if handleState.isRecording != recording { handleState.isRecording = recording }
     let handlePaused = recording && paused
     if handleState.isPaused != handlePaused { handleState.isPaused = handlePaused }
+    let handleStopped = recording && stopped
+    if handleState.isStopped != handleStopped { handleState.isStopped = handleStopped }
     if newSurface != .dock {
       isDockContentExpanded = false
       cancelCollapse()
@@ -806,6 +808,8 @@ final class DockHandleState: ObservableObject {
   @Published var isRecording = false
   /// 整场暂停中:红点换琥珀暂停字形,声波停住。
   @Published var isPaused = false
+  /// 两路都没存上:红点换红色警示字形,声波停住。
+  @Published var isStopped = false
   /// 把手面板是否在屏(呈现数据):隐藏后声波与高光停止走帧。
   @Published var isVisible = false
 }
@@ -820,6 +824,7 @@ private struct DockHandleRoot: View {
       isPending: state.isPending,
       isRecording: state.isRecording,
       isPaused: state.isPaused,
+      isStopped: state.isStopped,
       isVisible: state.isVisible
     )
   }

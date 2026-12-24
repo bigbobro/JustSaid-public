@@ -7,6 +7,8 @@ struct MeetingDiagramView: View {
   let title: String
   let nodes: [SummaryFlowNode]
   let edges: [SummaryFlowEdge]
+  /// 没换昵称的原图，回看提议时用它认话题。
+  let source: SummaryVisualization
   let onJumpToTranscript: ((TimeInterval) -> Void)?
   @Environment(\.textScale) private var scale
   @Environment(\.meetingClockUsesHours) private var usesHours
@@ -190,12 +192,11 @@ struct MeetingDiagramView: View {
   @ViewBuilder
   private var proposalLink: some View {
     if let history, let onJumpToTranscript, let edge = edges.first(where: { $0.revision != nil }) {
-      let graph = SummaryVisualization.flow(title: title, nodes: nodes, edges: edges)
-      if let match = history.resolve(graph) {
+      if let match = history.resolve(source) {
         let identity = DiagramProposalLink.Identity(
           directory: match.live.directory, meetingID: match.live.meetingID, topicID: match.topicID,
           edgeID: edge.id, exclusions: ExclusionPolicy(excludedRanges: history.excludedRanges).normalizedRanges)
-        DiagramProposalLink(source: history, diagram: graph, onJump: onJumpToTranscript, identity: identity)
+        DiagramProposalLink(source: history, diagram: source, onJump: onJumpToTranscript, identity: identity)
           .id(identity)
           .frame(maxWidth: .infinity, alignment: width < V1.Size.meetingRecapTextMinWidth ? .leading : .trailing)
       }

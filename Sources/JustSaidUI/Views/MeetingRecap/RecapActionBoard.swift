@@ -37,6 +37,9 @@ public struct RecapActionEntry: Identifiable, Equatable {
   /// 同一行动 ID 在纪要里出现了不止一次且内容不同：分不清议题引用和候选指的是哪一条，
   /// 这一行只读、放进未归题，候选留在「其他候选」里按候选自己的身份处理。
   public var ambiguous: Bool
+
+  /// 这一行写着「待核」。
+  var isToVerify: Bool { ambiguous || item.evidence == .toVerify }
 }
 
 /// 候选会话在某一刻的只读快照。从 `TodoPageModel` 取，也可在验证里直接构造。
@@ -199,21 +202,19 @@ public struct RecapActionBoard: Equatable {
     }
   }
 
-  /// 负责人分布，明确负责人在前、按条数降序，待确认排最后。负责人用原文，不推断。
-  public var owners: [(owner: String?, count: Int)] {
-    var order: [String?] = []
-    var counts: [String?: Int] = [:]
-    for entry in entries {
-      let key = Self.ownerText(entry.item)
-      if counts[key] == nil { order.append(key) }
-      counts[key, default: 0] += 1
-    }
-    return order.enumerated().sorted { lhs, rhs in
-      let l = lhs.element, r = rhs.element
-      if (l == nil) != (r == nil) { return r == nil }
-      let lc = counts[l] ?? 0, rc = counts[r] ?? 0
-      return lc == rc ? lhs.offset < rhs.offset : lc > rc
-    }.map { ($0.element, counts[$0.element] ?? 0) }
+  /// 标题下那一行计数；没有行动、候选对不上这一版时没有。
+  var statText: String? {
+    guard aligned, !entries.isEmpty else { return nil }
+    let counts = counts
+    return "未处理 \(counts.pending) · 已加入 \(counts.added) · 已忽略 \(counts.ignored)"
+  }
+
+  /// 没写负责人的条数。
+  var unownedCount: Int { entries.count { Self.ownerText($0.item) == nil } }
+
+  /// 全场序号，从 1 起。
+  func number(of entry: RecapActionEntry) -> Int {
+    (entries.firstIndex { $0.id == entry.id } ?? 0) + 1
   }
 
   /// 负责人原文；只有明确标成本人的才写「我」，其余缺省返回 nil（界面写待确认）。

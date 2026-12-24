@@ -86,10 +86,12 @@ public struct MeetingPackageExporter {
       let store = MeetingStore(rootDirectory: paths.directory.deletingLastPathComponent())
       var references: [String: String] = [:]
       var output = transcript
+      var named: MeetingTranscriptSnapshot?
       if let snapshot = try? store.readNamedTranscript(at: paths), let raw = snapshot.transcript {
         guard snapshot.transcriptFingerprint == MinutesFingerprint.hex(of: transcript) else {
           throw MeetingStoreError.transcriptChanged
         }
+        named = snapshot
         if minutesFreshness?.exportedChinese.notice == nil { references = snapshot.referenceNames }
         output = Data(TranscriptSpeakerNaming.applyingNames(
           snapshot.metadata.speakerNames ?? [:], overrides: snapshot.metadata.speakerOverrides ?? [:],
@@ -102,7 +104,9 @@ public struct MeetingPackageExporter {
       // M25:导出说明逐份写明。中文纪要按导出实际取的那份判,一页纸跟随它所依据的中文产物。
       var exportedMinutes = activeMinutes
       if let text = String(data: activeMinutes, encoding: .utf8), text.contains("{{") {
-        exportedMinutes = Data(MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: references).utf8)
+        let rendered = named?.renderMinutes(text, names: references)
+          ?? MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: [:])
+        exportedMinutes = Data(rendered.utf8)
       }
       if let notice = minutesFreshness?.exportedChinese.notice {
         exportedMinutes = Data("> \(notice)\n\n".utf8) + exportedMinutes

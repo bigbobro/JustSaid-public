@@ -55,10 +55,15 @@ struct VoiceprintTrialEnrollmentView: View {
   var selfProfile: VoiceprintProfile?
   var modelReady = true
   var menu: AnyView?
+  /// 正在录或正在登记，告诉外面的弹层：这时收起会丢掉这段录音。
+  var isReading: Binding<Bool> = .constant(false)
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-      selfRow
+    SettingsSheetRow(isFirst: true) {
+      selfStatus
+    } actions: {
+      selfActions
+    } below: {
       if phase != .idle {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
           // 隐私与试用风险在开麦前看得到，不靠悬停；重录时说明会替换。
@@ -97,7 +102,6 @@ struct VoiceprintTrialEnrollmentView: View {
           .runtimeAccessibilityIdentifier("voiceprint.notice")
       }
     }
-    .modifier(ModelsListRowFrame(isFirst: true))
     .onAppear {
       devices.start()
       #if DEBUG
@@ -106,8 +110,10 @@ struct VoiceprintTrialEnrollmentView: View {
     }
     .onDisappear {
       reset()
+      isReading.wrappedValue = false
       devices.stop()
     }
+    .onChange(of: phase == .recording || phase == .saving) { _, reading in isReading.wrappedValue = reading }
     .onChange(of: isRecording) { _, busy in
       if busy, phase != .idle { reset("会议开始，已取消。") }
     }
@@ -120,27 +126,35 @@ struct VoiceprintTrialEnrollmentView: View {
 
   // MARK: - 本人一行
 
-  /// 一行说清本人登记了没有；来源与时间在「⋯」里，尾部是登记入口。
-  private var selfRow: some View {
+  /// 一行说清本人登记了没有；来源与时间在「⋯」里。
+  private var selfStatus: some View {
     let state = selfProfile.flatMap(VoiceprintProfileText.state)
-    return HStack(alignment: .center, spacing: Tokens.V1.Space.sm) {
+    return HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
       Text(selfProfile == nil ? "未登记" : (state?.text ?? "已登记"))
         .font(Tokens.V1.Text.label.font)
         .foregroundStyle(
           state?.warn == true
             ? Tokens.V1.Color.warn
             : (selfProfile?.manuallyPaused == true ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink))
-      Spacer(minLength: Tokens.V1.Space.xs)
-      if phase == .idle {
-        Button(selfProfile == nil ? "记住我的声音" : "重新登记", action: open)
-          .buttonStyle(.v1Outline)
-          .fixedSize()
-          .disabled(isRecording || manager.isBusy || !modelReady)
-          .help(modelReady ? "" : "先在「本机模型」里下载声纹模型")
-          .runtimeAccessibilityIdentifier("voiceprint.open")
+      if isRecording {
+        Text(ProModeSwitchState.recordingDetail)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .runtimeAccessibilityIdentifier("voiceprint.recording")
       }
-      if let menu { menu }
     }
+  }
+
+  @ViewBuilder private var selfActions: some View {
+    if phase == .idle {
+      Button(selfProfile == nil ? "记住我的声音" : "重新登记", action: open)
+        .buttonStyle(.v1Outline)
+        .fixedSize()
+        .disabled(isRecording || manager.isBusy || !modelReady)
+        .help(modelReady ? "" : "先在「本机模型」里下载声纹模型")
+        .runtimeAccessibilityIdentifier("voiceprint.open")
+    }
+    if let menu { menu }
   }
 
   // MARK: - 麦克风
@@ -267,6 +281,7 @@ struct VoiceprintTrialEnrollmentView: View {
           .runtimeAccessibilityIdentifier("voiceprint.start")
       case .recording:
         Button("完成", action: finish).buttonStyle(.v1Primary)
+          .keyboardShortcut(.defaultAction)
           .disabled(seconds < Self.minimumSeconds)
           .runtimeAccessibilityIdentifier("voiceprint.finish")
       case .preparing: Text("正在准备…")

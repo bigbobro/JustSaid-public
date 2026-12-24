@@ -5,6 +5,53 @@ import UniformTypeIdentifiers
 
 // 2026-08-20 批3 拆分:自 MeetingLibraryView.swift 按 MARK 边界机械迁出,零行为变更。
 extension MeetingLibraryView {
+  /// 完整转写交给外框的东西。
+  func transcriptParts(_ item: MeetingLibraryItem) -> MeetingDetailParts {
+    let hasTranscript = model.hasContent(for: item, tab: .transcript)
+    let isLoading = model.isArtifactsLoading(for: item)
+    let topics = hasTranscript ? model.selectedHistoryTopics : []
+    let chapters = topics.contains { ChapterNavigation.startSeconds(for: $0) != nil } ? topics : []
+    let revision = model.transcriptContextRevision
+    var contents = MeetingContents(
+      entries: topicEntries(chapters), emptyHint: isLoading || model.hidesAllHistoryTopics ? nil : "还没有归纳出话题",
+      identifier: "chapter.spread")
+    let hours = topicClockUsesHours(chapters)
+    let names = model.liveTopicReferences(for: item)
+    for (index, topic) in chapters.enumerated() {
+      contents.entries[index].time = TopicTimeRangeDisplay.label(topic.timeRangeLabel, usesHours: hours)
+      let bullets = topic.bullets.prefix(3).map { $0.text.renderingSpeakers(names).plainText }
+      contents.entries[index].bullets = bullets
+      // 栏里每条最多两行，全文在悬停提示里。
+      contents.entries[index].help = ([contents.entries[index].help] + bullets).joined(separator: "\n")
+      contents.entries[index].hasVisualization = topic.hasVisualization
+      contents.entries[index].isEnabled =
+        !model.isTranscriptBatchSelecting && ChapterNavigation.startSeconds(for: topic) != nil
+    }
+    contents.onSelect = { id in
+      guard let index = contents.entries.firstIndex(where: { $0.id == id }) else { return }
+      selectPostMeetingChapter(chapters[index], item: item, revision: revision)
+    }
+    let notice = AnyView(taskNotices(item))
+    return MeetingDetailParts(
+      pinnedRows: AnyView(transcriptPinnedRows(item)), contents: contents,
+      // 认名开着时正文保持可读可滚,一边扫正文一边填名(owner 2026-09-20:「我认名一定是在下面看」)。
+      rail: hasTranscript ? transcriptRailPart(item) : nil,
+      body: { columns in
+        hasTranscript
+          ? AnyView(
+            followsTranscriptRail(
+              transcriptBody(item, isLoadingArtifacts: isLoading, notice: notice), item: item, columns: columns))
+          : AnyView(documentPane(item, notice: notice))
+      })
+  }
+
+  /// 钉在完整转写正文上面的条件行：搜索、筛选、高亮，最后是选段条。没出现的不占位。
+  @ViewBuilder
+  func transcriptPinnedRows(_ item: MeetingLibraryItem) -> some View {
+    transcriptFilterRow(item)
+    transcriptSelectionRow(item)
+  }
+
   /// 说话人命名行(F2)。
   ///
   /// 痛点实证:A/B 仲裁时「这个参数收集的责任人到底是 张三 还是 李四」无法定论,
@@ -51,17 +98,15 @@ extension MeetingLibraryView {
         if isTranscriptSearchPresented {
           HStack(spacing: Tokens.V1.Space.s2xs) {
             Image(systemName: "magnifyingglass")
-              .font(.system(size: Tokens.V1.Text.label.size, weight: .semibold))
+              .font(Tokens.V1.Text.label.font)
               .foregroundStyle(Tokens.V1.Color.ink3)
               .accessibilityHidden(true)
             TextField("搜索完整转写", text: $transcriptSearchQuery)
               .textFieldStyle(.plain)
-              .font(.system(size: Tokens.V1.Text.body.size))
+              .font(Tokens.V1.Text.body.font)
+              .foregroundStyle(Tokens.V1.Color.ink)
               .focused($isTranscriptSearchFocused)
-              .onKeyPress(.escape) {
-                closeTranscriptSearch()
-                return .handled
-              }
+              .onFieldEscape { closeTranscriptSearch() }
               .runtimeAccessibilityIdentifier("transcript.search.field")
             if !normalizedQuery.isEmpty {
               Text("命中 \(filteredCount) 条")
@@ -74,25 +119,15 @@ extension MeetingLibraryView {
               closeTranscriptSearch()
             } label: {
               Image(systemName: "xmark")
-                .font(.system(size: Tokens.V1.Text.micro.size, weight: .bold))
             }
-            .buttonStyle(.iconHover)
+            .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
             .accessibilityLabel("关闭转写搜索")
             .runtimeAccessibilityIdentifier("transcript.search.close")
           }
-          .padding(.horizontal, Tokens.V1.Space.sm)
-          .padding(.vertical, Tokens.V1.Space.xs)
-          .background(
-            Tokens.V1.Color.panel,
-            in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-              .stroke(
-                isTranscriptSearchFocused ? Tokens.V1.Color.accent : Tokens.V1.Color.rule,
-                lineWidth: 1
-              )
-          )
+          .padding(.leading, Tokens.V1.Space.sm)
+          .padding(.trailing, Tokens.V1.Space.s2xs)
+          .frame(height: Tokens.V1.Size.control)
+          .modifier(V1FormSurface(focused: isTranscriptSearchFocused))
         }
         if hasFilterCombination {
           TranscriptFilterSummary(
@@ -106,13 +141,13 @@ extension MeetingLibraryView {
         }
         if let exclusionError = model.exclusionError {
           Text(exclusionError)
-            .font(.system(size: Tokens.V1.Text.meta.size))
+            .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.warn)
             .fixedSize(horizontal: false, vertical: true)
         }
         if let overrideError {
           Text(overrideError)
-            .font(.system(size: Tokens.V1.Text.meta.size))
+            .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.warn)
             .fixedSize(horizontal: false, vertical: true)
         }
@@ -141,9 +176,9 @@ extension MeetingLibraryView {
           .id("\(pending.item.id):\(pending.item.transcriptFingerprint ?? "")")
         }
       }
-      .padding(.horizontal, Tokens.V1.Space.lg)
       .padding(.vertical, Tokens.V1.Space.sm)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      // 左右 40，和正文同一列。
+      .leadingReadingColumn()
     }
   }
 }

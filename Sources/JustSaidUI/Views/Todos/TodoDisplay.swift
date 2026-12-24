@@ -1,5 +1,6 @@
 import Foundation
 import JustSaidCore
+import os
 
 public enum TodoScope: String, CaseIterable, Identifiable, Equatable {
   case open
@@ -37,7 +38,6 @@ public enum TodoLayout: String, CaseIterable, Identifiable, Equatable {
 enum TodoText {
   static let matrixDisabledReason = "已完成按完成时间排列，不用四象限"
   static let readFailureBanner = "无法读取待办。原文件已保留，重新读取前暂停更改"
-  static let readFailureTitle = "待办暂时打不开"
   static let readFailureDetail = "无法解析保存的内容"
   static let emptyTitle = "还没有待办"
   static let emptyDetail = "从会议中挑选要跟进的事，或新增一条"
@@ -129,11 +129,13 @@ enum TodoText {
 
   static func reason(of error: Error) -> String {
     if let todo = error as? TodoStoreError {
-      return todo.errorDescription ?? "未能写入"
+      return todo.errorDescription ?? "无法写入待办文件"
     }
-    let text = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-    return text.isEmpty ? "未能写入" : text
+    return FailureReason.text(
+      of: error, what: "待办写盘", noPermission: "待办文件没有写入权限", other: "无法写入待办文件", logger: logger)
   }
+
+  private static let logger = Logger(subsystem: "com.justsaid.app", category: "Todos")
 
   /// 第一行是「逾期 N 天」或日期本身；逾期时第二行是真实日期。
   static func due(of item: TodoItem, now: Date) -> (

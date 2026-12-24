@@ -45,6 +45,12 @@ struct RecapMark: Identifiable {
   static func remind(_ text: String, probe: String? = nil, help: String? = nil) -> RecapMark {
     RecapMark(id: "remind.\(text)", kind: .remind, content: .text(text), probe: probe, help: help)
   }
+  /// 「待核」。没有原话可看时说明白，免得去找。
+  static func toVerify(hasQuote: Bool, probe: String) -> RecapMark {
+    let text = toVerifyText(hasQuote: hasQuote)
+    return RecapMark(id: "remind.\(text)", kind: .remind, content: .text(text), probe: probe, probeLabel: text)
+  }
+  static func toVerifyText(hasQuote: Bool) -> String { hasQuote ? "待核" : "待核：没有原话出处" }
   static func value(_ text: String, probe: String? = nil, probeLabel: String? = nil) -> RecapMark {
     RecapMark(id: "value.\(text)", kind: .value, content: .text(text), probe: probe, probeLabel: probeLabel)
   }
@@ -232,11 +238,9 @@ extension EnvironmentValues {
 enum RecapReading {
   /// 「原话」入口的字：元信息字号加重。
   static let quoteFont = Font.system(size: Tokens.V1.Text.meta.size, weight: .semibold)
-  /// 阅读列宽，同 `ReadingColumn.width`。
-  static let columnWidth = ReadingColumn.width
 }
 
-/// 行宽右侧的「原话」边距：和这条第一行基线对齐；平时透明（仍可点、可获焦），悬停整条才显出。
+/// 行宽右侧的「原话」边距：和这条第一行基线对齐；平时透明（仍可点、可获焦），悬停整条才显出；待核的条目一直显出。
 /// 不在正文里占位，悬停前后正文不重排。
 struct RecapQuoteGutter: View {
   let quote: AnyView?
@@ -256,20 +260,6 @@ private struct RecapNestedHoverKey: PreferenceKey {
   static func reduce(value: inout Bool, nextValue: () -> Bool) { value = value || nextValue() }
 }
 
-/// 内容落在哪种底上：悬停底按它取色，块里块外都要看得出。
-enum RecapSurface { case page, conclusion }
-
-private struct RecapSurfaceKey: EnvironmentKey {
-  static let defaultValue = RecapSurface.page
-}
-
-extension EnvironmentValues {
-  var recapSurface: RecapSurface {
-    get { self[RecapSurfaceKey.self] }
-    set { self[RecapSurfaceKey.self] = newValue }
-  }
-}
-
 #if DEBUG
   /// 只供离屏渲染用：把这一条当作悬停中画出来（后台窗口收不到悬停事件）。
   /// 只在 debug 构建（截图、检查程序）里有；发布构建没有这个入口。
@@ -287,9 +277,10 @@ extension EnvironmentValues {
 
 struct RecapHoverHighlight: ViewModifier {
   var hoverID: String? = nil
+  /// 「原话」不等悬停，一直露出（待核的条目）。
+  var pinsQuote = false
   @State private var isHovering = false
   @State private var isChildHovering = false
-  @Environment(\.recapSurface) private var surface
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   #if DEBUG
     @Environment(\.recapHoverPreview) private var preview
@@ -308,30 +299,25 @@ struct RecapHoverHighlight: ViewModifier {
     let hovering = isHovering || isPreviewed
     let highlighted = hovering && !isChildHovering
     content
-      .environment(\.originalQuoteInlineReveal, highlighted)
+      .environment(\.originalQuoteInlineReveal, highlighted || pinsQuote)
       .onPreferenceChange(RecapNestedHoverKey.self) { isChildHovering = $0 }
       .padding(.vertical, Tokens.V1.Space.s2xs)
       // 浅底向两侧各外扩一格，不占正文宽度：行宽仍按封顶值折行。
       .background {
         RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
-          .fill(highlighted ? hoverFill : .clear)
+          .fill(highlighted ? Tokens.V1.Color.rowHover : .clear)
           .padding(.horizontal, -Tokens.V1.Space.xs)
       }
       .onHover { isHovering = $0 }
       .preference(key: RecapNestedHoverKey.self, value: hovering)
       .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: highlighted)
   }
-
-  private var hoverFill: Color {
-    switch surface {
-    case .page: Tokens.V1.Color.recapHover
-    case .conclusion: Tokens.V1.Color.recapHoverInConclusion
-    }
-  }
 }
 
 extension View {
-  func recapHoverHighlight(id: String? = nil) -> some View { modifier(RecapHoverHighlight(hoverID: id)) }
+  func recapHoverHighlight(id: String? = nil, pinsQuote: Bool = false) -> some View {
+    modifier(RecapHoverHighlight(hoverID: id, pinsQuote: pinsQuote))
+  }
 
   /// 有探针名才挂：标记、标签按需带标识，没有就不留空标识。
   @ViewBuilder

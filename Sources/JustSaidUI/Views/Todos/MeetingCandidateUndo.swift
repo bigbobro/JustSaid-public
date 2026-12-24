@@ -237,6 +237,29 @@ extension TodoPageModel {
     if !candidateWritable { recoveryRetirements += retired }
   }
 
+  /// 重新读到一份修订号更低的文件：同步换进了另一台电脑的内容，以它为准，不再等那笔没对上的撤销。
+  /// 不推定撤没撤成：盘上没有那条待办，表单那一行才放开重存；更高版本上签发的撤销一律作废。
+  func adoptRollback(_ state: TodoState) {
+    // 文件不见时读到的是空表，下限没跟着放低，不算倒退。
+    guard state.revision >= store.minimumRevision else { return }
+    let pending = pendingCandidateUndo
+    func issuedLater(_ target: CandidateUndoTarget) -> Bool {
+      max(target.addition.revision, store.retirement(for: target.addition)?.revision ?? 0) > state.revision
+    }
+    if (pending?.revision ?? 0) > state.revision || (pending?.targets ?? []).contains(where: issuedLater)
+      || recoveryRetirements.contains(where: { $0.revision > state.revision })
+    {
+      for target in pending?.targets ?? [] {
+        if !state.todos.contains(where: { $0.id == target.todo.id }) { unlockUndoneLine(target) }
+        removeReceiptTarget(target)
+      }
+      pendingCandidateUndo = nil
+      recoveryRetirements = []
+      cleanError = nil
+    }
+    for target in candidateReceipt?.targets ?? [] where issuedLater(target) { removeReceiptTarget(target) }
+  }
+
   /// 未知结果必须先读盘核对，不能让常规的台账刷新把缺档空表写成「已恢复」。
   func settleCandidateUndo(
     _ targets: [CandidateUndoTarget], minimumRevision: Int, current: TodoSnapshot?

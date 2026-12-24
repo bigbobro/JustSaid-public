@@ -3,6 +3,7 @@ import JustSaidCore
 import SwiftUI
 
 // 2026-08-20 批4 拆分:自 ProviderSettingsView.swift 机械迁出,零行为变更。
+/// 弹层里的一个字段：标签在上，框高 32。
 struct LabeledField<Content: View>: View {
   let label: String
   /// 传入被编辑的值:它一变就说明已经落盘了,旁边闪一下「已保存」。
@@ -12,9 +13,7 @@ struct LabeledField<Content: View>: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       HStack(spacing: Tokens.V1.Space.xs) {
-        Text(label)
-          .font(Tokens.V1.Text.strong.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+        SettingsFieldLabel(label)
         if let savedTrigger {
           SavedFlashLabel(trigger: savedTrigger)
         }
@@ -23,10 +22,21 @@ struct LabeledField<Content: View>: View {
         .textFieldStyle(.plain)
         .font(Tokens.V1.Text.body.font)
         .padding(.horizontal, Tokens.V1.Space.xs)
-        .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlLg, alignment: .leading)
+        .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.control, alignment: .leading)
         .modifier(V1FormSurface())
         .accessibilityLabel(label)
     }
+  }
+}
+
+/// 字段和密钥行共用的标签。
+private struct SettingsFieldLabel: View {
+  let text: String
+
+  init(_ text: String) { self.text = text }
+
+  var body: some View {
+    Text(text).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink2)
   }
 }
 
@@ -145,7 +155,7 @@ struct EffectiveConfigurationRow: View {
   }
 }
 
-/// 密钥行：已保存时只显示徽章 + 末四位；点“更改”才重新露出输入框（密钥永不回显全文）。
+/// 密钥行：标签在上。已保存时只写一行灰字和末四位；点“更改”才重新露出输入框（密钥永不回显全文）。
 /// 保存失败保留草稿与输入框，并就地给出钥匙串失败原因；成功才清草稿收起。
 struct SecretRow: View {
   let label: String
@@ -163,28 +173,22 @@ struct SecretRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      HStack(spacing: Tokens.V1.Space.xs) {
-        Text(label)
-          .font(Tokens.V1.Text.strong.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-
-        Spacer(minLength: Tokens.V1.Space.xs)
-        if summary == .loading {
-          ProgressView().controlSize(.small)
-        } else if isSaved && !isEditing {
-          HStack(spacing: Tokens.V1.Space.sm) {
-            Label("已保存 ····\(summary.suffix ?? "")", systemImage: "checkmark.shield.fill")
-              .font(Tokens.V1.Text.label.font)
-              .foregroundStyle(Tokens.V1.Color.accent)
-            Button("更改") {
-              saveError = nil
-              isEditing = true
-            }
-            .buttonStyle(.plain)
-            .font(Tokens.V1.Text.strong.font)
-            .foregroundStyle(Tokens.V1.Color.accent)
-            .runtimeAccessibilityIdentifier(identifierPrefix.map { "\($0).change" } ?? "")
+      SettingsFieldLabel(label)
+      if summary == .loading {
+        ProgressView().controlSize(.small)
+      } else if isSaved && !isEditing {
+        HStack(spacing: Tokens.V1.Space.sm) {
+          Text("已保存 ····\(summary.suffix ?? "")")
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+          Button("更改") {
+            saveError = nil
+            isEditing = true
           }
+          .buttonStyle(.plain)
+          .font(Tokens.V1.Text.meta.font.weight(.semibold))
+          .foregroundStyle(Tokens.V1.Color.accent)
+          .runtimeAccessibilityIdentifier(identifierPrefix.map { "\($0).change" } ?? "")
         }
       }
       if summary != .loading && (!isSaved || isEditing) {
@@ -193,8 +197,9 @@ struct SecretRow: View {
           SecureField("粘贴密钥", text: $draft)
             .focused($isKeyFocused)
             .textFieldStyle(.plain)
+            .font(Tokens.V1.Text.body.font)
             .padding(.horizontal, Tokens.V1.Space.xs)
-            .padding(.vertical, Tokens.V1.Space.xs)
+            .frame(minHeight: Tokens.V1.Size.control)
             .modifier(V1FormSurface())
             .accessibilityLabel(label)
           Button("保存") {
@@ -273,38 +278,88 @@ public enum ConnectionTestState: Equatable, Sendable {
   case recovery(LLMRecoveryAdvice)
 
   var isRunning: Bool { self == .running }
+}
 
-  public var isFailure: Bool {
-    if case .failed = self { return true }
-    if case .recovery = self { return true }
-    return false
+/// 测的是什么：四态画法一样,措辞不同。
+public enum ConnectionTestKind: Equatable, Sendable {
+  /// 大模型探针:发一条短请求。
+  case llm
+  /// 会后精转(豆包):只查询一次,不建任务。
+  case recognition
+  /// 对象存储自检。
+  case storage
+
+  /// 测试中那一行:在做什么、最多等多久。识别没有现成的句子,按钮已经写着「测试中…」。
+  fileprivate var runningText: String? {
+    switch self {
+    case .llm: return "正在测试，最多等 30 秒。"
+    case .recognition: return nil
+    case .storage: return "正在检查，最多等 15 秒。"
+    }
   }
 
-  /// 设置页表单里的结果整行宽:失败时是一段处理建议,塞不进控件行。
-  /// 措辞与 `ConnectionTestRow` 的四态一致,只是压成一行。
-  public var settingsNote: String? {
-    switch self {
+  fileprivate func successTitle(latency: Int) -> String {
+    self == .llm ? "连接成功 · \(latency) ms" : "连接成功"
+  }
+
+  /// 通过后放进悬停提示的话:模型的回话,或连上的是哪个存储。读屏也念。
+  package func successTip(reply: String) -> String {
+    self == .llm && !reply.isEmpty ? "模型回话：\(reply)" : reply
+  }
+}
+
+/// 「测试连接」的结果,各处同一种画法。一律靠左,左缘和行名对齐,换状态不左右跳:
+/// 组头按钮的放组说明下、第一行上,行内按钮的放那一行的说明下。没测过什么都不画。
+struct ConnectionTestResult: View {
+  let state: ConnectionTestState
+  let kind: ConnectionTestKind
+
+  var body: some View {
+    switch state {
     case .idle:
-      return nil
+      EmptyView()
     case .running:
-      return "正在发一条最短的英文问句，等模型回话…最多等 30 秒。"
-    case .succeeded(let latency, let preview):
-      return "短请求通过 · \(latency) ms；不代表长输入、推理或纪要格式已验证。模型回话：\(preview)"
-    case .recovery(let advice): return advice.message
+      if let text = kind.runningText {
+        Text(text)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    case .succeeded(let latency, let reply):
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        Image(systemName: "checkmark")
+          .font(Tokens.V1.Text.micro.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+        // 只说成功，不写没测什么：写了反而让人去想那要怎么测。
+        Text(kind.successTitle(latency: latency))
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+      }
+      .contentShape(Rectangle())
+      .accessibilityElement(children: .combine)
+      .accessibilityValue(kind.successTip(reply: reply))
+      .help(kind.successTip(reply: reply))
+      .runtimeAccessibilityIdentifier(
+        "settings.connection-test.success", probeLabel: kind.successTip(reply: reply))
+    case .recovery(let advice):
+      LLMRecoveryNotice(advice: advice)
     case .failed(let message):
-      // Legacy/storage descriptions keep their existing path.
-      return message
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .font(Tokens.V1.Text.micro.font)
+        // 旧描述沿用；新 LLM 失败只显示安全投影。
+        Text(message)
+          .font(Tokens.V1.Text.meta.font)
+          .fixedSize(horizontal: false, vertical: true)
+          .textSelection(.enabled)
+      }
+      .foregroundStyle(Tokens.V1.Color.warn)
+      .accessibilityElement(children: .combine)
     }
   }
 }
 
-/// 测试连接文案:LLM 探针与对象存储 HEAD 自检共用四态行,措辞不同。
-public enum ConnectionTestKind: Equatable, Sendable {
-  case llm
-  case storage
-}
-
-/// 渠道编辑器里的「测试连接」一行:按钮 + 结果。
+/// 弹层里的「测试连接」:按钮,下面是结果。
 ///
 /// 公开是为了让 `UIHierarchyVerification` 能把成功/失败/进行中三态直接摆出来布局,
 /// 而不必真的发一次网络请求(红线:验证不做真实云端调用)。
@@ -325,63 +380,12 @@ public struct ConnectionTestRow: View {
 
   public var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      HStack(spacing: Tokens.V1.Space.xs) {
-        Button(state.isRunning ? "测试中…" : "测试连接") {
-          action?()
-        }
-        .buttonStyle(.v1Outline)
-        .disabled(state.isRunning || action == nil)
-        if state.isRunning {
-          BreathingDots()
-        }
+      Button(state.isRunning ? "测试中…" : "测试连接") {
+        action?()
       }
-      resultView
-    }
-  }
-
-  @ViewBuilder
-  private var resultView: some View {
-    switch state {
-    case .idle:
-      EmptyView()
-    case .running:
-      Text(
-        kind == .storage
-          ? "正在检查对象存储连接…最多等 15 秒。"
-          : "正在发一条最短的英文问句，等模型回话…最多等 30 秒。"
-      )
-      .font(Tokens.V1.Text.label.font)
-      .foregroundStyle(Tokens.V1.Color.ink3)
-    case .succeeded(let latency, let preview):
-      HStack(alignment: .top, spacing: Tokens.V1.Space.s2xs) {
-        Image(systemName: "checkmark.circle.fill")
-          .font(Tokens.V1.Text.label.font)
-          .foregroundStyle(Tokens.V1.Color.accent)
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-          Text(kind == .storage ? "连接成功" : "连接成功 · \(latency) ms")
-            .font(Tokens.V1.Text.strong.font)
-            .foregroundStyle(Tokens.V1.Color.accent)
-          Text(kind == .storage ? preview : "仅验证短请求，不代表长输入、推理或纪要格式已验证。模型回话：\(preview)")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-      }
-      .accessibilityElement(children: .combine)
-    case .recovery(let advice):
-      LLMRecoveryNotice(advice: advice)
-    case .failed(let message):
-      HStack(alignment: .top, spacing: Tokens.V1.Space.s2xs) {
-        Image(systemName: "exclamationmark.triangle.fill")
-          .font(Tokens.V1.Text.label.font)
-        // 旧描述沿用；新 LLM 失败只显示安全投影。
-        Text(message)
-          .font(Tokens.V1.Text.meta.font)
-          .fixedSize(horizontal: false, vertical: true)
-          .textSelection(.enabled)
-      }
-      .foregroundStyle(Tokens.V1.Color.warn)
-      .accessibilityElement(children: .combine)
+      .buttonStyle(.v1Outline)
+      .disabled(state.isRunning || action == nil)
+      ConnectionTestResult(state: state, kind: kind)
     }
   }
 }

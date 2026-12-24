@@ -136,7 +136,10 @@ public struct KeychainStore: ProviderSecretStore, Sendable {
   }
 
   /// 设置写入必须用磁盘原包做比较。普通 load 既可能读到旧缓存，又可能迁移独立项。
-  func commitVerified(_ changes: [String: String?], candidates: Set<String>) throws {
+  /// `purging` 是删渠道时要彻底删掉的账户：总包写后读回没了，再删同名的旧独立项并核实。
+  func commitVerified(
+    _ changes: [String: String?], candidates: Set<String>, purging: Set<String> = []
+  ) throws {
     state.lock.lock()
     defer { state.lock.unlock() }
     if case .success(let bundle) = state.cached { state.previousBundle.withLock { $0 = bundle } }
@@ -162,14 +165,30 @@ public struct KeychainStore: ProviderSecretStore, Sendable {
       }
       return values
     }
+    /// 不取内容，只看独立项还在不在。
+    func deleteLegacyItem(_ account: String) throws {
+      let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+        kSecAttrAccount as String: account,
+      ]
+      let status = security.delete(query as CFDictionary)
+      guard status == errSecSuccess || status == errSecItemNotFound else {
+        throw KeychainError.unexpectedStatus(status)
+      }
+      let left = security.copyMatching(
+        query.merging([kSecReturnData as String: false]) { _, new in new } as CFDictionary, nil)
+      guard left == errSecItemNotFound else { throw KeychainError.unexpectedStatus(left) }
+    }
     let old = try freshBundle()
     let legacy = try legacyValues(missingFrom: old)
     var expected = old
     for (account, value) in changes { expected[account] = value }
     do {
-      try writeBundle(expected)
+      // 总包里本来就没有要删的，就不写：没有总包时也不会平白建一个空的。
+      if purging.isEmpty || expected != old { try writeBundle(expected) }
       let actual = try freshBundle()
       guard actual == expected else { throw PostMeetingSettingsChanged() }
+      for account in purging.sorted() { try deleteLegacyItem(account) }
       // 删除槽不允许再经同名旧项恢复，发布时会持久化禁回退标记。
       let after = try legacyValues(missingFrom: actual)
       for account in candidates where changes[account] == nil {

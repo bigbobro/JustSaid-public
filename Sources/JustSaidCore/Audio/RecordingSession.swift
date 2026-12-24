@@ -280,7 +280,16 @@ public final class RecordingSession: ObservableObject {
   @Published public private(set) var currentLanguage: MeetingLanguage?
   /// 本场速记引擎能否会中换语种(`LiveLanguageSwitching`)。不能时会中只读,改选只管下一场。
   @Published public private(set) var canSwitchLanguageLive = false
-  @Published public private(set) var issue: RecordingSessionIssue?
+  @Published public private(set) var issue: RecordingSessionIssue? {
+    didSet {
+      isIssueAcknowledged = false
+      isIssueClosed = false
+    }
+  }
+  /// 系统框的「知道了」点过了。只管那个框不再弹；`issue` 和红条留到下一次开始。
+  @Published public private(set) var isIssueAcknowledged = false
+  /// 失败红条的 × 点过了，各页一起收起。只管显示，不影响补写和会议状态；下一次失败换了 `issue` 再出现。
+  @Published public private(set) var isIssueClosed = false
   @Published public private(set) var liveSegments: [TranscriptSegment] = []
   /// 系统声行的说话人标注，按行身份另存，不改 `liveSegments` 和 jsonl。没有的行显示「对方」。
   /// 只在本场有说话人时间线时才有值（local-speaker-diarization 票 03）。
@@ -337,6 +346,9 @@ public final class RecordingSession: ObservableObject {
   @Published public private(set) var legHealth: [CaptureLeg: CaptureLegHealth] = [:]
   /// 录音中电脑睡眠的整场暂停;nil = 没有暂停。相位仍是 `recording`。
   @Published public private(set) var sleepPause: SleepPauseState?
+  /// 本场录音从某处起没存上(写入器停写)。只用来提醒,不改采集、不触发重建;写入器不会恢复,
+  /// 所以出现后一直留到下一场开始。
+  @Published public private(set) var saveFailure: RecordingSaveFailure?
 
   private let store: MeetingStore
   private let systemAudioCapture: any SystemAudioCapturing
@@ -508,6 +520,15 @@ public final class RecordingSession: ObservableObject {
   /// 废弃路径删目录前必须收敛它:重载下该任务可被推迟进删除窗口,atomic 写
   /// completeness.json 与 removeItem 互撞 → 废弃失败(08-20 高负载 3/30 实证)。
   private var pendingCompletenessScan: Task<Void, Never>?
+  /// 盘不在或盘满时结束的会议,终态等能写时补写(`saveEndingWhenPossible`)。
+  /// 键是会议 id:废弃一场只停它自己的,不动前一场还没补上的。
+  private var pendingEndingSaves: [UUID: (directory: URL, task: Task<Void, Never>)] = [:]
+  /// 终态还在等补写的会议目录。中断修复要跳过它们:补写会盖掉别人在这期间写的状态。
+  public var directoriesAwaitingEndingSave: [URL] { pendingEndingSaves.values.map(\.directory) }
+  /// 终态补写成功的会议目录。会议库据此重读,不用离开再进。
+  public let endingSaved = PassthroughSubject<URL, Never>()
+  /// 建会到两路开始采集隔了几秒。录音文件从采集开始算,会议计时从建会算。
+  private var captureLeadSeconds: TimeInterval = 0
 
   /// 看门狗单路记账(仅监测任务读写,MainActor 串行)。
   private struct LegWatchState {
@@ -918,6 +939,7 @@ public final class RecordingSession: ObservableObject {
     issue = nil
     inMeetingFailures.reset()
     partialCaptureNotice = nil
+    saveFailure = nil
     currentRecord = nil
     currentMeetingID = nil
     currentMeetingDirectory = nil
@@ -969,6 +991,9 @@ public final class RecordingSession: ObservableObject {
     }
 
     do {
+      trace.begin(stage: "storage")
+      guard store.isStorageReachable() else { throw MeetingStorageUnavailable() }
+      logStartupStage("storage")
       guard desiredMicrophoneTarget != nil else {
         throw AudioCaptureError.microphoneUnavailable(microphoneDirectoryFailure ?? "没有可用的麦克风输入")
       }
@@ -1105,6 +1130,7 @@ public final class RecordingSession: ObservableObject {
 
       let sessionEpochHostTime = hostClock()
       self.sessionEpochHostTime = sessionEpochHostTime
+      captureLeadSeconds = meetingElapsed(at: Date())
       // mic 子阶段并入同一条轨迹;回调在 captureQueue 上同步触发,
       // 失败 flush 之后的同世代迟到上报由 trace 记为 late 行。
       let microphoneStageObserver: MicrophoneStartStageObserver = {
@@ -1311,7 +1337,9 @@ public final class RecordingSession: ObservableObject {
       return false
     }
     let directory = currentRecord?.paths.directory ?? currentMeetingDirectory
+    let meetingID = currentMeetingID
     await stop()
+    if let meetingID { pendingEndingSaves.removeValue(forKey: meetingID)?.task.cancel() }
     // 票 25:会话状态必须在 stop() 返回后、下一个 await 之前清完。stop() 在终态转移之后
     // 没有挂起点,所以从 completed/failed 到 idle 在同一段同步代码里完成,`start()` 插不进来。
     // 下面等落盘期间相位已经是 idle,用户可以开新的一场;等完以后这里只删本场捕获的
@@ -1328,6 +1356,7 @@ public final class RecordingSession: ObservableObject {
     speakerLabeler = LiveSpeakerLabeler()
     liveSpeakerLabels = [:]
     issue = nil
+    saveFailure = nil
     transition(to: .idle, reason: .discarded)
     // 竞态收敛(08-20 高负载实证「废弃动作返回失败」,da39ab6 引入):stop 尾部
     // 派发的完备度落盘必须彻底退出,删目录才不会与它的 atomic 写互撞。
@@ -1392,6 +1421,9 @@ public final class RecordingSession: ObservableObject {
     async let systemAudioStop = stopCaptureLeg(.systemAudio)
     let (microphoneError, systemAudioError) = await (microphoneStop, systemAudioStop)
     let captureStoppedAt = Date()
+    updateSaveFailure(
+      stopErrors: [.microphone: microphoneError, .systemAudio: systemAudioError],
+      stoppedAt: endingSleepPause?.sleptAt ?? stopRequestedAt)
     if confirmedIdleTail, systemAudioError == nil, var scope = systemScope,
       scope.record.mode == .perApp
     {
@@ -1454,8 +1486,12 @@ public final class RecordingSession: ObservableObject {
     var fatalError: Error? = bothLegsFailed ? (microphoneError ?? systemAudioError) : nil
     let finalStatus: MeetingStatus = bothLegsFailed ? .failed : .completed
 
-    do {
-      currentRecord = try store.updateStatus(
+    let saveEnding = {
+      [
+        store, captureLossStats, finalLiveEchoCancellationStatistics, captureInterruptions,
+        finalLiveTranscriberRecord
+      ] in
+      try store.updateStatus(
         finalStatus,
         endedAt: endedAt,
         captureLossStats: captureLossStats,
@@ -1466,8 +1502,12 @@ public final class RecordingSession: ObservableObject {
         speakerDiarization: speakerSummary,
         for: record
       )
+    }
+    do {
+      currentRecord = try saveEnding()
     } catch {
       fatalError = fatalError ?? error
+      saveEndingWhenPossible(saveEnding, of: record)
     }
     if let endingSleepPause {
       sleepPause = nil
@@ -1497,9 +1537,14 @@ public final class RecordingSession: ObservableObject {
 
     if let fatalError {
       transition(to: .failed, reason: .stopFailed)
-      let issue = Self.makeIssue(fatalError, action: "结束录音")
+      let issue =
+        if !bothLegsFailed {
+          RecordingSaveFailure.endingNotSavedIssue
+        } else {
+          saveFailure?.endedIssue ?? Self.makeIssue(fatalError, action: "结束录音")
+        }
       self.issue = issue
-      logger.error("结束录音失败：\(issue.message, privacy: .public)")
+      logger.error("结束录音失败：\(fatalError.localizedDescription, privacy: .public)")
     } else {
       transition(to: .completed, reason: .stopCompleted)
       // 黄条与会议库标记取同一份口径 `CaptureGapSummary`(2026-12-07):只写单路缺失和
@@ -1549,6 +1594,29 @@ public final class RecordingSession: ObservableObject {
     onMeetingEnded?(record.metadata.id, memoryContext)
   }
 
+  /// 终态没写进 meeting.json(盘不在、盘满或只读)时再试,直到写成:先隔 1 秒,每次加倍,最多隔 30 秒。
+  /// 不补写的话会议库一直当这场还在录,盘接回后也不能转写,要等下次启动的中断修复。
+  private func saveEndingWhenPossible(
+    _ save: @escaping () throws -> MeetingRecord, of record: MeetingRecord
+  ) {
+    let id = record.metadata.id
+    let task = Task { [weak self, logger] in
+      var delay = 1
+      while (try? await Task.sleep(for: .seconds(delay))) != nil {
+        guard (try? save()) != nil else {
+          delay = min(delay * 2, 30)
+          logger.notice("会议终态还写不进去，\(delay, privacy: .public) 秒后再试：\(record.paths.directory.path, privacy: .public)")
+          continue
+        }
+        logger.notice("会议终态已补写")
+        self?.pendingEndingSaves[id] = nil
+        self?.endingSaved.send(record.paths.directory)
+        return
+      }
+    }
+    pendingEndingSaves[id] = (record.paths.directory, task)
+  }
+
   /// 诊断账本每场一行(引擎、Pro 接手与改用、三个完成点),落在 `diagnosticsRoot`。留痕不挡散会。
   private func recordLiveEngineLedger(
     meetingID: UUID,
@@ -1577,8 +1645,13 @@ public final class RecordingSession: ObservableObject {
     }
   }
 
+  /// 收起系统框，不清 `issue`：红条还要说明录音存到哪里。
   public func dismissIssue() {
-    issue = nil
+    isIssueAcknowledged = true
+  }
+
+  public func closeIssue() {
+    isIssueClosed = true
   }
 
   /// 只暂停麦克风内容。采集路继续推进并写等长静音，系统声完全不受影响。
@@ -2879,12 +2952,56 @@ public final class RecordingSession: ObservableObject {
   private func sampleLegHealthOnce() async -> Bool {
     // 睡眠暂停把这个循环取消:醒来后的那次采样不得把暂停段当停摆。
     guard phase == .recording, sleepPause == nil, !Task.isCancelled else { return false }
+    updateSaveFailure()
     for leg in CaptureLeg.allCases {
       await sampleLeg(leg)
       // rebuild 的 await 期间可能已开始 stop 或睡眠暂停;逐路复查再继续。
       guard phase == .recording, sleepPause == nil, !Task.isCancelled else { return false }
     }
     return true
+  }
+
+  /// 哪一路的写入器停写了、从会议第几秒起。看门狗每次采样读一次采集侧记下的错误,不碰音频回调;
+  /// 查目录能不能到达只在新发现停写时做一次。结束时再补上收尾才暴露的(没有会中时刻,按结束那一刻算)。
+  private func updateSaveFailure(
+    stopErrors: [CaptureLeg: (any Error)?] = [:], stoppedAt: Date = Date()
+  ) {
+    var starts = saveFailure?.starts ?? [:]
+    var reason = saveFailure?.reason
+    for leg in CaptureLeg.allCases where starts[leg] == nil {
+      let recorded =
+        leg == .microphone
+        ? microphoneCapture.recordingWriteFailure : systemAudioCapture.recordingWriteFailure
+      var failure = recorded
+      if failure == nil, let stopError = stopErrors[leg] ?? nil,
+        case IncrementalM4AWriterError.assetWriter = stopError
+      {
+        failure = (stopError, stoppedAt)
+      }
+      guard let failure else { continue }
+      // 往前取:按录音文件的时间算,再减去停写时正在写、进不了文件的那一段。宁可少说,不多说。
+      starts[leg] = max(
+        0,
+        (meetingElapsed(at: failure.at) - captureLeadSeconds - IncrementalM4AWriter.fragmentSeconds)
+          .rounded(.down))
+      let found: RecordingSaveFailure.Reason =
+        if RecordingSaveFailure.isOutOfDiskSpace(failure.error) {
+          .diskFull
+        } else if !store.isStorageReachable() {
+          .diskDisconnected
+        } else {
+          .other
+        }
+      // 先发现的一路可能只看到笼统错误;后一路给出具体原因就换成它。
+      if reason == nil || reason == .other { reason = found }
+      appendCaptureDiagnostic(
+        event: "audioLeg.writeFailed", leg: leg, outcome: "failure", error: failure.error)
+      logger.error(
+        "\(leg.displayName, privacy: .public)写入器停写：\(failure.error.localizedDescription, privacy: .public)"
+      )
+    }
+    guard let reason, starts.count != saveFailure?.starts.count else { return }
+    saveFailure = RecordingSaveFailure(reason: reason, starts: starts)
   }
 
   private func sampleLeg(_ leg: CaptureLeg) async {
@@ -4173,10 +4290,28 @@ public final class RecordingSession: ObservableObject {
     }
 
     // B2(2026-10-08):磁盘写满是能确认的原因,单独给办法。
-    if isOutOfDiskSpace(error) {
+    if RecordingSaveFailure.isOutOfDiskSpace(error) {
       return RecordingSessionIssue(
         title: "\(action)失败",
         message: "磁盘空间不足，录音写不进去了。\n\n清理出空间后重新开始录制；已写下的录音会保留在会议目录。",
+        settingsDestination: nil,
+        cause: .session
+      )
+    }
+
+    if RecordingSaveFailure.isReadOnlyVolume(error) {
+      return RecordingSessionIssue(
+        title: "\(action)失败",
+        message: RecordingSaveFailure.readOnlyVolumeMessage,
+        settingsDestination: nil,
+        cause: .session
+      )
+    }
+
+    if error is MeetingStorageUnavailable {
+      return RecordingSessionIssue(
+        title: "\(action)失败",
+        message: RecordingSaveFailure.storageUnavailableMessage,
         settingsDestination: nil,
         cause: .session
       )
@@ -4188,21 +4323,6 @@ public final class RecordingSession: ObservableObject {
       settingsDestination: nil,
       cause: .capture
     )
-  }
-
-  /// 只认系统给出的「空间不足」错误码,沿 underlying 链往下找;不解析错误文字。
-  private static func isOutOfDiskSpace(_ error: Error) -> Bool {
-    var current: NSError? = error as NSError
-    var depth = 0
-    while let nsError = current, depth < 4 {
-      if nsError.domain == NSCocoaErrorDomain, nsError.code == NSFileWriteOutOfSpaceError {
-        return true
-      }
-      if nsError.domain == NSPOSIXErrorDomain, nsError.code == Int(ENOSPC) { return true }
-      current = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
-      depth += 1
-    }
-    return false
   }
 }
 

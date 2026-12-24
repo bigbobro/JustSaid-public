@@ -286,7 +286,11 @@ def _provenance_fragments() -> tuple[re.Pattern[str], ...]:
             "(?i)" + "|".join((re.escape(real_stock), *real_stock_english))
         ),
         re.compile("|".join(artifact)),
-        re.compile(r"\d{4}-\d{2}-\d{2}-" + subject_word + r"-\d+"),
+        # The tail is a counter on older directories and eight hex digits of
+        # the session id on newer ones.
+        re.compile(
+            r"\d{4}-\d{2}-\d{2}-" + subject_word + r"-(?:\d+|[0-9a-f]{8}(?![0-9A-Za-z]))"
+        ),
         re.compile(re.escape(data_root) + "/" + segment + "/" + segment),
     )
 
@@ -1253,6 +1257,15 @@ def run_self_test() -> int:
             encoding="utf-8",
         )
 
+        # A newer directory name on its own, its code starting with a letter.
+        (root / "session-code.txt").write_text(
+            "1999-01-02-" + "\u4f1a\u8bae" + "-ab12cd34\n", encoding="utf-8"
+        )
+        # An older one on its own, with the counter tail.
+        (root / "session-counter.txt").write_text(
+            "1999-01-02-" + "\u4f1a\u8bae" + "-7\n", encoding="utf-8"
+        )
+
         # The same note written in English, split the same way and carrying no
         # session-directory name or store path, so the only thing that can
         # catch it is the co-occurrence across the two comment lines.  The
@@ -1384,6 +1397,8 @@ def run_self_test() -> int:
         require_line("provenance-english.swift", 1, {"REAL_DATA_PROVENANCE"})
         require_line("provenance-english.swift", 2, {"REAL_DATA_PROVENANCE"})
         require_line("provenance-english-store.swift", 1, {"REAL_DATA_PROVENANCE"})
+        require("session-code.txt", {"REAL_DATA_PROVENANCE"})
+        require("session-counter.txt", {"REAL_DATA_PROVENANCE"})
         require("benign-annotations.swift", set())
         require("benign-english.swift", set())
         _run_containment_self_test()

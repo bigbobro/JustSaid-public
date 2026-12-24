@@ -8,7 +8,7 @@ import OSLog
 public struct QuitConfirmation: Equatable, Sendable {
   public let title: String
   public let message: String
-  /// 默认按钮(回车),点了不退出。另一颗固定是「退出」。
+  /// 默认按钮(回车,Esc 也是它),点了不退出。另一颗固定是「退出」。
   public let keepButton: String
 
   /// 正在开始或录制时按录音问;正在停止、「结束会议」收尾或补充记录还在写时按保存问;其余不问。
@@ -56,9 +56,13 @@ public struct QuitConfirmation: Equatable, Sendable {
   func ask(
     reply: @escaping @MainActor (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
   ) -> NSApplication.TerminateReply {
+    let escape = EscapeKeyMonitor()
     AppUpdateInteraction.runModalOffMainQueue(forceActivation: true) {
-      makeAlert()
+      let alert = makeAlert()
+      escape.clickFirstButton(of: alert)
+      return alert
     } completion: { response in
+      escape.remove()
       let quit = response == .alertSecondButtonReturn
       Self.logger.info("quit confirmation answered: quit=\(quit, privacy: .public)")
       reply(quit)

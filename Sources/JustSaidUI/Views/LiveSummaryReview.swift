@@ -1,6 +1,86 @@
 import JustSaidCore
 import SwiftUI
 
+enum LiveReading {
+  /// 句末时码离正文多远。
+  static let timeGap = Tokens.V1.Space.xs + Tokens.V1.Space.s3xs
+
+  @MainActor private static var rooms: [CGFloat: NSImage] = [:]
+
+  /// 句末的空位。同样宽的共用一张空图：每次都新建的话，没变的句子也会被当成改过，整行重排。
+  @MainActor static func room(width: CGFloat) -> Image {
+    let image = rooms[width] ?? NSImage(size: NSSize(width: width, height: 1))
+    rooms[width] = image
+    return Image(nsImage: image)
+  }
+}
+
+/// 一句话，时码紧跟在最后一个字后面，折行时也是。
+/// 句末留一个和时码一样宽的空位参与折行，再把 `tail`（原来那颗按钮）放到空位上；放不下时空位自己换到下一行。
+/// 并排放（HStack）做不到：折行的文字占满整块宽度，时码会被推到右边。
+struct SentenceWithTail<Sentence: View, Tail: View>: View {
+  let text: Text
+  /// 第一次排版前先按这个时码估宽，量到以后用实际宽度。
+  let time: String
+  @ViewBuilder let sentence: (Text) -> Sentence
+  @ViewBuilder let tail: () -> Tail
+  @State private var measured: CGFloat?
+
+  private var tailWidth: CGFloat {
+    measured ?? ceil(
+      (time as NSString).size(withAttributes: [
+        .font: NSFont.monospacedSystemFont(ofSize: Tokens.V1.Text.timecode.size, weight: .regular)
+      ]).width)
+  }
+
+  var body: some View {
+    let room = LiveReading.room(width: LiveReading.timeGap + tailWidth)
+    sentence(Text("\(text)\(Text(room))"))
+      .overlayPreferenceValue(Text.LayoutKey.self) { layouts in
+        GeometryReader { geometry in
+          if let placed = layouts.last, let line = placed.layout.last, let slot = line.last {
+            let origin = geometry[placed.origin]
+            // 空位自己换到下一行时从行首排起，不留前面那点间隔。
+            let x = origin.x + (line.count == 1
+              ? slot.typographicBounds.rect.minX : slot.typographicBounds.rect.maxX - tailWidth)
+            let baseline = origin.y + line.origin.y
+            ZStack(alignment: .topLeading) {
+              Color.clear.allowsHitTesting(false)
+              tail()
+                .fixedSize()
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { measured = $0 }
+                .alignmentGuide(.leading) { _ in -x }
+                .alignmentGuide(.top) { $0[.firstTextBaseline] - baseline }
+            }
+          }
+        }
+      }
+  }
+}
+
+/// 同上，句末是能回跳转写的时间；时间跳不了时只画句子。
+struct SentenceWithAnchor<Sentence: View>: View {
+  let text: Text
+  /// 读屏念的句子，不带句末的空位。
+  let spoken: String
+  let anchor: TranscriptAnchor?
+  let onJump: ((TimeInterval) -> Void)?
+  @ViewBuilder let sentence: (Text) -> Sentence
+  @Environment(\.meetingClockUsesHours) private var usesHours
+
+  var body: some View {
+    if let anchor, TranscriptAnchorButton.canRender(anchor, onJump: onJump) {
+      SentenceWithTail(text: text, time: MeetingClock.label(anchor, usesHours: usesHours)) {
+        sentence($0).accessibilityLabel(spoken)
+      } tail: {
+        TranscriptAnchorButton(anchor: anchor, onJump: onJump)
+      }
+    } else {
+      sentence(text)
+    }
+  }
+}
+
 /// 时间记录属于整轮小结，不把快总结里的每一句冒充为逐字引文。
 struct LiveMomentList: View {
   static let readingSpace = "live-moment-column"
@@ -53,16 +133,11 @@ struct LiveMomentList: View {
           }
           .foregroundStyle(Tokens.V1.Color.content)
           .frame(maxWidth: .infinity, alignment: .leading)
-          if selection == moment.id {
-            Image(systemName: "arrow.up.right")
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.accent)
-          }
         }
         .padding(Tokens.V1.Space.sm)
         .background(
-          selection == moment.id ? Tokens.V1.Color.paper2 : .clear,
-          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md, style: .continuous))
+          selection == moment.id ? Tokens.V1.Color.rowHover : .clear,
+          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
         .overlay(alignment: .leading) {
           if selection == moment.id {
             Capsule().fill(Tokens.V1.Color.accent)
@@ -71,7 +146,7 @@ struct LiveMomentList: View {
           }
         }
         .contentShape(Rectangle())
-        .hoverRowBackground(cornerRadius: Tokens.V1.Radius.md)
+        .hoverRowBackground(cornerRadius: Tokens.V1.Radius.sm)
       }
       .buttonStyle(.plain)
       .accessibilityAddTraits(selection == moment.id ? [.isSelected] : [])
@@ -105,6 +180,7 @@ struct MeetingProgressView: View {
   let showTopic: (UUID) -> Void
   let showDiagram: (LiveDiagramTarget) -> Void
   @State private var expanded = false
+  @Environment(\.liveColumns) private var columns
   @Environment(\.textScale) private var textScale
   @Environment(\.liveReferenceNames) private var names
   @Environment(\.meetingClockUsesHours) private var usesHours
@@ -185,27 +261,37 @@ struct MeetingProgressView: View {
   @ViewBuilder
   var body: some View {
     let progress = entries
+    let charts = diagrams
     if !progress.isEmpty {
+      // 窗口很矮时只留标题一行，要看再展开。
+      let folded = columns.isShort ? 0 : 3
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
           Text("整场进展")
             .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
             .foregroundStyle(Tokens.V1.Color.ink)
-          Spacer()
-          if progress.count > 3 {
-            Button(expanded ? "收起" : "全部 \(progress.count) 个话题") { expanded.toggle() }
-              .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+          if columns.isShort {
+            Text("\(progress.count)")
+              .font(Tokens.V1.Text.meta.font.monospacedDigit())
+              .foregroundStyle(Tokens.V1.Color.ink3)
+          }
+          Spacer(minLength: 0)
+          if progress.count > folded {
+            LiveFoldButton(
+              title: expanded ? "收起" : columns.isShort ? "展开" : "全部 \(progress.count) 个话题",
+              isExpanded: expanded
+            ) { expanded.toggle() }
+              .runtimeAccessibilityIdentifier("cockpit.progress.toggle")
           }
         }
-        ForEach(progress.prefix(expanded ? progress.count : 3)) { entry in
+        ForEach(progress.prefix(expanded ? progress.count : folded)) { entry in
           progressLine(entry)
         }
       }
-      .padding(.top, Tokens.V1.Space.lg)
+      .padding(.bottom, charts.isEmpty ? Tokens.V1.Space.lg : Tokens.V1.Space.sm)
       .runtimeAccessibilityIdentifier("cockpit.progress")
     }
 
-    let charts = diagrams
     if !charts.isEmpty {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
         Text("图表").font(Tokens.V1.Text.meta.font.weight(.medium))
@@ -220,56 +306,73 @@ struct MeetingProgressView: View {
             }
             .font(Tokens.V1.Text.meta.font.weight(.medium))
             .foregroundStyle(Tokens.V1.Color.ink2)
+            .frame(minHeight: Tokens.V1.Size.controlSm)
+            .contentShape(Rectangle())
           }
-          .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+          .buttonStyle(.textAction)
           .help("\(chart.topic) · \(chart.title)")
           .runtimeAccessibilityIdentifier("cockpit.visualization.\(chart.id.topic).\(chart.id.index)")
         }
         if charts.count > 2 {
-          Menu("全部 \(charts.count) 张") {
+          Menu {
             ForEach(charts) { chart in
               Button("\(chart.topic) · \(chart.title)") { showDiagram(chart.id) }
             }
+          } label: {
+            HStack(spacing: Tokens.V1.Space.s2xs) {
+              Text("全部 \(charts.count) 张")
+              Image(systemName: "chevron.down").font(Tokens.V1.Text.micro.font)
+            }
+            .font(Tokens.V1.Text.meta.font.weight(.medium))
+            .foregroundStyle(Tokens.V1.Color.accent)
+            .contentShape(Rectangle())
           }
-          .menuStyle(.borderlessButton)
+          .menuStyle(.button)
+          .buttonStyle(.textAction)
+          .menuIndicator(.hidden)
           .fixedSize()
         }
         Spacer(minLength: 0)
       }
-      .padding(.top, Tokens.V1.Space.sm)
+      .padding(.bottom, Tokens.V1.Space.lg)
       .runtimeAccessibilityIdentifier("cockpit.visualizations")
     }
   }
 
   private func progressLine(_ entry: Entry) -> some View {
     let bullet = entry.bullet
-    return HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+    let content = bullet.text.renderingSpeakers(names)
+    let time = MeetingClock.label(seconds: entry.source.transcriptAnchor, usesHours: usesHours)
+    return SentenceWithTail(text: Text(content.attributedString()), time: time) { text in
       Button { showTopic(entry.id) } label: {
-        RichText(bullet.text.renderingSpeakers(names))
+        text
           .readingText(size: textScale.size(Tokens.V1.Text.body.size))
           .foregroundStyle(Tokens.V1.Color.content)
           .fixedSize(horizontal: false, vertical: true)
           .multilineTextAlignment(.leading)
-          .frame(maxWidth: .infinity, alignment: .leading)
           .contentShape(Rectangle())
           .hoverRowBackground(cornerRadius: Tokens.V1.Radius.sm)
       }
       .buttonStyle(.plain)
+      .accessibilityLabel(content.plainText)
       .help("查看分段小结 · \(MeetingTranscriptSnapshot.renderSpeakerReferences(entry.topic, names: names))")
       .runtimeAccessibilityIdentifier("cockpit.progress.topic.\(entry.id)")
-      if let status = progressStatus(bullet) {
-        SummaryMarkerBadge(kind: status)
+    } tail: {
+      HStack(alignment: .firstTextBaseline, spacing: LiveReading.timeGap) {
+        if let status = progressStatus(bullet) {
+          SummaryMarkerBadge(kind: status)
+        }
+        Button { onJump(entry.source.transcriptAnchor) } label: {
+          Text(time)
+            .font(Tokens.V1.Text.timecode.font)
+            .foregroundStyle(Tokens.V1.Color.accent)
+        }
+        .buttonStyle(.plain)
+        .help("查看原话")
+        .runtimeAccessibilityIdentifier("cockpit.progress.source.\(entry.id)")
       }
-      Button { onJump(entry.source.transcriptAnchor) } label: {
-        Text(MeetingClock.label(seconds: entry.source.transcriptAnchor, usesHours: usesHours))
-          .font(Tokens.V1.Text.timecode.font)
-          .foregroundStyle(Tokens.V1.Color.accent)
-      }
-      .buttonStyle(.plain)
-      .help("查看原话")
-      .fixedSize()
-      .runtimeAccessibilityIdentifier("cockpit.progress.source.\(entry.id)")
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private func progressStatus(_ bullet: SummaryBullet) -> SummaryAnnotationKind? {
@@ -282,5 +385,28 @@ struct MeetingProgressView: View {
       return .revision
     }
     return nil
+  }
+}
+
+/// 小节标题行右端的展开、收起：墨青字加箭头。
+struct LiveFoldButton: View {
+  let title: String
+  let isExpanded: Bool
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        Text(title)
+        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+          .font(Tokens.V1.Text.micro.font)
+          .accessibilityHidden(true)
+      }
+      .font(Tokens.V1.Text.meta.font.weight(.medium))
+      .foregroundStyle(Tokens.V1.Color.accent)
+      .contentShape(Rectangle())
+      .fixedSize()
+    }
+    .buttonStyle(.textAction)
   }
 }

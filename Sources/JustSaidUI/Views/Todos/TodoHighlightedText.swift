@@ -17,7 +17,7 @@ struct TodoHighlightedText: View {
       let upper = AttributedString.Index(range.upperBound, within: result)
     {
       result[lower..<upper].foregroundColor = Tokens.V1.Color.accent
-      result[lower..<upper].backgroundColor = Tokens.V1.Color.accentSoft
+      result[lower..<upper].backgroundColor = Tokens.V1.Color.searchHit
       start = range.upperBound
     }
     return result

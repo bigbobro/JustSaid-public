@@ -125,9 +125,6 @@ public enum NoticeLevel: Sendable {
   var textColor: SwiftUI.Color {
     self == .interrupt ? Tokens.V1.Color.onRec : Tokens.V1.Color.ink
   }
-
-  /// 打断级整宽压在顶栏之下,不留圆角也不留边距——它不是并列的一件事,是拦路的。
-  var isFullBleed: Bool { self == .interrupt }
 }
 
 /// 提示条的两档疏密。`.regular` 是页面级提示；`.compact` 给表单里、栏里的细带
@@ -137,9 +134,11 @@ public enum NoticeDensity: Sendable {
   case compact
 }
 
-/// 正文一律 `color-ink`，只有图标带级别色。整条封顶 `notice-max-w`，打断级仍整宽。
-/// 按钮默认跟在文字后面隔 `space-md`（ui-polish B-10、E-05）。栏内可用 `actionsBelowText`
-/// 将操作移到正文下方，与正文左缘对齐。
+/// 正文一律 `color-ink`，只有图标带级别色。条和所在的列同宽，左右边距由放它的页面给。
+///
+/// 常规档：文字折行，动作跟在文字后面隔 `space-md`，这一行放不下就整颗换到下一行；
+/// 动作都是 26 高，调用处只选描边（第一个）或安静（第二个）。打断级是标题和原因两行。
+/// 紧凑档不换行、最宽 `notice-max-w`，栏内可用 `actionsBelowText` 将操作移到正文下方，与正文左缘对齐。
 public struct NoticeShell<Trailing: View>: View {
   let level: NoticeLevel
   let systemImage: String
@@ -147,8 +146,14 @@ public struct NoticeShell<Trailing: View>: View {
   let detail: String?
   let density: NoticeDensity
   let actionsBelowText: Bool
+  let actionsAtEdge: Bool
+  let edgeToEdge: Bool
+  let onClose: (() -> Void)?
   @ViewBuilder var trailing: () -> Trailing
 
+  /// `actionsAtEdge` 只管紧凑档：动作贴条的右缘，文字占满其余宽度。
+  /// `edgeToEdge` 只给会中的打断条：整宽压在首行下面，不留圆角。
+  /// `onClose` 只管常规档：条的右端加一枚 ×。只给已经发生、用户看过就够的事。
   public init(
     level: NoticeLevel,
     systemImage: String,
@@ -156,6 +161,9 @@ public struct NoticeShell<Trailing: View>: View {
     detail: String? = nil,
     density: NoticeDensity = .regular,
     actionsBelowText: Bool = false,
+    actionsAtEdge: Bool = false,
+    edgeToEdge: Bool = false,
+    onClose: (() -> Void)? = nil,
     @ViewBuilder trailing: @escaping () -> Trailing
   ) {
     self.level = level
@@ -164,67 +172,217 @@ public struct NoticeShell<Trailing: View>: View {
     self.detail = detail
     self.density = density
     self.actionsBelowText = actionsBelowText
+    self.actionsAtEdge = actionsAtEdge
+    self.edgeToEdge = edgeToEdge
+    self.onClose = onClose
     self.trailing = trailing
   }
 
-  private var isCompact: Bool { density == .compact }
-  private var textStyle: Tokens.V1.TextStyle { isCompact ? Tokens.V1.Text.meta : Tokens.V1.Text.body }
-  private var rowSpacing: CGFloat { isCompact ? Tokens.V1.Space.xs : Tokens.V1.Space.sm }
-
-  private var cornerRadius: CGFloat {
-    if level.isFullBleed { return 0 }
-    return isCompact ? Tokens.V1.Radius.sm : Tokens.V1.Radius.md
+  public var body: some View {
+    Group {
+      if density == .compact { compactRow } else { regularRow }
+    }
+    .background(level.background, in: RoundedRectangle(cornerRadius: cornerRadius))
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .contain)
   }
 
-  @ViewBuilder private var message: some View {
+  private var cornerRadius: CGFloat {
+    if edgeToEdge { return 0 }
+    return density == .compact ? Tokens.V1.Radius.sm : Tokens.V1.Radius.md
+  }
+
+  private var regularRow: some View {
+    HStack(alignment: .top, spacing: NoticeMetrics.iconSpacing) {
+      icon(Tokens.V1.Text.body)
+        // 图标占固定宽，条外的展开内容和「还有 N 条提示」按 `NoticeMetrics.textInset` 对齐文字。
+        .frame(width: NoticeMetrics.iconWidth, height: Tokens.V1.Size.controlSm)
+      // 打断级的标题和原因是一件，动作跟在它后面。
+      NoticeFlow(messageCount: level == .interrupt || detail == nil ? 1 : 2) {
+        if level == .interrupt {
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+            Text(text).font(Tokens.V1.Text.strong.font)
+            if let detail { Text(detail).font(Tokens.V1.Text.meta.font) }
+          }
+          .padding(.vertical, Tokens.V1.Space.s2xs)
+        } else {
+          Text(text)
+          if let detail {
+            Text(detail).font(Tokens.V1.Text.meta.font).foregroundStyle(level.textColor.opacity(0.7))
+          }
+        }
+        trailing().environment(\.v1ControlHeight, Tokens.V1.Size.controlSm)
+      }
+      if let onClose {
+        Spacer(minLength: 0)
+        Button(action: onClose) {
+          Image(systemName: "xmark").font(.system(size: Tokens.V1.Text.micro.size, weight: .semibold))
+        }
+        .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm).tint(level.textColor))
+        .help("关闭")
+        .accessibilityLabel("关闭")
+        .runtimeAccessibilityIdentifier("notice.close")
+      }
+    }
+    .font(Tokens.V1.Text.body.font)
+    .foregroundStyle(level.textColor)
+    .padding(.horizontal, edgeToEdge ? Tokens.V1.Space.lg : NoticeMetrics.padding)
+    .padding(.vertical, Tokens.V1.Space.xs)
+    .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.noticeMinHeight, alignment: .leading)
+    // 所在的列高度不够时，让正文去缩，条不能压扁。
+    .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private var compactRow: some View {
+    HStack(alignment: actionsBelowText ? .firstTextBaseline : .center, spacing: Tokens.V1.Space.xs) {
+      icon(Tokens.V1.Text.meta)
+      if actionsBelowText {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+          compactMessage
+          trailing()
+        }
+      } else if actionsAtEdge {
+        compactMessage.layoutPriority(1)
+        Spacer(minLength: 0)
+        HStack(spacing: Tokens.V1.Space.xs) { trailing() }.fixedSize()
+      } else {
+        compactMessage
+        // 内边距加在按钮组外面:直接挂在多颗按钮上会每颗各加一份,按钮之间也成了 space-md。
+        // 字到第一颗 space-md,按钮之间仍是行内间距(收尾修补,#492 评审实测 12 变 16)。
+        if Trailing.self != EmptyView.self {
+          HStack(spacing: Tokens.V1.Space.xs) { trailing() }
+            .padding(.leading, Tokens.V1.Space.md - Tokens.V1.Space.xs)
+        }
+      }
+    }
+    .font(Tokens.V1.Text.meta.font)
+    .padding(.horizontal, Tokens.V1.Space.xs)
+    .padding(.vertical, Tokens.V1.Space.s2xs)
+    .frame(
+      maxWidth: Tokens.V1.Size.readingMeasure, minHeight: Tokens.V1.Size.controlSm,
+      alignment: .leading)
+  }
+
+  @ViewBuilder private var compactMessage: some View {
     Text(text)
       .foregroundStyle(level.textColor)
       .fixedSize(horizontal: false, vertical: true)
     if let detail {
       Text(detail)
-        .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(level.textColor.opacity(0.7))
         .fixedSize()
     }
   }
 
-  public var body: some View {
-    HStack(alignment: actionsBelowText ? .firstTextBaseline : .center, spacing: rowSpacing) {
-      Image(systemName: systemImage)
-        .font(.system(size: textStyle.size))
-        .foregroundStyle(level.iconColor)
-        .accessibilityHidden(true)
-      if actionsBelowText {
-        VStack(alignment: .leading, spacing: rowSpacing) {
-          message
-          trailing()
-        }
-      } else {
-        message
-        // 内边距加在按钮组外面:直接挂在多颗按钮上会每颗各加一份,按钮之间也成了 space-md。
-        // 字到第一颗 space-md,按钮之间仍是行内间距(收尾修补,#492 评审实测 12 变 16)。
-        if Trailing.self != EmptyView.self {
-          HStack(spacing: rowSpacing) { trailing() }
-            .padding(.leading, Tokens.V1.Space.md - rowSpacing)
-        }
+  private func icon(_ style: Tokens.V1.TextStyle) -> some View {
+    Image(systemName: systemImage)
+      .font(.system(size: style.size))
+      .foregroundStyle(level.iconColor)
+      .accessibilityHidden(true)
+  }
+}
+
+/// 常规档提示条的几何。
+enum NoticeMetrics {
+  static let padding = Tokens.V1.Space.sm
+  static let iconWidth = Tokens.V1.Size.railIcon
+  static let iconSpacing = Tokens.V1.Space.xs
+  /// 条的左缘到文字左缘。
+  static let textInset = padding + iconWidth + iconSpacing
+}
+
+extension HorizontalAlignment {
+  private enum NoticeText: AlignmentID {
+    static func defaultValue(in context: ViewDimensions) -> CGFloat { context[.leading] }
+  }
+
+  /// 提示条里一件东西的字从哪儿开始。没有框的按钮自带内距，字比左缘靠里。
+  static let noticeText = HorizontalAlignment(NoticeText.self)
+}
+
+/// 提示条里的文字和动作：从左往右排，这一行剩下的宽放不下就整件换到下一行；
+/// 只有自己就比整行宽的（长文字）才折行。
+private struct NoticeFlow: Layout {
+  /// 前几件是文字；第一颗动作离文字 `space-md`，其余间隔 `space-sm`。
+  let messageCount: Int
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let rows = rows(width: proposal.width ?? .infinity, subviews: subviews)
+    return CGSize(
+      width: rows.map(\.width).max() ?? 0,
+      height: rows.map(\.height).reduce(0, +) + CGFloat(max(0, rows.count - 1)) * Tokens.V1.Space.xs)
+  }
+
+  func placeSubviews(
+    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) {
+    var y = bounds.minY
+    for row in rows(width: bounds.width, subviews: subviews) {
+      for item in row.items {
+        subviews[item.index].place(
+          at: CGPoint(x: bounds.minX + item.x, y: y + row.height / 2), anchor: .leading,
+          proposal: ProposedViewSize(item.size))
       }
+      y += row.height + Tokens.V1.Space.xs
     }
-    .font(textStyle.font)
-    .padding(
-      .horizontal,
-      level.isFullBleed ? Tokens.V1.Space.lg : (isCompact ? Tokens.V1.Space.xs : Tokens.V1.Space.sm)
-    )
-    .padding(.vertical, isCompact ? Tokens.V1.Space.s2xs : Tokens.V1.Space.xs)
-    .frame(
-      minHeight: isCompact ? Tokens.V1.Size.controlSm : Tokens.V1.Size.control + Tokens.V1.Space.xs,
-      alignment: .leading
-    )
-    .frame(
-      maxWidth: level.isFullBleed ? .infinity : Tokens.V1.Size.noticeMaxWidth, alignment: .leading
-    )
-    .background(level.background, in: RoundedRectangle(cornerRadius: cornerRadius))
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .contain)
+  }
+
+  private struct Row {
+    var items: [(index: Int, x: CGFloat, size: CGSize)] = []
+    var width: CGFloat = 0
+    /// 单行文字也按 26 高的控件排，图标、文字和按钮才在同一中线。
+    var height: CGFloat = Tokens.V1.Size.controlSm
+  }
+
+  private func rows(width: CGFloat, subviews: Subviews) -> [Row] {
+    var rows = [Row()]
+    for index in subviews.indices {
+      let ideal = subviews[index].sizeThatFits(.unspecified)
+      let textInset = subviews[index].dimensions(in: .unspecified)[.noticeText]
+      let gap = index == messageCount ? Tokens.V1.Space.md : Tokens.V1.Space.sm
+      var x = rows[rows.count - 1].items.isEmpty ? 0 : rows[rows.count - 1].width + gap
+      if x > 0, x + ideal.width > width {
+        rows.append(Row())
+        x = -textInset
+      }
+      let size =
+        ideal.width > width
+        ? subviews[index].sizeThatFits(ProposedViewSize(width: width, height: nil)) : ideal
+      rows[rows.count - 1].items.append((index, x, size))
+      rows[rows.count - 1].width = x + size.width
+      // 折行文字上下各补一点，第一行仍和图标、和单行时同一中线。
+      let inset = max(0, Tokens.V1.Size.controlSm - ideal.height)
+      rows[rows.count - 1].height = max(rows[rows.count - 1].height, size.height + inset)
+    }
+    return rows
+  }
+}
+
+/// 页面上并列的几条提示：条间 `space-xs`。一条都没有时不占位；有时上面留 4、下面留 8。
+struct NoticeStack: Layout {
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let heights = heights(width: proposal.width, subviews: subviews).filter { $0 > 0 }
+    guard !heights.isEmpty else { return CGSize(width: proposal.width ?? 0, height: 0) }
+    let width = proposal.width ?? subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
+    return CGSize(
+      width: width,
+      height: Tokens.V1.Space.s2xs + heights.reduce(0, +)
+        + CGFloat(heights.count) * Tokens.V1.Space.xs)
+  }
+
+  func placeSubviews(
+    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
+  ) {
+    var y = bounds.minY + Tokens.V1.Space.s2xs
+    for (subview, height) in zip(subviews, heights(width: bounds.width, subviews: subviews)) {
+      subview.place(
+        at: CGPoint(x: bounds.minX, y: y), proposal: ProposedViewSize(width: bounds.width, height: height))
+      if height > 0 { y += height + Tokens.V1.Space.xs }
+    }
+  }
+
+  private func heights(width: CGFloat?, subviews: Subviews) -> [CGFloat] {
+    subviews.map { $0.sizeThatFits(ProposedViewSize(width: width, height: nil)).height }
   }
 }
 
@@ -303,8 +461,7 @@ public struct DegradedBanner: View {
   @ViewBuilder
   private func retryButton(_ action: @escaping () -> Void) -> some View {
     let button = Button("重试", action: action)
-      .buttonStyle(.textAction)
-      .fontWeight(.semibold)
+      .buttonStyle(.v1Outline)
     if let retryIdentifier {
       button.runtimeAccessibilityIdentifier(retryIdentifier)
     } else {
@@ -438,13 +595,6 @@ struct BreathingDots: View {
   }
 }
 
-/// 旧胶囊按钮的名字，在定义处改成 V1 画法（ui-polish E-03）：`toolbarPill` 是描边按钮，
-/// `toolbarPillAccent` 是这一屏的主按钮（`color-primary` 实底）。调用处随各区域票改成 v1 名。
-extension ButtonStyle where Self == V1ButtonStyle {
-  static var toolbarPill: V1ButtonStyle { .v1Outline }
-  static var toolbarPillAccent: V1ButtonStyle { .v1Primary }
-}
-
 /// 纯文字动作按钮的悬停态:没有描边 chrome 的文字按钮(横幅动作、行内「重试」)
 /// 扫过加下划线,120ms easeOut,按压降不透明度——下划线不增布局尺寸,
 /// 横幅高度断言不受影响。有 chrome 的用 V1 按钮,纯文字的用这个。
@@ -463,8 +613,7 @@ struct TextActionHoverStyle: ButtonStyle {
 
     var body: some View {
       configuration.label
-        // 批4:自定义样式没有系统置灰,禁用态用不透明度表达(原 .bordered 的系统行为等价)。
-        .opacity(isEnabled ? 1 : 0.45)
+        .modifier(DisabledInk())
         .underline(isHighlighted)
         .opacity(configuration.isPressed ? 0.7 : 1)
         .onHover { isHovering = $0 }
@@ -501,8 +650,7 @@ struct IconHoverButtonStyle: ButtonStyle {
 
     var body: some View {
       configuration.label
-        .opacity(isEnabled ? 1 : 0.45)
-        .foregroundStyle(isHighlighted ? hover : base)
+        .foregroundStyle(.control(isHighlighted ? hover : base))
         .opacity(configuration.isPressed ? 0.7 : 1)
         .onHover { isHovering = $0 }
         .animation(
@@ -762,43 +910,6 @@ struct HorizontalOverflowViewport<Content: View>: View {
   }
 }
 
-/// 「来自」溯源标签（`.src` / `.src.on`）。
-struct SourceTagLabel: View {
-  var isActive: Bool = false
-
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var isHovering = false
-
-  /// 已展开时描边本就是强调色，不再叠悬停；未展开时鼠标扫过描边微亮，
-  /// 告诉用户「这个小标签是能点开看原文的」。
-  private var strokeColor: Color {
-    if isActive {
-      return Tokens.Color.acLine
-    }
-    return isHovering ? Tokens.Color.hoverStroke : Tokens.Color.line
-  }
-
-  var body: some View {
-    HStack(spacing: Tokens.Spacing.hairline) {
-      Text(isActive ? "来自 · 溯源" : "来自")
-      Image(systemName: "arrow.up.right")
-        .font(.system(size: Tokens.FontSize.glyphMicro, weight: .bold))
-    }
-    .font(.system(size: Tokens.FontSize.badge, weight: isActive ? .semibold : .regular))
-    .foregroundStyle(isActive ? Tokens.Color.ac : Tokens.Color.ink3)
-    .padding(.horizontal, Tokens.Spacing.xxs)
-    .padding(.vertical, Tokens.Spacing.hairline)
-    .background(
-      Capsule().fill(isActive ? Tokens.Color.acSoft : Color.clear)
-    )
-    .overlay(
-      Capsule().stroke(strokeColor, lineWidth: 1)
-    )
-    .onHover { isHovering = $0 }
-    .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
-  }
-}
-
 /// 「图表」章节标记（`.vzt`）。
 struct ChapterVisualizationTag: View {
   var body: some View {
@@ -835,131 +946,5 @@ struct TranscriptAnchorChip: View {
       .underline(isHovering)
       .onHover { isHovering = $0 }
     .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
-  }
-}
-
-/// 区块计数徽章(2026-08-21 批5):9.5 bold acSoft 胶囊,全 app 同画法。
-/// `quiet` 给「空」一类非数字标记,几何同、色降到 ink4/cardWash。
-struct SectionCountBadge: View {
-  let label: String
-  var quiet: Bool = false
-
-  init(value: Int) {
-    self.label = "\(value)"
-    self.quiet = false
-  }
-
-  init(label: String, quiet: Bool = false) {
-    self.label = label
-    self.quiet = quiet
-  }
-
-  var body: some View {
-    Text(label)
-      .font(.system(size: Tokens.FontSize.badge, weight: .bold))
-      .foregroundStyle(quiet ? Tokens.Color.ink3 : Tokens.Color.acDeep)
-      .padding(.horizontal, Tokens.Spacing.xxs)
-      .padding(.vertical, Tokens.Spacing.hairline)
-      .background(
-        Capsule().fill(quiet ? Tokens.Color.cardWash : Tokens.Color.acSoft)
-      )
-      .overlay(
-        Capsule().stroke(quiet ? Tokens.Color.line : Tokens.Color.acLine, lineWidth: 1)
-      )
-  }
-}
-
-/// 区块头(2026-08-21 批5):11 semibold ink3,chrome 不跟 textScale。
-struct SectionHeaderRow: View {
-  let title: String
-  var count: Int? = nil
-  var subtitle: String? = nil
-  var subtitleIdentifier: String? = nil
-
-  var body: some View {
-    // 卡头:标题是深色小标题,计数与副题一起贴右内缘,不是标题旁边的徽章。
-    // 原来标题用 ink3 小字 + 紧贴的计数圆圈,一屏几张卡下来分不出哪是标题哪是内容。
-    HStack(spacing: Tokens.V1.Space.xs) {
-      Text(title)
-        .font(Tokens.V1.Text.heading.font)
-        .foregroundStyle(Tokens.V1.Color.ink)
-      Spacer(minLength: Tokens.V1.Space.sm)
-      if let subtitle, !subtitle.isEmpty {
-        Text(subtitle)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .modifier(OptionalIdentifier(subtitleIdentifier))
-      }
-      if let count {
-        Text("\(count) 项")
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .monospacedDigit()
-      }
-    }
-  }
-}
-
-private struct OptionalIdentifier: ViewModifier {
-  let identifier: String?
-  init(_ identifier: String?) { self.identifier = identifier }
-  func body(content: Content) -> some View {
-    if let identifier {
-      content.runtimeAccessibilityIdentifier(identifier)
-    } else {
-      content
-    }
-  }
-}
-
-/// 带字形的描边动作钮（转写「回到最新」）。画法就是 `.v1Outline` 加字形（ui-polish E-03）。
-public struct OutlineActionButton: View {
-  public let icon: String
-  public let title: String
-  public var keyboardShortcut: KeyboardShortcut?
-  public let action: () -> Void
-
-  public init(
-    icon: String,
-    title: String,
-    keyboardShortcut: KeyboardShortcut? = nil,
-    action: @escaping () -> Void
-  ) {
-    self.icon = icon
-    self.title = title
-    self.keyboardShortcut = keyboardShortcut
-    self.action = action
-  }
-
-  public var body: some View {
-    let button = Button(action: action) {
-      Label(title, systemImage: icon)
-    }
-    .buttonStyle(.v1Outline)
-
-    if let keyboardShortcut {
-      button.keyboardShortcut(keyboardShortcut)
-    } else {
-      button
-    }
-  }
-}
-
-extension View {
-  /// surface2 输入井/嵌板(2026-08-20 批2 收编三处同形手写:control 圆角 surface2 底 + surface2Line 描边)。
-  public func insetPanel() -> some View {
-    background(RoundedRectangle(cornerRadius: Tokens.Radius.control).fill(Tokens.Color.surface2))
-      .overlay(
-        RoundedRectangle(cornerRadius: Tokens.Radius.control).stroke(
-          Tokens.Color.surface2Line, lineWidth: 1)
-      )
-  }
-
-  /// 卡片外壳(批2 收编同形手写:card 底 + card 圆角 + line 描边;阴影语义各站点自带)。
-  public func cardShell() -> some View {
-    background(Tokens.Color.card, in: RoundedRectangle(cornerRadius: Tokens.Radius.card))
-      .overlay(
-        RoundedRectangle(cornerRadius: Tokens.Radius.card).stroke(Tokens.Color.line, lineWidth: 1)
-      )
   }
 }

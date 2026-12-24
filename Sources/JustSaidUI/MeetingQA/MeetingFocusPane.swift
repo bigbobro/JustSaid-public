@@ -10,14 +10,22 @@ struct FocusEditorRequest: Identifiable {
 struct MeetingFocusPane: View {
   @Environment(\.textScale) private var textScale
   @ObservedObject var controller: MeetingFocusController
+  /// 问答那一路缺什么。缺着时不能添加,已有的照样能读。
+  let missingSetup: LLMRecoveryAdvice?
+  let paths: MeetingPaths?
   let onJump: (TimeInterval) -> Void
   let edit: (FocusEditorRequest) -> Void
 
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      if let message = controller.message {
+      if let missingSetup {
+        LLMRecoveryNotice(advice: missingSetup, paths: paths, affectedArea: "还不能整理")
+      }
+      // 更新失败的原因上面已经说了,不再说一遍;没存上、没读出是另一回事,照样写。
+      if let message = controller.message, missingSetup == nil || message != MeetingFocusController.updateFailed {
         HStack {
           Text(message).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.warn)
+            .runtimeAccessibilityIdentifier("focus.message", probeLabel: message)
           if controller.current != nil {
             Button("重试") { controller.retry() }.buttonStyle(.v1Quiet)
           }
@@ -43,12 +51,17 @@ struct MeetingFocusPane: View {
           }
           .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
           .accessibilityLabel("切换视角")
+          RecapTypeTag(label: "实验")
           Spacer(minLength: 0)
           Button { edit(FocusEditorRequest()) } label: { Image(systemName: "plus") }
-            .buttonStyle(.v1Icon).help("添加视角").accessibilityLabel("添加视角")
+            .buttonStyle(.v1Icon).disabled(missingSetup != nil)
+            .help("添加视角").accessibilityLabel("添加视角")
         }
-        FocusReadingSession(controller: controller, item: item, onJump: onJump).id(item.id)
-        Divider()
+        .frame(minHeight: Tokens.V1.Size.controlLg)
+        FocusReadingSession(
+          controller: controller, item: item,
+          stalled: missingSetup != nil || controller.message == MeetingFocusController.updateFailed,
+          onJump: onJump).id(item.id)
         HStack(spacing: Tokens.V1.Space.s2xs) {
           Text("不随会议包导出")
             .font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
@@ -62,25 +75,36 @@ struct MeetingFocusPane: View {
           }
           .buttonStyle(.v1Icon).help("管理视角").accessibilityLabel("管理视角")
         }
+        .frame(height: Tokens.V1.Size.stripHeight)
+        .overlay(alignment: .top) {
+          // 底行贴栏底，线通到两边。
+          Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+            .padding(.horizontal, -Tokens.V1.Space.md)
+        }
       } else {
         ScrollView {
           VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-            Image(systemName: "scope").foregroundStyle(Tokens.V1.Color.accent)
-            Text("你想从什么角度看这场会？").font(Tokens.V1.Text.heading.font)
+            HStack(spacing: Tokens.V1.Space.xs) {
+              Text("你想从什么角度看这场会？").font(Tokens.V1.Text.heading.font)
+              RecapTypeTag(label: "实验")
+            }
             Text("从会议开始回看，后续有新内容时继续整理。")
               .readingText(size: textScale.size(Tokens.V1.Text.body.size)).foregroundStyle(Tokens.V1.Color.ink2)
             Button("添加视角") { edit(FocusEditorRequest()) }
-              .buttonStyle(.v1Primary)
+              .buttonStyle(.v1Outline)
+              .disabled(missingSetup != nil)
               .runtimeAccessibilityIdentifier("focus.add")
           }
           .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.vertical, Tokens.V1.Space.lg)
+          .padding(.vertical, Tokens.V1.Space.sm)
         }
       }
     }
     .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.vertical, Tokens.V1.Space.sm)
+    .padding(.top, Tokens.V1.Space.xs)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    // 前置条件的浅底在这一栏要换一种，不然和栏底几乎同色。
+    .environment(\.isOnPanel, true)
     .runtimeAccessibilityIdentifier("focus.pane")
   }
 }
@@ -90,6 +114,8 @@ private struct FocusReadingSession: View {
   @Environment(\.meetingClockUsesHours) private var usesHours
   @ObservedObject var controller: MeetingFocusController
   let item: MeetingFocus
+  /// 没配好，或上一轮没更新成。
+  let stalled: Bool
   let onJump: (TimeInterval) -> Void
   @State private var reading: MeetingFocus?
   @State private var held: UUID?
@@ -130,7 +156,7 @@ private struct FocusReadingSession: View {
         ScrollView {
           MeetingFocusReader(
             item: visible, archived: false, onJump: onJump, held: $held,
-            awaitingJudgment: awaitingJudgment)
+            awaitingJudgment: awaitingJudgment || (stalled && controller.neverOrganized(item.id)))
             .id(item.id)
         }
         .onChange(of: held) { _, _ in proxy.scrollTo(item.id, anchor: .top) }
@@ -183,11 +209,13 @@ struct MeetingFocusEditor: View {
         if !topics.isEmpty {
           Text("本场话题").font(Tokens.V1.Text.strong.font)
           ForEach(topics.suffix(3)) { topic in
+            // 点了会填进输入框，写普通编号，不带昵称。
+            let title = MeetingTranscriptSnapshot.renderSpeakerReferences(topic.title, names: [:])
             Button {
-              draft = topic.title
+              draft = title
             } label: {
               HStack {
-                Text(topic.title).lineLimit(1)
+                Text(title).lineLimit(1)
                 Spacer()
                 Image(systemName: "plus")
               }.contentShape(Rectangle())
@@ -227,9 +255,7 @@ struct MeetingFocusEditor: View {
     .font(Tokens.V1.Text.meta.font)
     .padding(Tokens.V1.Space.lg)
     .frame(width: Tokens.V1.Size.meetingEditorWidth)
-    .onAppear {
-      draft = request.draft
-      focused = true
-    }
+    .onAppear { draft = request.draft }
+    .focusedOnAppear($focused)
   }
 }

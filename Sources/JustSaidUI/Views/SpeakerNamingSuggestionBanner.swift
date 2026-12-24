@@ -21,7 +21,7 @@ public enum SpeakerNamingSuggestionRow: Identifiable, Equatable {
 }
 
 extension [SpeakerNamingSuggestionRow] {
-  /// 未决预填条数(08-20 naming-first R4):「生成纪要」弹窗提示与「完整转写」页签
+  /// 未决预填条数(08-20 naming-first R4):「生成纪要」确认框与「完整转写」页签
   /// 状态点共用这一口径,与建议横幅同一份规则结算(`MeetingLibraryModel.
   /// namingSuggestionRows`),不另起数据源。只数 `.prefill`——冲突行只提示,
   /// 不占「可认名」条数;弱证据行在规则层就不产出。
@@ -36,35 +36,19 @@ extension [SpeakerNamingSuggestionRow] {
   }
 }
 
-/// 「生成纪要」确认弹窗里的未决认名提示行(08-20 naming-first R4 拍板②,方案已评审):
-/// 有未决预填建议时提示「先认名可让纪要更准」并给〔去认名〕入口(跳完整转写页签)。
-/// 显隐收在本视图内(verification 红线 6):0 条时整行不存在,弹窗 message 无条件实例化。
-/// headless 弹不出 confirmationDialog,本视图提为 public 由 UIHierarchy 单独摆页做
-/// 在场/空态正反断言(章节目录/溯源弹层同一处理),调用点接线另由源码断言钉死。
-public struct MinutesDialogNamingHint: View {
-  let pendingCount: Int
-  let onGoNaming: () -> Void
+/// 证据在栏里不垫底，文字和昵称框左缘对齐；悬停底向两边多出 8。
+private struct NamingEvidenceHover: ViewModifier {
+  @Environment(\.isEnabled) private var isEnabled
+  @State private var isHovering = false
 
-  public init(pendingCount: Int, onGoNaming: @escaping () -> Void) {
-    self.pendingCount = pendingCount
-    self.onGoNaming = onGoNaming
-  }
-
-  public var body: some View {
-    if pendingCount > 0 {
-      HStack(spacing: Tokens.Spacing.xs) {
-        Text("有 \(pendingCount) 条认名建议未处理，先认名可让纪要更准")
-          .font(.system(size: Tokens.FontSize.ui))
-          .foregroundStyle(Tokens.Color.ink2)
-        Button("去认名") {
-          onGoNaming()
-        }
-        .buttonStyle(.textAction)
-        .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-        .help("跳到「完整转写」页签处理认名建议")
+  func body(content: Content) -> some View {
+    content
+      .background {
+        RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+          .fill(isHovering && isEnabled ? V1SecondaryPanelRowSurface.hoverFill : .clear)
+          .padding(.horizontal, -Tokens.V1.Space.xs)
       }
-      .runtimeAccessibilityIdentifier("library.minutes-dialog.naming-hint")
-    }
+      .onHover { isHovering = $0 }
   }
 }
 
@@ -87,6 +71,8 @@ struct SpeakerNamingSuggestionBanner: View {
   var source: String? = nil
   /// 昵称框有未提交草稿时「采纳」置灰，标识加 `.disabled`。默认不变。
   var adoptDisabled = false
+  /// 名字对不上时的证据默认折起，免得把下面的操作推出去。
+  @State private var showsConflictEvidence = false
 
   var body: some View {
     if !rows.isEmpty {
@@ -106,7 +92,7 @@ struct SpeakerNamingSuggestionBanner: View {
 
   private func prefillRow(_ suggestion: SpeakerNameSuggestion) -> some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      // 问句本身要看得全。栏只有 300 宽,长名字必须能折行,不能截成「发言人 2 →…」。
+      // 问句本身要看得全。长名字必须能折行,不能截成「发言人 2 →…」。
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Text("\(suggestion.label) → \(suggestion.name)？")
           .font(Tokens.V1.Text.label.font)
@@ -157,31 +143,49 @@ struct SpeakerNamingSuggestionBanner: View {
     evidences: [SpeakerNameSuggestion]
   ) -> some View {
     let names = Array(NSOrderedSet(array: evidences.map(\.name)).compactMap { $0 as? String })
-    let resolved = resolve?(evidences) ?? []
+    let title = "「\(label)」有 \(names.count) 个候选名字，对不上"
     return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
-        Image(systemName: "questionmark.circle")
-          .font(.system(size: Tokens.V1.Text.meta.size))
-          .foregroundStyle(Tokens.V1.Color.warn)
-          .accessibilityHidden(true)
-        Text("「\(label)」有 \(names.count) 个候选名字，对不上")
-          .font(Tokens.V1.Text.label.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
-      Text("会上有人这么叫过他：\(names.joined(separator: "、"))。自己挑一个填进下面的名字框。")
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-      if resolved.isEmpty {
-        ForEach(evidences, id: \.name) { evidence in
-          evidenceChip(evidence)
+      Button {
+        showsConflictEvidence.toggle()
+      } label: {
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
+          Image(systemName: "questionmark.circle")
+            .font(.system(size: Tokens.V1.Text.meta.size))
+            .foregroundStyle(Tokens.V1.Color.warn)
+          Text(title)
+            .font(Tokens.V1.Text.label.font)
+            .foregroundStyle(Tokens.V1.Color.ink)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          Image(systemName: showsConflictEvidence ? "chevron.down" : "chevron.right")
+            .font(Tokens.V1.Text.micro.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
         }
-      } else {
-        ForEach(resolved) { evidence in
-          evidenceCard(evidence)
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel(title)
+      .accessibilityValue(showsConflictEvidence ? "已展开" : "已收起")
+      .runtimeAccessibilityIdentifier("library.transcript.naming-suggestion.conflict.toggle")
+      Text(
+        "会上有人这么叫过他：\(names.joined(separator: "、"))。"
+          + (showsConflictEvidence ? "自己挑一个填进上面的名字框。" : "")
+      )
+      .font(Tokens.V1.Text.meta.font)
+      .foregroundStyle(Tokens.V1.Color.ink3)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      if showsConflictEvidence {
+        let resolved = resolve?(evidences) ?? []
+        if resolved.isEmpty {
+          ForEach(evidences, id: \.name) { evidence in
+            evidenceChip(evidence)
+          }
+        } else {
+          ForEach(resolved) { evidence in
+            evidenceCard(evidence)
+          }
         }
       }
     }
@@ -249,14 +253,11 @@ struct SpeakerNamingSuggestionBanner: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.horizontal, Tokens.V1.Space.xs)
       .padding(.vertical, Tokens.V1.Space.s2xs)
-      .background(
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm).fill(Tokens.V1.Color.paper2)
-      )
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .hoverStrokeOutline(cornerRadius: Tokens.V1.Radius.sm)
+    .modifier(NamingEvidenceHover())
     .disabled(seconds == nil)
     .help(seconds == nil ? "这条证据没有可回跳的时间戳" : "点击回跳到这一句")
     .accessibilityLabel("证据：\(suggestion.name)，\(evidence.howLabel)")
@@ -286,14 +287,11 @@ struct SpeakerNamingSuggestionBanner: View {
           .fixedSize(horizontal: false, vertical: true)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.horizontal, Tokens.V1.Space.xs)
       .padding(.vertical, Tokens.V1.Space.s2xs)
-      .background(
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm).fill(Tokens.V1.Color.paper2)
-      )
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .hoverStrokeOutline(cornerRadius: Tokens.V1.Radius.sm)
+    .modifier(NamingEvidenceHover())
     .disabled(seconds == nil)
     .help(
       seconds == nil

@@ -3,12 +3,11 @@ import SwiftUI
 
 struct TodoListView: View {
   @ObservedObject var model: TodoPageModel
-  var narrow: Bool = false
   var onOpenSource: (URL, TimeInterval?) -> Void
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
         if model.isSearching {
           group(
             "未完成", items: model.openSections.flatMap(\.items), identifier: "todos.group.search-open"
@@ -38,8 +37,9 @@ struct TodoListView: View {
           }
         }
       }
-      .padding(.horizontal, Tokens.V1.Space.md)
-      .padding(.bottom, Tokens.V1.Space.lg)
+      .padding(.horizontal, Tokens.V1.Size.pagePad)
+      .padding(.top, Tokens.V1.Space.xs)
+      .padding(.bottom, V1ReceiptMetrics.listBottomRoom)
     }
     .rememberedScrollOffset(Binding(get: { model.scrollOffset }, set: { model.scrollOffset = $0 }))
     .runtimeAccessibilityIdentifier("todos.list")
@@ -57,7 +57,7 @@ struct TodoListView: View {
 
   private func rows(_ items: [TodoItem]) -> some View {
     ForEach(items) { item in
-      TodoRowView(model: model, item: item, narrow: narrow, onOpenSource: onOpenSource)
+      TodoRowView(model: model, item: item, onOpenSource: onOpenSource)
     }
   }
 
@@ -71,7 +71,6 @@ struct TodoListView: View {
     }
     .font(Tokens.V1.Text.meta.font).fontWeight(Tokens.V1.Text.strong.weight)
     .foregroundStyle(Tokens.V1.Color.ink3)
-    .padding(.horizontal, Tokens.V1.Space.xs)
     .runtimeAccessibilityIdentifier(identifier)
   }
 }

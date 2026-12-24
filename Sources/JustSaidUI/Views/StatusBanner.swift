@@ -26,7 +26,6 @@ struct StatusBannerCore: View {
   struct Action {
     let title: String
     let isEnabled: Bool
-    let tint: Color?
     let probeID: String
     let onTap: () -> Void
   }
@@ -56,10 +55,7 @@ struct StatusBannerCore: View {
           Button(action.title) {
             action.onTap()
           }
-          .buttonStyle(.textAction)
-          .font(Tokens.V1.Text.label.font)
-          .fontWeight(.semibold)
-          .foregroundStyle(isFailure ? Tokens.V1.Color.warn : Tokens.V1.Color.accent)
+          .buttonStyle(.v1Outline)
           .disabled(!action.isEnabled)
           .runtimeAccessibilityIdentifier(action.probeID)
         }
@@ -198,12 +194,9 @@ public struct PostMeetingStatusBanner: View {
 
   private var bannerAction: StatusBannerCore.Action? {
     guard let actionTitle, let onAction else { return nil }
-    let isFailure: Bool
-    if case .failed = stage { isFailure = true } else { isFailure = false }
     return StatusBannerCore.Action(
       title: actionTitle,
       isEnabled: isActionEnabled,
-      tint: isFailure ? Tokens.Color.warn : Tokens.Color.acDeep,
       probeID: "cockpit.post-meeting.action",
       onTap: onAction
     )
@@ -248,8 +241,6 @@ public struct MinutesGenerationStatusBanner: View {
     return StatusBannerCore.Action(
       title: "重试",
       isEnabled: true,
-      // 重试只在失败态渲染:警示级横幅上按钮随级取 warn(旧实现靠继承外层色,收编后显式传)。
-      tint: Tokens.Color.warn,
       probeID: "library.minutes-generation-retry",
       onTap: onRetry
     )

@@ -81,7 +81,7 @@ extension MainWorkspaceView {
       )
       exclusionError = nil
     } catch {
-      exclusionError = "闲聊范围没存上：\(trimmedFailureReason(error.localizedDescription))"
+      exclusionError = "闲聊范围没存上：\(FailureReason.meetingInfo(error, what: "标闲聊"))"
     }
     reloadExclusionState()
   }
@@ -100,7 +100,7 @@ extension MainWorkspaceView {
       )
       exclusionError = nil
     } catch {
-      exclusionError = "闲聊封口没能保存：\(error.localizedDescription)"
+      exclusionError = "闲聊封口没能保存：\(FailureReason.meetingInfo(error, what: "闲聊封口"))"
     }
     reloadExclusionState()
   }
@@ -111,9 +111,21 @@ extension MainWorkspaceView {
       _ = try appCoordinator.meetingStore.removeExcludedRange(id: id, at: paths)
       exclusionError = nil
     } catch {
-      exclusionError = "撤销排除没能保存：\(error.localizedDescription)"
+      exclusionError = "撤销排除没能保存：\(FailureReason.meetingInfo(error, what: "撤销排除"))"
     }
     reloadExclusionState()
+  }
+
+  /// 那条记录还在才显示：在转写里撤掉了，或换了一场，回执跟着收。
+  var exclusionReceiptView: ChatExclusionReceipt? {
+    guard let id = exclusionReceipt, exclusionRanges.contains(where: { $0.id == id }) else { return nil }
+    return ChatExclusionReceipt(
+      rangeID: id,
+      onUndo: {
+        exclusionReceipt = nil
+        removeExclusion(id: $0)
+      },
+      onExpire: { exclusionReceipt = nil })
   }
 
   /// bullet 右键排除(bulletMark):锚点落进哪段实时转写就排哪段([t0, t1]);
@@ -123,16 +135,17 @@ extension MainWorkspaceView {
     let segment = displaySegments.filter { $0.t0 <= anchor }.max { $0.t0 < $1.t0 }
     let start = segment?.t0 ?? anchor
     let end = segment.map { max($0.t1, $0.t0) } ?? anchor + 30
+    exclusionReceipt = nil
     do {
-      _ = try appCoordinator.meetingStore.addExcludedRange(
+      exclusionReceipt = try appCoordinator.meetingStore.addExcludedRange(
         start: start,
         end: end,
         origin: ExclusionUI.Origin.bulletMark,
         at: paths
-      )
+      ).id
       exclusionError = nil
     } catch {
-      exclusionError = "这段排除没能保存：\(error.localizedDescription)"
+      exclusionError = "这段排除没能保存：\(FailureReason.meetingInfo(error, what: "排除"))"
     }
     reloadExclusionState()
   }
@@ -140,16 +153,17 @@ extension MainWorkspaceView {
   /// 话题块整体排除(bulletMark):范围已由 `ExclusionUI.topicRangeSeconds` 解析好。
   func excludeTopicRange(_ range: ClosedRange<TimeInterval>) {
     guard let paths = currentMeetingPaths() else { return }
+    exclusionReceipt = nil
     do {
-      _ = try appCoordinator.meetingStore.addExcludedRange(
+      exclusionReceipt = try appCoordinator.meetingStore.addExcludedRange(
         start: range.lowerBound,
         end: range.upperBound,
         origin: ExclusionUI.Origin.bulletMark,
         at: paths
-      )
+      ).id
       exclusionError = nil
     } catch {
-      exclusionError = "这个话题的排除没能保存：\(error.localizedDescription)"
+      exclusionError = "这个话题的排除没能保存：\(FailureReason.meetingInfo(error, what: "排除话题"))"
     }
     reloadExclusionState()
   }

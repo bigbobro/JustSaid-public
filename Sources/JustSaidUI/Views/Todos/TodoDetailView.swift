@@ -20,7 +20,7 @@ struct TodoDetailView: View {
             } label: {
               Image(systemName: "xmark")
             }
-            .buttonStyle(.v1Icon).accessibilityLabel("关闭")
+            .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm)).accessibilityLabel("关闭")
             .runtimeAccessibilityIdentifier("todos.inspector.close")
           }
           fact("原负责人", model.displayAssignee(item))
@@ -35,7 +35,9 @@ struct TodoDetailView: View {
               .runtimeAccessibilityIdentifier("todos.detail.restore")
           }
         }
-        .padding(Tokens.V1.Space.lg)
+        .padding([.horizontal, .bottom], Tokens.V1.Space.md)
+        .padding(.top, TodoEditorView.panelTopInset)
+        .blocksWindowDrag()
       }
     }
     .runtimeAccessibilityIdentifier("todos.detail")
@@ -60,7 +62,12 @@ struct TodoSourceSection: View {
       if !sources.isEmpty {
         Text("会议原话").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
       }
-      ForEach(sources) { source in sourceRow(source) }
+      ForEach(sources) { source in
+        if source.id != sources.first?.id {
+          Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+        }
+        sourceRow(source)
+      }
     }
   }
 
@@ -107,11 +114,6 @@ struct TodoSourceSection: View {
         Text("已保存的来源摘录仍可查看").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
       }
     }
-    .padding(Tokens.V1.Space.sm)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-        .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth))
   }
 }

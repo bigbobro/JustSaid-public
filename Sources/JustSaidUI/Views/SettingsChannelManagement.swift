@@ -137,13 +137,7 @@ struct ChannelAssignmentPicker: View {
 
   @ViewBuilder private func choices(_ current: String) -> some View {
     ForEach(options, id: \.self) { value in
-      Button { select(value) } label: {
-        if value == current {
-          Label(label(value), systemImage: "checkmark")
-        } else {
-          Text(verbatim: label(value))
-        }
-      }
+      MenuChoice(label(value), isCurrent: value == current) { select(value) }
     }
   }
 }
@@ -154,7 +148,7 @@ struct ChannelManagementCard: View {
   let secretDigest: any StoredSecretDigest
   let onEdit: (ProviderChannel) -> Void
   let onCreate: () -> Void
-  @AppStorage(MeetingQASettings.defaultsKey) private var qaEnabled = false
+  @AppStorage(MeetingQASettings.defaultsKey) private var qaEnabled = MeetingQASettings.enabledByDefault
   @State private var selectionError: String?
 
   private var channels: [ProviderChannel] {
@@ -173,13 +167,11 @@ struct ChannelManagementCard: View {
           Text("当前模型 / 版本")
           Spacer(minLength: .zero)
         }
-        .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-        .padding(.horizontal, Tokens.V1.Space.sm)
+        .font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
         .frame(height: Tokens.V1.Size.control)
-        .background(Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
         ForEach(channels) { channel in
-          channelRow(channel)
           Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+          channelRow(channel)
         }
       }
       if let selectionError { SettingsFormNote(selectionError, tone: .warn) }
@@ -200,27 +192,20 @@ struct ChannelManagementCard: View {
     let account = channel.providerID == ChatGPTPlanContract.providerID
     let title = settingsStore.connectionTitle(channel)
     return HStack(spacing: Tokens.V1.Space.sm) {
-      HStack(spacing: Tokens.V1.Space.sm) {
-        Image(systemName: account ? "bubble.left.and.bubble.right" :
-          (purposes.first?.kind == .asr ? "waveform" : "square.3.layers.3d"))
-          .font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.ink2)
-          .frame(width: Tokens.V1.Size.controlLg, height: Tokens.V1.Size.controlLg)
-          .background(Tokens.V1.Color.paper2, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-          Text(verbatim: title).font(Tokens.V1.Text.strong.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
-            .lineLimit(1).truncationMode(.middle).help(title)
-          HStack(spacing: Tokens.V1.Space.s2xs) {
-            ForEach(purposes) { purpose in
-              Text(purpose.kind == .asr ? "语音识别" : "大模型")
-                .runtimeAccessibilityIdentifier("settings.channel.purpose.\(channel.id).\(purpose.kind.rawValue)")
-            }
-            Text("·")
-            credential(channel, account: account)
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        Text(verbatim: title).font(Tokens.V1.Text.strong.font)
+          .foregroundStyle(Tokens.V1.Color.ink)
+          .lineLimit(1).truncationMode(.middle).help(title)
+        HStack(spacing: Tokens.V1.Space.s2xs) {
+          ForEach(purposes) { purpose in
+            Text(purpose.kind == .asr ? "语音识别" : "大模型")
+              .runtimeAccessibilityIdentifier("settings.channel.purpose.\(channel.id).\(purpose.kind.rawValue)")
           }
+          Text("·")
+          credential(channel, account: account)
         }
-        .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
       }
+      .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
       .frame(width: Tokens.V1.Size.settingsModelField, alignment: .leading)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         if uses.isEmpty {
@@ -254,7 +239,7 @@ struct ChannelManagementCard: View {
       .accessibilityLabel("\(title)详情")
       .runtimeAccessibilityIdentifier("settings.channel.edit.\(channel.id)")
     }
-    .padding(Tokens.V1.Space.sm)
+    .padding(.vertical, Tokens.V1.Space.xs)
     .runtimeAccessibilityIdentifier("settings.channel.row.\(channel.id)")
   }
 

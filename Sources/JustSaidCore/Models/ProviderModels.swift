@@ -168,14 +168,15 @@ public enum MeetingLanguage: String, Codable, CaseIterable, Identifiable, Sendab
 
   public var id: String { rawValue }
 
+  /// 界面上的名字，说话语言的选项都用它。
   public var displayName: String {
     switch self {
     case .auto:
-      return "Auto"
+      return "自动"
     case .english:
-      return "英语 en"
+      return "英文"
     case .chinese:
-      return "中文 zh"
+      return "中文"
     }
   }
 

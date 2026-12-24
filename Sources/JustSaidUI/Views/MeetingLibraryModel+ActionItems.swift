@@ -21,7 +21,7 @@ extension MeetingLibraryModel {
       meetings[index].completedActionItems = metadata.completedActionItems ?? []
       actionItemError = nil
     } catch {
-      actionItemError = "这次勾选没能存进 meeting.json：\(error.localizedDescription)"
+      actionItemError = "这次勾选没能保存：\(FailureReason.meetingInfo(error, what: "勾行动"))"
     }
   }
 }

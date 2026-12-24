@@ -4,14 +4,15 @@ import CoreMedia
 import Foundation
 import OSLog
 
-public enum IncrementalM4AWriterError: LocalizedError, Sendable {
+public enum IncrementalM4AWriterError: LocalizedError, CustomNSError, Sendable {
   case outputAlreadyExists(URL)
   case invalidInputFormat(String)
   case inputFormatMismatch
   case invalidState(String)
   case backpressure
   case coreMedia(operation: String, status: OSStatus)
-  case assetWriter(String)
+  /// 写入器停写,之后的录音都不会再进这个文件。`underlying` 是系统给的原始错误。
+  case assetWriter(String, underlying: (any Error)? = nil)
   case cancelled
 
   public var errorDescription: String? {
@@ -28,11 +29,16 @@ public enum IncrementalM4AWriterError: LocalizedError, Sendable {
       return "AAC 写入队列积压过多，已停止接收新的音频缓冲区"
     case .coreMedia(let operation, let status):
       return "\(operation)失败（Core Media \(status)）"
-    case .assetWriter(let detail):
+    case .assetWriter(let detail, _):
       return "AAC 写入失败：\(detail)"
     case .cancelled:
       return "录音写入已取消"
     }
+  }
+
+  public var errorUserInfo: [String: Any] {
+    guard case .assetWriter(_, let underlying?) = self else { return [:] }
+    return [NSUnderlyingErrorKey: underlying as NSError]
   }
 }
 
@@ -49,6 +55,9 @@ public final class IncrementalM4AWriter: @unchecked Sendable {
   public static let gapThresholdSeconds: TimeInterval = 0.25
   /// File alignment tolerance; live ASR keeps its separate 250 ms gap policy.
   static let alignmentToleranceSeconds: TimeInterval = 0.02
+
+  /// 每满这么多秒落一次盘。停写时正在写的那一段进不了文件。
+  static let fragmentSeconds: TimeInterval = 1
 
   /// 系统 AAC-LC 编码器对低采样率有码率上限,超限时 `startWriting()` 直接失败
   /// 「无法编码媒体」(2026-08-18 AirPods Pro 麦克风 24kHz 单声道 × 128kbps 实录事故)。
@@ -182,7 +191,7 @@ public final class IncrementalM4AWriter: @unchecked Sendable {
     }
     writer.add(writerInput)
 
-    let fragmentInterval = CMTime(seconds: 1, preferredTimescale: 600)
+    let fragmentInterval = CMTime(seconds: Self.fragmentSeconds, preferredTimescale: 600)
     // Apple documents that movie fragments keep an unexpectedly interrupted
     // partial asset playable through every completed fragment interval:
     // https://developer.apple.com/documentation/avfoundation/avassetwriter/moviefragmentinterval
@@ -191,7 +200,7 @@ public final class IncrementalM4AWriter: @unchecked Sendable {
 
     guard writer.startWriting() else {
       let error = IncrementalM4AWriterError.assetWriter(
-        writer.error?.localizedDescription ?? "无法开始写入"
+        writer.error?.localizedDescription ?? "无法开始写入", underlying: writer.error
       )
       writer.cancelWriting()
       try? fileManager.removeItem(at: outputURL)
@@ -556,7 +565,7 @@ public final class IncrementalM4AWriter: @unchecked Sendable {
     case .failed:
       failOnWriterQueue(
         IncrementalM4AWriterError.assetWriter(
-          assetWriter.error?.localizedDescription ?? "写入器失败"
+          assetWriter.error?.localizedDescription ?? "写入器失败", underlying: assetWriter.error
         )
       )
       return
@@ -577,7 +586,8 @@ public final class IncrementalM4AWriter: @unchecked Sendable {
       guard assetWriterInput.append(sampleBuffer) else {
         failOnWriterQueue(
           IncrementalM4AWriterError.assetWriter(
-            assetWriter.error?.localizedDescription ?? "无法追加 PCM 样本"
+            assetWriter.error?.localizedDescription ?? "无法追加 PCM 样本",
+            underlying: assetWriter.error
           )
         )
         return
@@ -645,7 +655,7 @@ public final class IncrementalM4AWriter: @unchecked Sendable {
           continuation.resume(throwing: IncrementalM4AWriterError.cancelled)
         default:
           let error = IncrementalM4AWriterError.assetWriter(
-            assetWriter.error?.localizedDescription ?? "无法完成写入"
+            assetWriter.error?.localizedDescription ?? "无法完成写入", underlying: assetWriter.error
           )
           recordTerminalError(error)
           continuation.resume(throwing: error)

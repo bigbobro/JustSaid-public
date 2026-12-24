@@ -28,18 +28,27 @@ struct MeetingRecapPage: View {
   let durationSeconds: TimeInterval?
   let onJumpToTranscript: (TimeInterval) -> Void
   var scrollOffset: Binding<CGFloat>? = nil
-  var actionPreviewOffset: Binding<CGFloat>? = nil
   /// 展开的撤回证据与修订痕。宿主按场、语言与版本记住，去转写再回来先恢复展开再定位。
   var expanded: Binding<Set<String>> = .constant([])
   var quoteSource: MeetingRecap? = nil
   var actionInput: RecapActionInput?
   var todos: TodoPageModel?
   var actionOutputs: AnyView?
-  /// 页面级提示（纪要较旧等）：画在阅读列顶部，和正文同一左缘、同一列宽；有侧栏目录时对齐正文列。
+  /// 本场的提示：在正文顶部，和正文同一左缘，随正文滚。
   var notice: AnyView? = nil
+  /// 读到哪一节、要跳到哪一节，和外框的目录共用。
+  var focus = MeetingContentsFocus()
+  /// 目录画在旁边时页内回程放在目录标题下；没有时浮在正文右上。
+  var hasContentsColumn = false
+  var actionFocus = RecapActionFocus()
+  /// 行动清单在右栏里：正文不再排一份，要看清单都去右栏，正文不动。
+  var listBeside = false
+  /// 右栏被补全表单占着，这时去不了清单。
+  var hasOpenForm = false
 
   @Environment(\.textScale) private var textScale
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.meetingHeaderScroll) private var header
   @State private var focused: RecapSectionID = .overview
   @State private var tracker = RecapSectionTracker()
   @State private var position = ScrollPosition()
@@ -49,173 +58,149 @@ struct MeetingRecapPage: View {
   /// 回到这一页时要恢复的位置：等内容排好、能滚到那里再滚，不在出现那一刻就被夹回顶部。
   @State private var pendingRestore: CGFloat?
 
-  private nonisolated static let coordinateSpace = "meeting-recap-scroll"
+  nonisolated static let coordinateSpace = "meeting-recap-scroll"
+  /// 吸顶条高，见设计系统 README「当前在读哪一题」。
+  private static let pinnedHeight = Tokens.V1.Size.control + Tokens.V1.Space.xs
   @Environment(\.liveReferenceNames) private var referenceNames
   /// 吸顶的议题：它的标题已滚出视口顶边时，在顶上照画一份。
   @State private var pinned: RecapSectionID?
 
   var body: some View {
-    // 正文左距和目录宽度都取自视口。若量排版后的内容宽度再回写，换行舍入会让页宽反复变化。
-    GeometryReader { viewport in
-      page(width: viewport.size.width)
-    }
-  }
-
-  private func page(width pageWidth: CGFloat) -> some View {
-    let sections = navigableSections
-    let showsContents = showsTableOfContents && sections.count > 1
-    let sideContents =
-      showsContents
-      && pageWidth >= Tokens.V1.Size.meetingTocWidth + Tokens.V1.Size.meetingReadingMinWidth
-    return HStack(alignment: .top, spacing: .zero) {
+    ScrollView {
+      MeetingHeaderScrollContent {
         VStack(alignment: .leading, spacing: .zero) {
           if let notice {
-            notice
-              .padding(.top, Tokens.V1.Space.md)
-              .modifier(RecapColumn(hasSidebar: sideContents, pageWidth: pageWidth))
-              .runtimeAccessibilityIdentifier("meeting.recap.notice")
+            notice.leadingReadingColumn().runtimeAccessibilityIdentifier("meeting.recap.notice")
           }
-          if showsContents && !sideContents {
-            HStack(spacing: .zero) {
-              returnControl
-              RecapContentsBar(
-                sections: sections, focused: focused, title: title(for:), number: topicNumber(for:),
-                onSelect: { returnPoint = nil; jump(to: $0) })
-            }
-            .frame(height: Tokens.V1.Size.controlLg + Tokens.V1.Space.xs)
-          }
-          ScrollView {
-            VStack(alignment: .leading, spacing: .zero) {
-              overviewSection
-              ForEach(visibleTopics) { topic in
-                section(.topic(topic.id), title: title(for: .topic(topic.id))) {
-                  itemLanes(
-                    topic.items, withdrawn: topic.withdrawn, showsResults: true,
-                    place: RecapSectionID.topic(topic.id).probeKey)
-                  if let actionInput {
-                    RecapTopicActions(input: actionInput, topicID: topic.id, todos: todos, onJump: onJumpToTranscript)
-                  }
-                }
-              }
-              if hasOtherSection {
-                section(.other, title: "其他") {
-                  itemLanes(recap.unassigned, withdrawn: unassignedWithdrawn, showsResults: true, place: "other")
-                  if let actionInput {
-                    RecapOtherActions(input: actionInput, todos: todos, onJump: onJumpToTranscript)
-                  }
-                }
-              }
-              if let actionInput, hasActionList {
-                section(.actions, title: nil) {
-                  RecapActionList(
-                    input: actionInput, todos: todos, isProcessing: expansion("actions.processing"),
-                    onJump: onJumpToTranscript,
-                    onOpenTopic: { pendingJump = $0.map(RecapSectionID.topic) ?? .other })
-                  actionOutputs
-                }
-              }
-              if hasSkeleton {
-                section(.skeleton, title: "会议骨架") {
-                  VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-                    ForEach(Array(skeletonBlocks.enumerated()), id: \.offset) { _, block in
-                      block.makeView(onJumpToTranscript: onJumpToTranscript)
-                    }
-                    // 画不出图时的要点（原一页纸「会议骨架」的兜底），照旧保留。
-                    if skeletonBlocks.isEmpty {
-                      ForEach(Array(skeletonFallback.enumerated()), id: \.offset) { index, point in
-                        RecapLine(
-                          text: bodyText(point.text, color: Tokens.V1.Color.ink2),
-                          quote: AnyView(OriginalQuoteButton(sources: OriginalQuote.sources(for: point))),
-                          marks: evidenceMarks(point, key: "skeleton.\(index)")
-                        ) {
-                          revisionDetail(point, key: "skeleton.\(index)")
-                        }
-                      }
-                      .runtimeAccessibilityIdentifier("meeting.recap.skeleton-fallback")
-                    }
-                  }
-                }
-              }
-              if let chapterLines {
-                section(.chapters, title: "章节视图") {
-                  VStack(alignment: .leading, spacing: .zero) {
-                    ForEach(Array(chapterLines.enumerated()), id: \.offset) { _, line in
-                      MarkdownLineView(line: line, fontSize: textScale.size(Tokens.V1.Text.body.size))
-                    }
-                  }
-                  .bodyColumnIndent()
-                }
-              }
-            }
-            .scrollTargetLayout()
-            .padding(.bottom, Tokens.V1.Space.s2xl)
-            .modifier(RecapColumn(hasSidebar: sideContents, pageWidth: pageWidth))
-          }
-          .coordinateSpace(.named(Self.coordinateSpace))
-          .overlay(alignment: .top) {
-            if let pinned {
-              RecapSectionHeader(title: title(for: pinned), number: topicNumber(for: pinned), phase: .current)
-                .padding(.vertical, Tokens.V1.Space.sm)
-                .modifier(RecapColumn(hasSidebar: sideContents, pageWidth: pageWidth))
-                .background(Tokens.V1.Color.paper)
-                .overlay(alignment: .bottom) {
-                  Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-                }
-                .allowsHitTesting(false)
-                .runtimeAccessibilityIdentifier("meeting.recap.pinned.\(pinned.probeKey)")
-            }
-          }
-          .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
-            tracker.offset = y
-          }
-          .onScrollGeometryChange(for: Bool.self) { geometry in
-            // 内容不满一屏时谈不上「滚到底」，不拿它把选中推到最后一节。
-            geometry.contentSize.height > geometry.containerSize.height + 2
-              && geometry.contentOffset.y + geometry.containerSize.height
-                >= geometry.contentSize.height - 2
-          } action: { _, atBottom in
-            tracker.isAtBottom = atBottom
-            refreshFocus()
-          }
-          .onScrollPhaseChange { _, phase in
-            // 点目录的程序滚动结束（或人手接管）后，再按几何重新认当前节。
-            guard phase != .animating else { return }
-            tracker.suppressUntilSettled = false
-            refreshFocus()
-          }
-          .onScrollGeometryChange(for: CGFloat.self) {
-            max(0, $0.contentSize.height - $0.containerSize.height)
-          } action: { _, reachable in
-            applyPendingRestore(reachable: reachable)
-          }
-          .rememberedScrollOffset(scrollOffset, restoresOnAppear: false, position: $position)
-        }
-        if sideContents {
           VStack(alignment: .leading, spacing: .zero) {
-            returnControl
-            if let actionInput, !actionInput.rows.isEmpty {
-              RecapActionPreview(input: actionInput, todos: todos, scrollOffset: actionPreviewOffset) {
-                pendingJump = .actions
+            overviewSection
+            ForEach(visibleTopics) { topic in
+              section(.topic(topic.id), title: title(for: .topic(topic.id))) {
+                itemLanes(
+                  topic.items, withdrawn: topic.withdrawn, showsResults: true,
+                  place: RecapSectionID.topic(topic.id).probeKey)
+                if let actionInput {
+                  RecapTopicActions(
+                    input: actionInput, topicID: topic.id, todos: todos, onJump: onJumpToTranscript,
+                    onOpen: openAction)
+                }
               }
-              Divider()
             }
-            RecapContentsSidebar(
-              sections: sections, focused: focused, title: title(for:), number: topicNumber(for:),
-              onSelect: { returnPoint = nil; jump(to: $0) })
+            if hasOtherSection {
+              section(.other, title: "其他") {
+                itemLanes(recap.unassigned, withdrawn: unassignedWithdrawn, showsResults: true, place: "other")
+                if let actionInput {
+                  RecapOtherActions(
+                    input: actionInput, todos: todos, onJump: onJumpToTranscript, onOpen: openAction)
+                }
+              }
+            }
+            if let actionInput, hasActionList, !listBeside {
+              section(.actions, title: nil) { actionList(actionInput) }
+            }
+            if hasSkeleton {
+              section(.skeleton, title: "会议骨架") {
+                VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+                  ForEach(Array(skeletonBlocks.enumerated()), id: \.offset) { _, block in
+                    block.makeView(onJumpToTranscript: onJumpToTranscript)
+                      .runtimeAccessibilityIdentifier("meeting.recap.skeleton.block")
+                      // 图里没有「原话」，右端跟上面各节的分隔线齐。
+                      .padding(.trailing, recapQuoteGutter)
+                  }
+                  // 画不出图时的要点（原一页纸「会议骨架」的兜底），照旧保留。
+                  if skeletonBlocks.isEmpty {
+                    ForEach(Array(skeletonFallback.enumerated()), id: \.offset) { index, point in
+                      RecapLine(
+                        text: bodyText(point.text, color: Tokens.V1.Color.ink2),
+                        quote: AnyView(OriginalQuoteButton(sources: OriginalQuote.sources(for: point))),
+                        marks: evidenceMarks(
+                          point, key: "skeleton.\(index)", sources: OriginalQuote.sources(for: point)),
+                        isToVerify: point.evidence == .toVerify
+                      ) {
+                        revisionDetail(point, key: "skeleton.\(index)")
+                      }
+                    }
+                    .runtimeAccessibilityIdentifier("meeting.recap.skeleton-fallback")
+                  }
+                }
+              }
+            }
+            if let chapterLines {
+              section(.chapters, title: "章节视图") {
+                VStack(alignment: .leading, spacing: .zero) {
+                  ForEach(Array(chapterLines.enumerated()), id: \.offset) { _, line in
+                    MarkdownLineView(line: line, fontSize: textScale.size(Tokens.V1.Text.body.size))
+                  }
+                }
+                .bodyColumnIndent(textScale)
+              }
+            }
           }
-          .frame(width: railWidth(in: pageWidth) - Tokens.V1.Space.md)
-          .background(Tokens.V1.Color.panel, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
-          .padding(.trailing, Tokens.V1.Space.md)
-          .padding(.vertical, Tokens.V1.Space.sm)
+          .scrollTargetLayout()
+          .recapColumn()
         }
+        .padding(.bottom, Tokens.V1.Space.s2xl)
+      }
     }
+    .coordinateSpace(.named(Self.coordinateSpace))
+    .overlay(alignment: .top) {
+      if let pinned {
+        RecapSectionHeader(
+          title: title(for: pinned), number: topicNumber(for: pinned), phase: .current, lineLimit: 1
+        )
+        .frame(height: Self.pinnedHeight)
+        .recapColumn()
+        .background(Tokens.V1.Color.paper)
+        .overlay(alignment: .bottom) {
+          Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+        }
+        .allowsHitTesting(false)
+        .belowMeetingHeader()
+        .runtimeAccessibilityIdentifier("meeting.recap.pinned.\(pinned.probeKey)")
+      }
+    }
+    .meetingHeaderScrollIndicators()
+    .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
+      tracker.offset = y
+    }
+    .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { _, height in
+      tracker.viewportHeight = height
+    }
+    .onScrollGeometryChange(for: Bool.self) { geometry in
+      // 内容不满一屏时谈不上「滚到底」，不拿它把选中推到最后一节。
+      geometry.contentSize.height > geometry.containerSize.height + 2
+        && geometry.contentOffset.y + geometry.containerSize.height
+          >= geometry.contentSize.height - 2
+    } action: { _, atBottom in
+      tracker.isAtBottom = atBottom
+      refreshFocus()
+    }
+    .onScrollPhaseChange { _, phase in
+      // 点目录的程序滚动结束（或人手接管）后，再按几何重新认当前节。
+      guard phase != .animating else { return }
+      tracker.suppressUntilSettled = false
+      refreshFocus()
+    }
+    .onScrollGeometryChange(for: CGFloat.self) {
+      max(0, $0.contentSize.height - $0.containerSize.height)
+    } action: { _, reachable in
+      applyPendingRestore(reachable: reachable)
+    }
+    .rememberedScrollOffset(containerOffset, restoresOnAppear: false, position: $position)
     .overlay(alignment: .topTrailing) {
-      if !showsContents, returnPoint != nil {
-        returnControl.background(Tokens.V1.Color.panel, in: Capsule())
+      if !hasContentsColumn {
+        returnControl.background(Tokens.V1.Color.panel, in: Capsule()).belowMeetingHeader()
       }
     }
     .onAppear {
-      if let offset = scrollOffset?.wrappedValue, offset > 0.5 {
+      // 在别的页签的清单里点了题名：直接去那一节，不回上次的位置。
+      if let section = actionFocus.section {
+        actionFocus.section = nil
+        Task { @MainActor in
+          await Task.yield()
+          jump(to: section)
+        }
+      } else if let offset = containerOffset?.wrappedValue, offset > 0.5 {
         pendingRestore = offset
         tracker.suppressUntilSettled = true
         // 内容一出现就已排满时几何不会再变：稍后兜底滚一次。
@@ -223,6 +208,7 @@ struct MeetingRecapPage: View {
           try? await Task.sleep(for: .milliseconds(200))
           guard let target = pendingRestore else { return }
           pendingRestore = nil
+          header?.hold()
           position.scrollTo(y: target)
           await Task.yield()
           tracker.suppressUntilSettled = false
@@ -230,40 +216,89 @@ struct MeetingRecapPage: View {
         }
       }
     }
+    .onChange(of: focused, initial: true) { _, section in focus.current = section.probeKey }
+    .onChange(of: returnPoint, initial: true) { _, point in focus.returnTitle = point.map(returnTitle) }
+    .onChange(of: focus.request) { _, request in
+      guard let request else { return }
+      focus.request = nil
+      switch request {
+      case .section(RecapSectionID.actions.probeKey) where listBeside:
+        if !hasOpenForm { actionFocus.target = .top }
+      case .section(let key):
+        guard let id = navigableSections.first(where: { $0.probeKey == key }) else { return }
+        returnPoint = nil
+        jump(to: id)
+      case .returnToReading: returnToReadingPoint()
+      case .dismissReturn: returnPoint = nil
+      }
+    }
     .onChange(of: pendingJump) { _, target in
       guard let target else { return }
       pendingJump = nil
-      // 行内链接是「去看一眼再回来」：记下出发点，顶上给一条临时回程，和跨页签 ⏱ 回程同一个样子。
-      showReturn(RecapReturnPoint(section: focused, offset: tracker.offset))
-      jump(to: target)
+      follow(target)
+    }
+    .onChange(of: actionFocus.section) { _, target in
+      guard let target else { return }
+      actionFocus.section = nil
+      follow(target)
+    }
+    // 右栏收起或打开，正文里那一节跟着来去：不留它原来的位置。
+    .onChange(of: listBeside) { _, _ in
+      tracker.tops[.actions] = nil
+      actionFocus.selected = nil
     }
     .onDisappear {
       returnTask?.cancel()
+      focus.returnTitle = nil
       // 去转写或别的页签前记下此刻的位置（程序滚动和手势都算），回来接着读。
-      if pendingRestore == nil, let scrollOffset { scrollOffset.wrappedValue = tracker.offset }
+      if pendingRestore == nil, let containerOffset { containerOffset.wrappedValue = tracker.offset }
     }
-    .background(Tokens.V1.Color.paper)
+    .surfaceBackground(Tokens.V1.Color.paper)
     .runtimeAccessibilityIdentifier("meeting.recap")
   }
 
-  // MARK: - 分节
+  /// 滚动容器用的位置，含页头收起的那一段。
+  private var containerOffset: Binding<CGFloat>? { header.containerOffset(scrollOffset) }
 
-  private func railWidth(in pageWidth: CGFloat) -> CGFloat {
-    min(Tokens.V1.Size.meetingRailWidth,
-        max(Tokens.V1.Size.meetingTocWidth, (pageWidth - ReadingColumn.width) / 2 - Tokens.V1.Space.xl))
-  }
+  // MARK: - 分节
 
   // 临时回程只占导航区。若挤短正文视口，查原话再回来会被新的滚动下限截掉一行。
   @ViewBuilder
   private var returnControl: some View {
     if let point = returnPoint {
       LibraryReturnTrailBanner(
-        backTitle: point.section == .overview ? "回到概要" : "返回原处",
+        backTitle: returnTitle(point),
         onBack: returnToReadingPoint, onDismiss: { returnPoint = nil }
       )
       .fixedSize()
       .padding(.horizontal, Tokens.V1.Space.xs)
     }
+  }
+
+  private func actionList(_ input: RecapActionInput) -> some View {
+    var list = RecapActionList(
+      input: input, todos: todos, isProcessing: expansion(RecapActionList.processingKey),
+      onJump: onJumpToTranscript, onOpenTopic: { pendingJump = $0.map(RecapSectionID.topic) ?? .other })
+    list.outputs = actionOutputs
+    list.focus = actionFocus
+    return list
+  }
+
+  /// 点议题里的一条行动：清单在右栏就定位右栏那一行，正文不动；在正文里就滚过去，带回程。
+  private var openAction: ((String) -> Void)? {
+    if listBeside { return hasOpenForm ? nil : { actionFocus.open($0) } }
+    return { id in
+      actionFocus.selected = id
+      showReturn(readingPoint)
+      focused = .actions
+      tracker.suppressUntilSettled = true
+      let middle = tracker.offset + (actionFocus.rowMiddles[id] ?? 0) - tracker.viewportHeight / 2
+      scroll(toReading: max(0, middle - (header?.limit ?? 0)))
+    }
+  }
+
+  private func returnTitle(_ point: RecapReturnPoint) -> String {
+    point.section == .overview ? "回到概要" : "返回原处"
   }
 
   private var visibleTopics: [MeetingRecap.Topic] {
@@ -309,10 +344,29 @@ struct MeetingRecapPage: View {
     return ids
   }
 
+  /// 正文里真排出来的几节。行动清单在右栏时不在里面。
+  private var bodySections: [RecapSectionID] { navigableSections.filter { $0 != .actions || !listBeside } }
+
   /// 议题多或会长才给目录（阈值取自已选原型 v2：议题 ≥3 或时长 ≥45 分钟）；
   /// 没有可定位的议题时不因时长挂一列只有概要和附录的目录。
-  private var showsTableOfContents: Bool {
+  var showsTableOfContents: Bool {
     visibleTopics.count >= 3 || (!visibleTopics.isEmpty && (durationSeconds ?? 0) >= 45 * 60)
+  }
+
+  /// 给外框的目录：概要、议题与「其他」在前，分隔线下是行动清单、骨架、章节。
+  var contents: MeetingContents {
+    var contents = MeetingContents(emptyHint: "还没有归纳出话题", identifier: "meeting.recap.toc")
+    contents.onSelect = { [focus] in focus.request = .section($0) }
+    // 左栏在不在由 `showsTableOfContents` 和会中话题定；栏在、正文有议题就列出来，短会也一样。
+    guard !visibleTopics.isEmpty else { return contents }
+    contents.entries = navigableSections.map { id in
+      let grouped = if case .topic = id { true } else { id == .other }
+      if !grouped, id != .overview, contents.dividerBefore == nil { contents.dividerBefore = id.probeKey }
+      return .init(
+        id: id.probeKey, number: topicNumber(for: id), title: title(for: id), help: title(for: id),
+        fadesWhenRead: grouped, identifier: "meeting.recap.toc.\(id.probeKey)")
+    }
+    return contents
   }
 
   private func title(for id: RecapSectionID) -> String {
@@ -354,7 +408,8 @@ struct MeetingRecapPage: View {
     let results = topicCount == 1 ? [] : conclusions(in: recap.items)
     let pending = topicCount >= 2 ? questions(in: recap.items) : []
     let lanes = visibleTopics.isEmpty ? recap.unassigned : []
-    section(.overview, title: "概要") {
+    // 不写大标题「概要」，左侧目录里仍叫概要。
+    section(.overview, title: nil) {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         if !preambleLines.isEmpty {
           VStack(alignment: .leading, spacing: .zero) {
@@ -362,17 +417,20 @@ struct MeetingRecapPage: View {
               MarkdownLineView(line: line, fontSize: textScale.size(Tokens.V1.Text.body.size))
             }
           }
-          .bodyColumnIndent()
+          .bodyColumnIndent(textScale)
           .runtimeAccessibilityIdentifier("meeting.recap.preamble")
         }
         if !results.isEmpty {
-          RecapLaneTitle(title: "结论")
+          RecapSectionHeader(title: "关键结论", textStyle: Tokens.V1.Text.chapter)
           ForEach(results, id: \.self) { index in
             resultRow(index, topicLink: topicCount >= 2)
           }
         }
         if !pending.isEmpty {
-          RecapLaneTitle(title: "还没定")
+          RecapSectionHeader(
+            title: "待确认事项", textStyle: results.isEmpty ? Tokens.V1.Text.chapter : Tokens.V1.Text.title
+          )
+          .padding(.top, results.isEmpty ? 0 : Tokens.V1.Space.md)
           ForEach(pending, id: \.self) { index in
             questionRow(index, topicLink: true)
           }
@@ -388,14 +446,16 @@ struct MeetingRecapPage: View {
           itemLanes(lanes, withdrawn: unassignedWithdrawn, showsResults: false, place: "overview")
         }
         if let actionInput {
-          RecapActionSummary(input: actionInput, todos: todos) { pendingJump = .actions }
-            .padding(.top, Tokens.V1.Space.sm)
+          RecapActionSummary(
+            input: actionInput, todos: todos, onOpenList: listBeside ? nil : { pendingJump = .actions }
+          )
+          .padding(.top, Tokens.V1.Space.md)
         }
       }
     }
   }
 
-  // MARK: - 题内按类别连续读：结论（浅底块）、讨论、取舍、还没定；空段省略
+  // MARK: - 题内按类别连续读：结论、讨论、取舍、还没定；空段省略
 
   @ViewBuilder
   private func itemLanes(
@@ -414,18 +474,9 @@ struct MeetingRecapPage: View {
     }
     let open = questions(in: items)
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      // 先读结论：结论段放在一块浅底里，其余段落在它下面（票 08 方案 B）。
       if !results.isEmpty {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          RecapLaneTitle(title: "结论")
-          ForEach(results, id: \.self) { resultRow($0, topicLink: false) }
-        }
-        .padding(.horizontal, Tokens.V1.Space.sm)
-        .padding(.bottom, Tokens.V1.Space.sm)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .environment(\.recapSurface, .conclusion)
-        .background(Tokens.V1.Color.recapConclusion, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
-        .padding(.horizontal, -Tokens.V1.Space.sm)
+        RecapLaneTitle(title: "结论")
+        ForEach(results, id: \.self) { resultRow($0, topicLink: false) }
       }
       if !discussions.isEmpty {
         RecapLaneTitle(title: "讨论")
@@ -434,7 +485,8 @@ struct MeetingRecapPage: View {
           let item = MeetingRecap.Item.discussion(index)
           RecapLine(
             text: bodyText(content.text, color: Tokens.V1.Color.ink2), quote: AnyView(quote(item)),
-            marks: evidenceMarks(content, key: itemKey(item)), hoverID: itemKey(item)
+            marks: evidenceMarks(content, key: itemKey(item), sources: quoteSources(item)), hoverID: itemKey(item),
+            isToVerify: content.evidence == .toVerify
           ) {
             revisionDetail(content, key: itemKey(item))
           }
@@ -492,11 +544,14 @@ struct MeetingRecapPage: View {
   }
 
   /// 证据标记与修订：已确认是状态、待核是提醒、已修正是能展开的状态。
-  private func evidenceMarks(_ content: AnchoredText, key: String) -> [RecapMark] {
+  private func evidenceMarks(
+    _ content: AnchoredText, key: String, sources: [OriginalQuoteSource]
+  ) -> [RecapMark] {
     var marks: [RecapMark] = []
     switch content.evidence {
     case .confirmed: marks.append(.status("✓ 已确认", probe: "library.minutes.evidence.confirmed"))
-    case .toVerify: marks.append(.remind("待核", probe: "library.minutes.evidence.to-verify"))
+    case .toVerify:
+      marks.append(.toVerify(hasQuote: !sources.isEmpty, probe: "library.minutes.evidence.to-verify"))
     case .corrected where content.revision == nil:
       marks.append(.status("✎ 已修正", probe: "library.minutes.evidence.corrected"))
     case .corrected, nil: break
@@ -529,12 +584,12 @@ struct MeetingRecapPage: View {
   private func resultRow(_ index: Int, topicLink: Bool) -> some View {
     let conclusion = display.coreConclusions[index]
     let item = MeetingRecap.Item.conclusion(index)
-    var marks = evidenceMarks(conclusion.content, key: itemKey(item))
+    var marks = evidenceMarks(conclusion.content, key: itemKey(item), sources: quoteSources(item))
     if topicLink, let link = topicLinkMark(for: item) { marks.append(link) }
     return RecapLine(
       tag: RecapTypeTag(label: conclusion.kind.recapLabel, emphasized: conclusion.kind == .decision),
       text: bodyText(conclusion.content.text, isResult: true), quote: AnyView(quote(item)), marks: marks,
-      hoverID: itemKey(item)
+      hoverID: itemKey(item), isToVerify: conclusion.content.evidence == .toVerify
     ) {
       revisionDetail(conclusion.content, key: itemKey(item))
     }
@@ -544,19 +599,20 @@ struct MeetingRecapPage: View {
   private func questionRow(_ index: Int, topicLink: Bool) -> some View {
     let question = display.openQuestions[index]
     let item = MeetingRecap.Item.question(index)
-    var marks = evidenceMarks(question.content, key: itemKey(item))
+    var marks = evidenceMarks(question.content, key: itemKey(item), sources: quoteSources(item))
     if topicLink, let link = topicLinkMark(for: item) { marks.append(link) }
     // 未决分两类：等确认、尚有分歧（沿用原一页纸「遗留的活」两列的说法）。
     return RecapLine(
       tag: RecapTypeTag(label: question.kind == .toVerify ? "等确认" : "尚有分歧"),
       tagProbe: "meeting.recap.question-kind.\(question.kind.rawValue)",
       text: bodyText(question.content.text, color: topicLink ? Tokens.V1.Color.ink : Tokens.V1.Color.ink2),
-      quote: AnyView(quote(item)), marks: marks, hoverID: itemKey(item)
+      quote: AnyView(quote(item)), marks: marks, hoverID: itemKey(item),
+      isToVerify: question.content.evidence == .toVerify
     ) {
       revisionDetail(question.content, key: itemKey(item))
       if !topicLink, let disagreement = question.disagreement {
         RecapDisagreementBox(disagreement: disagreement, names: referenceNames)
-          .frame(maxWidth: Tokens.V1.Size.meetingReadingMeasure, alignment: .leading)
+          .padding(.trailing, recapQuoteGutter)
           .runtimeAccessibilityIdentifier("library.minutes.disagreement")
       }
     }
@@ -581,7 +637,7 @@ struct MeetingRecapPage: View {
             .fixedSize(horizontal: false, vertical: true)
         }
       }
-      .frame(maxWidth: Tokens.V1.Size.meetingReadingMeasure, alignment: .leading)
+      .padding(.trailing, recapQuoteGutter)
     }
     .runtimeAccessibilityIdentifier("meeting.recap.decision")
   }
@@ -601,10 +657,10 @@ struct MeetingRecapPage: View {
   }
 
   /// 题链里的题名最多约 12 字。
-  private static let topicLinkTitleLimit = 12
+  static let topicLinkTitleLimit = 12
 
   /// 超过 `limit` 个字时截断加省略号。
-  fileprivate static func truncated(_ text: String, limit: Int) -> String {
+  static func truncated(_ text: String, limit: Int) -> String {
     text.count > limit ? String(text.prefix(limit)) + "…" : text
   }
 
@@ -635,8 +691,17 @@ struct MeetingRecapPage: View {
   ) -> some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       if let title {
-        RecapSectionHeader(title: title, number: topicNumber(for: id), phase: topicPhase(for: id))
-          .padding(.bottom, Tokens.V1.Space.s2xs)
+        RecapSectionHeader(
+          title: title, number: topicNumber(for: id), phase: topicPhase(for: id), textStyle: Tokens.V1.Text.chapter
+        )
+        .onGeometryChange(for: CGFloat.self) {
+          $0.frame(in: .named(Self.coordinateSpace)).maxY
+        } action: { maxY in
+          tracker.titleBottoms[id] = maxY
+          refreshFocus()
+        }
+        .padding(.bottom, Tokens.V1.Space.s2xs)
+        .padding(.trailing, recapQuoteGutter)
       }
       content()
     }
@@ -646,6 +711,7 @@ struct MeetingRecapPage: View {
     .overlay(alignment: .top) {
       if id != .overview {
         Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+          .padding(.trailing, recapQuoteGutter)
       }
     }
     .id(id)
@@ -655,13 +721,19 @@ struct MeetingRecapPage: View {
       tracker.tops[id] = minY
       refreshFocus()
     }
-    .runtimeAccessibilityIdentifier("meeting.recap.section.\(id.probeKey)", probeLabel: title)
+    .runtimeAccessibilityIdentifier("meeting.recap.section.\(id.probeKey)", probeLabel: title ?? self.title(for: id))
   }
 
   // MARK: - 导航
 
   /// 概要里的「议题 ›」在行内；记下目标，由外层统一执行。
   @State private var pendingJump: RecapSectionID?
+
+  /// 行内链接是「去看一眼再回来」：记下出发点，顶上给一条临时回程，和跨页签 ⏱ 回程同一个样子。
+  private func follow(_ target: RecapSectionID) {
+    showReturn(readingPoint)
+    jump(to: target)
+  }
 
   private func showReturn(_ point: RecapReturnPoint) {
     returnPoint = point
@@ -682,21 +754,36 @@ struct MeetingRecapPage: View {
     returnTask?.cancel()
     focused = point.section
     tracker.suppressUntilSettled = true
-    if reduceMotion {
-      position.scrollTo(y: point.offset)
-    } else {
-      withAnimation(.easeOut(duration: Tokens.V1.Motion.base)) { position.scrollTo(y: point.offset) }
-    }
+    scroll(toReading: point.offset)
+  }
+
+  private var scrollAnimation: Animation? {
+    reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base)
+  }
+
+  private var readingPoint: RecapReturnPoint {
+    .init(section: focused, offset: header.readingOffset(tracker.offset))
+  }
+
+  /// 滚到正文里的这个位置，页头跟着收好或放出来。
+  private func scroll(toReading offset: CGFloat) {
+    let target =
+      header?.move(toReading: offset, animation: scrollAnimation, lasting: Tokens.V1.Motion.base) ?? offset
+    withAnimation(scrollAnimation) { position.scrollTo(y: target) }
   }
 
   /// 「原话」：出处取自同一版结算名字后的投影，撤回只认 `recap.withdrawn`。
   /// 探针标签带上各条出处的角色，验证弹层不露原始说话人占位符。
   private func quote(_ item: MeetingRecap.Item, sources resolved: [OriginalQuoteSource]? = nil) -> some View {
-    let sources = resolved ?? OriginalQuote.sources(for: item, in: quoteRecap)
+    let sources = resolved ?? quoteSources(item)
     return OriginalQuoteButton(sources: sources, isWithdrawn: recap.withdrawn.contains(item))
       .runtimeAccessibilityIdentifier(
         "meeting.recap.quote.\(itemKey(item))",
         probeLabel: sources.map { String(describing: $0.role) }.joined(separator: "|"))
+  }
+
+  private func quoteSources(_ item: MeetingRecap.Item) -> [OriginalQuoteSource] {
+    OriginalQuote.sources(for: item, in: quoteRecap)
   }
 
   /// 「原话」用的同一版投影（宿主按显示名结算过的文档重建一次传进来）：下标、撤回与行键与
@@ -725,6 +812,7 @@ struct MeetingRecapPage: View {
   private func applyPendingRestore(reachable: CGFloat) {
     guard let target = pendingRestore, reachable + 0.5 >= target else { return }
     pendingRestore = nil
+    header?.hold()
     position.scrollTo(y: target)
     Task { @MainActor in
       await Task.yield()
@@ -736,31 +824,30 @@ struct MeetingRecapPage: View {
   private func jump(to id: RecapSectionID) {
     focused = id
     tracker.suppressUntilSettled = true
-    if reduceMotion {
-      position.scrollTo(id: id, anchor: .top)
-    } else {
-      withAnimation(.easeOut(duration: Tokens.V1.Motion.base)) {
-        position.scrollTo(id: id, anchor: .top)
-      }
+    header?.move(toStart: id == .overview, animation: scrollAnimation, lasting: Tokens.V1.Motion.base)
+    withAnimation(scrollAnimation) {
+      // 概要在最上面，前面还有本场的提示：回到开头，提示也看得到。
+      if id == .overview { position.scrollTo(edge: .top) } else { position.scrollTo(id: id, anchor: .top) }
     }
   }
 
   /// 滚动时只在当前节真变了才写状态，不把每一帧升级成 SwiftUI 发布。
   private func refreshFocus() {
     if tracker.suppressUntilSettled { return }
-    let order = navigableSections
+    let covered = header.coveredHeight
+    let order = bodySections
     var current = order.first ?? .overview
     for id in order {
-      if let top = tracker.tops[id], top <= Tokens.V1.Space.xl { current = id }
+      if let top = tracker.tops[id], top <= covered + Tokens.V1.Space.xl { current = id }
     }
     if tracker.isAtBottom, let last = order.last, (tracker.tops[last] ?? .infinity) < .infinity {
       current = last
     }
     if current != focused { focused = current }
-    // 吸顶：当前是议题（或「其他」）且它的标题已滚出视口顶边。
+    // 吸顶：当前是议题（或「其他」）且它的标题已经整个滚到吸顶条后面。
     var pin: RecapSectionID?
     switch current {
-    case .topic, .other: pin = (tracker.tops[current] ?? 0) < -Tokens.V1.Space.s3xs ? current : nil
+    case .topic, .other: pin = (tracker.titleBottoms[current] ?? .infinity) <= covered + Self.pinnedHeight ? current : nil
     default: pin = nil
     }
     if pin != pinned { pinned = pin }
@@ -788,212 +875,32 @@ enum RecapSectionID: Hashable {
   }
 }
 
-private extension ReadingColumn {
-  static func leadingInset(in pageWidth: CGFloat) -> CGFloat {
-    max(Tokens.V1.Space.xl, (pageWidth - width) / 2)
-  }
-}
+/// 行宽右侧留给「原话」的边距。
+private let recapQuoteGutter = Tokens.V1.Space.sm + Tokens.V1.Size.meetingRecapQuoteWidth
 
-/// 右栏只收窄正文右侧，仍按整页宽度与会名对齐。
-private struct RecapColumn: ViewModifier {
-  let hasSidebar: Bool
-  let pageWidth: CGFloat
-
-  func body(content: Content) -> some View {
-    if hasSidebar {
-      content
-        .frame(maxWidth: ReadingColumn.width, alignment: .leading)
-        .padding(.leading, ReadingColumn.leadingInset(in: pageWidth))
-        .padding(.trailing, Tokens.V1.Space.xl)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    } else {
-      content.readingColumn()
-    }
+private extension View {
+  /// 正文列：从类型标签列左缘起算行宽，右侧另留「原话」的边距。
+  func recapColumn() -> some View {
+    leadingReadingColumn(trailingGutter: recapQuoteGutter)
   }
 }
 
 /// 页内跳转前的阅读位置。
 private struct RecapReturnPoint: Equatable {
   let section: RecapSectionID
+  /// 读到的位置，不含页头收起的那一段。
   let offset: CGFloat
-}
-
-/// 横条里的按钮身份，和正文分节的 id 分开，免得外层跳转滚到横条上。
-private struct RecapBarItem: Hashable {
-  let section: RecapSectionID
 }
 
 /// 滚动几何的落脚处：引用类型、不被观察，逐帧写入不触发重算。
 private final class RecapSectionTracker {
   var tops: [RecapSectionID: CGFloat] = [:]
+  /// 各节标题的下沿。
+  var titleBottoms: [RecapSectionID: CGFloat] = [:]
   var isAtBottom = false
   var offset: CGFloat = 0
+  var viewportHeight: CGFloat = 0
   var suppressUntilSettled = false
-}
-
-/// 宽窗右侧目录。概要、议题与「其他」在前，分隔线下是行动清单、骨架、章节。
-/// 不画整高竖线，目录与正文靠留白分开（票 08）。
-private struct RecapContentsSidebar: View {
-  let sections: [RecapSectionID]
-  let focused: RecapSectionID
-  let title: (RecapSectionID) -> String
-  let number: (RecapSectionID) -> Int?
-  let onSelect: (RecapSectionID) -> Void
-
-  private var grouped: [RecapSectionID] {
-    sections.filter { if case .topic = $0 { true } else { $0 == .other } }
-  }
-
-  var body: some View {
-    ScrollView {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-        Text("会议目录")
-          .font(Tokens.V1.Text.strong.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
-          .padding(.horizontal, Tokens.V1.Space.xs)
-          .padding(.bottom, Tokens.V1.Space.xs)
-        ForEach(sections, id: \.self) { id in
-          if id != .overview, !grouped.contains(id), id == sections.first(where: { $0 != .overview && !grouped.contains($0) }) {
-            Rectangle().fill(Tokens.V1.Color.rule)
-              .frame(height: Tokens.V1.Size.controlRuleWidth)
-              .padding(Tokens.V1.Space.xs)
-          }
-          item(id)
-        }
-      }
-      .padding(.horizontal, Tokens.V1.Space.xs)
-      .padding(.vertical, Tokens.V1.Space.sm)
-    }
-
-    .frame(maxHeight: .infinity, alignment: .top)
-    .runtimeAccessibilityIdentifier("meeting.recap.toc")
-  }
-
-  private func phase(_ id: RecapSectionID) -> RecapTopicNumber.Phase {
-    if id == focused { return .current }
-    guard let here = sections.firstIndex(of: id), let now = sections.firstIndex(of: focused) else { return .upcoming }
-    return here < now ? .read : .upcoming
-  }
-
-  private func item(_ id: RecapSectionID) -> some View {
-    let selected = focused == id
-    let read = phase(id) == .read && grouped.contains(id)
-    return Button { onSelect(id) } label: {
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        if grouped.contains(id) {
-          Group {
-            if let number = number(id) {
-              RecapTopicNumber(number: number, phase: phase(id))
-            } else {
-              Color.clear.frame(width: Tokens.V1.Size.meetingTopicNumberSmall, height: 1)
-            }
-          }
-          .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + Tokens.V1.Text.body.size * 0.35 }
-        }
-        Text(title(id))
-          .font(Tokens.V1.Text.body.font)
-          .foregroundStyle(selected ? Tokens.V1.Color.accent : read ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink2)
-          .lineLimit(4)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .padding(.horizontal, Tokens.V1.Space.xs)
-      .padding(.vertical, Tokens.V1.Space.s2xs)
-      .background(
-        selected ? Tokens.V1.Color.accentSoft : .clear,
-        in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
-      .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .hoverRowBackground(cornerRadius: Tokens.V1.Radius.sm)
-    .accessibilityAddTraits(selected ? .isSelected : [])
-    .runtimeAccessibilityIdentifier(
-      "meeting.recap.toc.\(id.probeKey)", probeLabel: selected ? "selected" : nil)
-  }
-}
-
-/// 窄窗：目录收成正文上方一行，可横向滚动。序号和侧栏目录同一个组件、读过变浅（ui-polish F-08）；
-/// 题名最多约 14 字，全名在悬停提示里；右缘渐隐，提示后面还有。
-private struct RecapContentsBar: View {
-  let sections: [RecapSectionID]
-  let focused: RecapSectionID
-  let title: (RecapSectionID) -> String
-  let number: (RecapSectionID) -> Int?
-  let onSelect: (RecapSectionID) -> Void
-
-  private static let titleLimit = 14
-  @State private var width: CGFloat = 0
-
-  /// 横条首枚和正文阅读列左缘对齐：阅读列在可用宽度里居中，窄到不够时退到 `space-xl`。
-  private var leadingInset: CGFloat {
-    ReadingColumn.leadingInset(in: width)
-  }
-
-  private func phase(_ id: RecapSectionID) -> RecapTopicNumber.Phase {
-    if id == focused { return .current }
-    guard let here = sections.firstIndex(of: id), let now = sections.firstIndex(of: focused) else { return .upcoming }
-    return here < now ? .read : .upcoming
-  }
-
-  var body: some View {
-    ScrollViewReader { proxy in
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: Tokens.V1.Space.xs) {
-          ForEach(sections, id: \.self) { id in
-            let selected = focused == id
-            let name = title(id)
-            Button { onSelect(id) } label: {
-              HStack(spacing: Tokens.V1.Space.s2xs) {
-                if let number = number(id) {
-                  RecapTopicNumber(number: number, phase: phase(id))
-                }
-                Text(MeetingRecapPage.truncated(name, limit: Self.titleLimit))
-                  .font(Tokens.V1.Text.meta.font)
-                  .lineLimit(1)
-                  .foregroundStyle(
-                    selected ? Tokens.V1.Color.accent
-                      : phase(id) == .read && number(id) != nil ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink2)
-              }
-              .padding(.horizontal, Tokens.V1.Space.sm)
-              .frame(height: Tokens.V1.Size.controlSm)
-              .background(
-                selected ? Tokens.V1.Color.accentSoft : Tokens.V1.Color.paper,
-                in: Capsule())
-              .overlay {
-                Capsule().strokeBorder(
-                  selected ? Tokens.V1.Color.accentSoft : Tokens.V1.Color.rule,
-                  lineWidth: Tokens.V1.Size.controlRuleWidth)
-              }
-              .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .help(name)
-            .accessibilityLabel(name)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .id(RecapBarItem(section: id))
-            .runtimeAccessibilityIdentifier(
-              "meeting.recap.tocbar.\(id.probeKey)", probeLabel: selected ? "selected" : nil)
-          }
-        }
-        .padding(.leading, leadingInset)
-        .padding(.trailing, Tokens.V1.Space.xl)
-        .padding(.vertical, Tokens.V1.Space.xs)
-      }
-      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-      .mask {
-        HStack(spacing: .zero) {
-          Rectangle()
-          LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-            .frame(width: Tokens.V1.Space.xl)
-        }
-      }
-      .onChange(of: focused) { _, id in proxy.scrollTo(RecapBarItem(section: id), anchor: .center) }
-    }
-    .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-    }
-    .runtimeAccessibilityIdentifier("meeting.recap.tocbar")
-  }
 }
 
 /// 明确撤回的旧说法：只作证据，默认收起，不进结果。展开态由页面按场与版本记住。
@@ -1007,6 +914,7 @@ private struct RecapWithdrawnEvidence: View {
   let rows: [Row]
   @Binding var isExpanded: Bool
   let quote: (Row) -> AnyView
+  @Environment(\.textScale) private var textScale
 
   var body: some View {
     if !rows.isEmpty {
@@ -1022,7 +930,7 @@ private struct RecapWithdrawnEvidence: View {
               RecapEvidenceLine(text: Text(row.content.text).strikethrough(true, color: Tokens.V1.Color.ink4), quote: quote(row))
             }
           }
-          .frame(maxWidth: Tokens.V1.Size.meetingReadingMeasure, alignment: .leading)
+          .frame(maxWidth: Tokens.V1.Size.readingMeasure(at: textScale), alignment: .leading)
           .padding(.leading, Tokens.V1.Size.meetingRecapTagWidth + Tokens.V1.Space.sm)
           .runtimeAccessibilityIdentifier("meeting.recap.withdrawn.rows")
         }
@@ -1033,8 +941,8 @@ private struct RecapWithdrawnEvidence: View {
 
 private extension View {
   /// 没有类型标签的成段文字（引言行、章节视图）：缩进到正文列，宽度封顶 `reading-measure`，左缘和条目正文对齐。
-  func bodyColumnIndent() -> some View {
-    frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+  func bodyColumnIndent(_ scale: TextScale) -> some View {
+    frame(maxWidth: Tokens.V1.Size.readingMeasure(at: scale), alignment: .leading)
       .padding(.leading, Tokens.V1.Size.meetingRecapTagWidth + Tokens.V1.Space.sm)
   }
 }
@@ -1082,5 +990,107 @@ private struct RecapDisagreementBox: View {
     .background(
       resolved ? Tokens.V1.Color.paper2 : Tokens.V1.Color.disagreementSoft,
       in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+  }
+}
+
+// MARK: - 「这场会」交给外框的东西
+
+extension MeetingLibraryView {
+  /// 「这场会」(meeting-recap 票 02):最新中文版有结构时同页阅读;英文版、中文历史版本、
+  /// 生成中草稿与没有结构的纪要只画所选正文,不混入最新结构、行动和待办候选。
+  func recapParts(_ item: MeetingLibraryItem) -> MeetingDetailParts {
+    let notice = AnyView(meetingNotices(item))
+    // 内部核对工作台开着时整块交给正文 pane(它自带工作台),不被同页阅读挡住。
+    let isChecking =
+      model.verifyWorkbenchEnabled && model.showsCheckWorkbench && model.canOpenCheckWorkbench(for: item)
+    if !isChecking, let reading = model.recapReading(for: item) {
+      let key = meetingPageKey(for: item, block: .recap)
+      let actions = RecapActionInput(
+        recap: reading.recap, meetingID: item.meetingID, editable: true, references: reading.references)
+      let focus = meetingPageMemory.contents
+      let page = MeetingRecapPage(
+        recap: reading.recap,
+        display: reading.display,
+        chapterMarkdown: reading.chapterMarkdown,
+        preambleLines: reading.preambleLines,
+        durationSeconds: item.endedAt.map(item.recordedDuration(until:)),
+        onJumpToTranscript: model.jumpToTranscript,
+        scrollOffset: meetingPageMemory.offset(for: key),
+        expanded: meetingPageMemory.expansion(for: key),
+        quoteSource: reading.quoteRecap,
+        actionInput: actions, todos: todoPage, actionOutputs: AnyView(actionOutputs(item)),
+        notice: notice, focus: focus, actionFocus: meetingPageMemory.actions)
+      return MeetingDetailParts(
+        contents: page.contents, rail: actionListRail(item, input: actions),
+        body: { columns in
+          var page = page
+          page.hasContentsColumn = columns.contentsWidth > 0
+          page.listBeside = columns.listBeside
+          page.hasOpenForm = columns.mode == .form
+          return AnyView(page.modifier(RecapActionQuotes(input: actions)).id(key))
+        })
+    }
+    return documentParts(item, notice: notice, isChecking: isChecking)
+  }
+
+  /// 右栏的行动清单，处理待办候选时原地换成处理面。三个页签用同一份内容、同一个滚动位置。
+  /// 没有行动、也没有对不上的候选时没有这一栏。
+  func actionListRail(_ item: MeetingLibraryItem, input: RecapActionInput) -> MeetingDetailRail? {
+    let snapshot = todoPage?.recapCandidateSnapshot
+    guard !input.rows.isEmpty || !input.board(snapshot).records.isEmpty else { return nil }
+    let memory = meetingPageMemory
+    let key = meetingPageKey(for: item, block: .recap)
+    let count = input.board(nil).entries.count
+    return MeetingDetailRail(
+      title: "行动清单", count: count > 0 ? count : nil,
+      reveal: { memory.contents.request = .section(RecapSectionID.actions.probeKey) },
+      panel: { width in
+        AnyView(
+          RecapActionRail(
+            input: input, todos: todoPage, width: width, isProcessing: memory.processing(for: key),
+            listOffset: memory.offset(for: key?.with(block: .actionPreview)),
+            processingOffset: memory.offset(for: key?.with(block: .actionProcessing)),
+            focus: memory.actions, onJump: model.jumpToTranscript,
+            onOpenSection: { section in
+              memory.actions.section = section
+              if model.tab != .onePage { model.tab = .onePage }
+            },
+            onCollapse: { memory.railCollapsed = true }
+          )
+          .modifier(RecapActionQuotes(input: input))
+          .runtimeAccessibilityIdentifier("recap.preview"))
+      })
+  }
+
+  /// 切到别的页签时照旧占着右边的处理面。
+  func processingRail(_ item: MeetingLibraryItem) -> MeetingDetailRail? {
+    recapInput(item).flatMap { actionListRail(item, input: $0) }
+  }
+
+  /// 补全表单里写在原句下面的题名。
+  func topicTitle(ofCandidate id: UUID, in item: MeetingLibraryItem) -> String? {
+    guard let input = recapInput(item), let snapshot = todoPage?.recapCandidateSnapshot else { return nil }
+    return input.topicTitle(ofCandidate: id, in: snapshot)
+  }
+
+  private func recapInput(_ item: MeetingLibraryItem) -> RecapActionInput? {
+    model.recapReading(for: item).map {
+      RecapActionInput(recap: $0.recap, meetingID: item.meetingID, editable: true, references: $0.references)
+    }
+  }
+}
+
+/// 行动行的「原话」。冲突 UUID 的行各有原话，不能拿 ID 反查第一条。
+private struct RecapActionQuotes: ViewModifier {
+  let input: RecapActionInput
+
+  func body(content: Content) -> some View {
+    content.environment(\.recapActionQuote) { row in
+      let sources = OriginalQuote.sources(for: row).map { source in
+        guard case .update(let text) = source.role else { return source }
+        return OriginalQuoteSource(role: .update(input.render(text)), anchor: source.anchor)
+      }
+      return AnyView(OriginalQuoteButton(sources: sources))
+    }
   }
 }

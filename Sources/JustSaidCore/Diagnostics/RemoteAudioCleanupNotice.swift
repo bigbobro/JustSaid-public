@@ -117,13 +117,13 @@ public struct PendingRemoteAudioCleanupSummary: Equatable, Sendable {
     return parts.joined(separator: "，")
   }
 
-  /// 设置页「云端临时录音」行的说明文案。
+  /// 设置页「云端临时录音」行和对象存储弹层共用的说明：场数一行，原因另起一行。
   public func overviewText(isCleaning: Bool) -> String {
     if isCleaning {
       return "正在清理待删除的云端临时录音…"
     }
     guard !isEmpty else { return "" }
-    return "\(totalCount) 场待清理（\(detailText)）"
+    return "\(totalCount) 场待清理\n\(detailText)"
   }
 
   /// 切换对象存储（换提供方、换账号或换桶/容器）前的提醒正文。

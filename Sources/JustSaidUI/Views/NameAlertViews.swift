@@ -347,6 +347,7 @@ struct DockHandleVisual: View {
   let isPending: Bool
   let isRecording: Bool
   var isPaused = false
+  var isStopped = false
   let isVisible: Bool
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -358,6 +359,7 @@ struct DockHandleVisual: View {
       isPending: isPending,
       isRecording: isRecording,
       isPaused: isPaused,
+      isStopped: isStopped,
       isVisible: isVisible,
       reduceMotion: reduceMotion
     )
@@ -378,11 +380,14 @@ private struct DockHandleBody: View, Animatable {
   let isPending: Bool
   let isRecording: Bool
   let isPaused: Bool
+  let isStopped: Bool
   let isVisible: Bool
   let reduceMotion: Bool
 
-  /// 声波只在真正在录时起伏;整场暂停中停住(没有在听,也不白走 30 帧/秒)。
-  private var wavesAnimate: Bool { isRecording && !isPaused && isVisible && !reduceMotion }
+  /// 声波只在真正在录时起伏;整场暂停中、两路都没存上时停住(也不白走 30 帧/秒)。
+  private var wavesAnimate: Bool {
+    isRecording && !isPaused && !isStopped && isVisible && !reduceMotion
+  }
 
   // Animatable 的要求不隔离：SwiftUI 插值时不保证在主线程取值。只读写两个 CGFloat,不碰主 actor 状态。
   nonisolated var animatableData: AnimatablePair<CGFloat, CGFloat> {
@@ -469,6 +474,12 @@ private struct DockHandleBody: View, Animatable {
           .foregroundStyle(Tokens.V1.Color.warn)
           .environment(\.colorScheme, .dark)
           .runtimeAccessibilityIdentifier("dock.handle.paused")
+      } else if isRecording && isStopped {
+        Image(systemName: "exclamationmark.triangle.fill")
+          .resizable()
+          .scaledToFit()
+          .foregroundStyle(Self.dotColor)
+          .runtimeAccessibilityIdentifier("dock.handle.stopped")
       } else {
         Circle()
           .fill(isRecording ? Self.dotColor : Tokens.V1.Color.handleRule2)
@@ -503,24 +514,7 @@ private struct DockHandleBody: View, Animatable {
 
 // MARK: - 主窗内联提醒
 
-/// 主窗(驾驶舱此刻舞台 / 会议库)内联接续同一个未确认事件。
-public struct NameAlertInlineAlert: View {
-  @ObservedObject var session: NameAlertSession
-
-  public init(session: NameAlertSession) {
-    self.session = session
-  }
-
-  public var body: some View {
-    if let event = session.pendingEvent {
-      NameAlertNameZone(event: event) { session.acknowledge(eventID: $0) }
-        .runtimeAccessibilityIdentifier("name-alert.inline")
-    }
-  }
-}
-
-/// 驾驶舱「此刻舞台」上的点名接续:名字区是一块 `color-call-soft` 小块,贴在舞台右下,
-/// 不压标题与新鲜度。舞台不再描外框(ui-polish A-09)。
+/// 会中的「有人叫你」:主列提示条区的最后一条,和提示条同宽,点了勾才消失。左右边距由提示条区给。
 struct NameAlertStageOverlay: View {
   @ObservedObject var session: NameAlertSession
 
@@ -532,52 +526,34 @@ struct NameAlertStageOverlay: View {
         .background(
           Tokens.V1.Color.callSoft, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
         )
-        .frame(maxWidth: Tokens.V1.Size.overlayWidth)
-        .padding(.horizontal, Tokens.V1.Space.lg)
-        .padding(.vertical, Tokens.V1.Space.xs)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
         .runtimeAccessibilityIdentifier("cockpit.name-alert")
     }
   }
 }
 
-/// 录制中浏览会议库时的点名接续:工具栏下方一条,与驾驶舱共享同一个未确认事件。
+/// 录制中浏览会议库时的点名接续,与驾驶舱共享同一个未确认事件。左右边距由放它的页面给。
 struct NameAlertLibraryStrip: View {
   @ObservedObject var session: NameAlertSession
 
   var body: some View {
     if let event = session.pendingEvent {
-      VStack(spacing: 0) {
-        NameAlertNameZone(event: event) { session.acknowledge(eventID: $0) }
-          .padding(.horizontal, Tokens.V1.Space.lg)
-          .padding(.vertical, Tokens.V1.Space.xs)
-        Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-      }
-      .background(Tokens.V1.Color.callSoft)
-      .runtimeAccessibilityIdentifier("library.name-alert")
+      NameAlertNameZone(event: event) { session.acknowledge(eventID: $0) }
+        .padding(.horizontal, Tokens.V1.Space.sm)
+        .padding(.vertical, Tokens.V1.Space.xs)
+        .background(
+          Tokens.V1.Color.callSoft, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+        )
+        .runtimeAccessibilityIdentifier("library.name-alert")
     }
   }
 }
 
-// MARK: - 会中工具栏开关
+// MARK: - 图标轨上的开关
 
-/// 点名提醒菜单,与设置读写同一份偏好。菜单内容两处一模一样,只是外面那层不同:
-/// 会议库顶栏是一颗带文字的胶囊,会中主窗的控制轨是一格图标。
-///
-/// 2026-09-21 owner 定:会中主窗里它从顶栏搬到控制轨——它本来就带一盏
-/// 「提醒中」的指示灯,而轨上已经有另一盏(录制块的红点与电平)。
-/// 两盏状态灯归到一起,顶栏只留会议身份与终止动作。
-enum NameAlertMenuPlacement {
-  /// 顶栏:图标 + 文字胶囊。
-  case toolbar
-  /// 控制轨:一格 44×46 的图标,带角标。
-  case rail
-}
-
+/// 点名提醒菜单,和设置读写同一份偏好,画成图标轨上的一格。
 struct NameAlertToolbarMenu: View {
   @ObservedObject var preferences: NameAlertPreferencesStore
   let session: NameAlertSession?
-  var placement: NameAlertMenuPlacement = .toolbar
   /// 整场暂停中(主动或合盖):「提醒中」画成没在录那一态(manual-pause 票 06)。
   var isMeetingPaused = false
   let onOpenSettings: () -> Void
@@ -586,12 +562,12 @@ struct NameAlertToolbarMenu: View {
     if let session {
       NameAlertReminderStateReader(session: session) { state in
         NameAlertToolbarMenuContent(
-          preferences: preferences, reminderState: state, placement: placement,
+          preferences: preferences, reminderState: state,
           isMeetingPaused: isMeetingPaused, onOpenSettings: onOpenSettings)
       }
     } else {
       NameAlertToolbarMenuContent(
-        preferences: preferences, reminderState: .notRecording, placement: placement,
+        preferences: preferences, reminderState: .notRecording,
         isMeetingPaused: isMeetingPaused, onOpenSettings: onOpenSettings)
     }
   }
@@ -609,7 +585,6 @@ private struct NameAlertReminderStateReader<Content: View>: View {
 private struct NameAlertToolbarMenuContent: View {
   @ObservedObject var preferences: NameAlertPreferencesStore
   let reminderState: NameAlertReminderState
-  var placement: NameAlertMenuPlacement = .toolbar
   var isMeetingPaused = false
   let onOpenSettings: () -> Void
 
@@ -713,23 +688,11 @@ private struct NameAlertToolbarMenuContent: View {
       Divider()
       Button("设置名字与提醒…", action: onOpenSettings)
     } label: {
-      switch placement {
-      case .toolbar:
-        HStack(spacing: Tokens.Spacing.xxs) {
-          Image(systemName: symbol)
-            .foregroundStyle(status == .needsAliases ? Tokens.Color.warn : Tokens.Color.ink2)
-            .accessibilityHidden(true)
-          Text(title)
-            .font(.system(size: Tokens.FontSize.uiEmphasis, weight: .semibold))
-            .foregroundStyle(Tokens.Color.ink2)
-        }
-      case .rail:
-        railLabel
-      }
+      railLabel
     }
     .menuStyle(.button)
     .menuIndicator(.hidden)
-    .modifier(NameAlertMenuChrome(placement: placement))
+    .buttonStyle(.plain)
     .help(detail ?? "")
     .accessibilityLabel(detail.map { "\(title)，\($0)" } ?? title)
   }
@@ -742,7 +705,7 @@ extension NameAlertToolbarMenuContent {
     RailControlLabel(symbol: railSymbol, title: Text(railCaption))
     .foregroundStyle(railForeground)
     .background(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
         .fill(railBackground)
     )
     .overlay(alignment: .topTrailing) {
@@ -750,7 +713,7 @@ extension NameAlertToolbarMenuContent {
         Circle()
           .fill(dot)
           .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
-          .overlay(Circle().stroke(Tokens.V1.Color.rail, lineWidth: Tokens.V1.Size.focusWidth))
+          .overlay(Circle().stroke(Tokens.V1.Color.railTint, lineWidth: Tokens.V1.Size.focusWidth))
           .padding(.top, Tokens.V1.Space.s2xs)
           .padding(.trailing, Tokens.V1.Space.xs)
           .accessibilityHidden(true)
@@ -784,21 +747,7 @@ extension NameAlertToolbarMenuContent {
   }
 
   fileprivate var railBackground: Color {
-    if status == .active { return Tokens.V1.Color.paper3 }
-    return isHovering ? Tokens.V1.Color.scrim : .clear
-  }
-}
-
-/// 顶栏那颗是胶囊按钮,轨上那格自己画背景,不能再套一层胶囊。
-private struct NameAlertMenuChrome: ViewModifier {
-  let placement: NameAlertMenuPlacement
-
-  func body(content: Content) -> some View {
-    switch placement {
-    case .toolbar:
-      content.buttonStyle(.toolbarPill).fixedSize()
-    case .rail:
-      content.buttonStyle(.plain)
-    }
+    // 开着没有由右上的绿点说，不画常驻底，免得和「当前页」混淆。
+    isHovering ? Tokens.V1.Color.rowHover : .clear
   }
 }

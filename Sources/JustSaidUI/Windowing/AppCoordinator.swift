@@ -27,20 +27,46 @@ public struct TodoSourceSession: Equatable, Sendable {
   }
 }
 
+/// 会议页的返回去哪：从哪来，回哪去。待办的会议页由 `TodoDestinationView` 挂，来处记在 `todoSourceSession`。
+public enum MeetingReturn: Equatable, Sendable {
+  case home, library, dictionary, cockpit, todos
+}
+
+/// 主窗停在哪：哪一页；在会议库时，还有开着哪场会、这场从哪来。
+private struct WorkspacePlace {
+  var mode = WorkspaceMode.home
+  var meeting: URL?
+  var origin = MeetingReturn.library
+
+  /// 一路返回会经过词典：就在词典，或开着从词典点开的会。
+  var isUnderDictionary: Bool { mode == .dictionary || (meeting != nil && origin == .dictionary) }
+}
+
 /// 应用级协调者(拍板 T11):安装菜单栏常驻入口、维持"关主窗不退出、录音继续"、
 /// 支持从菜单栏直接开始会议录音(未在录制时),并统一主窗的驾驶舱/会议库导航。
 @MainActor
 public final class AppCoordinator: ObservableObject {
   @Published public private(set) var workspaceMode: WorkspaceMode = .home
-  /// 进设置之前停在哪一页。「完成」按原路回去。
-  private var modeBeforeSettings: WorkspaceMode = .home
-  private var modeBeforeDictionary: WorkspaceMode = .home
-  @Published public var openedMeetingDirectory: URL?
-  @Published public private(set) var libraryFocus: URL?
+  /// 进设置、进词典之前停在哪，Esc 按原路回去，开着的会也还在。从对方那一页折回来时不改写，
+  /// 否则两页互相记成来处，Esc 只在它们之间来回跳。
+  private var placeBeforeSettings = WorkspacePlace()
+  private var placeBeforeDictionary = WorkspacePlace()
+  /// 会议库里眼前打开的那场；停在列表时是 nil。会议库重建时按它恢复。
+  @Published public var openedMeetingDirectory: URL? {
+    didSet { if openedMeetingDirectory == nil { meetingOrigin = .library } }
+  }
+  /// 眼前那场从哪来。
+  @Published public private(set) var meetingOrigin = MeetingReturn.library
   /// 词典「最近」带进会议库的转写定位。有秒数就定位；只要 `libraryOpensTranscript`
   /// 为真而秒数是 nil，就打开完整转写并停在顶部。普通进库清掉，避免下一次还被拉去转写。
+  /// 只用一次：会议库定位好就清掉，重建时不再跳。
   @Published public private(set) var libraryTranscriptSeconds: TimeInterval?
   @Published public private(set) var libraryOpensTranscript = false
+  /// 首页搜索命中的那一行。同一秒有几句话，只有秒数分不开。
+  @Published public private(set) var libraryTranscriptLineKey: String?
+  /// 首页的搜索词和筛选。从会议页、设置、词典回来还在；从左侧栏重新进首页时清掉。
+  var homeSearchQuery = ""
+  @Published var homeMeetingFilter = HomeMeetingFilter.all
   /// 离屏验证关掉前台激活。产品路径仍调用 `activateMainWindow()`，只是不把窗口拉到前面。
   public var suppressesMainWindowActivation = false
   @Published public private(set) var libraryRefreshGeneration = 0
@@ -65,11 +91,13 @@ public final class AppCoordinator: ObservableObject {
   /// 全库搜索关键词(08-17 #1):与选中/页签同级的用户上下文。remount 后由新 model
   /// 恢复并按当下磁盘重扫——保留的是 query,不缓存旧结果。
   @Published public var libraryGlobalSearchQuery: String = ""
-  /// 「按客户分组」开关(08-17 R-b):纯呈现态,与选中/页签同层存活 remount;
+  /// 会议库按什么分组(08-17 R-b):纯呈现态,与选中/页签同层存活 remount;
   /// 分段每次由新 model 按当下磁盘现算,不缓存旧分组。
-  @Published public var libraryGroupByClient = false
+  @Published public var libraryGrouping = LibraryGrouping.day
   /// 指挥台滤镜(批3-C,G3):随 ⌘L remount 存活的呈现态。
   @Published public var libraryFilterSelection = LibraryFilterSelection()
+  /// 筛选面板展开还是收起。默认展开；收起后只在本次运行里记住。
+  @Published public var showsLibraryFilterPanel = true
   @Published public var libraryQueueFilter = LibraryQueueFilter.all
   /// 设置打开请求(批4 容器收敛):菜单 ⌘, 经此路由到主窗设置页。
   /// 用「挂起标志 + 挂载补发」而不是裸代次:无主窗时 openSettings 先触发重开主窗,
@@ -82,6 +110,10 @@ public final class AppCoordinator: ObservableObject {
   /// 章节目录打开请求(批1 快捷键迁移):菜单 ⌘K 经此路由到当前 chrome 的 popover。
   /// 与 pendingSettingsRequest 同款:无主窗时命令先 openWindow,新视图 onAppear 消费。
   @Published public var pendingChapterDirectoryRequest = false
+  /// 「显示」菜单的侧栏开合请求，外壳处理完清掉。开合本身（偏好或窄窗里的临时展开）归外壳。
+  @Published public var pendingRailToggleRequest = false
+  /// 侧栏此刻是展开还是收起，由外壳回报；nil 是主窗没开着，菜单置灰。
+  @Published public internal(set) var isRailExpanded: Bool?
 
   public let meetingStore: MeetingStore
   /// 点名提醒偏好的唯一实例:设置页、两套顶栏与会中呈现读写同一份。
@@ -116,6 +148,8 @@ public final class AppCoordinator: ObservableObject {
   public let todoStore: TodoStore
   public let deletedMeetings: TodoDeletedMeetingLedger
   public let todoPage: TodoPageModel
+  /// 会议库里给客户、项目改名和合并的这一次。
+  let tagRename: MeetingTagRenameSession
   /// 非空时待办页让出来源会议,模式仍是 `.todos`。
   @Published public var todoSourceSession: TodoSourceSession?
   /// 「结束会议」收尾(停止录制 → 补充记录落盘 → 启动会后处理)进行中的次数。应用更新的
@@ -181,6 +215,10 @@ public final class AppCoordinator: ObservableObject {
   /// Orphaned process states are a launch-time repair. Re-running it on every ⌘L navigation
   /// can misclassify a historical meeting that this process is actively reprocessing.
   private var didReconcileInterruptedMeetings = false
+  /// 中断修复有写不进盘的(盘满、只读),下次进会议库时再试。
+  private var hasUnsavedRepair = false
+  /// 启动补扫，结束时会议库整页换新一次。截图场景等它过去再动手。
+  private(set) var startupBackfill: Task<Void, Never>?
   /// 运行期云端临时录音过期检查(票 06),只由 `startRemoteAudioExpiryChecks` 创建一次。
   private var remoteAudioExpirySchedule: RemoteAudioExpiryCheckSchedule?
   private var remoteAudioExpiryTimer: Timer?
@@ -202,6 +240,7 @@ public final class AppCoordinator: ObservableObject {
   /// 下一次结束写进 `recording.sleepEnd` 的来源;胶囊或提示条「结束记录」置成 `.prompt`,结束时取走。
   var pendingSleepEndOrigin: SleepPauseEndOrigin?
   private var qaSessionObservation: AnyCancellable?
+  private var endingSavedObservation: AnyCancellable?
   var sleepPauseObservation: AnyCancellable?
   private static let mainWindowIdentifier = NSUserInterfaceItemIdentifier(
     "JustSaid.MainWorkspace"
@@ -221,6 +260,7 @@ public final class AppCoordinator: ObservableObject {
       deletedMeetingLedger
       ?? TodoDeletedMeetingLedger(fileURL: TodoDeletedMeetingLedger.defaultFileURL())
     todoPage = TodoPageModel(store: todoStore, preferences: nameAlertDefaults)
+    tagRename = MeetingTagRenameSession(store: meetingStore, todoPage: todoPage)
     nameAlertPreferences = NameAlertPreferencesStore(defaults: nameAlertDefaults)
     meetingDetectionPreferences = MeetingDetectionPreferencesStore(defaults: nameAlertDefaults)
     // 首次运行会把本机时区固定下来;之后每次启动比一次,变了由使用者决定换不换。
@@ -233,8 +273,13 @@ public final class AppCoordinator: ObservableObject {
     notesController.pendingMeetingsChanged = { [weak postMeetingTasks] ids in
       postMeetingTasks?.pendingNoteMeetings.send(ids)
     }
+    tagRename.onSwap = { [weak self] swap in
+      guard let self else { return }
+      libraryItemsCache = swap.apply(to: libraryItemsCache)
+      libraryFilterSelection.follow(swap, in: libraryItemsCache)
+    }
     let store = meetingStore
-    Task.detached(priority: .utility) {
+    startupBackfill = Task.detached(priority: .utility) {
       CompletenessBackfill.reconcile(in: store)
       await MainActor.run {
         self.libraryRefreshGeneration &+= 1
@@ -273,7 +318,7 @@ public final class AppCoordinator: ObservableObject {
       preferences: nameAlertPreferences,
       actions: .init(
         mark: { [weak self] in self?.requestMark() },
-        returnToMain: { [weak self] in self?.showMainWindow() }
+        returnToMain: { [weak self] in self?.returnToMeeting() }
       )
     )
     presence.observe(mainWindow: mainWindow)
@@ -283,6 +328,7 @@ public final class AppCoordinator: ObservableObject {
       onEnd: { [weak self] in self?.endPausedMeetingFromPrompt() },
       onContinue: { [weak self] in self?.resumePausedMeetingFromPrompt(origin: .capsule) }
     )
+    presence.bindSaveFailureEnd { [weak self] in self?.requestEndMeetingFromPrompt() }
     // 小窗暂停带「继续记录」与其他入口同一条路:在飞计数、提问收起、被睡眠打断后再问。
     presence.bindRecordingResume(
       { [weak self] in self?.resumePausedMeeting(origin: .overlay) },
@@ -384,8 +430,14 @@ public final class AppCoordinator: ObservableObject {
     mainWindowOpener = opener
   }
 
-  /// 悬浮内容「回主窗」:与菜单栏/热键同一唤起路由。
+  /// 与菜单栏/热键同一唤起路由，停在原来那一页。
   public func showMainWindow() {
+    bringUpMainWindow()
+  }
+
+  /// 悬浮内容「回主窗」。小窗讲的是正在开的会：还在录（含暂停、正在保存）就先选会中再唤窗口。
+  func returnToMeeting() {
+    if recordingSession?.phase.isBusy == true { selectCockpit() }
     bringUpMainWindow()
   }
 
@@ -407,17 +459,23 @@ public final class AppCoordinator: ObservableObject {
     mainWindowOpener()
   }
 
-  /// 把最小尺寸钉到 NSWindow 本体(2026-07-31 实测):只在 SwiftUI 内容上写
-  /// minWidth,窗口恢复旧的更小 frame 时内容会"居中裁两边"。窗口当前比最小值
-  /// 窄就当场拉宽——布局契约必须由窗口而不是内容单方面兜底。
-  public func enforceMainWindowMinSize(width: CGFloat, height: CGFloat = 640) {
+  /// 整个主窗的最小尺寸。SwiftUI 的内容约束和 NSWindow 都取这一份。
+  public static let mainWindowMinSize = CGSize(
+    width: Tokens.Layout.windowMinWidth, height: Tokens.Layout.windowMinHeight)
+
+  /// 只在 SwiftUI 内容上写最小尺寸,窗口恢复旧的更小 frame 时内容会"居中裁两边"(2026-07-31 实测),
+  /// 所以窗口当前比最小值窄或矮就当场拉大。拖动时的下限由 `mainWindowChrome()` 给;这里不要再写
+  /// `window.minSize`:写了 640,AppKit 换标题栏时会把它变成 660。
+  public func enforceMainWindowMinSize() {
     guard let window = mainWindow else { return }
-    window.minSize = NSSize(width: width, height: height)
+    let minimum = Self.mainWindowMinSize
     var frame = window.frame
-    if frame.width < width {
-      frame.size.width = width
-      window.setFrame(frame, display: true, animate: true)
-    }
+    guard frame.width < minimum.width || frame.height < minimum.height else { return }
+    let height = max(frame.height, minimum.height)
+    // 左上角不动，往右往下长；下面放不下时由系统往上挪。
+    frame.origin.y -= height - frame.height
+    frame.size = CGSize(width: max(frame.width, minimum.width), height: height)
+    window.setFrame(window.constrainFrameRect(frame, to: window.screen), display: true, animate: true)
   }
 
   /// 主窗与菜单栏都登记同一录制会话；切到会议库时据此跳过仍在写入的当前目录。
@@ -431,6 +489,10 @@ public final class AppCoordinator: ObservableObject {
         .sink { phase, directory in
           MeetingQAControllerRegistry.shared.sync(phase: phase, directory: directory)
         }
+      endingSavedObservation = recordingSession.endingSaved.sink { [weak self] directory in
+        self?.postMeetingTasks.changes.send(
+          .artifactsChanged(identity: PostMeetingTaskCoordinator.identity(for: directory)))
+      }
     }
     if changed || sleepPauseObservation == nil { observeSleepPause(of: recordingSession) }
   }
@@ -716,6 +778,12 @@ public final class AppCoordinator: ObservableObject {
     pendingChapterDirectoryRequest = true
   }
 
+  /// 「显示」菜单 ⌃⌘S：请外壳开合侧栏。主窗没开着时没有侧栏可开合。
+  public func requestRailToggle() {
+    guard isRailExpanded != nil else { return }
+    pendingRailToggleRequest = true
+  }
+
   /// 主窗不在时判断本场有没有未封口闲聊区间:直读 meeting.json,
   /// 与主窗 ChatExclusionBanner 同一事实源、同一 openRange 判定。
   private func hasOpenChatRange(recordingSession: RecordingSession) -> Bool {
@@ -727,29 +795,50 @@ public final class AppCoordinator: ObservableObject {
     return ExclusionUI.openRange(in: metadata.excludedRanges ?? []) != nil
   }
 
-  /// 打开主窗内的会议库。`focus` 选中一场会议。
+  /// 打开主窗内的会议库。`focus` 选中一场会议，`origin` 是从哪点开的，返回就回那里。
   /// `opensTranscript` 时再打开完整转写：有秒数就定位，没有就停在顶部。
   /// 进库会加重挂代次，会议库视图重建，这两个字段交给新建的 model。
   /// 「最近」只在词典页，点的时候会议库不在树上，没有一条已经挂着再收请求的路径。
   public func openLibrary(
     focus: URL? = nil,
+    from origin: MeetingReturn = .library,
     transcriptSeconds: TimeInterval? = nil,
+    transcriptLineKey: String? = nil,
     opensTranscript: Bool = false
   ) {
     let directory = focus?.standardizedFileURL
     let opens = directory != nil && (opensTranscript || transcriptSeconds != nil)
+    selectLibrary(focus: directory, from: origin)
     libraryOpensTranscript = opens
     libraryTranscriptSeconds = opens ? transcriptSeconds : nil
-    selectLibrary(focus: directory)
+    libraryTranscriptLineKey = opens ? transcriptLineKey : nil
     activateMainWindow()
   }
 
-  /// 收割箱「最近」。进入会议库并打开那场的完整转写，轨停在会议库，不进待办。
-  public func openRecentHarvestMeeting(directory: URL, seconds: TimeInterval?) {
-    openLibrary(focus: directory, transcriptSeconds: seconds, opensTranscript: true)
+  /// 带进会议库的转写定位已经用掉，或者不再要了。
+  func clearLibraryJump() {
+    libraryOpensTranscript = false
+    libraryTranscriptSeconds = nil
+    libraryTranscriptLineKey = nil
   }
 
-  private func selectLibrary(focus: URL? = nil) {
+  /// 首页导入的录音落地，接着打开那场。人可能正在用别的 App，不把主窗拉到前面。
+  func openImportedMeeting(directory: URL) {
+    selectLibrary(focus: directory, from: .home)
+  }
+
+  /// 收割箱「最近」。进入会议库并打开那场的完整转写，轨停在会议库，不进待办；返回回词典。
+  public func openRecentHarvestMeeting(directory: URL, seconds: TimeInterval?) {
+    openLibrary(focus: directory, from: .dictionary, transcriptSeconds: seconds, opensTranscript: true)
+  }
+
+  /// 首页确认框的「去认名」。进会议库，打开那场的完整转写和发言人核对。
+  func openSpeakerReview(directory: URL) {
+    meetingPageMemory.opensSpeakerReview = true
+    openLibrary(focus: directory, from: .home, opensTranscript: true)
+  }
+
+  private func selectLibrary(focus: URL? = nil, from origin: MeetingReturn = .library) {
     libraryImportHandler = nil
     libraryRescanHandler = nil
     reconcileInterruptedMeetingsIfNeeded()
@@ -758,15 +847,47 @@ public final class AppCoordinator: ObservableObject {
     // 否则它们会粘死一整个会话(快照优先于磁盘,还会遮住磁盘真相)。
     // 只收已经结算完的呈现态,运行中的任务与散会待处理输入一律不碰。
     postMeetingTasks.dismissSettledFeedback()
+    clearLibraryJump()
     openedMeetingDirectory = focus?.standardizedFileURL
-    libraryFocus = focus?.standardizedFileURL
+    meetingOrigin = focus == nil ? .library : origin
     libraryRefreshGeneration &+= 1
     workspaceMode = .library
   }
 
-  /// 回到会中驾驶舱。这个动作只换主窗内容,不触碰录音与转写任务。
+  /// 会议页的返回。直接切页，不当成重新进去：词典自己的来处、首页的搜索和筛选都留着。
+  /// 回会议库不经过这里，由会议库把详情推出去。
+  func returnFromMeeting(to target: MeetingReturn) {
+    switch target {
+    case .home: workspaceMode = .home
+    case .dictionary: workspaceMode = .dictionary
+    case .cockpit: showCockpit()
+    case .todos: closeTodoSource()
+    case .library: break
+    }
+  }
+
+  private var place: WorkspacePlace {
+    guard workspaceMode == .library else { return WorkspacePlace(mode: workspaceMode) }
+    return WorkspacePlace(mode: .library, meeting: openedMeetingDirectory, origin: meetingOrigin)
+  }
+
+  private func restore(_ place: WorkspacePlace) {
+    if place.mode == .library {
+      clearLibraryJump()
+      openedMeetingDirectory = place.meeting
+      meetingOrigin = place.origin
+    }
+    workspaceMode = place.mode
+    activateMainWindow()
+  }
+
+  /// 进首页。从别的页重新进来是干净的，不带上次的搜索和筛选。
   public func showHome() {
     HangSentinel.shared.note("workspace:home")
+    if workspaceMode != .home {
+      homeSearchQuery = ""
+      homeMeetingFilter = .all
+    }
     workspaceMode = .home
     activateMainWindow()
   }
@@ -809,29 +930,37 @@ public final class AppCoordinator: ObservableObject {
 
   public func showSettings(section: SettingsSection? = nil) {
     if let section { settingsSection = section }
-    if workspaceMode != .settings { modeBeforeSettings = workspaceMode }
+    let isReturning = workspaceMode == .dictionary && placeBeforeDictionary.mode == .settings
+    if workspaceMode != .settings, !isReturning {
+      // 设置 → 词典 → 「最近」的会，又进设置：前一次设置从来路里去掉，否则一路返回会绕回来。
+      if place.isUnderDictionary, placeBeforeDictionary.mode == .settings {
+        placeBeforeDictionary = placeBeforeSettings
+      }
+      placeBeforeSettings = place
+    }
     HangSentinel.shared.note("workspace:settings")
     workspaceMode = .settings
     activateMainWindow()
   }
 
   public func showDictionary() {
-    if workspaceMode != .dictionary { modeBeforeDictionary = workspaceMode }
+    // 从词典点开的会里再点「词典」也是折回来。
+    let isReturning =
+      place.isUnderDictionary || (workspaceMode == .settings && placeBeforeSettings.isUnderDictionary)
+    if workspaceMode != .dictionary, !isReturning { placeBeforeDictionary = place }
     workspaceMode = .dictionary
     activateMainWindow()
   }
 
   public func leaveDictionary() {
     guard workspaceMode == .dictionary else { return }
-    workspaceMode = modeBeforeDictionary
-    activateMainWindow()
+    restore(placeBeforeDictionary)
   }
 
-  /// 从设置页退出,回到进来之前那一页。
+  /// 从设置页退出,回到进来之前那一页、那一场。
   public func leaveSettings() {
     guard workspaceMode == .settings else { return }
-    workspaceMode = modeBeforeSettings
-    activateMainWindow()
+    restore(placeBeforeSettings)
   }
 
   /// 只把主窗内容切到驾驶舱,不唤起任何窗口。主窗自己挂载时用它:此时新窗还没登记,
@@ -875,10 +1004,21 @@ public final class AppCoordinator: ObservableObject {
   /// 启动时先找出有 request_id 的精转任务，再修复真正的孤儿过程态；顺序不能反，
   /// 否则尚可续查的会议会先被误标 interrupted。
   public func reconcileInterruptedMeetings() {
-    didReconcileInterruptedMeetings = true
+    // 启动时存放会议的磁盘没接上,这一遍什么都查不到;接上后再进会议库时补做(recording-disk-safety)。
+    didReconcileInterruptedMeetings = meetingStore.isStorageReachable()
+    // 待办和会议在同一块盘上，盘接上后补做时一起查。词典每次切页都查。
+    todoStore.mergeConflictCopies()
     let recoveries =
       postMeetingPipelineResolver == nil
       ? [] : meetingStore.pendingPostMeetingRecoveries()
+    repairInterruptedMeetings(besides: recoveries)
+    startPostMeetingRecoveries(recoveries)
+    // 已完成、最终失败会议里还「待清理」的云端临时录音,以及签名已失效的待清理录音再删一次:
+    // 只删不传,不计费(#257 第 4 条;票 06)。正在续查的会议这里返回 busy,由续查开头自己删已过期的。
+    postMeetingTasks.startPendingRemoteAudioCleanups()
+  }
+
+  private func repairInterruptedMeetings(besides recoveries: [PostMeetingRecoveryCandidate]) {
     var activeDirectories = Set(
       recoveries.map { $0.paths.directory.standardizedFileURL }
     )
@@ -889,16 +1029,22 @@ public final class AppCoordinator: ObservableObject {
     if let recordingDirectory = recordingSession?.currentMeetingDirectory {
       activeDirectories.insert(recordingDirectory.standardizedFileURL)
     }
-    meetingStore.reconcileInterruptedMeetings(excludingAnyOf: activeDirectories)
-    startPostMeetingRecoveries(recoveries)
-    // 已完成、最终失败会议里还「待清理」的云端临时录音,以及签名已失效的待清理录音再删一次:
-    // 只删不传,不计费(#257 第 4 条;票 06)。正在续查的会议这里返回 busy,由续查开头自己删已过期的。
-    postMeetingTasks.startPendingRemoteAudioCleanups()
+    activeDirectories.formUnion(
+      (recordingSession?.directoriesAwaitingEndingSave ?? []).map(\.standardizedFileURL))
+    hasUnsavedRepair = false
+    meetingStore.reconcileInterruptedMeetings(
+      excludingAnyOf: activeDirectories, onUnsaved: { hasUnsavedRepair = true })
   }
 
   private func reconcileInterruptedMeetingsIfNeeded() {
-    guard !didReconcileInterruptedMeetings else { return }
-    reconcileInterruptedMeetings()
+    if !didReconcileInterruptedMeetings {
+      reconcileInterruptedMeetings()
+    } else if hasUnsavedRepair {
+      // 只补没写进去的那一步,不重发续查和云端清理。
+      repairInterruptedMeetings(
+        besides: postMeetingPipelineResolver == nil
+          ? [] : meetingStore.pendingPostMeetingRecoveries())
+    }
   }
 
   /// 续查的所有权、抢占语义(`superseded` 静默退出)与失败写盘都在协调者里;
@@ -907,7 +1053,7 @@ public final class AppCoordinator: ObservableObject {
   private func startPostMeetingRecoveries(
     _ candidates: [PostMeetingRecoveryCandidate]
   ) {
-    for candidate in candidates where postMeetingTasks.startRecovery(candidate) {
+    for candidate in candidates where postMeetingTasks.startRecovery(candidate, automatic: true) {
       libraryRefreshGeneration &+= 1
     }
   }

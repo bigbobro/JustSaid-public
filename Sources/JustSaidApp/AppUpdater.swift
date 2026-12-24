@@ -156,12 +156,7 @@ final class ProfileFreeUpdater: SPUUpdater {
 final class ReadyToInstallChoiceUserDriver: SPUStandardUserDriver {
   override func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
     AppUpdateInteraction.runModalOffMainQueue {
-      let alert = NSAlert()
-      alert.messageText = "更新已准备好"
-      alert.informativeText = "立即安装会退出并重新打开 JustSaid。选择稍后，会在你下次主动退出 JustSaid 时安装，不会自动重新打开。"
-      alert.addButton(withTitle: "立即安装并重启")
-      alert.addButton(withTitle: "稍后")
-      return alert
+      AppUpdateInteraction.readyToInstallAlert()
     } completion: { response in
       reply(response == .alertFirstButtonReturn ? .install : .dismiss)
     }

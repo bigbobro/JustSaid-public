@@ -2,6 +2,15 @@ import AppKit
 import JustSaidCore
 import SwiftUI
 
+/// 完整转写读到哪：露出来的第一句，和它离正文视口顶多远。记句子不记像素：没排到的句子高度是估的，
+/// 重新打开、换了一份稿以后，同样的像素对着别的句子。
+public struct TranscriptReadingPlace: Equatable, Sendable {
+  /// 还停在第一句之前（最上面的提示和留白）时是 nil，`offset` 是从正文最上面往下多远。
+  let lineKey: String?
+  let seconds: TimeInterval?
+  let offset: CGFloat
+}
+
 /// 详情页「完整转写」的正文 seam。
 ///
 /// 调用方只交付已经结算好的 `TranscriptDisplayRow` 与业务动作；原生文档、字符 range、
@@ -37,10 +46,16 @@ public struct TranscriptDocumentView: View {
   var highlightedSpeaker: String? = nil
   var selection: Binding<TranscriptLineSelection?>? = nil
   var onExcludeRange: ((TranscriptSpeechLine, TranscriptSpeechLine) -> Void)? = nil
-  var scrollOffset: Binding<CGFloat>? = nil
+  var readingPlace: Binding<TranscriptReadingPlace?>? = nil
   var onViewportAnchor: ((TimeInterval?) -> Void)? = nil
+  /// 各章的起点，没有时间的章是 nil。
+  var chapterStarts: [TimeInterval?] = []
+  /// 正在读第几章，换章才回调。
+  var onChapterChange: ((Int?) -> Void)? = nil
   @Binding var jumpRequest: TranscriptJumpRequest?
 
+  /// 本场的提示，排在正文最上面，随正文滚。
+  private let notice: AnyView?
   @Environment(\.textScale) private var textScale
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -71,15 +86,20 @@ public struct TranscriptDocumentView: View {
     highlightedSpeaker: String? = nil,
     selection: Binding<TranscriptLineSelection?>? = nil,
     onExcludeRange: ((TranscriptSpeechLine, TranscriptSpeechLine) -> Void)? = nil,
-    scrollOffset: Binding<CGFloat>? = nil,
+    readingPlace: Binding<TranscriptReadingPlace?>? = nil,
     onViewportAnchor: ((TimeInterval?) -> Void)? = nil,
-    jumpRequest: Binding<TranscriptJumpRequest?> = .constant(nil)
+    chapterStarts: [TimeInterval?] = [],
+    onChapterChange: ((Int?) -> Void)? = nil,
+    jumpRequest: Binding<TranscriptJumpRequest?> = .constant(nil),
+    notice: AnyView? = nil
   ) {
     self.rows = rows
     self.recognitionFlagIndexes = recognitionFlagIndexes
     // 单人入口保留:验证程序与旧调用点照原样传 `speakerFilter:`。
     self.speakerFilters = speakerFilters ?? Set([speakerFilter].compactMap { $0 })
     self.onViewportAnchor = onViewportAnchor
+    self.chapterStarts = chapterStarts
+    self.onChapterChange = onChapterChange
     self.searchQuery = searchQuery
     self.speakers = speakers
     self.nameableLabels = nameableLabels
@@ -102,8 +122,9 @@ public struct TranscriptDocumentView: View {
     self.highlightedSpeaker = highlightedSpeaker
     self.selection = selection
     self.onExcludeRange = onExcludeRange
-    self.scrollOffset = scrollOffset
+    self.readingPlace = readingPlace
     _jumpRequest = jumpRequest
+    self.notice = notice
   }
 
   public var body: some View {
@@ -114,14 +135,25 @@ public struct TranscriptDocumentView: View {
         into: SleepPause.insertingSeams(into: rows, pauses: sleepPauses), notes: captureGapNotes),
       to: speakerFilters, matching: searchQuery)
     let selectedIndexes = selectedLineIndexes
-    ZStack(alignment: .bottom) {
+    Group {
       if visibleRows.isEmpty, !normalizedSearchQuery.isEmpty {
-        Text("当前过滤组合没有找到包含「\(normalizedSearchQuery)」的转写。")
-          .font(.system(size: textScale.size(Tokens.FontSize.bodyMinimum)))
-          .foregroundStyle(Tokens.Color.ink3)
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .runtimeAccessibilityIdentifier("transcript.search.empty")
+        // 能滚：收着的页头要拉得回来。
+        ScrollView {
+          MeetingHeaderScrollContent {
+            VStack(alignment: .leading, spacing: .zero) {
+              if let notice { notice.leadingReadingColumn() }
+              Text("当前过滤组合没有找到包含「\(normalizedSearchQuery)」的转写。")
+                .font(Tokens.V1.Text.body.font)
+                .foregroundStyle(Tokens.V1.Color.ink3)
+                .fixedSize(horizontal: false, vertical: true)
+                .runtimeAccessibilityIdentifier("transcript.search.empty")
+                .padding(.top, Tokens.V1.Space.lg)
+                .leadingReadingColumn()
+            }
+          }
+        }
+        .meetingHeaderScrollIndicators()
+        .scrollBounceBehavior(.basedOnSize)
       } else {
         TranscriptTextView(
           rows: visibleRows,
@@ -130,7 +162,7 @@ public struct TranscriptDocumentView: View {
           speakers: speakers,
           nameableLabels: nameableLabels,
           isSpeakerFiltered: !speakerFilters.isEmpty,
-          bodyFontSize: textScale.size(Tokens.FontSize.body),
+          bodyFontSize: textScale.size(Tokens.V1.Text.body.size),
           excludedRanges: excludedRanges,
           excludedSpeakers: Set(excludedSpeakers),
           highlightedSpeaker: highlightedSpeaker,
@@ -138,7 +170,7 @@ public struct TranscriptDocumentView: View {
           selectionAnchorIndex: selection?.wrappedValue?.anchorIndex,
           selectionEnabled: selection != nil,
           reduceMotion: reduceMotion,
-          scrollOffset: scrollOffset,
+          savedPlace: readingPlace,
           jumpRequest: $jumpRequest,
           onSelectSpeaker: onSelectSpeaker,
           onSelectTimestamp: selectTimestamp,
@@ -146,7 +178,7 @@ public struct TranscriptDocumentView: View {
           onOverride: onOverride,
           onRequestNewName: onRequestNewName,
           onExcludeLine: onExcludeLine,
-          // 批量标记与底部动作条共用 applySelection:选中多段后右键标记闲聊,
+          // 批量标记与选段条同一个入口:选中多段后右键标记闲聊,
           // 结算的是整个选区,不是光标底下那一段(issue #25)。
           onExcludeSelection: onExcludeRange == nil ? nil : { applySelection() },
           onRemoveExclusion: onRemoveExclusion,
@@ -158,26 +190,12 @@ public struct TranscriptDocumentView: View {
           isBatchSelecting: isBatchSelecting,
           onSelectBatchEndpoint: { selectTimestamp($0, shiftPressed: true) },
           onCancelBatch: onCancelBatch,
-          onViewportLine: onViewportLine
+          onViewportLine: onViewportLine,
+          notice: notice,
+          chapterStarts: chapterStarts,
+          onChapterChange: onChapterChange
         )
       }
-      TranscriptSelectionBar(
-        count: onExcludeRange != nil && !selectedIndexes.isEmpty ? selectedIndexes.count : nil,
-        onApply: applySelection,
-        onClear: {
-          selection?.wrappedValue = nil
-          onCancelBatch?()
-        },
-        isBatchSelecting: isBatchSelecting,
-        hiddenCount: selectedIndexes.subtracting(
-          Set(
-            visibleRows.compactMap { row in
-              guard case .speech(let line) = row else { return nil }
-              return line.index
-            })
-        ).count,
-        onReselect: { selection?.wrappedValue = nil }
-      )
     }
     .onChange(of: rows) { _, newRows in
       clearInvalidSelection(in: newRows)
@@ -229,13 +247,24 @@ public struct TranscriptDocumentView: View {
   }
 
   private func applySelection() {
-    let selected = selectedLineIndexes
+    guard let selection = selection?.wrappedValue,
+      let ends = Self.selectionEnds(in: rows, selection)
+    else { return }
+    onExcludeRange?(ends.first, ends.last)
+  }
+
+  /// 选区首尾两句，按全文行序；被过滤隐藏的也算。
+  static func selectionEnds(
+    in rows: [TranscriptDisplayRow], _ selection: TranscriptLineSelection
+  ) -> (first: TranscriptSpeechLine, last: TranscriptSpeechLine)? {
+    let selected = selectedLineIndexes(in: rows, anchor: selection.anchorIndex, focus: selection.focusIndex)
     let covered = rows.compactMap { row -> TranscriptSpeechLine? in
       guard case .speech(let line) = row, selected.contains(line.index) else { return nil }
       return line
-    }.sorted { $0.index < $1.index }
-    guard let first = covered.first, let last = covered.last else { return }
-    onExcludeRange?(first, last)
+    }
+    guard let first = covered.min(by: { $0.index < $1.index }), let last = covered.max(by: { $0.index < $1.index })
+    else { return nil }
+    return (first, last)
   }
 
   /// 纯呈现过滤：搜索与说话人「只看」取交集；任一激活时 plain 行隐藏。
@@ -325,7 +354,7 @@ public struct TranscriptDocumentView: View {
   }
 }
 
-/// 批量选段动作条保留在 SwiftUI chrome；正文与命中均由 TextKit 模块承担。
+/// 选段条，钉在正文上面；正文与命中由 TextKit 模块承担。
 struct TranscriptSelectionBar: View {
   let count: Int?
   let onApply: () -> Void
@@ -336,16 +365,27 @@ struct TranscriptSelectionBar: View {
 
   var body: some View {
     if count != nil || isBatchSelecting {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-        Text(count == nil ? "点一段设起点，滚动后点另一段设终点" : "已选原文连续 \(count ?? 0) 段")
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink2)
-        if hiddenCount > 0 {
-          Text("包含当前筛选隐藏的 \(hiddenCount) 段，也会不进纪要")
+      HStack(spacing: Tokens.V1.Space.md) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+          Text(count == nil ? "点一段设起点，滚动后点另一段设终点" : "已选原文连续 \(count ?? 0) 段")
             .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.warn)
-            .runtimeAccessibilityIdentifier("transcript.selection-bar.hidden-count")
+            .foregroundStyle(Tokens.V1.Color.ink2)
+          if hiddenCount > 0 {
+            Text("包含当前筛选隐藏的 \(hiddenCount) 段，也会不进纪要")
+              .font(Tokens.V1.Text.meta.font)
+              .foregroundStyle(Tokens.V1.Color.warn)
+              .runtimeAccessibilityIdentifier("transcript.selection-bar.hidden-count")
+          }
+          Text(
+            isBatchSelecting
+              ? "↑ ↓ 移动候选，空格设首尾，Tab 到操作，Esc 取消。原文保留。"
+              : "只影响之后生成的纪要，原文保留；Esc 取消"
+          )
+          .font(Tokens.V1.Text.micro.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
         }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
         HStack(spacing: Tokens.V1.Space.xs) {
           Button("不进纪要（\(count ?? 0) 段）", action: onApply)
             .buttonStyle(.v1Primary)
@@ -366,22 +406,15 @@ struct TranscriptSelectionBar: View {
               .runtimeAccessibilityIdentifier("transcript.selection-bar.clear")
           }
         }
-        Text(
-          isBatchSelecting
-            ? "↑ ↓ 移动候选，空格设首尾，Tab 到操作，Esc 取消。原文保留。"
-            : "只影响之后生成的纪要，原文保留；Esc 取消"
-        )
-        .font(Tokens.V1.Text.micro.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
+        .fixedSize()
       }
-      .padding(Tokens.V1.Space.sm)
+      .padding(.horizontal, Tokens.V1.Space.sm)
+      .padding(.vertical, Tokens.V1.Space.xs)
       .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
       .overlay(
         RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
           .stroke(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
       )
-      .padding(Tokens.V1.Space.sm)
       .runtimeAccessibilityIdentifier("transcript.selection-bar")
     }
   }

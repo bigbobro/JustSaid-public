@@ -733,6 +733,9 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   /// 纪要 LLM 调用失败留痕(08-20 传输韧性单 R2):每跳一条、只追加不清理。
   /// nil = 旧档或从未失败;旧档案缺字段解码为 nil,零迁移。
   public var minutesFailureAttempts: [MinutesFailureAttempt]?
+  /// 还没有纪要可看时，最近一次单独生成纪要失败的原因。有纪要写盘、重新精转或换了新转写就清掉。
+  /// 不改整场状态。旧档案缺字段解码为 nil，nil 不写出，无迁移。
+  public internal(set) var minutesFailure: MinutesFailure? = nil
   /// 外部导入的录音。true = 导入;nil/false = 本机录制。
   /// Optional,不得用 MeetingStatus 新 case(String 枚举加值会让旧版本整份解码失败)。
   public var importedRecording: Bool?
@@ -1023,12 +1026,28 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     return history[history.index(after: written)...].contains { $0.stage == "cleaningRemote" }
   }
 
+  /// 只读旧档，本版本不再写这个阶段：旧版续查会自动生成纪要并记下试过。转写已发布、那次纪要失败的旧会议
+  /// 靠它不再续查、照常清云端录音，本地录音到期可删。
   var hasAttemptedAutomaticMinutes: Bool {
     postMeetingStageHistory?.contains { $0.stage == "automaticMinutesAttempted" } == true
   }
 
-  mutating func markAutomaticMinutesAttempted() {
-    appendPostMeetingStage("automaticMinutesAttempted")
+  /// 两路都没存全时，录音收尾也写 `failed`。一次会后处理都没跑过的，这个状态只说录音，不是转写失败；
+  /// 会议库按「录完、还没转写」显示(recording-disk-safety 票 02)。
+  public var statusForLibrary: MeetingStatus {
+    status == .failed && neverProcessed ? .completed : status
+  }
+
+  private var neverProcessed: Bool {
+    postMeetingFailureReason == nil && postMeetingFailedAt == nil && transcriptSource == nil
+      && postMeetingStageHistory?.isEmpty != false && postMeetingFailureAttempts?.isEmpty != false
+      && postMeetingRecoveryJobs.isEmpty
+  }
+
+  /// 导入后还没转写过。导入落盘时状态就是 `interrupted`，和真的中断过要分开说。
+  package var isUntouchedImport: Bool {
+    importedRecording == true && status == .interrupted && neverProcessed
+      && postMeetingRunGeneration == nil && cloudRerunAdmitted == nil && localOfflineInterruptions == nil
   }
 
   /// 精转最终失败(票 06):会后处理失败,且 App 不会再自动续查——当前任务号已有供应商终态失败,
@@ -1056,6 +1075,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     postMeetingPendingSubmissions = nil
     // 全量重跑会后处理时一并清掉局部缺失提示;附加产物重试成功只清对应条目。
     partialArtifactFailures = nil
+    minutesFailure = nil
     remoteAudioCleanupNoticeDismissed = nil
   }
 
@@ -1067,6 +1087,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     postMeetingFailureCause = nil
     postMeetingFailedAt = nil
     partialArtifactFailures = nil
+    minutesFailure = nil
   }
 
   /// 追加一条阶段事件;相邻同名去重(轮询期只在 vendorState 变化时追加,避免每 30s 写盘)。

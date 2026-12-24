@@ -1,8 +1,9 @@
+import AppKit
 import SwiftUI
 
 /// Shared form geometry mirrors .field / .popup; call sites choose a size, never restyle the frame.
 enum V1FormSize {
-  /// 首页图片上的客户与项目采用无框组合框。其余尺寸仍用标准表单表面。
+  /// 首页起会卡上的客户和项目用 `V1HomeFieldLabel` 那种格。其余尺寸仍用标准表单表面。
   case regular, compact, home
   var height: CGFloat {
     switch self {
@@ -12,7 +13,13 @@ enum V1FormSize {
     }
   }
   var inset: CGFloat { self == .compact ? Tokens.V1.Space.xs : Tokens.V1.Space.sm }
-  var font: Font { self == .compact ? Tokens.V1.Text.meta.font : Tokens.V1.Text.body.font }
+  var textStyle: Tokens.V1.TextStyle { self == .compact ? Tokens.V1.Text.meta : Tokens.V1.Text.body }
+  var font: Font { textStyle.font }
+  /// 输入框里一行字的高，多行框按它定最小高。
+  var lineHeight: CGFloat {
+    let font = NSFont.systemFont(ofSize: textStyle.size)
+    return (font.ascender - font.descender + font.leading).rounded(.up)
+  }
 }
 
 struct V1FormSurface: ViewModifier {
@@ -55,13 +62,18 @@ struct V1TextField: View {
     )
     .textFieldStyle(.plain)
     .font(size.font).foregroundStyle(Tokens.V1.Color.ink)
-    .lineLimit(multiline ? minimumLines...Int.max : 1...1)
+    // 最少几行不写成 `lineLimit(3...)`：SwiftUI 预留空行时偶尔拿同页别的文字的行高（会名每行 30），
+    // 框就高出一截，把下面往下顶。
+    .lineLimit(multiline ? nil : 1)
+    .frame(
+      minHeight: multiline ? CGFloat(minimumLines) * size.lineHeight : nil, alignment: .topLeading)
+    .background { if multiline { TextFieldBlankArea() } }
     .padding(.horizontal, size.inset)
     .padding(.vertical, multiline ? Tokens.V1.Space.xs : 0)
     .frame(maxWidth: .infinity, minHeight: size.height, alignment: .leading)
     .focused($focused)
     .modifier(V1FormSurface(focused: focused))
-    .onAppear { if focusRequested { focused = true } }
+    .focusedOnAppear($focused, when: focusRequested)
     .onSubmit(onCommit)
     .onChange(of: focused) { wasFocused, isFocused in
       if wasFocused && !isFocused { onCommit() }
@@ -69,6 +81,46 @@ struct V1TextField: View {
     .accessibilityLabel(placeholder)
     .runtimeAccessibilityIdentifier(identifier)
     .runtimeAccessibilityIdentifier("\(identifier).control.input")
+  }
+}
+
+/// 垫在多行输入框后面。字下面的空行不属于输入框，点或拖选时转给它，和点在字上一样。
+private struct TextFieldBlankArea: NSViewRepresentable {
+  func makeNSView(context: Context) -> NSView { BlankView() }
+  func updateNSView(_ nsView: NSView, context: Context) {}
+
+  private final class BlankView: NSView {
+    /// 离得最近、落在这一块里的输入框。SwiftUI 的输入框左右各伸出 2。
+    private var field: NSTextField? {
+      let area = convert(bounds, to: nil).insetBy(dx: -4, dy: -4)
+      func find(_ view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.isEditable,
+          area.contains(field.convert(field.bounds, to: nil))
+        {
+          return field
+        }
+        return view.subviews.lazy.compactMap(find).first
+      }
+      var ancestor = superview
+      while let view = ancestor {
+        if let field = find(view) { return field }
+        ancestor = view.superview
+      }
+      return nil
+    }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .iBeam) }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+      field?.acceptsFirstMouse(for: event) ?? false
+    }
+
+    override func mouseDown(with event: NSEvent) {
+      guard let field, field.isEnabled else { return super.mouseDown(with: event) }
+      // 已经在输入时不再要一次焦点，免得先失焦、提交一遍。
+      if field.currentEditor() == nil { window?.makeFirstResponder(field) }
+      field.currentEditor()?.mouseDown(with: event)
+    }
   }
 }
 
@@ -116,10 +168,13 @@ struct V1Dropdown<Options: View>: View {
           Image(systemName: "chevron.down").font(Tokens.V1.Text.micro.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
         }
-        .padding(.horizontal, Tokens.V1.Space.xs)
         .frame(maxWidth: .infinity, minHeight: size.height, alignment: .trailing)
-        .background(hovering || focused ? Tokens.V1.Color.paper2 : .clear,
-          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+        // 箭头右缘贴内容右缘，悬停底向两侧各伸出一点。
+        .background {
+          RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+            .fill(hovering || focused ? Tokens.V1.Color.paper2 : .clear)
+            .padding(.horizontal, -Tokens.V1.Space.xs)
+        }
         .contentShape(Rectangle())
         .help(value)
       } else {
@@ -135,6 +190,35 @@ struct V1Dropdown<Options: View>: View {
   }
 }
 
+/// 首页起会卡的设置格：客户、项目、麦克风同一种。撑满给它的宽，整格可点，箭头贴右。
+struct V1HomeFieldLabel: View {
+  let symbol: String
+  let title: String
+  var showsChevron = true
+  var highlighted = false
+
+  var body: some View {
+    let shape = RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Image(systemName: symbol).foregroundStyle(Tokens.V1.Color.ink2).accessibilityHidden(true)
+      Text(title).lineLimit(1).truncationMode(.tail).foregroundStyle(Tokens.V1.Color.ink)
+      Spacer(minLength: 0)
+      if showsChevron {
+        Image(systemName: "chevron.down")
+          .font(Tokens.V1.Text.micro.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .accessibilityHidden(true)
+      }
+    }
+    .font(Tokens.V1.Text.label.font)
+    .padding(.horizontal, Tokens.V1.Space.sm)
+    .frame(height: Tokens.V1.Size.homeField)
+    .background(highlighted ? Tokens.V1.Color.scrim : .clear, in: shape)
+    .background(Tokens.V1.Color.raised, in: shape)
+    .contentShape(Rectangle())
+  }
+}
+
 /// Search is local to the popover. Only selecting or explicitly creating commits a value.
 struct V1ComboBox: View {
   let label: String
@@ -144,6 +228,8 @@ struct V1ComboBox: View {
   var details: [String: String] = [:]
   var size: V1FormSize = .regular
   var homeSymbol: String? = nil
+  /// 首页样式里可以不填的项：空着时写这句（如「+ 项目」），不带箭头。
+  var homeEmptyTitle: String? = nil
   var identifier: String
   /// 「补全」等入口要直接展开时用，与日期框同一套请求方式。
   var focusRequested = false
@@ -163,27 +249,16 @@ struct V1ComboBox: View {
       presented = true
     } label: {
       if size == .home, let homeSymbol {
-        HStack(spacing: Tokens.V1.Space.xs) {
-          Image(systemName: homeSymbol).accessibilityHidden(true)
-          Text(value.isEmpty ? "选择\(label)" : value).lineLimit(1)
-          Image(systemName: "chevron.down")
-            .font(Tokens.V1.Text.micro.font)
-            .accessibilityHidden(true)
-        }
-        .font(Tokens.V1.Text.label.font)
-        .foregroundStyle(Tokens.V1.Color.ink2)
-        .padding(.horizontal, Tokens.V1.Space.s2xs)
-        .frame(height: size.height)
-        .background(
-          hovering || presented ? Tokens.V1.Color.raised.opacity(Tokens.V1.Feedback.glassFill) : .clear,
-          in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+        V1HomeFieldLabel(
+          symbol: homeSymbol, title: value.isEmpty ? (homeEmptyTitle ?? "选择\(label)") : value,
+          showsChevron: !value.isEmpty || homeEmptyTitle == nil, highlighted: hovering || presented
+        )
         .overlay {
           if focused {
             RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
               .strokeBorder(Tokens.V1.Color.focus, lineWidth: Tokens.V1.Size.focusWidth)
           }
         }
-        .contentShape(Rectangle())
       } else {
         V1PopupLabel(
           value: value.isEmpty ? "选择\(label)" : value, placeholder: value.isEmpty, size: size,
@@ -195,7 +270,7 @@ struct V1ComboBox: View {
     .buttonStyle(.plain).focused($focused)
     .onHover { hovering = $0 }
     .accessibilityLabel("\(label)：\(value.isEmpty ? "选择或新建" : value)")
-    .runtimeAccessibilityIdentifier(identifier)
+    .runtimeAccessibilityIdentifier(identifier, probeLabel: value)
     .runtimeAccessibilityIdentifier("\(identifier).control.combo")
     .onAppear { if focusRequested { presented = true } }
     .onChange(of: focusRequested) { _, value in if value { presented = true } }
@@ -308,16 +383,19 @@ struct V1SubmitButton: View {
   let title: String
   let enabled: Bool
   let action: () -> Void
+  @Environment(\.isEnabled) private var isEnabled
 
   var body: some View {
+    let enabled = enabled && isEnabled
     Button(action: action) {
       Image(systemName: "arrow.up")
         .font(Tokens.V1.Text.strong.font)
         .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
-        .foregroundStyle(enabled ? Tokens.V1.Color.accentInk : Tokens.V1.Color.ink3)
+        .foregroundStyle(enabled ? Tokens.V1.Color.accentInk : Tokens.V1.Color.disabledInk)
         .background(enabled ? Tokens.V1.Color.accent : Tokens.V1.Color.paper2, in: Circle())
     }
-    .buttonStyle(.plain)
+    // 底色自己画，不用会再淡一次的 `.plain`。
+    .buttonStyle(SegmentButtonStyle())
     .help(title)
     .accessibilityLabel(Text(title))
     .disabled(!enabled)

@@ -10,14 +10,17 @@ public final class HarvestIgnoreStore: @unchecked Sendable {
   public let fileURL: URL
 
   private let fileManager: FileManager
+  private let conflicts: SyncConflictCopies?
   private let lock = NSLock()
 
   public init(
     fileURL: URL = HarvestIgnoreStore.defaultFileURL(),
-    fileManager: FileManager = .default
+    fileManager: FileManager = .default,
+    conflicts: SyncConflictCopies? = nil
   ) {
     self.fileURL = fileURL
     self.fileManager = fileManager
+    self.conflicts = conflicts
   }
 
   public static func defaultFileURL(
@@ -87,6 +90,18 @@ public final class HarvestIgnoreStore: @unchecked Sendable {
       )
       let encoded = try StructuredArtifactCodec.encode(remaining.sorted())
       try encoded.write(to: fileURL, options: .atomic)
+    }
+  }
+
+  /// 冲突副本：两边忽略过的词都留。在一台恢复过的词会因为合并又被忽略。
+  public func mergeConflictCopies() {
+    guard let conflicts else { return }
+    synchronized {
+      _ = conflicts.merge(
+        into: fileURL, kind: "dictionary-ignored",
+        decode: { Set(try StructuredArtifactCodec.decode([String].self, from: $0)) },
+        encode: { try StructuredArtifactCodec.encode($0.sorted()) },
+        join: { current, copies in copies.reduce(current) { $0.union($1) } })
     }
   }
 

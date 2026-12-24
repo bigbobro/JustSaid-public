@@ -71,9 +71,7 @@ public struct MicrophonePauseBanner: View {
           }
         }
         Button("恢复麦克风", action: onResume)
-          .buttonStyle(.textAction)
-          .fontWeight(.semibold)
-          .foregroundStyle(Tokens.V1.Color.warn)
+          .buttonStyle(.v1Outline)
           .accessibilityLabel("恢复麦克风，本侧重新开始收音")
           .runtimeAccessibilityIdentifier("banner.mic-paused.resume")
       }

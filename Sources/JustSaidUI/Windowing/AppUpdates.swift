@@ -164,6 +164,16 @@ public enum AppUpdateInteraction {
       }, completion: completion)
   }
 
+  /// 初次「准备好安装」的两个选择。第一颗装(回车),第二颗「稍后」(Esc)。
+  public static func readyToInstallAlert() -> NSAlert {
+    let alert = NSAlert()
+    alert.messageText = "更新已准备好"
+    alert.informativeText = "立即安装会退出并重新打开 JustSaid。选择稍后，会在你下次主动退出 JustSaid 时安装，不会自动重新打开。"
+    alert.addButton(withTitle: "立即安装并重启")
+    alert.addButton(withTitle: "稍后").keyEquivalent = "\u{1b}"
+    return alert
+  }
+
   /// 在 run loop 上(而不是主队列块里)运行模态提示:Sparkle 从主队列回调,若在其中
   /// 嵌套 `runModal()`,提示打开期间主队列与 MainActor 任务会被饿住。
   /// `forceActivation`:用户自己的操作引出的提示(退出确认、安装被拒)立即强制激活并弹出;

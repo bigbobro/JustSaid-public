@@ -397,6 +397,9 @@ public protocol SystemAudioCapturing: CaptureSleepSuspending {
   var captureLossStats: CaptureLossStats { get }
   /// 停止时用于归因的最早错误。已恢复的输入错误不作为收尾失败。
   var firstCaptureFailure: (error: any Error, at: Date)? { get }
+  /// 本路写入器停写的错误与时刻;没停写为 nil。与 `firstCaptureFailure` 分开:先出过别的采集错误时,
+  /// 后来的写盘失败不会被它盖住。
+  var recordingWriteFailure: (error: any Error, at: Date)? { get }
   /// Input errors remain pending until the watchdog sees qualifying frames after the error.
   var pendingInputFailureAt: Date? { get }
   func acknowledgeInputFailure(at observedAt: Date)
@@ -580,6 +583,8 @@ public protocol MicrophoneAudioCapturing: CaptureSleepSuspending {
   var activeCaptureRouteDescription: String? { get }
   /// 本场首次采集失败的错误与发生时刻;无失败为 nil。语义同 `SystemAudioCapturing`。
   var firstCaptureFailure: (error: any Error, at: Date)? { get }
+  /// 语义同 `SystemAudioCapturing`。
+  var recordingWriteFailure: (error: any Error, at: Date)? { get }
   func requestPermission() async throws
   /// 启动采集并上报子阶段。`onStartStage` 走 **required 签名**而非 extension 默认
   /// no-op(08-20 评审:extension 默认实现与 `SummaryFeed.postMeetingDirectory`
@@ -677,6 +682,8 @@ extension SystemAudioCapturing {
     nil
   }
 
+  public var recordingWriteFailure: (error: any Error, at: Date)? { nil }
+
   public var pendingInputFailureAt: Date? { nil }
   public func acknowledgeInputFailure(at observedAt: Date) {}
 
@@ -717,6 +724,8 @@ extension MicrophoneAudioCapturing {
   public var firstCaptureFailure: (error: any Error, at: Date)? {
     nil
   }
+
+  public var recordingWriteFailure: (error: any Error, at: Date)? { nil }
 
   public func start(
     outputURL: URL,
@@ -838,11 +847,15 @@ final class CaptureFailureBox: @unchecked Sendable {
   private let lock = NSLock()
   private var storedFailure: (error: any Error, at: Date)?
   private var storedFirstFailure: (error: any Error, at: Date)?
+  private var storedWriteFailure: (error: any Error, at: Date)?
 
   @discardableResult
   func record(_ error: Error) -> Bool {
     lock.lock()
     defer { lock.unlock() }
+    if storedWriteFailure == nil, case IncrementalM4AWriterError.assetWriter = error {
+      storedWriteFailure = (error, Date())
+    }
     guard storedFailure == nil else {
       return false
     }
@@ -881,11 +894,17 @@ final class CaptureFailureBox: @unchecked Sendable {
     return storedFirstFailure
   }
 
+  /// 写入器停写的错误与时刻;不随 `take()` 清掉。
+  var writeFailure: (error: any Error, at: Date)? {
+    lock.withLock { storedWriteFailure }
+  }
+
   /// 开录时清场:待抛错误与首错时刻一起清零,避免上一场的失败串到本场。
   func reset() {
     lock.lock()
     storedFailure = nil
     storedFirstFailure = nil
+    storedWriteFailure = nil
     lock.unlock()
   }
 }

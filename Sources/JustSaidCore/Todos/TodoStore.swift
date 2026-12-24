@@ -233,6 +233,7 @@ public final class TodoStore: @unchecked Sendable {
   public let fileURL: URL
 
   private let fileManager: FileManager
+  private let conflicts: SyncConflictCopies?
   private let session: TodoFileSession
   private var additions: [UUID: Addition] = [:]
   private let retirements = NSMapTable<Addition.Token, Retirement>.weakToStrongObjects()
@@ -241,10 +242,12 @@ public final class TodoStore: @unchecked Sendable {
 
   public init(
     fileURL: URL = TodoStore.defaultFileURL(),
-    fileManager: FileManager = .default
+    fileManager: FileManager = .default,
+    conflicts: SyncConflictCopies? = nil
   ) {
     self.fileURL = fileURL
     self.fileManager = fileManager
+    self.conflicts = conflicts
     self.session = TodoStoreLockRegistry.shared.session(for: fileURL)
     synchronized { session.stores.add(self) }
   }
@@ -291,7 +294,27 @@ public final class TodoStore: @unchecked Sendable {
     try synchronized {
       // 只有显式重新读取成功后，才允许失败态恢复写入。
       readFailure = nil
-      return try loadAssumingLock()
+      return try loadAssumingLock(adoptingDisk: true)
+    }
+  }
+
+  /// 另一台电脑同步过来的冲突副本合进现用的文件（契约第 8 节）。进待办页、首页和启动时在读取之前调用；
+  /// 没有副本时只列一次目录。合不了就什么都不动，原因进诊断账本。
+  public func mergeConflictCopies() {
+    guard let conflicts else { return }
+    synchronized {
+      guard !conflicts.copies(of: fileURL).isEmpty else { return }
+      // 旧版文件先走原有的迁移和备份；读不出来的不合。
+      readFailure = nil
+      guard (try? loadAssumingLock(adoptingDisk: true)) != nil else { return }
+      let merged = conflicts.merge(
+        into: fileURL, kind: "todos", decode: decode, encode: Self.encode,
+        join: { current, copies in
+          let state = try TodoStateMerge.join([current] + copies)
+          try Self.validate(state)
+          return state
+        })
+      if let merged { adopt(merged) }
     }
   }
 
@@ -678,7 +701,14 @@ public final class TodoStore: @unchecked Sendable {
     }
   }
 
-  private func loadAssumingLock() throws -> TodoSnapshot {
+  /// 重新读取成功后以盘上的为准：同步可能换进来一份修订号更低的文件，继续守着旧下限就再也写不进去。
+  private func adopt(_ state: TodoState) {
+    session.revision = min(session.revision, state.revision)
+    observe(state)
+  }
+
+  /// `adoptingDisk`：显式重新读取。文件不在不算读到，下限不动，不会把缺档当成空表接着写。
+  private func loadAssumingLock(adoptingDisk: Bool = false) throws -> TodoSnapshot {
     if let readFailure { throw readFailure }
     let data: Data
     do {
@@ -693,7 +723,7 @@ public final class TodoStore: @unchecked Sendable {
     do {
       var state = try decode(data)
       if state.schemaVersion == 1 {
-        guard state.revision >= session.revision else {
+        guard adoptingDisk || state.revision >= session.revision else {
           throw TodoStoreError.conflict(current: TodoSnapshot(state: state, fileURL: fileURL))
         }
         state.schemaVersion = TodoSchema.current
@@ -708,7 +738,7 @@ public final class TodoStore: @unchecked Sendable {
           throw TodoStoreError.unreadable(url: fileURL, reason: "待办升级未完成，原文件已保留；请检查备份和写入权限后重新读取")
         }
       }
-      observe(state)
+      if adoptingDisk { adopt(state) } else { observe(state) }
       return TodoSnapshot(state: state, fileURL: fileURL)
     } catch let error as TodoStoreError {
       readFailure = error
@@ -729,6 +759,8 @@ public final class TodoStore: @unchecked Sendable {
     var next = current.state
     try change(&next)
     next.schemaVersion = TodoSchema.current
+    // 没有改动就不写：修改时间变新，另一台电脑会当成改过。
+    guard next != current.state else { return current }
     next.revision = current.state.revision + 1
     try Self.validate(next)
     let encoded = try Self.encode(next)

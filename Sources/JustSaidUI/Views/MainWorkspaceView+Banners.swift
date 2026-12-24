@@ -18,7 +18,8 @@ extension MainWorkspaceView {
       isFailed: recordingSession.phase == .failed,
       isAfterMeeting: recordingSession.phase == .completed
         || recordingSession.phase == .stopping,
-      hasIssue: recordingSession.issue != nil,
+      hasIssue: recordingSession.issue != nil && !recordingSession.isIssueClosed,
+      saveFailure: recordingSession.saveFailure,
       microphoneRouteNotice: recordingSession.microphoneInputStatus.notice,
       hasLegHealthNotice: recordingSession.startedAt != nil
         && CaptureLeg.allCases.contains { recordingSession.legHealthNotice(for: $0) != nil },
@@ -70,20 +71,19 @@ extension MainWorkspaceView {
   /// 驾驶舱里它们排在舞台之下、整理区之上(R9)。闲聊/暂停在控制轨上另有状态点 +
   /// 悬停卡作为**首要**信号(R2),这里的状态条保留为兜底:忘封口 = 后半场不进纪要,
   /// 是会真丢内容的一类,双通道显眼是 08-14 立的规矩,不在本轮撤销。
+  /// 条与条之间留缝,由外面的 `NoticeStack` 排;左右边距由放它的页面给。
+  ///
+  /// 会中页不画「录音已暂停」：首行已经写了「32:18 已暂停」，旁边就是「继续记录」。
+  /// 只滤掉画出来的这一条，登记、排序和折叠计数都不变。
   @ViewBuilder
-  var systemBanners: some View {
+  func systemBanners(inCockpit: Bool = false) -> some View {
     let arbitrated = LiveNoticeRegistry.arbitrate(
       LiveNoticeRegistry.notices(for: liveNoticeInputs),
       isExpanded: isShowingAllNotices
     )
-    // 条与条之间留缝、左右留白:它们是并列的几件事,不是一段连续的色带。
-    // 原来每条都通栏铺满、彼此不留缝,堆三条就是一块砖(2026-09-20 截图装置看出来的)。
-    // 整条结构在没有提示时不存在(红线 6),所以这层容器也只在有内容时才画。
-    if !arbitrated.visible.isEmpty || arbitrated.collapsedCount > 0 {
-      VStack(spacing: Tokens.V1.Space.s2xs) {
-        ForEach(arbitrated.visible) { notice in
-          noticeBody(notice.id)
-        }
+    ForEach(arbitrated.visible.filter { !inCockpit || $0.id != "recording-paused" }) { notice in
+      noticeBody(notice.id)
+    }
     // 展开/收起是同一颗:点开看全部,再点收回去。刻意做成 toggle 而不是「展开后自己收掉」——
     // 会自己变回去的控件让人不敢点。新提示进来也不自动展开(那等于替用户决定他该被打断)。
     if arbitrated.collapsedCount > 0 || isShowingAllNotices {
@@ -98,18 +98,14 @@ extension MainWorkspaceView {
         }
         .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
-        .padding(.horizontal, Tokens.V1.Space.sm)
+        // 和条内文字同一左缘。
+        .padding(.leading, NoticeMetrics.textInset)
         .padding(.vertical, Tokens.V1.Space.s2xs)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
       .help(isShowingAllNotices ? "只看最要紧的那条" : "展开其余提示")
       .runtimeAccessibilityIdentifier("cockpit.notices.more")
-      }
-      }
-      .padding(.horizontal, Tokens.V1.Space.md)
-      .padding(.top, Tokens.V1.Space.s2xs)
-      .padding(.bottom, Tokens.V1.Space.xs)
     }
   }
 
@@ -117,6 +113,13 @@ extension MainWorkspaceView {
   @ViewBuilder
   private func noticeBody(_ id: String) -> some View {
     switch id {
+    case "save-failure":
+      if let failure = recordingSession.saveFailure {
+        NoticeShell(
+          level: .warn, systemImage: "exclamationmark.triangle.fill", text: failure.noticeText
+        ) { EmptyView() }
+        .runtimeAccessibilityIdentifier("cockpit.save-failure")
+      }
     case "sleep-paused":
       if let prompt = appCoordinator.pausePrompt, prompt.cause == .sleep {
         SleepPauseBanner(
@@ -156,7 +159,9 @@ extension MainWorkspaceView {
         recordingSession.resumeMicrophone()
       }
     case "exclusion-error":
-      if let exclusionError { DegradedBanner(text: exclusionError) }
+      if let exclusionError {
+        DegradedBanner(text: exclusionError).runtimeAccessibilityIdentifier("toolbar.exclusion-error")
+      }
     case "language-mismatch":
       languageMismatchBanner
     case "low-recognition":
@@ -208,10 +213,7 @@ extension MainWorkspaceView {
       Button("改录全部系统声音") {
         Task { await recordingSession.switchSystemAudioToGlobal() }
       }
-      .buttonStyle(.textAction)
-      .font(Tokens.V1.Text.label.font)
-      .fontWeight(.semibold)
-      .foregroundStyle(Tokens.V1.Color.accent)
+      .buttonStyle(.v1Outline)
       .runtimeAccessibilityIdentifier("cockpit.system-scope.switch")
     }
   }
@@ -245,7 +247,8 @@ extension MainWorkspaceView {
         onAction: {
           // 先收提示再导航:成功提示的展示门也有手动触发这一支。
           summaryFeed.dismissPostMeetingNotice()
-          appCoordinator.openLibrary(focus: noticeDirectory)
+          appCoordinator.openLibrary(
+            focus: noticeDirectory, from: appCoordinator.workspaceMode == .home ? .home : .library)
         }
       )
     }
@@ -258,7 +261,7 @@ extension MainWorkspaceView {
     if recordingSession.phase == .recording, recordingSession.startedAt != nil {
       let notices = CaptureLeg.allCases.compactMap { recordingSession.legHealthNotice(for: $0) }
       if !notices.isEmpty {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
           ForEach(notices, id: \.self) { notice in
             NoticeShell(level: .warn, systemImage: "exclamationmark.triangle.fill", text: notice) {
               EmptyView()
@@ -322,25 +325,35 @@ extension MainWorkspaceView {
     }
   }
 
+  /// 录音中两路都没存上：和录音失败同一种红条，同一个位置，录音结束才收起，不弹对话框。
+  @ViewBuilder
+  func saveFailureBanner(edgeToEdge: Bool) -> some View {
+    if recordingSession.phase == .recording, let failure = recordingSession.saveFailure,
+      failure.losesBothLegs
+    {
+      NoticeShell(
+        level: .interrupt, systemImage: "exclamationmark.triangle.fill", text: failure.noticeText,
+        detail: failure.noticeDetail, edgeToEdge: edgeToEdge
+      ) { EmptyView() }
+      .runtimeAccessibilityIdentifier("cockpit.save-failure")
+    }
+  }
+
   /// 录音异常是唯一允许打断用户的情况（ui-spec §6）：标题栏红色常驻条，
   /// 文案直说哪一路停了、哪一路仍在录；配合 `issueBinding` 的一次性系统提示对话框。
+  /// 点「知道了」只收系统框；这一条点 × 才收起，各页一起收，不点就留到下一次开始。
+  /// 会中整宽压在首行下面，会议库和会议页跟其他会话级提示同宽。不参与折叠。
   @ViewBuilder
-  var recordingFailureBanner: some View {
-    if recordingSession.phase == .failed, let issue = recordingSession.issue {
-      HStack(alignment: .top, spacing: Tokens.Spacing.xsm) {
-        Image(systemName: "exclamationmark.triangle.fill")
-        VStack(alignment: .leading, spacing: Tokens.Spacing.hairline) {
-          Text(issue.title).fontWeight(.bold)
-          Text(issue.message).font(.system(size: Tokens.FontSize.ui))
-        }
-        Spacer()
-      }
-      .font(.system(size: Tokens.FontSize.bodyMinimum))
-      .foregroundStyle(Tokens.V1.Color.onRec)
-      .padding(.horizontal, Tokens.Spacing.md)
-      .padding(.vertical, Tokens.Spacing.xs)
-      .background(Tokens.Color.rec)
-      .accessibilityElement(children: .combine)
+  func recordingFailureBanner(edgeToEdge: Bool) -> some View {
+    if recordingSession.phase == .failed, !recordingSession.isIssueClosed,
+      let issue = recordingSession.issue
+    {
+      NoticeShell(
+        level: .interrupt, systemImage: "exclamationmark.triangle.fill", text: issue.title,
+        // 空行是给系统框排的，条里不留。
+        detail: issue.message.replacingOccurrences(of: "\n\n", with: "\n"), edgeToEdge: edgeToEdge,
+        onClose: { recordingSession.closeIssue() }
+      ) { EmptyView() }
     }
   }
 }
@@ -451,15 +464,13 @@ public struct SleepPauseBanner: View {
 
   public var body: some View {
     NoticeShell(level: .warn, systemImage: "moon.fill", text: Self.text(sleptAt: sleptAt)) {
-      HStack(spacing: Tokens.V1.Space.xs) {
-        Button("结束会议", action: onEnd)
-          .buttonStyle(.v1Outline)
-          .runtimeAccessibilityIdentifier("cockpit.sleep-paused.end")
-        if let onContinue {
-          Button("继续记录", action: onContinue)
-            .buttonStyle(.v1Quiet)
-            .runtimeAccessibilityIdentifier("cockpit.sleep-paused.continue")
-        }
+      Button("结束会议", action: onEnd)
+        .buttonStyle(.v1Outline)
+        .runtimeAccessibilityIdentifier("cockpit.sleep-paused.end")
+      if let onContinue {
+        Button("继续记录", action: onContinue)
+          .buttonStyle(.v1Quiet)
+          .runtimeAccessibilityIdentifier("cockpit.sleep-paused.continue")
       }
     }
     .runtimeAccessibilityIdentifier("cockpit.sleep-paused")

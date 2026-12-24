@@ -93,6 +93,11 @@ public struct CompactOverlayView: View {
     .padding(.trailing, Tokens.V1.Space.s2xs)
   }
 
+  /// 两路都没存上时计时停住；整场暂停时照暂停那一刻。
+  private var stoppedClock: TimeInterval? {
+    model.recordingPauseTitle == nil ? model.saveFailure?.stoppedAt : nil
+  }
+
   private var header: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
       Group {
@@ -102,6 +107,13 @@ public struct CompactOverlayView: View {
             .font(.system(size: Tokens.V1.Space.xs, weight: .bold))
             .foregroundStyle(Tokens.V1.Color.warn)
             .runtimeAccessibilityIdentifier("compact.header.paused")
+        } else if let failure = model.saveFailure, failure.stoppedAt != nil {
+          Image(systemName: "exclamationmark.triangle.fill")
+            .font(.system(size: Tokens.V1.Space.xs, weight: .bold))
+            .foregroundStyle(Tokens.V1.Color.rec)
+            .help(failure.noticeText)
+            .accessibilityLabel(failure.noticeText)
+            .runtimeAccessibilityIdentifier("compact.header.stopped")
         } else {
           Circle()
             .fill(model.lines.isEmpty ? Tokens.V1.Color.accent : Tokens.V1.Color.rec)
@@ -109,7 +121,7 @@ public struct CompactOverlayView: View {
         }
       }
       .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
-      .accessibilityHidden(true)
+      .accessibilityHidden(stoppedClock == nil)
       // 还没有内容时的「正在听…」在整场暂停中不成立:不写字,只留暂停字形和停住的计时。
       if !(model.lines.isEmpty && model.recordingPauseTitle != nil) {
         HStack(spacing: Tokens.V1.Space.s2xs) {
@@ -132,7 +144,7 @@ public struct CompactOverlayView: View {
           TimelineView(.animation(minimumInterval: 1, paused: !isActive)) { context in
             Text(
               ElapsedTime.shortLabel(
-                model.startedAt.map { _ in model.meetingClock(context.date) } ?? 0))
+                stoppedClock ?? model.startedAt.map { _ in model.meetingClock(context.date) } ?? 0))
           }
         } else {
           // 与舞台同一叫法:「覆盖至」放在计时旁像钟点(ui-polish A-05)。

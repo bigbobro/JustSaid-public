@@ -3,20 +3,46 @@ import JustSaidCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// 会话级提示画在会议库的哪里：列表，或某一场的会议页（那场读不出来时没有 id）。
+enum LibraryNoticePlace {
+  case list
+  case meeting(UUID?)
+}
+
 /// 会议库:左侧历史会议列表,右侧单场会议详情(一页纸 / 纪要 / 完整转写 / 会中记录)。
 ///
 /// 2026-07-29 实测反馈:结束会议后没有任何产品入口能看到产物,菜单栏那两项只是打开
 /// Finder 目录和一个 .md 文件——那是文件系统,不是产品。会中记录页内两段承接
 /// 总结留痕与补充记录,不把四种产物压成一份大文档。
 public struct MeetingLibraryView: View {
-  // 主工作台提供的列表顶栏随列表留在详情下方。独立展示会议时不预留这行。
-  private var listHeader: AnyView?
+  // 主工作台提供的首行右缘动作。独立展示会议库时没有。
+  var listHeader: AnyView?
 
   func listHeader<Header: View>(@ViewBuilder _ header: () -> Header) -> Self {
     var page = self
-    page.listHeader = AnyView(VStack(spacing: 0, content: header))
+    page.listHeader = AnyView(HStack(spacing: Tokens.V1.Space.xs, content: header))
     return page
   }
+
+  // 空库时说明下面的动作，同样由主工作台提供：会议库自己不能开录。
+  var emptyActions: AnyView?
+
+  func emptyActions<Actions: View>(@ViewBuilder _ actions: () -> Actions) -> Self {
+    var page = self
+    page.emptyActions = AnyView(HStack(spacing: Tokens.V1.Space.xs, content: actions))
+    return page
+  }
+
+  // 主工作台提供的会话级提示。列表和会议页谁在前面就画在谁那里，左右边距由画它的地方给。
+  private var makeNotices: ((LibraryNoticePlace) -> AnyView)?
+
+  func notices<Notices: View>(@ViewBuilder _ notices: @escaping (LibraryNoticePlace) -> Notices) -> Self {
+    var page = self
+    page.makeNotices = { AnyView(notices($0)) }
+    return page
+  }
+
+  func notices(at place: LibraryNoticePlace) -> AnyView? { makeNotices?(place) }
 
   @StateObject var model: MeetingLibraryModel
   @Binding private var retainedSelectedMeetingID: String?
@@ -24,14 +50,13 @@ public struct MeetingLibraryView: View {
   @Binding var retainedListScrollPosition: String?
   @Binding var retainedTabScrollOffsets: [MeetingDetailTab: Double]
   @Binding private var retainedGlobalSearchQuery: String
-  @Binding private var retainedGroupByClient: Bool
+  @Binding private var retainedGrouping: LibraryGrouping
   private let activeMeetingTitle: String?
-  /// 顶栏「会议库 · N 场」的 N;列表 reload 后回写,避免顶栏自己扫盘。
+  /// 列表 reload 后回写场数。滚动基准用它判断列表读完。
   let onMeetingsCountChange: ((Int) -> Void)?
-  /// 顶栏 ⋯ popover 的导入/重扫入口;列表头不再放这两颗按钮。
+  /// 首行「导入录音」和「文件」菜单的导入、重扫都走这里登记的动作。
   let onChromeActionsReady: ((@escaping () -> Void, @escaping () -> Void) -> Void)?
   @Environment(\.textScale) var textScale
-  @Environment(\.minutesUsesChatGPTPlan) var minutesUsesChatGPTPlan
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   @Environment(\.openStorageSettings) var openStorageSettings
   @Environment(\.recheckCloudTranscription) var recheckCloudTranscription
@@ -40,17 +65,12 @@ public struct MeetingLibraryView: View {
   @FocusState var isTranscriptSearchFocused: Bool
   @FocusState var isLibrarySearchFocused: Bool
   @FocusState var focusedPane: LibraryKeyboardPane?
-  /// 筛选面板默认展开:设计稿里它是常驻的第二面板,顶栏那颗只做收起/展开。
-  /// 默认收起会让「筛选」按钮成为唯一入口,而胶囊行与面板本该同时可见。
-  @State var showsFilterPanel = true
+  /// 筛选面板展开时开关在面板标题行，收起后换到首行最右端。
+  @Binding var showsFilterPanel: Bool
   @State var searchMeetingFilter: String?
   @Binding var retainedFilters: LibraryFilterSelection
-  let onFilterActionReady: ((@escaping () -> Void) -> Void)?
-  /// 面板展开状态回传,供顶栏那颗开关显示按下态。
-  let onFilterPanelVisibilityChange: ((Bool) -> Void)?
   @State var showsMeetingPage: Bool
   @State var focusArchive: MeetingFocusArchive?
-  @State var focusJump: UUID?
   @State var unreadableFocusMeeting: UUID?
   let onMeetingPageChange: ((URL?) -> Void)?
   @State var isTranscriptSearchPresented = false
@@ -64,19 +84,23 @@ public struct MeetingLibraryView: View {
   @State private var localReading = MeetingPageMemory()
   var meetingPageMemory: MeetingPageMemory { retainedReading ?? localReading }
   @Environment(\.exportDirectoryChooser) var exportDirectoryChooser
+  /// 客户、项目的改名和合并。独立展示会议库时没有，左栏就没有这两项菜单。
+  @Environment(MeetingTagRenameSession.self) var tagRename: MeetingTagRenameSession?
   /// 全库搜索:点开「还有 N 条」的会议组(呈现态,换 query 即收)。
   @State var expandedSearchGroups: Set<String> = []
   /// 全库搜索结果的说话人 chip 过滤(R4,纯呈现;换 query 即清)。
   @State var librarySearchSpeakerFilter: String?
   /// 鼠标点选与删除邻近选中保留列表位置;键盘 / 回程仍同步滚动。
   @State var suppressNextSelectionScroll = false
-  @State var showsSpeakerNaming = false
+  /// 完整转写的右栏正在看核对还是行动清单。
+  @State var transcriptRail = TranscriptRailState()
   @State var processingInfoMeeting: MeetingLibraryItem?
   /// 会后处理失败行展开了「处理建议」的那场会议;换一场会就收起。
   @State var expandedFailureAdviceID: String?
   @Binding var retainedQueueFilter: LibraryQueueFilter
-  let returnsToTodos: Bool
-  let onReturnToTodos: (() -> Void)?
+  /// 返回去哪。`.library` 由这里自己退到列表，其余交给 `onReturn`。
+  let returnTarget: MeetingReturn
+  let onReturn: ((MeetingReturn) -> Void)?
   let todoPage: TodoPageModel?
   let onShowTodos: (() -> Void)?
   let onLibraryModel: ((MeetingLibraryModel) -> Void)?
@@ -94,11 +118,10 @@ public struct MeetingLibraryView: View {
     listScrollPosition: Binding<String?> = .constant(nil),
     tabScrollOffsets: Binding<[MeetingDetailTab: Double]> = .constant([:]),
     globalSearchQuery: Binding<String> = .constant(""),
-    groupByClient: Binding<Bool> = .constant(false),
+    grouping: Binding<LibraryGrouping> = .constant(.day),
     queueFilter: Binding<LibraryQueueFilter> = .constant(.all),
     filters: Binding<LibraryFilterSelection> = .constant(.init()),
-    onFilterActionReady: ((@escaping () -> Void) -> Void)? = nil,
-    onFilterPanelVisibilityChange: ((Bool) -> Void)? = nil,
+    showsFilterPanel: Binding<Bool> = .constant(true),
     onMeetingPageChange: ((URL?) -> Void)? = nil,
     onMeetingsCountChange: ((Int) -> Void)? = nil,
     onChromeActionsReady: ((@escaping () -> Void, @escaping () -> Void) -> Void)? = nil,
@@ -106,16 +129,17 @@ public struct MeetingLibraryView: View {
     onSnapshot: (([MeetingLibraryItem]) -> Void)? = nil,
     transcriptJumpSeconds: TimeInterval? = nil,
     opensSourceTranscript: Bool = false,
-    returnsToTodos: Bool = false,
-    onReturnToTodos: (() -> Void)? = nil,
+    transcriptJumpLineKey: String? = nil,
+    onTranscriptJumpSettled: (() -> Void)? = nil,
+    returnTarget: MeetingReturn = .library,
+    onReturn: ((MeetingReturn) -> Void)? = nil,
     deletedMeetingLedger: TodoDeletedMeetingLedger? = nil,
     todoPage: TodoPageModel? = nil,
     onShowTodos: (() -> Void)? = nil,
     onLibraryModel: ((MeetingLibraryModel) -> Void)? = nil
   ) {
     _retainedFilters = filters
-    self.onFilterActionReady = onFilterActionReady
-    self.onFilterPanelVisibilityChange = onFilterPanelVisibilityChange
+    _showsFilterPanel = showsFilterPanel
     _showsMeetingPage = State(initialValue: focus != nil)
     self.onMeetingPageChange = onMeetingPageChange
     activeMeetingTitle = recordingSession?.currentTitle
@@ -126,10 +150,10 @@ public struct MeetingLibraryView: View {
     _retainedListScrollPosition = listScrollPosition
     _retainedTabScrollOffsets = tabScrollOffsets
     _retainedGlobalSearchQuery = globalSearchQuery
-    _retainedGroupByClient = groupByClient
+    _retainedGrouping = grouping
     _retainedQueueFilter = queueFilter
-    self.returnsToTodos = returnsToTodos
-    self.onReturnToTodos = onReturnToTodos
+    self.returnTarget = returnTarget
+    self.onReturn = onReturn
     self.todoPage = todoPage
     self.onShowTodos = onShowTodos
     self.onLibraryModel = onLibraryModel
@@ -141,7 +165,7 @@ public struct MeetingLibraryView: View {
           restoredSelectedID: selectedMeetingID.wrappedValue,
           restoredTab: selectedTab.wrappedValue,
           restoredSearchQuery: globalSearchQuery.wrappedValue,
-          restoredGroupByClient: groupByClient.wrappedValue,
+          restoredGrouping: grouping.wrappedValue,
           restoredQueueFilter: queueFilter.wrappedValue,
           recordingSession: recordingSession,
           destinationHistory: exportDestinationHistory,
@@ -150,6 +174,7 @@ public struct MeetingLibraryView: View {
           dictionaryStore: dictionaryStore,
           initialMeetings: initialMeetings,
           transcriptJumpSeconds: transcriptJumpSeconds,
+          transcriptJumpLineKey: transcriptJumpLineKey,
           opensSourceTranscript: opensSourceTranscript,
           deletedMeetingLedger: deletedMeetingLedger
         )
@@ -157,6 +182,7 @@ public struct MeetingLibraryView: View {
           todoPage?.tagDirectory.replaceMeetings(items)
           onSnapshot?(items)
         }
+        model.onTranscriptJumpSettled = onTranscriptJumpSettled
         onLibraryModel?(model)
         return model
       }()
@@ -164,14 +190,28 @@ public struct MeetingLibraryView: View {
   }
 
   public var body: some View {
-    meetingActionDialogs(libraryBody)
+    meetingActionDialogs(tagRenameDialogs(libraryBody))
       .onReceive(NotificationCenter.default.publisher(for: .voiceprintDisplayChanged)) { _ in
         if let id = model.selectedID { model.invalidateTranscriptPresentation(forMeetingID: id) }
         model.reload()
       }
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+        model.reloadIfMixedMeetings()
+      }
       .onChange(of: transcriptionSettings, initial: true) { _, settings in
         model.transcriptionSettings = settings
       }
+  }
+
+  @ViewBuilder
+  private func tagRenameDialogs<Content: View>(_ content: Content) -> some View {
+    if let tagRename {
+      content
+        .modifier(MeetingTagRenameDialogs(session: tagRename))
+        .onReceive(tagRename.swaps) { model.follow($0) }
+    } else {
+      content
+    }
   }
 
   // 修饰链按原顺序拆成几段，各段分别类型检查：托管 macOS runner 的工具链对整条约 30 个
@@ -179,6 +219,18 @@ public struct MeetingLibraryView: View {
   // 基视图与修饰符的种类、参数、顺序都与拆分前一致；顺序即行为，勿重排、勿合并。
   private var libraryBody: some View {
     librarySheets(libraryDetailSync(librarySelectionSync(libraryLifecycle(libraryLayout))))
+  }
+
+  /// 列表还没读出来。首帧在 onAppear 发起读取之前，那时也算。
+  /// 目录本来就是空的，或上一遍读完一场都没有时不算：直接画空库，不先闪一下首行和筛选栏。
+  var isAwaitingMeetings: Bool {
+    model.meetings.isEmpty && !model.expectsNoMeetings
+      && (model.reloadGeneration == 0 || model.isReloading)
+  }
+
+  /// 读完了，确认一场都没有。
+  var isEmptyLibrary: Bool {
+    model.meetings.isEmpty && !isAwaitingMeetings && !model.couldNotReadMeetings
   }
 
   /// 列表与详情叠放、背景与拖入导入。
@@ -189,13 +241,18 @@ public struct MeetingLibraryView: View {
       // 先画在顶上再跳一下,被锚住的那一行上面还留着半截日期节头(「空栏间隔」)。
       // 不拆它,ScrollView 自己的偏移就在那儿,返回即原位,不需要任何恢复动作。
       ZStack {
-        VStack(spacing: 0) {
-          listHeader
-          HStack(spacing: .zero) {
-            if showsFilterPanel { libraryFilterPanel }
-            meetingList
-          }
+        // 空库时整栏不画(ui-polish B-06):一列全是 0 的灰复选框什么都做不了。
+        // 还没读完、没读出来时先画标题行占位，读完首行不会横着跳。
+        let showsPanel = showsFilterPanel && !isEmptyLibrary
+        HStack(spacing: .zero) {
+          if showsPanel { libraryFilterPanel }
+          meetingList(
+            netWidth: geometry.size.width - (showsPanel ? Tokens.V1.Size.panelWidth : 0)
+              - Tokens.V1.Size.pagePad * 2)
         }
+        // 页名不写在页面里，读屏仍读得到。
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("会议库")
         // 推入时保留底下的列表，整页不透明的详情负责遮挡。
         .disabled(showsMeetingPage)
         .allowsHitTesting(!showsMeetingPage)
@@ -206,26 +263,18 @@ public struct MeetingLibraryView: View {
           // 见 docs/design-system/README.md「往里走一层」。
           detail
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Tokens.V1.Color.paper)
+            .surfaceBackground(Tokens.V1.Color.paper)
             .zIndex(1)
             .transition(reduceMotion ? .identity : .move(edge: .trailing))
-            .onExitCommand {
-              if returnsToTodos {
-                onReturnToTodos?()
-              } else {
-                returnToMeetingLibrary()
-              }
-            }
+            .onExitCommand(perform: leaveMeetingPage)
         }
       }
       .frame(width: geometry.size.width, height: geometry.size.height)
     }
-    .background(Tokens.V1.Color.paper)
-    .dropDestination(for: URL.self) { urls, _ in
-      guard let url = urls.first, urls.count == 1 else { return false }
+    .surfaceBackground(Tokens.V1.Color.paper)
+    .recordingDropTarget { url in
       HangSentinel.shared.note("library:drop-import")
       model.beginImport(sourceFileURL: url)
-      return true
     }
   }
 
@@ -237,11 +286,6 @@ public struct MeetingLibraryView: View {
         meetingPageMemory.select(model.selectedID)
         model.filterSelection = retainedFilters
         model.reload()
-        onFilterActionReady?({
-          showsFilterPanel.toggle()
-          onFilterPanelVisibilityChange?(showsFilterPanel)
-        })
-        onFilterPanelVisibilityChange?(showsFilterPanel)
       }
       .onChange(of: model.filterSelection) { _, filters in retainedFilters = filters }
       .onAppear {
@@ -252,8 +296,8 @@ public struct MeetingLibraryView: View {
         onMeetingsCountChange?(count)
       }
       .onAppear {
-        if focusedPane == nil {
-          focusedPane = showsMeetingPage ? .detail : .list
+        focusNextTurn {
+          if focusedPane == nil { focusedPane = showsMeetingPage ? .detail : .list }
         }
       }
       .onDisappear {
@@ -274,10 +318,18 @@ public struct MeetingLibraryView: View {
         } else {
           retainedListScrollPosition = selectedID
         }
+        if showsMeetingPage {
+          model.clearActionFeedback()
+          // 会议页里导入、删除会换成另一场：去设置再回来要回到眼前这场。
+          if let item = model.selectedItem { onMeetingPageChange?(item.paths.directory) }
+        }
         // 换场后正文长度全变,上一场的四页签滚动不得带到下一场。
         retainedTabScrollOffsets = [:]
         closeTranscriptSearch()
         isShowingChapterDirectory = false
+      }
+      .onChange(of: model.importLandings) { _, _ in
+        if !showsMeetingPage { showSelectedMeetingPage() }
       }
       .onChange(of: model.returnTrail) { _, trail in
         scheduleReturnTrailDismissal(trail)
@@ -290,9 +342,9 @@ public struct MeetingLibraryView: View {
         expandedSearchGroups = []
         librarySearchSpeakerFilter = nil
       }
-      .onChange(of: model.groupsByClient) { _, groups in
-        // 回写 AppCoordinator(G3):分组开关随 remount 存活。
-        retainedGroupByClient = groups
+      .onChange(of: model.grouping) { _, grouping in
+        // 回写 AppCoordinator(G3):分组随 remount 存活。
+        retainedGrouping = grouping
       }
       .onChange(of: model.queueFilter) { _, filter in
         // 回写 AppCoordinator(G3):指挥台滤镜随 remount 存活。
@@ -390,7 +442,7 @@ public struct MeetingLibraryView: View {
         ),
         titleVisibility: .visible
       ) {
-        Button("仍然导入(失败也计费)", role: .destructive) {
+        Button("仍然导入（失败也计费）", role: .destructive) {
           model.acceptVolumeRiskAndImport()
         }
         Button("取消", role: .cancel) {
@@ -411,17 +463,24 @@ public struct MeetingLibraryView: View {
   func showSelectedMeetingPage() {
     guard let item = model.selectedItem else { return }
     HangSentinel.shared.note("library:open-meeting")
+    model.clearActionFeedback()
     // 不改锚点(owner 2026-09-20):原来进会议时把锚点改成这一场,返回时它就被顶到
     // 列表第一行,整份列表看着像重新排了序。列表自己在滚动停下和卸载时记住真实位置。
     withAnimation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base)) {
       showsMeetingPage = true
     }
     onMeetingPageChange?(item.paths.directory)
-    focusedPane = .detail
+    focusNextTurn { focusedPane = .detail }
+  }
+
+  /// 从哪来，回哪去。返回按钮、⌘[ 和 Esc 都走这里。
+  func leaveMeetingPage() {
+    if returnTarget == .library { returnToMeetingLibrary() } else { onReturn?(returnTarget) }
   }
 
   func returnToMeetingLibrary() {
     HangSentinel.shared.note("library:return-to-list")
+    model.clearActionFeedback()
     // 同上:返回沿用列表自己记住的位置,不把选中那一场顶到第一行。
     withAnimation(reduceMotion ? nil : .easeIn(duration: Tokens.V1.Motion.base)) {
       showsMeetingPage = false
@@ -430,26 +489,12 @@ public struct MeetingLibraryView: View {
     focusedPane = .list
   }
 
-  /// F5:确认弹窗里选定份数后开跑。取 pending 与清 pending 只在这一处,
-  /// 避免两个按钮各写一遍、漏清 pending 导致弹窗关不掉。
-  func startMinutesGeneration(for target: MeetingLibraryItem, scope: MinutesGenerationScope) {
-    model.pendingMinutesGeneration = nil
-    model.generateMinutes(for: target, scope: scope)
-  }
-
-  /// 「生成纪要」弹窗提示的未决预填条数(08-20 naming-first R4 拍板②):
-  /// 与建议横幅同一份规则口径——`namingSuggestionRows` 的 `.prefill` 行数,不另起数据源。
-  var minutesDialogPendingNamingCount: Int {
-    guard let target = model.pendingMinutesGeneration else { return 0 }
-    return model.namingSuggestionRows(for: target).pendingPrefillCount
-  }
-
-  /// 弹窗〔去认名〕:收掉弹窗并复用页签切换通道跳到「完整转写」
-  /// (与 tabBar 按钮同一条 `model.tab` 通道;命名行与建议横幅就在该页签顶部)。
-  func goNamingFromMinutesDialog() {
-    model.pendingMinutesGeneration = nil
+  /// 确认框的「去认名」:打开那场会的完整转写和发言人核对。从列表行点来时，那场不一定选中，会议页也没打开。
+  func goNaming(from target: MeetingLibraryItem) {
+    if model.selectedID != target.id { model.select(target.id) }
     model.tab = .transcript
-    showsSpeakerNaming = true
+    meetingPageMemory.opensSpeakerReview = true
+    if !showsMeetingPage { showSelectedMeetingPage() }
   }
 
   func pickImportFile() {
@@ -459,7 +504,6 @@ public struct MeetingLibraryView: View {
     panel.allowsMultipleSelection = false
     panel.allowsOtherFileTypes = true
     panel.allowedContentTypes = [.audio, .movie]
-    panel.message = "选择要导入的录音(将作为一场新会议补做精转)"
     panel.prompt = "导入"
     guard panel.runModal() == .OK, let url = panel.url else { return }
     model.beginImport(sourceFileURL: url)

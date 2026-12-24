@@ -16,6 +16,26 @@ public enum TranscriptTextKitDiagnostics {
     (view as? InteractiveTranscriptTextView)?.candidateIsMarked == true
   }
 
+  /// 正文当成「不进纪要」画的句子。
+  static func excludedLineIndexes(in view: NSTextView) -> Set<Int>? {
+    (view as? InteractiveTranscriptTextView)?.excludedLineIndexes
+  }
+
+  /// 屏幕上挂着的全名提示。
+  static func speakerToolTips(in view: NSTextView) -> [String] {
+    (view as? InteractiveTranscriptTextView)?.speakerToolTipNames ?? []
+  }
+
+  /// 选段条下面盖住的那半句，它的下缘。
+  static func cutRowCover(in view: NSTextView) -> NSRect? {
+    (view as? InteractiveTranscriptTextView)?.cutRowCoverFrame
+  }
+
+  /// 跳转落点在正文视图里的位置，长转写检查没落准时写进失败说明。
+  public static func jumpPosition(in view: NSTextView) -> NSRect? {
+    (view as? InteractiveTranscriptTextView)?.jumpGeometry.map { view.convert($0.row, from: nil) }
+  }
+
   /// 读取 TextKit 实际高亮的发言行，不从跳转请求反推落点。
   static func jumpGeometry(in view: NSView) -> (key: String, row: NSRect, viewport: NSRect)? {
     if let text = view as? InteractiveTranscriptTextView { return text.jumpGeometry }
@@ -124,6 +144,10 @@ private struct TranscriptDocumentSnapshot: Equatable, Sendable {
   let speakers: [String]
   let isSpeakerFiltered: Bool
   let bodyFontSize: CGFloat
+  /// 阅读字号 130% 起一句两行：时码和发言人一行，文字另起一行。
+  let isStacked: Bool
+  /// 发言人一列放不下的名字，截断以后的写法；放得下的不在里面。
+  let shortSpeakers: [String: String]
 }
 
 private struct TranscriptStyleSnapshot: Equatable, Sendable {
@@ -135,11 +159,17 @@ private struct TranscriptStyleSnapshot: Equatable, Sendable {
 
 private struct RenderedSpeechRange: Sendable {
   let line: TranscriptSpeechLine
+  /// 从时码到这句最后的换行；两行排法时是两段。
   let paragraphRange: NSRange
-  let speakerRange: NSRange
   let timestampRange: NSRange
+  let speakerRange: NSRange
   let bodyRange: NSRange
   let seconds: TimeInterval?
+
+  /// 时码、发言人和它们后面的一个分隔符（制表符或换行）。
+  var headerRange: NSRange {
+    NSRange(location: timestampRange.location, length: bodyRange.location - timestampRange.location)
+  }
 }
 
 /// Detached builder 的纯值结果。这里刻意不携带任何 AppKit 对象：`NSFont`、`NSColor`、
@@ -147,6 +177,8 @@ private struct RenderedSpeechRange: Sendable {
 private struct BuiltTranscriptDocument: Sendable {
   let string: String
   let speechRanges: [RenderedSpeechRange]
+  /// 有时间的句子按时间排，同一秒按先后；`index` 是它在 `speechRanges` 里的位置。
+  let timeline: [(seconds: TimeInterval, index: Int)]
   /// 分隔行(睡眠暂停接缝与缺口行)的正文 range(不含换行)。
   var seamRanges: [NSRange] = []
   /// 其中缺口行的那几条(capture-source-exit 票 04 第二轮),只用来给标识区分。
@@ -160,9 +192,49 @@ private enum TranscriptDocumentBuildResult: Sendable {
 
 private struct VisibleTranscriptDecoration {
   let rendered: RenderedSpeechRange
-  let paragraphRect: NSRect
+  /// 这一句的文字，左右占满三列。
+  let textRect: NSRect
   let speakerRect: NSRect?
   let timestampRect: NSRect?
+  /// 标记接在它后面；没有标记时不量。
+  let markAnchor: NSRect?
+
+  /// 整行的底：上下到相邻两句中间，左边含进 ▶。
+  var rowRect: NSRect {
+    NSRect(
+      x: textRect.minX - TranscriptRowMetrics.leadingBleed, y: textRect.minY - TranscriptRowMetrics.paddingY,
+      width: textRect.width + TranscriptRowMetrics.leadingBleed + Tokens.V1.Space.xs,
+      height: textRect.height + TranscriptRowMetrics.paddingY * 2)
+  }
+}
+
+private enum TranscriptRowMetrics {
+  /// 每句上下各留的空。
+  static let paddingY = Tokens.V1.Space.sm / 2
+  static let leadingBleed = Tokens.V1.Size.pagePad - Tokens.V1.Space.xs
+  /// 文字列的左缘。
+  static let bodyX = Tokens.V1.Size.transcriptColTime + Tokens.V1.Size.transcriptColName
+}
+
+/// 发言人一列放不下时截断加「…」。制表位不会截字，名字超宽会把这一句的文字推到下一个制表位。
+@MainActor
+private struct TranscriptSpeakerColumn {
+  private(set) var names: [String] = []
+  private(set) var short: [String: String] = [:]
+
+  mutating func update(_ names: [String]) {
+    guard names != self.names else { return }
+    self.names = names
+    let font = NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size)
+    let limit = Tokens.V1.Size.transcriptColName - Tokens.V1.Space.xs
+    func fits(_ text: String) -> Bool { (text as NSString).size(withAttributes: [.font: font]).width <= limit }
+    short = [:]
+    for name in names where !fits(name) {
+      var kept = Substring(name)
+      while !kept.isEmpty, !fits(kept + "…") { kept.removeLast() }
+      short[name] = kept.trimmingCharacters(in: .whitespaces) + "…"
+    }
+  }
 }
 
 private struct TranscriptTextActions {
@@ -214,6 +286,7 @@ private final class TranscriptAccessibilityActionElement: NSAccessibilityElement
 struct TranscriptTextView: NSViewRepresentable {
   @Environment(\.originalQuoteContext) private var playbackContext
   @Environment(\.meetingClockUsesHours) private var usesHours
+  @Environment(\.textScale) private var textScale
   let rows: [TranscriptDisplayRow]
   var unfilteredRows: [TranscriptDisplayRow] = []
   var recognitionFlagIndexes: Set<Int> = []
@@ -228,7 +301,7 @@ struct TranscriptTextView: NSViewRepresentable {
   let selectionAnchorIndex: Int?
   let selectionEnabled: Bool
   let reduceMotion: Bool
-  let scrollOffset: Binding<CGFloat>?
+  let savedPlace: Binding<TranscriptReadingPlace?>?
   @Binding var jumpRequest: TranscriptJumpRequest?
   let onSelectSpeaker: (String) -> Void
   let onSelectTimestamp: (Int, Bool) -> Void
@@ -248,6 +321,13 @@ struct TranscriptTextView: NSViewRepresentable {
   var onSelectBatchEndpoint: ((Int) -> Void)?
   var onCancelBatch: (() -> Void)?
   var onViewportLine: ((TranscriptSpeechLine?) -> Void)?
+  /// 本场的提示，画在正文最上面，随正文滚。
+  var notice: AnyView?
+  /// 各章的起点，没有时间的章是 nil。
+  var chapterStarts: [TimeInterval?] = []
+  /// 正在读第几章，换章才回调；第一章之前是 nil。
+  var onChapterChange: ((Int?) -> Void)?
+  @Environment(\.meetingHeaderScroll) private var header
 
   func makeCoordinator() -> Coordinator {
     Coordinator()
@@ -268,7 +348,7 @@ struct TranscriptTextView: NSViewRepresentable {
     textContainer.widthTracksTextView = false
     textContainer.heightTracksTextView = false
 
-    let scrollView = NSScrollView(frame: .zero)
+    let scrollView = TranscriptScrollView(frame: .zero)
     scrollView.drawsBackground = false
     scrollView.hasVerticalScroller = true
     scrollView.hasHorizontalScroller = false
@@ -293,9 +373,16 @@ struct TranscriptTextView: NSViewRepresentable {
   func updateNSView(_ scrollView: NSScrollView, context: Context) {
     guard let textView = scrollView.documentView as? InteractiveTranscriptTextView else { return }
     let coordinator = context.coordinator
-    coordinator.updateScrollBinding(scrollOffset)
+    coordinator.savedPlace = savedPlace
+    (scrollView as? TranscriptScrollView)?.header = header
+    // 滚动条从展开的页头下面开始，不被盖住。
+    scrollView.scrollerInsets.top = header?.limit ?? 0
+    textView.updateHeader(header)
     textView.onViewportAnchor = onViewportAnchor
     textView.onViewportLine = onViewportLine
+    textView.onChapterChange = onChapterChange
+    textView.chapterStarts = chapterStarts
+    textView.showsSelectionBar = isBatchSelecting || (onExcludeSelection != nil && !selectedLineIndexes.isEmpty)
     textView.actions = TranscriptTextActions(
       onSelectSpeaker: onSelectSpeaker,
       onSelectTimestamp: onSelectTimestamp,
@@ -316,11 +403,15 @@ struct TranscriptTextView: NSViewRepresentable {
         coordinator?.beginProgrammaticScroll()
       }
     )
+    textView.readingMeasure = Tokens.V1.Size.readingMeasure(at: textScale)
+    textView.updateNotice(notice, environment: context.environment)
     textView.selectionEnabled = selectionEnabled
     textView.selectionAnchorIndex = selectionAnchorIndex
     textView.updateBatchInput(isBatchSelecting)
     textView.bindPlayback(playbackContext)
 
+    let isStacked = textScale.percentage >= TextScale.percent130.percentage
+    coordinator.speakerColumn.update(speakers)
     let documentSnapshot = TranscriptDocumentSnapshot(
       rows: rows,
       unfilteredRows: unfilteredRows.isEmpty ? rows : unfilteredRows,
@@ -328,7 +419,9 @@ struct TranscriptTextView: NSViewRepresentable {
       recognitionFlagIndexes: recognitionFlagIndexes,
       speakers: speakers,
       isSpeakerFiltered: isSpeakerFiltered,
-      bodyFontSize: bodyFontSize
+      bodyFontSize: bodyFontSize,
+      isStacked: isStacked,
+      shortSpeakers: isStacked ? [:] : coordinator.speakerColumn.short
     )
     let styleSnapshot = TranscriptStyleSnapshot(
       excludedRanges: excludedRanges,
@@ -355,7 +448,10 @@ struct TranscriptTextView: NSViewRepresentable {
   }
 
   static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
-    (nsView.documentView as? InteractiveTranscriptTextView)?.setDocumentPending(true)
+    let textView = nsView.documentView as? InteractiveTranscriptTextView
+    coordinator.keepPlace()
+    textView?.setDocumentPending(true)
+    textView?.header?.detach(nsView)
     coordinator.detach()
   }
 
@@ -364,6 +460,7 @@ struct TranscriptTextView: NSViewRepresentable {
     fileprivate var documentSnapshot: TranscriptDocumentSnapshot?
     fileprivate var styleSnapshot: TranscriptStyleSnapshot?
     fileprivate var lastJumpID: UUID?
+    fileprivate var speakerColumn = TranscriptSpeakerColumn()
 
     private weak var scrollView: NSScrollView?
     private weak var textView: InteractiveTranscriptTextView?
@@ -372,7 +469,8 @@ struct TranscriptTextView: NSViewRepresentable {
     private var pendingDocumentSnapshot: TranscriptDocumentSnapshot?
     private var desiredStyleSnapshot: TranscriptStyleSnapshot?
     private var pendingJump: (request: TranscriptJumpRequest, reduceMotion: Bool)?
-    private var pendingRestoreOffset: CGFloat?
+    /// 还没回到读过的地方：等有正文、滚动区也有了尺寸。
+    private var awaitsRestore = false
     private var observers: [NSObjectProtocol] = []
     private var idleCommit: DispatchWorkItem?
     /// A cancelled DispatchWorkItem can already be queued on the main queue.  Keep a
@@ -380,19 +478,17 @@ struct TranscriptTextView: NSViewRepresentable {
     /// commit after a newer live-scroll phase has started or ended.
     private var idleCommitGeneration: UInt = 0
     private var viewportRefreshPending = false
-    private var viewportRefreshInstallChromePending = false
-    private var jumpClear: DispatchWorkItem?
-    private var latestOffset: CGFloat?
+    private var readerScrolled = false
     private var didRestore = false
     private var isLiveScrolling = false
     private var isProgrammaticScrolling = false
     private var programmaticScrollGeneration: UInt = 0
-    private var currentOffset: () -> CGFloat = { 0 }
-    private var commitOffset: ((CGFloat) -> Void)?
+    fileprivate var savedPlace: Binding<TranscriptReadingPlace?>?
 
     fileprivate func attach(to scrollView: NSScrollView, textView: InteractiveTranscriptTextView) {
       self.scrollView = scrollView
       self.textView = textView
+      (scrollView as? TranscriptScrollView)?.onSized = { [weak self] in self?.performPendingRestore() }
       let center = NotificationCenter.default
       scrollView.contentView.postsBoundsChangedNotifications = true
       observers.append(
@@ -427,8 +523,8 @@ struct TranscriptTextView: NSViewRepresentable {
             self?.isLiveScrolling = false
             self?.invalidateIdleCommit()
             TranscriptTextKitDiagnostics.recordLiveScrollEnd()
-            self?.textView?.refreshViewportDecorations(installChrome: true)
-            self?.commitLatestOffset()
+            self?.textView?.refreshViewportDecorations()
+            self?.commitReaderScroll()
           }
         }
       )
@@ -440,17 +536,14 @@ struct TranscriptTextView: NSViewRepresentable {
       invalidateIdleCommit()
       programmaticScrollGeneration &+= 1
       viewportRefreshPending = false
-      viewportRefreshInstallChromePending = false
-      jumpClear?.cancel()
       observers.forEach(NotificationCenter.default.removeObserver)
       observers.removeAll()
     }
 
-    func updateScrollBinding(_ binding: Binding<CGFloat>?) {
-      currentOffset = { binding?.wrappedValue ?? 0 }
-      commitOffset = binding.map { binding in
-        { binding.wrappedValue = $0 }
-      }
+    /// 正文拆掉之前记下现在停在哪句。切分页会拆，会后任务结束整场重读也会拆。点章节、跟随播放停的地方也算。
+    fileprivate func keepPlace() {
+      guard !awaitsRestore, let savedPlace, let place = textView?.currentPlace() else { return }
+      savedPlace.wrappedValue = place
     }
 
     fileprivate func updateDocument(
@@ -514,7 +607,7 @@ struct TranscriptTextView: NSViewRepresentable {
         self.documentGeneration = nil
         self.documentTask = nil
         if self.pendingJump != nil {
-          self.pendingRestoreOffset = nil
+          self.awaitsRestore = false
           self.performPendingJump(in: textView)
         } else {
           self.performPendingRestore()
@@ -526,42 +619,34 @@ struct TranscriptTextView: NSViewRepresentable {
       guard !didRestore else { return }
       didRestore = true
       guard !pendingJump else { return }
-      let offset = currentOffset()
-      guard offset > 0.5 else { return }
-      guard documentSnapshot != nil, pendingDocumentSnapshot == nil else {
-        pendingRestoreOffset = offset
-        return
-      }
-      restore(to: offset)
+      awaitsRestore = savedPlace?.wrappedValue != nil
+      performPendingRestore()
     }
 
+    /// 正文装好、滚动区也有了尺寸才放得回去。忙的时候正文先装好，那时滚了会被顶回开头。
     private func performPendingRestore() {
-      guard let offset = pendingRestoreOffset else { return }
-      pendingRestoreOffset = nil
-      restore(to: offset)
-    }
-
-    private func restore(to offset: CGFloat) {
-      guard let scrollView else { return }
-      beginProgrammaticScroll()
-      scrollView.contentView.scroll(to: NSPoint(x: 0, y: offset))
-      scrollView.reflectScrolledClipView(scrollView.contentView)
+      guard awaitsRestore, documentSnapshot?.rows.isEmpty == false, pendingDocumentSnapshot == nil,
+        let scrollView, scrollView.window != nil, !scrollView.contentView.bounds.isEmpty
+      else { return }
+      awaitsRestore = false
+      if let place = savedPlace?.wrappedValue { textView?.returnTo(place) }
     }
 
     func beginProgrammaticScroll() {
       isProgrammaticScrolling = true
       programmaticScrollGeneration &+= 1
       let generation = programmaticScrollGeneration
-      latestOffset = nil
+      readerScrolled = false
       invalidateIdleCommit()
       let suppressionDuration = Tokens.Motion.scroll + Tokens.Motion.listShift
+      textView?.header?.hold(for: suppressionDuration)
       DispatchQueue.main.asyncAfter(deadline: .now() + suppressionDuration) { [weak self] in
         MainActor.assumeIsolated {
           guard let self, self.programmaticScrollGeneration == generation else { return }
-          self.latestOffset = nil
+          self.readerScrolled = false
           self.invalidateIdleCommit()
           self.isProgrammaticScrolling = false
-          self.textView?.refreshViewportDecorations(installChrome: true)
+          self.textView?.refreshViewportDecorations()
           self.textView?.finishJumpCheck()
         }
       }
@@ -603,26 +688,17 @@ struct TranscriptTextView: NSViewRepresentable {
       // 回程显式跳转优先于旧回听位置，首次布局完成后再核对落点。
       let overridesPlayback = textView.overridesFollow(for: request, target: target.line.overrideKey)
       if overridesPlayback { textView.stopFollowingPlayback() }
-      jumpClear?.cancel()
       textView.setJumpLine(target.line.index)
-      textView.pendingJumpCheck = overridesPlayback || request.isLibrarySearchHit
-        ? (target.line.index, request) : nil
+      textView.pendingJumpCheck = (target.line.index, request)
       textView.scrollToCenter(target, animated: !reduceMotion)
-      let lineIndex = target.line.index
-      let clear = DispatchWorkItem { [weak textView] in
-        MainActor.assumeIsolated {
-          guard textView?.jumpLineIndex == lineIndex else { return }
-          textView?.setJumpLine(nil)
-        }
-      }
-      jumpClear = clear
-      DispatchQueue.main.asyncAfter(deadline: .now() + Tokens.Motion.sweep, execute: clear)
     }
 
     private func boundsDidChange() {
       TranscriptTextKitDiagnostics.recordBoundsChange()
-      guard !isProgrammaticScrolling, let scrollView else { return }
-      latestOffset = scrollView.contentView.bounds.minY
+      textView?.updateHeaderRoom()
+      guard !isProgrammaticScrolling else { return }
+      readerScrolled = true
+      textView?.readerDidScroll()
       scheduleViewportRefresh()
       invalidateIdleCommit()
       let generation = idleCommitGeneration
@@ -633,29 +709,25 @@ struct TranscriptTextView: NSViewRepresentable {
             self.isLiveScrolling == false,
             self.isProgrammaticScrolling == false
           else { return }
-          self.textView?.refreshViewportDecorations(installChrome: true)
-          self.commitLatestOffset()
+          self.textView?.refreshViewportDecorations()
+          self.commitReaderScroll()
         }
       }
       idleCommit = work
       DispatchQueue.main.asyncAfter(deadline: .now() + Tokens.Motion.listShift, execute: work)
     }
 
-    /// Bounds notifications can arrive many times per display frame.  Refresh chrome
+    /// Bounds notifications can arrive many times per display frame.  Refresh decoration
     /// geometry once on the next main-queue turn while keeping offset persistence on
     /// the independent end-live-scroll/idle path.
-    private func scheduleViewportRefresh(installChrome: Bool = false) {
-      viewportRefreshInstallChromePending =
-        viewportRefreshInstallChromePending || installChrome
+    private func scheduleViewportRefresh() {
       guard !viewportRefreshPending else { return }
       viewportRefreshPending = true
       DispatchQueue.main.async { [weak self] in
         MainActor.assumeIsolated {
           guard let self, self.viewportRefreshPending else { return }
-          let installChrome = self.viewportRefreshInstallChromePending
           self.viewportRefreshPending = false
-          self.viewportRefreshInstallChromePending = false
-          self.textView?.refreshViewportDecorations(installChrome: installChrome)
+          self.textView?.refreshViewportDecorations()
         }
       }
     }
@@ -666,20 +738,17 @@ struct TranscriptTextView: NSViewRepresentable {
       idleCommitGeneration &+= 1
     }
 
-    private func commitLatestOffset() {
+    private func commitReaderScroll() {
       invalidateIdleCommit()
-      guard
-        !isProgrammaticScrolling,
-        let offset = latestOffset,
-        let commitOffset,
-        abs(currentOffset() - offset) > 0.5
+      guard readerScrolled, !isProgrammaticScrolling, !awaitsRestore, let savedPlace, let scrollView,
+        let place = textView?.currentPlace(), place != savedPlace.wrappedValue
       else {
-        latestOffset = nil
+        readerScrolled = false
         return
       }
-      latestOffset = nil
-      commitOffset(offset)
-      HangSentinel.shared.note("scroll-commit:\(Int(offset))")
+      readerScrolled = false
+      savedPlace.wrappedValue = place
+      HangSentinel.shared.note("scroll-commit:\(Int(scrollView.contentView.bounds.minY))")
       TranscriptTextKitDiagnostics.recordScrollCommit()
     }
   }
@@ -729,20 +798,12 @@ private enum TranscriptDocumentBuilder {
         captureGapSeamRanges.append(range)
         _ = append("\n")
       case .speech(let line):
-        let paragraphStart = utf16Length
-        let speakerStart = append(line.speaker)
-        let speakerRange = NSRange(
-          location: speakerStart,
-          length: line.speaker.utf16.count
-        )
-        _ = append("  ")
         let timestamp = MeetingClock.label(timecode: line.timestamp, usesHours: usesHours)
-        let timestampStart = append(timestamp)
-        let timestampRange = NSRange(
-          location: timestampStart,
-          length: timestamp.utf16.count
-        )
-        _ = append("  \n")
+        let timestampRange = NSRange(location: append(timestamp), length: timestamp.utf16.count)
+        _ = append("\t")
+        let speaker = snapshot.shortSpeakers[line.speaker] ?? line.speaker
+        let speakerRange = NSRange(location: append(speaker), length: speaker.utf16.count)
+        _ = append(snapshot.isStacked ? "\n" : "\t")
         let bodyStart = append(line.text)
         _ = append("\n")
         let bodyRange = NSRange(
@@ -753,11 +814,11 @@ private enum TranscriptDocumentBuilder {
           RenderedSpeechRange(
             line: line,
             paragraphRange: NSRange(
-              location: paragraphStart,
-              length: utf16Length - paragraphStart
+              location: timestampRange.location,
+              length: utf16Length - timestampRange.location
             ),
-            speakerRange: speakerRange,
             timestampRange: timestampRange,
+            speakerRange: speakerRange,
             bodyRange: bodyRange,
             seconds: TranscriptAnchor(timecode: line.timestamp).seconds
           )
@@ -767,10 +828,17 @@ private enum TranscriptDocumentBuilder {
     guard !Task.isCancelled else {
       return .cancelled(processedRowCount: snapshot.rows.count)
     }
+    var timeline = speechRanges.enumerated().compactMap { index, range in
+      range.seconds.map { (seconds: $0, index: index) }
+    }
+    if !zip(timeline, timeline.dropFirst()).allSatisfy({ $0.seconds <= $1.seconds }) {
+      timeline.sort { ($0.seconds, $0.index) < ($1.seconds, $1.index) }
+    }
     return .completed(
       BuiltTranscriptDocument(
         string: output,
         speechRanges: speechRanges,
+        timeline: timeline,
         seamRanges: seamRanges,
         captureGapSeamRanges: captureGapSeamRanges
       )
@@ -778,22 +846,87 @@ private enum TranscriptDocumentBuilder {
   }
 }
 
+extension NSRange {
+  fileprivate func shifted(by offset: Int) -> NSRange { NSRange(location: location + offset, length: length) }
+  fileprivate func dropping(last count: Int) -> NSRange {
+    NSRange(location: location, length: max(0, length - count))
+  }
+}
+
+/// 视口的上缘被上面的条推动时告诉正文。改窗口高度不算。
+private final class TranscriptScrollView: NSScrollView {
+  private var windowHeight: CGFloat?
+  /// 进了窗口、尺寸变了以后，下一拍叫一次。
+  var onSized: (() -> Void)?
+  weak var header: MeetingHeaderScroll? {
+    didSet { if header !== oldValue { attachHeader() } }
+  }
+
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    attachHeader()
+    announceSize()
+  }
+
+  private func announceSize() {
+    DispatchQueue.main.async { [weak self] in self?.onSized?() }
+  }
+
+  private func attachHeader() {
+    if window == nil { header?.detach(self) } else { header?.attach(self) }
+  }
+
+  override func setFrameSize(_ newSize: NSSize) {
+    let change = frame.height - newSize.height
+    let isSameWindow = windowHeight == window?.frame.height
+    super.setFrameSize(newSize)
+    windowHeight = window?.frame.height
+    announceSize()
+    (documentView as? InteractiveTranscriptTextView)?.updateHeaderRoom()
+    guard isSameWindow, change != 0 else { return }
+    (documentView as? InteractiveTranscriptTextView)?.viewportTopMoved(by: change)
+  }
+}
+
+/// 有标记的那一段。每行照常占满；最后一行后面放不下标记时，这一段多出一行给它。
+private final class TranscriptMarkedFragment: NSTextLayoutFragment {
+  /// 标记连同和文字之间的空。
+  var marksWidth: CGFloat = 0
+  var marksLineHeight: CGFloat = 0
+
+  var wrapsMarks: Bool {
+    guard let container = textLayoutManager?.textContainer,
+      let last = textLineFragments.last(where: { $0.characterRange.length > 0 })
+    else { return false }
+    return last.typographicBounds.maxX + marksWidth > container.size.width - container.lineFragmentPadding * 2
+  }
+
+  override var layoutFragmentFrame: CGRect {
+    var frame = super.layoutFragmentFrame
+    if wrapsMarks { frame.size.height += marksLineHeight }
+    return frame
+  }
+}
+
+/// 选段条刚出现时，盖住被它切掉一半的那句。点它不算点中底下的句子。
+private final class TranscriptCutRowCover: NSView {
+  override var isFlipped: Bool { true }
+  override func draw(_ dirtyRect: NSRect) {
+    NSColor(Tokens.V1.Color.paper).setFill()
+    bounds.fill()
+  }
+  override func mouseDown(with event: NSEvent) {}
+  override func rightMouseDown(with event: NSEvent) {}
+}
+
 private final class TranscriptRecognitionFlagLabel: NSTextField {
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 @MainActor
-private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSTextContentStorageDelegate {
-  /// 说话人行（每条发言的第一段）的起点。段落样式不写进整份存储：五万行时两种段落样式交替
-  /// 会让存储安装慢几十倍、主线程心跳过一秒；改在 TextKit 2 物化段落时按段换样式。
-  private var headerParagraphStarts: Set<Int> = []
-  private static let headerParagraphStyle: NSParagraphStyle = {
-    let style = NSMutableParagraphStyle()
-    style.paragraphSpacing = Tokens.V1.Space.s3xs
-    style.lineSpacing = Tokens.V1.Space.s3xs
-    return style
-  }()
-
+private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSTextContentStorageDelegate,
+  @MainActor NSTextLayoutManagerDelegate
+{
   let transcriptContentStorage: NSTextContentStorage
   let transcriptLayoutManager: NSTextLayoutManager
   let transcriptTextContainer: NSTextContainer
@@ -807,7 +940,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   private(set) var jumpLineIndex: Int?
   var jumpGeometry: (key: String, row: NSRect, viewport: NSRect)? {
     guard let jumpLineIndex, let range = speechRangeByLineIndex[jumpLineIndex],
-      let row = localRect(for: range.bodyRange), let clip = enclosingScrollView?.contentView
+      let row = localRect(for: range.paragraphRange), let clip = enclosingScrollView?.contentView
     else { return nil }
     return (range.line.overrideKey, convert(row, to: nil), clip.convert(clip.bounds, to: nil))
   }
@@ -820,15 +953,12 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     selectedLineIndexes: []
   )
   private var speechRanges: [RenderedSpeechRange] = []
+  private var timeline: [(seconds: TimeInterval, index: Int)] = []
   /// 睡眠暂停接缝分隔行;两侧细线在 `draw` 里按可见的那几条画。
   private var seamRanges: [NSRange] = []
   private var captureGapSeamCount = 0
   private var visibleSeamRects: [NSRect] = []
   private var speechRangeByLineIndex: [Int: RenderedSpeechRange] = [:]
-  /// Rendering attributes are installed only for the current viewport. Keeping this set lets us
-  /// invalidate just the ranges that changed as the user scrolls or toggles exclusion state.
-  private var excludedRenderingLineIndexes: Set<Int> = []
-  private var chromeAttributeLineIndexes: Set<Int> = []
   private var lineSelectionAnchor: Int?
   private var menuActions: [() -> Void] = []
   private var markerViews: [NSView] = []
@@ -843,7 +973,6 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   private var lastReportedAnchor: TimeInterval??
   private var markerRefreshPending = false
   private var viewportRefreshPending = false
-  private var viewportRefreshInstallChromePending = false
   private let speakerAccessibilityElement = TranscriptAccessibilityActionElement()
   private let timestampAccessibilityElement = TranscriptAccessibilityActionElement()
   private var exposesAccessibilityChrome = false
@@ -858,6 +987,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     transcriptTextContainer = textContainer
     super.init(frame: .zero, textContainer: textContainer)
     contentStorage.delegate = self
+    layoutManager.delegate = self
     isEditable = false
     isSelectable = true
     isRichText = false
@@ -898,39 +1028,493 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     fatalError("init(coder:) has not been implemented")
   }
 
-  /// 说话人行段后 `space-3xs`（ui-polish B-17）：只改物化出来的那一段，存储里的原文和属性不动。
+  /// 时码和名字的字体、颜色，排除后的灰，都在 TextKit 2 物化段落时给，存储里全篇
+  /// 一种样式：五万行时几种样式交替写进存储，安装会慢几十倍、主线程心跳过一秒。
+  /// 滚到以后再装也不行：没装之前按正文字号排，名字会顶过制表位，滚到时整句重折。
   func textContentStorage(
     _ textContentStorage: NSTextContentStorage, textParagraphWith range: NSRange
   ) -> NSTextParagraph? {
-    guard headerParagraphStarts.contains(range.location),
-      let storage = textContentStorage.textStorage,
-      NSMaxRange(range) <= storage.length
+    guard let snapshot = documentSnapshot, let storage = textContentStorage.textStorage,
+      range.length > 0, NSMaxRange(range) <= storage.length
     else { return nil }
-    let paragraph = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
-    paragraph.addAttribute(
-      .paragraphStyle, value: Self.headerParagraphStyle,
-      range: NSRange(location: 0, length: paragraph.length))
-    return NSTextParagraph(attributedString: paragraph)
+    guard let rendered = speechRange(at: range.location) else {
+      // 不是发言的行从最左排，折行也回到最左；暂停行和缺口行在存储里就是居中的。
+      let style = storage.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
+      guard !snapshot.isStacked, style?.alignment != .center else { return nil }
+      return paragraph(range, in: storage) { text, whole in
+        text.addAttribute(.paragraphStyle, value: bodyStyle(for: snapshot, hangs: false), range: whole)
+      }
+    }
+    let isHeader = range.location == rendered.timestampRange.location
+    let excluded = isExcluded(rendered)
+    guard isHeader || excluded else { return nil }
+    return paragraph(range, in: storage) { text, whole in
+      let alpha: CGFloat = excluded ? 0.45 : 1
+      if excluded {
+        text.addAttribute(
+          .foregroundColor, value: NSColor(Tokens.V1.Color.ink2).withAlphaComponent(alpha), range: whole)
+      }
+      guard isHeader else { return }
+      if snapshot.isStacked {
+        text.addAttribute(.paragraphStyle, value: headerStyle(), range: whole)
+        // 制表符和换行符留着正文字号，会把这一行撑高。
+        text.addAttribute(.font, value: NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size), range: whole)
+      }
+      let timeColor = isLit(rendered) ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3
+      text.addAttributes(
+        [
+          .font: NSFont.monospacedSystemFont(ofSize: Tokens.V1.Text.timecode.size, weight: .regular),
+          .foregroundColor: NSColor(timeColor).withAlphaComponent(alpha),
+        ], range: rendered.timestampRange.shifted(by: -range.location))
+      // 满十小时是八个字，按原字距比时码列宽一点点。
+      if rendered.timestampRange.length > 7 {
+        text.addAttribute(
+          .kern, value: -Tokens.V1.Size.controlRuleWidth / 2, range: rendered.timestampRange.shifted(by: -range.location))
+      }
+      text.addAttributes(
+        [
+          .font: NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size),
+          .foregroundColor: NSColor(SpeakerAccents.color(for: rendered.line.speaker, in: snapshot.speakers))
+            .withAlphaComponent(alpha),
+        ], range: rendered.speakerRange.shifted(by: -range.location))
+    }
+  }
+
+  /// 有标记的那一段换成会给标记留一行的片段。
+  func textLayoutManager(
+    _ textLayoutManager: NSTextLayoutManager, textLayoutFragmentFor location: any NSTextLocation, in textElement: NSTextElement
+  ) -> NSTextLayoutFragment {
+    let offset = transcriptContentStorage.offset(from: transcriptContentStorage.documentRange.location, to: location)
+    guard let snapshot = documentSnapshot, let range = speechRange(at: offset), range.paragraphRange.location == offset,
+      case let width = marksWidth(for: range), width > 0
+    else { return NSTextLayoutFragment(textElement: textElement, range: textElement.elementRange) }
+    let fragment = TranscriptMarkedFragment(textElement: textElement, range: textElement.elementRange)
+    fragment.marksWidth = width
+    fragment.marksLineHeight = marksLineHeight(snapshot)
+    return fragment
+  }
+
+  private func paragraph(
+    _ range: NSRange, in storage: NSTextStorage, _ edit: (NSMutableAttributedString, NSRange) -> Void
+  ) -> NSTextParagraph {
+    let text = NSMutableAttributedString(attributedString: storage.attributedSubstring(from: range))
+    edit(text, NSRange(location: 0, length: text.length))
+    return NSTextParagraph(attributedString: text)
+  }
+
+  /// 正文的段落样式。三列时文字从 136 起，折行也对齐这一列；不是发言的行不缩进。
+  private func bodyStyle(for snapshot: TranscriptDocumentSnapshot, hangs: Bool = true) -> NSMutableParagraphStyle {
+    let style = NSMutableParagraphStyle()
+    // 只设最小值：表情和少见字比一行高时撑开，不切掉。
+    style.minimumLineHeight = bodyLineHeight(snapshot)
+    let drop = textDrop(in: snapshot)
+    style.paragraphSpacing = TranscriptRowMetrics.paddingY * 2 + drop.body - drop.firstLine
+    if !snapshot.isStacked, hangs {
+      style.tabStops = [Tokens.V1.Size.transcriptColTime, TranscriptRowMetrics.bodyX]
+        .map { NSTextTab(textAlignment: .left, location: $0) }
+      // 没截断的长名字顶过文字列时，文字紧跟在后面，不丢出这一行。
+      style.defaultTabInterval = Tokens.V1.Space.xs
+      style.headIndent = TranscriptRowMetrics.bodyX
+    }
+    return style
+  }
+
+  private func bodyLineHeight(_ snapshot: TranscriptDocumentSnapshot) -> CGFloat {
+    let body = Tokens.V1.Text.body
+    return (snapshot.bodyFontSize * body.lineHeight / body.size).rounded()
+  }
+
+  /// 最小行高多出来的空全在字的上面，字比这一行的正中低这么多。底色、▶ 和标记跟着字往下让。
+  /// 两行排法里原话比名字那一行低得更多，上下间距按差额补，名字才靠着自己这一句。
+  private func textDrop(in snapshot: TranscriptDocumentSnapshot) -> (firstLine: CGFloat, body: CGFloat) {
+    func drop(_ size: CGFloat, in lineHeight: CGFloat) -> CGFloat {
+      let font = NSFont.systemFont(ofSize: size)
+      return max(0, (lineHeight - (font.ascender - font.descender)) / 2).rounded()
+    }
+    let body = drop(snapshot.bodyFontSize, in: bodyLineHeight(snapshot))
+    let meta = Tokens.V1.Text.meta
+    return (snapshot.isStacked ? drop(meta.size, in: meta.lineHeight) : body, body)
+  }
+
+  private var textDrop: (firstLine: CGFloat, body: CGFloat) {
+    documentSnapshot.map(textDrop(in:)) ?? (0, 0)
+  }
+
+  /// 两行排法里时码和发言人那一行。和原话之间的空已经在原话那一行的字上面。
+  private func headerStyle() -> NSMutableParagraphStyle {
+    let style = NSMutableParagraphStyle()
+    style.minimumLineHeight = Tokens.V1.Text.meta.lineHeight
+    style.tabStops = [NSTextTab(textAlignment: .left, location: Tokens.V1.Size.transcriptColTime)]
+    style.headIndent = Tokens.V1.Size.transcriptColTime
+    return style
+  }
+
+  private static let restyleGap = 2_000
+
+  /// 让这几句按现在的状态重新物化，只排屏幕上的，其余滚到再排。系统每作废一段都要花时间，整人排除一次
+  /// 几千段会卡住主线程，所以隔得近的连中间的句子并成一段；隔得远的（跳转前后的落点）仍各算各的。
+  private func restyle(_ ranges: [RenderedSpeechRange]) {
+    guard let storage = transcriptContentStorage.textStorage, !ranges.isEmpty else { return }
+    transcriptContentStorage.performEditingTransaction {
+      var pending: NSRange?
+      for range in ranges.map(\.paragraphRange).sorted(by: { $0.location < $1.location }) {
+        if let previous = pending, range.location - NSMaxRange(previous) < Self.restyleGap {
+          pending = NSUnionRange(previous, range)
+        } else {
+          if let pending { storage.edited(.editedAttributes, range: pending, changeInLength: 0) }
+          pending = range
+        }
+      }
+      if let pending { storage.edited(.editedAttributes, range: pending, changeInLength: 0) }
+    }
+    // 视口最上面那段作废以后位置读出来是 0，系统会当成上面少了这么多，把滚动位置往下补，正文跳走。
+    // 所以当场排好视口里的，不留给系统。
+    if let visible = transcriptLayoutManager.textViewportLayoutController.viewportRange {
+      transcriptLayoutManager.ensureLayout(for: visible)
+    }
   }
 
   override func accessibilityChildren() -> [Any]? {
-    let nativeChildren = super.accessibilityChildren() ?? []
+    var nativeChildren = super.accessibilityChildren() ?? []
+    if let notice = noticeController?.view, !notice.isHidden,
+      !nativeChildren.contains(where: { $0 as AnyObject === notice })
+    {
+      nativeChildren.insert(notice, at: 0)
+    }
     guard exposesAccessibilityChrome else { return nativeChildren }
     if isBatchSelecting { return nativeChildren + [batchAccessibilityElement] }
     return nativeChildren + [speakerAccessibilityElement, timestampAccessibilityElement]
   }
 
+  /// 正文行宽上限，跟阅读字号走。
+  var readingMeasure = Tokens.V1.Size.readingMeasure {
+    didSet { if readingMeasure != oldValue { setFrameSize(frame.size) } }
+  }
+
+  /// 正文上面的提示是一块 SwiftUI 视图，由上边距给它让位置，不动文档。
+  private var noticeController: NSHostingController<AnyView>?
+  private var noticeSize = CGSize.zero
+
+  /// 正文上面空出来的：页头能收起的高度，再是提示。
+  private var leadingSpace: CGFloat { headerInset + noticeSize.height }
+
+  /// 上下内距是对称的。上面空出的高度摊进两边各一半，原点再往下挪一半：只有顶部让位，底部仍是 `space-lg`。
+  override var textContainerOrigin: NSPoint {
+    NSPoint(x: textContainerInset.width, y: leadingSpace + Tokens.V1.Space.lg)
+  }
+
+  /// 会后页头往下滚时先收起，见 `MeetingHeaderScroll`。单独渲染的转写没有它。
+  private(set) weak var header: MeetingHeaderScroll?
+  private var headerInset: CGFloat = 0
+
+  func updateHeader(_ header: MeetingHeaderScroll?) {
+    self.header = header
+    let inset = header?.limit ?? 0
+    let change = inset - headerInset
+    guard change != 0 else { return updateHeaderRoom() }
+    headerInset = inset
+    layoutNotice(width: frame.width)
+    setFrameSize(frame.size)
+    updateHeaderRoom()
+    if documentSnapshot != nil { header?.leadingSpaceChanged(by: change, in: enclosingScrollView) }
+  }
+
+  private struct HeaderRoom: Equatable {
+    var viewport: CGSize
+    var isCollapsed: Bool
+    var headerInset: CGFloat
+    var noticeHeight: CGFloat
+    var isInstalled: Bool
+  }
+  private var headerRoom: HeaderRoom?
+  /// 短转写撑到这么高，0 是没撑。系统会按滚动区的大小把文档缩回去，所以在 `setFrameSize` 里兜底。
+  private var raisedHeight: CGFloat = 0
+
+  /// 转写不满一屏时，页头收着也要滚得动，不然页头会自己弹出来。撑高只给短的：长的本来就够，
+  /// 而且长的一设下限，换列宽以后系统就不再把文档撑回原来那么高。
+  func updateHeaderRoom() {
+    guard let header, let clip = enclosingScrollView?.contentView else { return }
+    let room = HeaderRoom(
+      viewport: clip.bounds.size, isCollapsed: header.value > 0, headerInset: headerInset,
+      noticeHeight: noticeSize.height, isInstalled: documentSnapshot != nil)
+    guard headerRoom != room else { return }
+    headerRoom = room
+    let needed = room.viewport.height + headerInset
+    var isShort = false
+    // 一句至少占一行，句数够多就一定比一屏长，不用排。
+    if room.isCollapsed, CGFloat(speechRanges.count) * Tokens.V1.Text.body.lineHeight < needed {
+      transcriptLayoutManager.ensureLayout(for: transcriptContentStorage.documentRange)
+      isShort = laidOutHeight < needed
+    }
+    guard raisedHeight != (isShort ? needed : 0) else { return }
+    raisedHeight = isShort ? needed : 0
+    if isShort { setFrameSize(frame.size) } else { sizeToFit() }
+  }
+
+  func updateNotice(_ notice: AnyView?, environment: EnvironmentValues) {
+    guard let notice else {
+      noticeController?.view.removeFromSuperview()
+      noticeController = nil
+      applyNoticeSize(.zero)
+      return
+    }
+    let root = AnyView(
+      notice.leadingReadingColumn()
+        .fixedSize(horizontal: false, vertical: true)
+        // 点开「处理建议」「查看详情」时高度从里面变，外面不会重新传一次。
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { [weak self] _ in
+          DispatchQueue.main.async { self?.layoutNotice(width: self?.frame.width ?? 0) }
+        }
+        .environment(\.self, environment))
+    if let noticeController {
+      noticeController.rootView = root
+    } else {
+      let controller = NSHostingController(rootView: root)
+      controller.sizingOptions = []
+      noticeController = controller
+      addSubview(controller.view)
+    }
+    layoutNotice(width: frame.width)
+  }
+
+  private func layoutNotice(width: CGFloat) {
+    guard let noticeController, width > 0 else { return }
+    let height = noticeController.sizeThatFits(in: CGSize(width: width, height: 100_000)).height.rounded(.up)
+    noticeController.view.frame = NSRect(x: 0, y: headerInset, width: width, height: height)
+    noticeController.view.isHidden = height == 0
+    applyNoticeSize(CGSize(width: width, height: height))
+  }
+
+  /// 读到中间时提示变高或收起，按高度差补滚动，正在读的那一行不跳。
+  private func applyNoticeSize(_ size: CGSize) {
+    let change = size.height - noticeSize.height
+    let top = textContainerOrigin.y
+    noticeSize = size
+    guard change != 0 else { return }
+    let clip = enclosingScrollView?.contentView
+    let y = clip?.bounds.minY ?? 0
+    setFrameSize(frame.size)
+    guard let clip, documentSnapshot != nil, y > top else { return }
+    actions.beginProgrammaticScroll()
+    clip.scroll(to: NSPoint(x: 0, y: max(0, y + change)))
+    enclosingScrollView?.reflectScrolledClipView(clip)
+  }
+
+  /// 读到的那一句和它离视口顶多远。宽度变了、排除后折行变了，照它放回原处；
+  /// 放回去以后没再滚过就一直用同一句，来回开关核对栏不会越挪越远。
+  private var readingPlace: (lineIndex: Int, offset: CGFloat, scrolledY: CGFloat)?
+  /// 还要再试几次；大于零时正在放回途中，视口的位置不算数。
+  private var readingPlaceRetries = 0
+
+  /// 现在读到哪。正文还是空的就没有。容器位置里不算页头收起的高度，去别的分页收放过页头也对得上。
+  func currentPlace() -> TranscriptReadingPlace? {
+    guard let clip = enclosingScrollView?.contentView, documentSnapshot?.rows.isEmpty == false else { return nil }
+    let y = clip.bounds.minY
+    let collapsed = header?.value ?? 0
+    guard y - collapsed > textContainerOrigin.y - headerInset, let (range, row) = firstRow(from: y + header.coveredHeight)
+    else { return TranscriptReadingPlace(lineKey: nil, seconds: nil, offset: max(0, y - collapsed)) }
+    return TranscriptReadingPlace(
+      lineKey: range.line.overrideKey, seconds: range.seconds, offset: row.minY - y + collapsed)
+  }
+
+  /// `y` 以下第一句整句。一句比一屏还长时就是它自己。
+  private func firstRow(from y: CGFloat) -> (range: RenderedSpeechRange, row: NSRect)? {
+    guard let clip = enclosingScrollView?.contentView,
+      let fragment = transcriptLayoutManager.textLayoutFragment(for: CGPoint(x: 0, y: y - textContainerOrigin.y))
+    else { return nil }
+    let start = transcriptContentStorage.offset(
+      from: transcriptContentStorage.documentRange.location, to: fragment.rangeInElement.location)
+    var first: (range: RenderedSpeechRange, row: NSRect)?
+    for range in speechRanges[firstSpeechIndex(endingAfter: start)...] {
+      guard let row = localRect(for: range.paragraphRange), row.minY < clip.bounds.maxY else { break }
+      if row.minY >= y { return (range, row) }
+      first = first ?? (range, row)
+    }
+    return first
+  }
+
+  /// 回到记下的那句。换过稿、找不到原来那句时，按时间落到最近的一句。
+  func returnTo(_ place: TranscriptReadingPlace) {
+    let collapsed = header?.value ?? 0
+    guard place.lineKey != nil,
+      let range = speechRange(matching: place.lineKey) ?? place.seconds.flatMap(nearestSpeechRange)
+    else {
+      actions.beginProgrammaticScroll()
+      enclosingScrollView?.contentView.scroll(to: NSPoint(x: 0, y: place.offset + collapsed))
+      enclosingScrollView.map { $0.reflectScrolledClipView($0.contentView) }
+      return
+    }
+    readingPlaceRetries = 0
+    readingPlace = (range.line.index, place.offset - collapsed, 0)
+    returnToReadingPlace()
+    recheckReadingPlace()
+    scheduleViewportRefresh()
+  }
+
+  private func holdReadingPlace() {
+    if readingPlaceRetries > 0 { return }
+    guard let clip = enclosingScrollView?.contentView, documentSnapshot != nil,
+      clip.bounds.minY > textContainerOrigin.y
+    else {
+      readingPlace = nil
+      return
+    }
+    let y = clip.bounds.minY
+    if let readingPlace, abs(readingPlace.scrolledY - y) < 1 { return }
+    let visible = visibleDecorations.filter { $0.textRect.maxY > y && $0.textRect.minY < clip.bounds.maxY }
+    readingPlace = (visible.first { $0.textRect.minY >= y } ?? visible.first)
+      .map { ($0.rendered.line.index, $0.textRect.minY - textDrop.firstLine - y, y) }
+  }
+
+  private func returnToReadingPlace() {
+    guard let place = readingPlace, let clip = enclosingScrollView?.contentView,
+      let range = speechRangeByLineIndex[place.lineIndex]
+    else {
+      readingPlaceRetries = 0
+      return
+    }
+    settle(on: range) { $0.minY - place.offset }
+    readingPlace?.scrolledY = clip.bounds.minY
+    guard let row = localRect(for: range.paragraphRange),
+      abs(row.minY - place.offset - clip.bounds.minY) >= 1, row.minY > place.offset
+    else {
+      readingPlaceRetries = 0
+      return
+    }
+    // 宽度刚变时文档高度会先缩成一屏，滚不过去；等它长回来再放。读到末尾时本来就放不到，试完为止。
+    readingPlaceRetries = readingPlaceRetries == 0 ? 4 : readingPlaceRetries - 1
+    guard readingPlaceRetries > 0 else { return }
+    let retries = readingPlaceRetries
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.readingPlaceRetries == retries else { return }
+      self.returnToReadingPlace()
+    }
+  }
+
+  /// 换宽以后系统还会按滚动区的大小把文档再缩一次，刚放回去的位置跟着丢。下一拍还没回到那里就再放一次。
+  private func recheckReadingPlace() {
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.readingPlaceRetries == 0, let place = self.readingPlace,
+        let clip = self.enclosingScrollView?.contentView, abs(clip.bounds.minY - place.scrolledY) >= 1
+      else { return }
+      self.returnToReadingPlace()
+    }
+  }
+
+  /// 选段的候选换一句时，旧候选那句可能刚好在视口上面。它的排版作废以后，系统偶尔按估的高度算，下面的句子整体挪
+  /// 十几点，滚动位置不跟着动。人还没滚过就再对一次。
+  private func keepReadingPlace() {
+    guard readingPlaceRetries == 0, let held = readingPlace, let clip = enclosingScrollView?.contentView,
+      abs(clip.bounds.minY - held.scrolledY) < 1
+    else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.readingPlaceRetries == 0, let place = self.readingPlace, place == held,
+        abs(clip.bounds.minY - place.scrolledY) < 1, let range = self.speechRangeByLineIndex[place.lineIndex],
+        let row = self.localRect(for: range.paragraphRange), abs(row.minY - place.offset - clip.bounds.minY) >= 1
+      else { return }
+      self.returnToReadingPlace()
+    }
+  }
+
+  /// 滚到这一句，`position` 由它的外框算出视口上缘。上面的句子没排过时位置是估的，滚过去排出视口再量，
+  /// 差开就再挪，最多几次。`isReader`：读的人按键滚的，页头照样跟着收放。
+  private func settle(on range: RenderedSpeechRange, isReader: Bool = false, position: (NSRect) -> CGFloat) {
+    guard let scrollView = enclosingScrollView else { return }
+    let clip = scrollView.contentView
+    for _ in 0..<6 {
+      // 系统空下来会往视口外多排一屏，那时上面多折出的行会把这一句推走，所以现在就排完再量。
+      transcriptLayoutManager.ensureLayout(for: visibleRect.insetBy(dx: 0, dy: -visibleRect.height))
+      guard let row = localRect(for: range.paragraphRange) else { return }
+      // 刚换过宽的文档只剩一屏高，读在开头几句时那一句也在一屏以内，照排出来的高度撑开才滚得过去。
+      if row.maxY > bounds.height {
+        sizeToFit()
+      } else if laidOutHeight > bounds.height + 1 {
+        setFrameSize(NSSize(width: frame.width, height: laidOutHeight))
+      }
+      let y = min(max(0, bounds.height - clip.bounds.height), max(0, position(row)))
+      if abs(clip.bounds.minY - y) < 1 { return }
+      if !isReader { actions.beginProgrammaticScroll() }
+      clip.scroll(to: NSPoint(x: 0, y: y))
+      scrollView.reflectScrolledClipView(clip)
+      transcriptLayoutManager.textViewportLayoutController.layoutViewport()
+    }
+  }
+
+  /// 选段条在不在。它出现和消失时屏幕上的句子留在原位，读在最上面时也一样。
+  var showsSelectionBar = false {
+    didSet { if showsSelectionBar != oldValue { selectionBarToggled = true } }
+  }
+  private var selectionBarToggled = false
+
+  /// 正文上面钉着的条出现、消失或变高，视口的上缘跟着动；屏幕上的句子留在原位。
+  func viewportTopMoved(by change: CGFloat) {
+    guard let clip = enclosingScrollView?.contentView, documentSnapshot != nil,
+      clip.bounds.minY > (header?.value ?? 0) || selectionBarToggled || showsSelectionBar
+    else { return }
+    selectionBarToggled = false
+    coversCutRow = showsSelectionBar
+    holdReadingPlace()
+    if readingPlace != nil {
+      readingPlace?.offset -= change
+      returnToReadingPlace()
+    } else {
+      actions.beginProgrammaticScroll()
+      clip.scroll(to: NSPoint(x: 0, y: max(0, clip.bounds.minY + change)))
+      enclosingScrollView?.reflectScrolledClipView(clip)
+    }
+    scheduleViewportRefresh()
+  }
+
+  /// 选段条出现时句子留在原位，条的下缘多半切在一句中间。这半句先盖住，读的人一滚就撤。
+  private var coversCutRow = false
+  private let cutRowCover = TranscriptCutRowCover()
+  var cutRowCoverFrame: NSRect? { cutRowCover.superview == nil ? nil : cutRowCover.frame }
+
+  private func updateCutRowCover() {
+    let top = visibleRect.minY + header.coveredHeight
+    guard coversCutRow, showsSelectionBar, let bottom = cutRowBottom(at: top) else {
+      cutRowCover.removeFromSuperview()
+      return
+    }
+    cutRowCover.frame = NSRect(x: 0, y: top, width: bounds.width, height: bottom - top)
+    addSubview(cutRowCover, positioned: .above, relativeTo: nil)
+    // 还没选的时候，键盘候选不能停在条底下看不见的那句上。
+    if isBatchSelecting, styleSnapshot.selectedLineIndexes.isEmpty, let candidate = batchCandidateIndex,
+      !visibleDecorations.contains(where: { $0.rendered.line.index == candidate && $0.textRect.minY >= top }),
+      let first = visibleDecorations.first(where: { $0.rowRect.minY >= bottom - 1 })
+    {
+      setBatchCandidate(first.rendered)
+    }
+  }
+
+  /// 被 `top` 切开的那句到哪里为止。一句长到占了三分之一屏，就只到切开的那一行为止。
+  private func cutRowBottom(at top: CGFloat) -> CGFloat? {
+    if let seam = visibleSeamRects.first(where: { $0.minY < top && $0.maxY > top }) { return seam.maxY }
+    guard let row = visibleDecorations.first(where: { $0.textRect.minY < top && $0.textRect.maxY > top }) else { return nil }
+    if row.rowRect.maxY - top <= visibleRect.height / 3 { return row.rowRect.maxY }
+    let drop = textDrop.body
+    var bottom: CGFloat?
+    enumerateSegments(of: row.rendered.paragraphRange) { line in
+      if line.minY + drop < top, line.maxY + drop > top { bottom = line.maxY + drop }
+    }
+    return bottom
+  }
+
   override func setFrameSize(_ newSize: NSSize) {
+    let newSize = NSSize(width: newSize.width, height: max(newSize.height, raisedHeight))
+    let widthChanges = newSize.width != frame.width
+    if widthChanges { holdReadingPlace() }
+    if newSize.height > frame.height {
+      hasOutgrownText = true
+      scheduleViewportRefresh()
+    }
     super.setFrameSize(newSize)
-    // 转写正文进设计系统的居中阅读列（ui-polish Q3，2026-12-16 Shaobo 定）：列宽和「这场会」同一个
-    // `ReadingColumn.width`、在可用宽度里居中，三个页签左缘对齐；正文封顶 `reading-measure`（约 43 字），
-    // 说话人和时间码行与正文同列。取代 2026-09-20 起的 1040 贴左（那时窗口开到 1200 正文还在 780 折、
-    // 右边空一大片；居中后两边留白，长句不再一行七八十字）。
-    let column = min(ReadingColumn.width, max(0, newSize.width - Tokens.V1.Space.xl * 2))
+    if noticeController != nil, newSize.width != noticeSize.width { layoutNotice(width: newSize.width) }
+    // 和「这场会」同一条左缘、同一个行宽，左对齐，多出来的宽度留在右边。
     let padding = transcriptTextContainer.lineFragmentPadding
-    let columnMinX = ((newSize.width - column) / 2).rounded(.down)
-    let contentWidth = min(Tokens.V1.Size.readingMeasure, column) + padding * 2
-    let inset = NSSize(width: max(0, columnMinX - padding), height: Tokens.V1.Space.lg)
+    let pagePad = Tokens.V1.Size.pagePad
+    let contentWidth = min(readingMeasure, max(0, newSize.width - pagePad * 2)) + padding * 2
+    let inset = NSSize(width: max(0, pagePad - padding), height: leadingSpace / 2 + Tokens.V1.Space.lg)
     let containerSize = NSSize(
       width: contentWidth,
       height: CGFloat.greatestFiniteMagnitude
@@ -945,8 +1529,14 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       needsViewportRefresh = true
     }
     if needsViewportRefresh {
+      if widthChanges {
+        returnToReadingPlace()
+        recheckReadingPlace()
+      }
       scheduleViewportRefresh()
     }
+    if !widthChanges { keepReadingPlace() }
+    header?.containerGrew()
   }
 
   func install(
@@ -955,71 +1545,64 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     style: TranscriptStyleSnapshot
   ) {
     let constructionStart = ProcessInfo.processInfo.systemUptime
-    let attributedString = makeAttributedString(
-      from: document,
-      bodyFontSize: snapshot.bodyFontSize
-    )
+    let attributedString = makeAttributedString(from: document, snapshot: snapshot)
     TranscriptTextKitDiagnostics.recordAttributedConstruction(
       duration: ProcessInfo.processInfo.systemUptime - constructionStart
     )
     let installStart = ProcessInfo.processInfo.systemUptime
-    let seededRanges = document.speechRanges.prefix(128)
-    // 存储事务里 TextKit 就会按段问代理要段落：说话人行的起点要先换成这份文档的。
-    headerParagraphStarts = Set(document.speechRanges.map(\.paragraphRange.location))
+    // 存储事务里 TextKit 就会按段问代理要段落：句子的位置和状态要先换成这份文档的。
+    documentSnapshot = snapshot
+    speechRanges = document.speechRanges
+    timeline = document.timeline
+    styleSnapshot = style
+    excludedLineIndexes = excludedLineIndexes(for: style)
+    jumpLineIndex = nil
+    centeredLineIndex = nil
+    readingPlace = nil
+    readingPlaceRetries = 0
+    visibleDecorations = []
     transcriptContentStorage.performEditingTransaction {
       guard let storage = transcriptContentStorage.textStorage else { return }
       storage.setAttributedString(attributedString)
-      addChromeAttributes(for: seededRanges, speakers: snapshot.speakers, to: storage)
     }
     TranscriptTextKitDiagnostics.recordTextStorageInstall(
       duration: ProcessInfo.processInfo.systemUptime - installStart
     )
     documentPending = false
     invalidatePlaybackPermissions()
-    documentSnapshot = snapshot
-    speechRanges = document.speechRanges
     seamRanges = document.seamRanges
     captureGapSeamCount = document.captureGapSeamRanges.count
     speechRangeByLineIndex = Dictionary(
       uniqueKeysWithValues: document.speechRanges.map { ($0.line.index, $0) }
     )
-    styleSnapshot = style
-    jumpLineIndex = nil
+    locateChapters()
+    headerRoom = nil
+    updateHeaderRoom()
     if playbackContext != nil { DispatchQueue.main.async { [weak self] in self?.syncPlayback() } }
-    excludedRenderingLineIndexes.removeAll(keepingCapacity: true)
-    chromeAttributeLineIndexes = Set(seededRanges.map(\.line.index))
     scheduleMarkerRefresh()
-    scheduleViewportRefresh(installChrome: true)
+    scheduleViewportRefresh()
     TranscriptTextKitDiagnostics.recordAttributedRebuild()
   }
 
   /// TextKit storage is MainActor-owned. Keep all AppKit object construction here, after the
   /// detached phase has produced only the document string and primitive character ranges.
   private func makeAttributedString(
-    from document: BuiltTranscriptDocument,
-    bodyFontSize: CGFloat
+    from document: BuiltTranscriptDocument, snapshot: TranscriptDocumentSnapshot
   ) -> NSAttributedString {
-    let bodyFont = NSFont.systemFont(ofSize: bodyFontSize)
-    let bodyStyle = NSMutableParagraphStyle()
-    // 条与条之间给真正的留白(owner 2026-09-20 走查完整转写)。块与块的间距要明显大于块内:
-    // 正文段后 `space-md` 再接下一位;说话人行段后只留 `space-3xs`,贴着自己的正文(ui-polish B-17),
-    // 那一档在 `textContentStorage(_:textParagraphWith:)` 里按段给。
-    bodyStyle.paragraphSpacing = Tokens.V1.Space.md
-    bodyStyle.lineSpacing = Tokens.V1.Space.s3xs
     let attributedString = NSMutableAttributedString(
       string: document.string,
       attributes: [
-        .font: bodyFont,
-        .foregroundColor: NSColor(Tokens.V1.Color.ink2),
-        .paragraphStyle: bodyStyle,
+        .font: NSFont.systemFont(ofSize: snapshot.bodyFontSize),
+        .foregroundColor: NSColor(Tokens.V1.Color.content),
+        .paragraphStyle: bodyStyle(for: snapshot),
       ]
     )
     // 接缝分隔行:居中一行 `type-meta` `color-ink-3`,两侧细线在 draw 里画
     // (与会中问答「新问题」分隔线同一写法,设计系统「电脑睡眠暂停」)。
     let seamStyle = NSMutableParagraphStyle()
     seamStyle.alignment = .center
-    // 上一条发言段后已有 `space-md`,这里只补下方同样的 `space-md`,上下对称(ui-polish B-17)。
-    seamStyle.paragraphSpacing = Tokens.V1.Space.md
+    // 上一句段后已有两份行内边距，下方补同样的，上下对称(ui-polish B-17)。
+    seamStyle.paragraphSpacing = TranscriptRowMetrics.paddingY * 2
     for range in document.seamRanges {
       attributedString.addAttributes(
         [
@@ -1033,43 +1616,22 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     return attributedString
   }
 
-  private func addChromeAttributes(
-    for ranges: some Sequence<RenderedSpeechRange>,
-    speakers: [String],
-    to storage: NSMutableAttributedString
-  ) {
-    let speakerFont = NSFont.systemFont(ofSize: Tokens.FontSize.secondary, weight: .bold)
-    let timestampFont = NSFont.monospacedSystemFont(
-      ofSize: Tokens.FontSize.badge,
-      weight: .regular
-    )
-    let timestampColor = NSColor(Tokens.Color.ink3)
-    for range in ranges {
-      storage.addAttributes(
-        [
-          .font: speakerFont,
-          .foregroundColor: NSColor(
-            SpeakerAccents.color(for: range.line.speaker, in: speakers)
-          ),
-        ],
-        range: range.speakerRange
-      )
-      storage.addAttributes(
-        [
-          .font: timestampFont,
-          .foregroundColor: timestampColor,
-        ],
-        range: range.timestampRange
-      )
-    }
-  }
-
   func updateStyle(
     from old: TranscriptStyleSnapshot?,
     to new: TranscriptStyleSnapshot
   ) {
     if old?.excludedRanges != new.excludedRanges || old?.excludedSpeakers != new.excludedSpeakers {
       invalidatePlaybackPermissions()
+      let excluded = excludedLineIndexes(for: new)
+      let changed = excluded.symmetricDifference(excludedLineIndexes)
+      excludedLineIndexes = excluded
+      DispatchQueue.main.async { [weak self] in
+        guard let self, !changed.isEmpty else { return }
+        // 标记放不下会多出一行，读到的那句不能跟着挪。
+        self.holdReadingPlace()
+        self.restyle(changed.compactMap { self.speechRangeByLineIndex[$0] })
+        self.returnToReadingPlace()
+      }
     }
     styleSnapshot = new
     scheduleMarkerRefresh()
@@ -1078,8 +1640,63 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   func setJumpLine(_ lineIndex: Int?) {
     guard jumpLineIndex != lineIndex else { return }
+    let changed = [jumpLineIndex, lineIndex].compactMap { $0.flatMap { speechRangeByLineIndex[$0] } }
     jumpLineIndex = lineIndex
+    readerLeftJump = false
+    restyle(changed)
     scheduleViewportRefresh()
+  }
+
+  /// 跳转以后读的人自己滚过。落点的底色等这一句滚出视口再撤。
+  private var readerLeftJump = false
+
+  func readerDidScroll() {
+    readingPlaceRetries = 0
+    coversCutRow = false
+    cutRowCover.removeFromSuperview()
+    readerLeftJump = true
+    centeredLineIndex = nil
+  }
+
+  // MARK: - 正在读哪一章
+
+  var onChapterChange: ((Int?) -> Void)?
+  var chapterStarts: [TimeInterval?] = [] {
+    didSet {
+      guard chapterStarts != oldValue else { return }
+      locateChapters()
+      scheduleViewportRefresh()
+    }
+  }
+  /// 每一章从哪一句开始。和点章节时落在的那句同一个算法，点第三章就是第三章。
+  private var chapterFirstLines: [(chapter: Int, lineIndex: Int)] = []
+  private var lastReportedChapter: Int??
+  /// 点章节、跟随播放放到正中的那一句。文首文末放不到正中，读的人自己滚之前以它为准。
+  private var centeredLineIndex: Int?
+
+  private func locateChapters() {
+    lastReportedChapter = nil
+    chapterFirstLines = chapterStarts.enumerated().compactMap { chapter, start in
+      start.flatMap(nearestSpeechRange).map { (chapter, $0.line.index) }
+    }
+  }
+
+  /// 视口中线那一句；滚到顶取第一句，滚到底取最后一句。
+  private var readingLineIndex: Int? {
+    if let centeredLineIndex { return centeredLineIndex }
+    let visible = visibleRect
+    if visible.minY <= textContainerOrigin.y { return visibleDecorations.first?.rendered.line.index }
+    if visible.maxY >= bounds.height - 1 { return visibleDecorations.last?.rendered.line.index }
+    return (visibleDecorations.last { $0.rowRect.minY <= visible.midY } ?? visibleDecorations.first)?
+      .rendered.line.index
+  }
+
+  private func reportChapter() {
+    guard let onChapterChange, let line = readingLineIndex else { return }
+    let chapter = chapterFirstLines.last { $0.lineIndex <= line }?.chapter
+    guard lastReportedChapter != .some(chapter) else { return }
+    lastReportedChapter = .some(chapter)
+    onChapterChange(chapter)
   }
 
   /// AppKit geometry/accessibility mutation must not happen synchronously inside
@@ -1096,17 +1713,13 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     }
   }
 
-  private func scheduleViewportRefresh(installChrome: Bool = false) {
-    viewportRefreshInstallChromePending =
-      viewportRefreshInstallChromePending || installChrome
+  private func scheduleViewportRefresh() {
     guard !viewportRefreshPending else { return }
     viewportRefreshPending = true
     DispatchQueue.main.async { [weak self] in
       guard let self else { return }
-      let installChrome = self.viewportRefreshInstallChromePending
       self.viewportRefreshPending = false
-      self.viewportRefreshInstallChromePending = false
-      self.refreshViewportDecorations(installChrome: installChrome)
+      self.refreshViewportDecorations()
     }
   }
 
@@ -1118,6 +1731,8 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   func updateBatchInput(_ enabled: Bool) {
     guard isBatchSelecting != enabled else { return }
     isBatchSelecting = enabled
+    // 选段中不标正在播的和刚跳到的，时码的颜色跟着换。
+    restyle([jumpLineIndex.flatMap { speechRangeByLineIndex[$0] }, speechRange(matching: playbackKey)].compactMap { $0 })
     lineSelectionAnchor = nil
     batchCandidateIndex = nil
     DispatchQueue.main.async { [weak self] in
@@ -1144,7 +1759,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     batchAccessibilityElement.onPress = { [weak self] in
       self?.actions.onSelectBatchEndpoint?(range.line.index)
     }
-    if let rect = localRect(for: range.bodyRange) {
+    if let rect = localRect(for: range.paragraphRange) {
       batchAccessibilityElement.setAccessibilityFrameInParentSpace(rect)
     }
     setAccessibilityHelp("选段中：上下方向键移动候选，空格设置首尾，Tab 到操作，Esc 取消")
@@ -1152,8 +1767,17 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   override func keyDown(with event: NSEvent) {
     guard isBatchSelecting else {
-      if [115, 116, 119, 121, 125, 126].contains(event.keyCode) { stopFollowingPlayback() }
-      super.keyDown(with: event)
+      // 只读的文本视图不认空格，照浏览器的习惯翻一屏，按着 ⇧ 往回翻。
+      let pagesBySpace = event.keyCode == 49 && event.modifierFlags.isDisjoint(with: [.command, .option, .control])
+      if pagesBySpace || [115, 116, 119, 121, 125, 126].contains(event.keyCode) {
+        stopFollowingPlayback()
+        header?.readerTookOver()
+      }
+      // 往上去的那一屏先排好：没排过的句子高度是估的，边滚边排会把系统的滚动打断在半路。
+      let isBack = pagesBySpace && event.modifierFlags.contains(.shift)
+      if isBack || event.keyCode == 116 || event.keyCode == 126 { layOutAbove() }
+      guard pagesBySpace else { return super.keyDown(with: event) }
+      if isBack { pageUp(nil) } else { pageDown(nil) }
       return
     }
     switch event.keyCode {
@@ -1171,7 +1795,12 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       let next = min(speechRanges.count - 1, max(0, current + (event.keyCode == 125 ? 1 : -1)))
       let range = speechRanges[next]
       setBatchCandidate(range)
-      scrollRangeToVisible(range.bodyRange)
+      header?.readerTookOver()
+      scrollRangeToVisible(range.paragraphRange)
+      // 页头展开着、正文却停在中间时，往上移到的那句会在页头底下。
+      if let row = localRect(for: range.paragraphRange), row.minY < visibleRect.minY + header.coveredHeight {
+        moveHeader(toStart: false, animated: false)
+      }
     case 49:
       if let index = batchCandidateIndex { actions.onSelectBatchEndpoint?(index) }
     case 36, 76:
@@ -1181,13 +1810,38 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     }
   }
 
+  /// 系统的 Home、End 是带动画滚过去的，路上排出来的句子一改文档高度，就停在半路。这里直接到头到尾。
+  override func scrollToBeginningOfDocument(_ sender: Any?) {
+    guard let first = speechRanges.first, !isBatchSelecting else { return super.scrollToBeginningOfDocument(sender) }
+    settle(on: first, isReader: true) { _ in 0 }
+  }
+
+  override func scrollToEndOfDocument(_ sender: Any?) {
+    guard let last = speechRanges.last, !isBatchSelecting else { return super.scrollToEndOfDocument(sender) }
+    settle(on: last, isReader: true) { _ in .greatestFiniteMagnitude }
+  }
+
+  private func layOutAbove() {
+    guard let y = enclosingScrollView?.contentView.bounds.minY, let (range, row) = firstRow(from: y) else { return }
+    settle(on: range, isReader: true) { $0.minY - (row.minY - y) }
+  }
+
   func nearestSpeechRange(to seconds: TimeInterval) -> RenderedSpeechRange? {
-    speechRanges.compactMap { range -> (RenderedSpeechRange, TimeInterval)? in
-      guard let lineSeconds = range.seconds else { return nil }
-      return (range, lineSeconds)
-    }.min { lhs, rhs in
-      abs(lhs.1 - seconds) < abs(rhs.1 - seconds)
-    }?.0
+    func firstEntry(from seconds: TimeInterval) -> Int {
+      var lower = 0
+      var upper = timeline.count
+      while lower < upper {
+        let middle = (lower + upper) / 2
+        if timeline[middle].seconds < seconds { lower = middle + 1 } else { upper = middle }
+      }
+      return lower
+    }
+    // 前后各取最近的一个时刻里最早的那句；一样近时取先说的。
+    let next = firstEntry(from: seconds)
+    var candidates = timeline.indices.contains(next) ? [timeline[next]] : []
+    if next > 0 { candidates.append(timeline[firstEntry(from: timeline[next - 1].seconds)]) }
+    return candidates.min { (abs($0.seconds - seconds), $0.index) < (abs($1.seconds - seconds), $1.index) }
+      .map { speechRanges[$0.index] }
   }
 
   private var scrollGeneration = 0
@@ -1202,35 +1856,53 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   /// 窗口不在屏幕上时不走动画：离屏窗口的 animator 有时不跑，位置会停在动画起点。
   private func scrollToCenter(_ range: RenderedSpeechRange, animated: Bool, attempts: Int) {
     guard let scrollView = enclosingScrollView else { return }
+    centeredLineIndex = range.line.index
+    // 切回来时正在播的那句要放到正中，正等着再核对的旧位置作废，不然又被放回去。
+    readingPlace = nil
+    readingPlaceRetries = 0
     layoutSubtreeIfNeeded()
     // 首次挂载时视口可能仍为零，TextKit 此时按临时宽度估算的行高不能用来定位。
-    guard !scrollView.contentView.bounds.isEmpty, let localRect = localRect(for: range.bodyRange) else {
+    guard !scrollView.contentView.bounds.isEmpty, let localRect = localRect(for: range.paragraphRange) else {
       retryScrollToCenter(range, animated: animated, attempts: attempts)
       return
     }
     let clipView = scrollView.contentView
-    let maximumY = max(0, bounds.height - clipView.bounds.height)
-    let desiredY = localRect.midY - clipView.bounds.height / 2
     // 行还在当前文档高度之外，说明布局没长开；末行居中会超过最大滚距，那是正常夹紧，不是没布局。
     let lineOutsideDocument = localRect.maxY > bounds.height + 1
     if lineOutsideDocument, attempts > 0 {
       retryScrollToCenter(range, animated: animated, attempts: attempts)
       return
     }
-    actions.beginProgrammaticScroll()
-    scrollRangeToVisible(range.bodyRange)
-    let targetY = min(maximumY, max(0, desiredY))
     let onScreen = window?.screen?.frame.intersects(window?.frame ?? .zero) == true
+    let desiredY = centeredPosition(of: localRect, range)
+    moveHeader(toStart: desiredY <= 0, animated: animated && onScreen)
+    actions.beginProgrammaticScroll()
+    scrollRangeToVisible(range.paragraphRange)
     if animated && onScreen {
+      let targetY = min(max(0, bounds.height - clipView.bounds.height), max(0, desiredY))
       NSAnimationContext.runAnimationGroup { context in
         context.duration = Tokens.Motion.scroll
         context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         clipView.animator().setBoundsOrigin(NSPoint(x: 0, y: targetY))
       }
     } else {
-      clipView.scroll(to: NSPoint(x: 0, y: targetY))
-      scrollView.reflectScrolledClipView(clipView)
+      settle(on: range) { self.centeredPosition(of: $0, range) }
     }
+  }
+
+  /// 把这一句放到正中，视口上缘在哪。离开头太近放不到正中：第一句回到开头，页头放出来；
+  /// 别的停在正文开头，页头收好。
+  private func centeredPosition(of row: NSRect, _ range: RenderedSpeechRange) -> CGFloat {
+    let y = row.midY - (enclosingScrollView?.contentView.bounds.height ?? 0) / 2
+    guard y < headerInset else { return y }
+    return range.line.index == speechRanges.first?.line.index ? 0 : headerInset
+  }
+
+  private func moveHeader(toStart: Bool, animated: Bool) {
+    header?.move(
+      toStart: toStart, animation: animated ? .easeInOut(duration: Tokens.Motion.scroll) : nil,
+      lasting: Tokens.Motion.scroll, isUpdatingView: true)
+    updateHeaderRoom()
   }
 
   private func retryScrollToCenter(_ range: RenderedSpeechRange, animated: Bool, attempts: Int) {
@@ -1250,7 +1922,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       window?.makeFirstResponder(self)
       let range =
         visibleDecorations.first {
-          $0.paragraphRect.minY <= point.y && point.y <= $0.paragraphRect.maxY
+          $0.rowRect.minY <= point.y && point.y <= $0.rowRect.maxY
         }?.rendered
         ?? speechRange(at: characterIndex(at: event))
       if let range {
@@ -1273,7 +1945,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     }
     let characterIndex = characterIndex(at: event)
     if let range = speechRange(at: characterIndex) {
-      if selectionEnabled, NSLocationInRange(characterIndex, range.timestampRange) {
+      if selectionEnabled, isOn(range.timestampRange, point) {
         let shiftPressed = event.modifierFlags.contains(.shift)
         lineSelectionAnchor =
           shiftPressed
@@ -1283,7 +1955,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
         trackTimestampSelection(from: event)
         return
       }
-      if NSLocationInRange(characterIndex, range.speakerRange) {
+      if isOn(range.speakerRange, point) {
         // Let NSTextView own double-click and drag selection starting on the speaker name.  A
         // simple click still selects the speaker once the native gesture has completed.
         super.mouseDown(with: event)
@@ -1301,6 +1973,11 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       }
     }
     super.mouseDown(with: event)
+  }
+
+  /// 三列之间空得宽，插入点会落到最近的字上；按字的外框判，空白处不算点中。
+  private func isOn(_ range: NSRange, _ point: NSPoint) -> Bool {
+    localRect(for: range)?.contains(point) == true
   }
 
   private func trackTimestampSelection(from mouseDown: NSEvent) {
@@ -1355,7 +2032,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   /// 问 `characterIndexForInsertion` 同样会拿到文档末尾(`visibleSpeechRanges()` 记的
   /// 就是这条),向上拖出视口时选区因此一路甩到全文末段。那一格直接取当前视口的首段。
   private func speechRange(nearest point: NSPoint) -> RenderedSpeechRange? {
-    if point.y <= textContainerInset.height {
+    if point.y <= textContainerOrigin.y {
       return visibleSpeechRanges().first ?? speechRanges.first
     }
     return nearestSpeechRange(toCharacterIndex: characterIndexForInsertion(at: point))
@@ -1496,14 +2173,50 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     ]
   )
 
-  private func exclusionBadgeFrame(after timestamp: NSRect) -> NSRect {
-    let textSize = exclusionBadgeText.size()
-    let padX = Tokens.Spacing.xxs
-    let padY: CGFloat = 1
+  private lazy var exclusionBadgeSize: NSSize = {
+    let text = exclusionBadgeText.size()
+    return NSSize(width: text.width + Tokens.V1.Space.s2xs * 2, height: text.height + 2)
+  }()
+
+  /// 标记排在 `anchor` 后面隔 8：三列时是最后一行文字，两行时是发言人名字。
+  private func exclusionBadgeFrame(after anchor: NSRect) -> NSRect {
+    NSRect(
+      x: anchor.maxX + Tokens.V1.Space.xs, y: anchor.midY - exclusionBadgeSize.height / 2,
+      width: exclusionBadgeSize.width, height: exclusionBadgeSize.height)
+  }
+
+  /// 这一句的标记一共多宽，每个前面隔 8。没有标记是 0。
+  private func marksWidth(for range: RenderedSpeechRange) -> CGFloat {
+    var width: CGFloat = 0
+    if isExcluded(range) { width += Tokens.V1.Space.xs + exclusionBadgeSize.width }
+    if hasRecognitionFlag(range) { width += Tokens.V1.Space.xs + recognitionFlagSize.width }
+    return width.rounded(.up)
+  }
+
+  private func marksLineHeight(_ snapshot: TranscriptDocumentSnapshot) -> CGFloat {
+    snapshot.isStacked ? Tokens.V1.Text.meta.lineHeight : bodyLineHeight(snapshot)
+  }
+
+  /// 最后一行放不下，标记另起了一行。
+  private func wrapsMarks(_ range: RenderedSpeechRange) -> Bool {
+    guard let start = textRange(for: range.paragraphRange)?.location else { return false }
+    return (transcriptLayoutManager.textLayoutFragment(for: start) as? TranscriptMarkedFragment)?.wrapsMarks == true
+  }
+
+  private func hasRecognitionFlag(_ range: RenderedSpeechRange) -> Bool {
+    documentSnapshot?.recognitionFlagIndexes.contains(range.line.index) == true
+  }
+
+  private func markAnchor(for range: RenderedSpeechRange) -> NSRect? {
+    guard let snapshot = documentSnapshot, hasRecognitionFlag(range) || isExcluded(range) else { return nil }
+    let host = snapshot.isStacked ? range.speakerRange : range.bodyRange.dropping(last: 1)
+    var last: NSRect?
+    enumerateSegments(of: host) { last = $0 }
+    guard let last, wrapsMarks(range) else { return last }
+    // 另起一行时和文字列对齐；标记总是排在它后面隔 8，所以往左退 8。
+    let indent = snapshot.isStacked ? Tokens.V1.Size.transcriptColTime : TranscriptRowMetrics.bodyX
     return NSRect(
-      x: timestamp.maxX + Tokens.Spacing.xxs, y: timestamp.minY - padY,
-      width: textSize.width + padX * 2, height: textSize.height + padY * 2
-    )
+      x: textColumn.lowerBound + indent - Tokens.V1.Space.xs, y: last.maxY, width: 0, height: marksLineHeight(snapshot))
   }
 
   override func resetCursorRects() {
@@ -1526,21 +2239,29 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   override func draw(_ dirtyRect: NSRect) {
     let snapshot = styleSnapshot
     let decorations = visibleDecorations
+    // 圆角都一样；连着几句同一种底色（选段、跟读）并成一块，中间不留缺口。
+    var blocks: [(rect: NSRect, color: NSColor, joins: Bool)] = []
     for decoration in decorations {
       let range = decoration.rendered
-      if let background = backgroundColor(for: range, snapshot: snapshot) {
-        background.setFill()
-        decoration.paragraphRect.fill()
+      guard let color = backgroundColor(for: range, snapshot: snapshot) else { continue }
+      let joins = !isLit(range) && !(isBatchSelecting && batchCandidateIndex == range.line.index)
+      if joins, let last = blocks.last, last.joins, last.color == color, decoration.rowRect.minY - last.rect.maxY < 1 {
+        blocks[blocks.count - 1].rect = last.rect.union(decoration.rowRect)
+      } else {
+        blocks.append((decoration.rowRect, color, joins))
       }
+    }
+    let radius = Tokens.V1.Radius.md
+    for block in blocks {
+      block.color.setFill()
+      NSBezierPath(roundedRect: block.rect, xRadius: radius, yRadius: radius).fill()
     }
 
     super.draw(dirtyRect)
     // 接缝分隔行两侧的细线:`color-rule`、`control-rule-width`,与文字隔 `space-xs`。
     NSColor(Tokens.V1.Color.rule).setFill()
-    let padding = transcriptTextContainer.lineFragmentPadding
     // 两侧细线随阅读列：只画到正文列的左右缘。
-    let lineMinX = textContainerOrigin.x + padding
-    let lineMaxX = textContainerOrigin.x + transcriptTextContainer.containerSize.width - padding
+    let (lineMinX, lineMaxX) = (textColumn.lowerBound, textColumn.upperBound)
     for rect in visibleSeamRects {
       let y = rect.midY.rounded(.down)
       let height = Tokens.V1.Size.controlRuleWidth
@@ -1557,38 +2278,13 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     }
     for decoration in decorations {
       let range = decoration.rendered
-      if snapshot.highlightedSpeaker == range.line.speaker {
-        // 跟读标记:这道边表示「你正在跟读这个人」,不是这个人的专属色,
-        // 所以用强调色。彩虹说话人色退役后,这里会画成 ink2 的灰杠,读不出含义。
-        NSColor(Tokens.V1.Color.accent).setFill()
-        NSRect(
-          x: decoration.paragraphRect.minX - Tokens.Spacing.xs,
-          y: decoration.paragraphRect.minY,
-          width: Tokens.Layout.accentEdgeWidth,
-          height: decoration.paragraphRect.height
-        ).fill()
-      }
-      if isExcluded(range, snapshot: snapshot),
-        let timestampRect = decoration.timestampRect
-      {
-        // 左边一道竖杠:扫一眼就知道这一段被划出去了。原来只有一层很浅的底色和一枚
-        // 45% 透明的小字,滚过去根本看不出哪段进了哪段没进(owner 2026-09-20)。
-        // 与跟读那道边区分靠颜色:跟读是强调色(你正在做的事),排除是灰(它被拿掉了)。
-        NSColor(Tokens.V1.Color.ink4).setFill()
-        NSRect(
-          x: decoration.paragraphRect.minX - Tokens.Spacing.xs,
-          y: decoration.paragraphRect.minY,
-          width: Tokens.Layout.accentEdgeWidth,
-          height: decoration.paragraphRect.height
-        ).fill()
-
+      if isExcluded(range), let anchor = decoration.markAnchor {
         // 标签画成一枚实心胶囊,不再是半透明的字。它同时是撤销入口,点一下就恢复,
         // 半透明的东西看着像装饰,没人会去点。
-        let pill = exclusionBadgeFrame(after: timestampRect)
+        let pill = exclusionBadgeFrame(after: anchor)
         NSColor(Tokens.V1.Color.paper3).setFill()
         NSBezierPath(roundedRect: pill, xRadius: pill.height / 2, yRadius: pill.height / 2).fill()
-        exclusionBadgeText.draw(
-          at: NSPoint(x: pill.minX + Tokens.Spacing.xxs, y: timestampRect.minY))
+        exclusionBadgeText.draw(at: NSPoint(x: pill.minX + Tokens.V1.Space.s2xs, y: pill.minY + 1))
         badgeRects[range.line.index] = pill.insetBy(dx: -2, dy: -2)
       }
     }
@@ -1620,64 +2316,49 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     menu.addItem(item)
   }
 
-  private func isExcluded(
-    _ range: RenderedSpeechRange,
-    snapshot: TranscriptStyleSnapshot
-  ) -> Bool {
-    snapshot.excludedSpeakers.contains(range.line.originalSpeaker)
-      || range.seconds.map {
-        ExclusionUI.coveringRange(
-          at: $0, in: snapshot.excludedRanges, transcriptLineKey: range.line.overrideKey
-        ) != nil
-      } == true
+  /// 现在不进纪要的句子。状态一变整篇只算一遍，画的时候只查这里：逐句去翻所有排除段，
+  /// 五万行、三百条单句排除时主线程要停几秒。
+  fileprivate var excludedLineIndexes: Set<Int> = []
+
+  private func isExcluded(_ range: RenderedSpeechRange) -> Bool {
+    excludedLineIndexes.contains(range.line.index)
   }
 
-  private func updateExcludedForeground(for visibleRanges: ArraySlice<RenderedSpeechRange>) {
-    let visibleExcluded = Set(
-      visibleRanges.compactMap { range in
-        isExcluded(range, snapshot: styleSnapshot) ? range.line.index : nil
+  /// 判定和 `ExclusionUI.coveringRange` 一样：有行键的只认行键，没有的按时间，两头都算。
+  private func excludedLineIndexes(for style: TranscriptStyleSnapshot) -> Set<Int> {
+    guard !style.excludedRanges.isEmpty || !style.excludedSpeakers.isEmpty else { return [] }
+    var keys: Set<String> = []
+    var spans: [ClosedRange<TimeInterval>] = []
+    for range in style.excludedRanges { keys.formUnion(range.transcriptLineKeys ?? []) }
+    let bounds = style.excludedRanges.filter { $0.transcriptLineKeys == nil }.compactMap(\.wholeSecondBounds)
+    for range in bounds.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+      if let last = spans.last, range.lowerBound <= last.upperBound {
+        spans[spans.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
+      } else {
+        spans.append(range)
       }
-    )
-    let changed = excludedRenderingLineIndexes.symmetricDifference(visibleExcluded)
-    let manager = transcriptLayoutManager
-    for lineIndex in changed {
-      guard let range = speechRangeByLineIndex[lineIndex],
-        let textRange = textRange(for: range.paragraphRange)
-      else { continue }
-      // Remove the old viewport-only rendering attribute before invalidating. Without this,
-      // undoing an exclusion leaves the previous alpha foreground attached to the range.
-      manager.removeRenderingAttribute(.foregroundColor, for: textRange)
-      manager.invalidateRenderingAttributes(for: textRange)
     }
-    let excludedColor = NSColor(Tokens.Color.ink2).withAlphaComponent(0.45)
-    for lineIndex in visibleExcluded.subtracting(excludedRenderingLineIndexes) {
-      guard let range = speechRangeByLineIndex[lineIndex],
-        let paragraphTextRange = textRange(for: range.paragraphRange),
-        let speakerTextRange = textRange(for: range.speakerRange),
-        let timestampTextRange = textRange(for: range.timestampRange)
-      else { continue }
-      manager.addRenderingAttribute(
-        .foregroundColor,
-        value: excludedColor,
-        for: paragraphTextRange
-      )
-      manager.addRenderingAttribute(
-        .foregroundColor,
-        value: NSColor(
-          SpeakerAccents.color(
-            for: range.line.speaker,
-            in: documentSnapshot?.speakers ?? []
-          )
-        ).withAlphaComponent(0.45),
-        for: speakerTextRange
-      )
-      manager.addRenderingAttribute(
-        .foregroundColor,
-        value: NSColor(Tokens.Color.ink4).withAlphaComponent(0.45),
-        for: timestampTextRange
-      )
+    // 并过的时间段前后不相叠，只可能落在最后一个开始得不比它晚的里面。
+    func isCovered(_ seconds: TimeInterval) -> Bool {
+      var lower = 0
+      var upper = spans.count
+      while lower < upper {
+        let middle = (lower + upper) / 2
+        if spans[middle].lowerBound <= seconds { lower = middle + 1 } else { upper = middle }
+      }
+      return lower > 0 && seconds <= spans[lower - 1].upperBound
     }
-    excludedRenderingLineIndexes = visibleExcluded
+    var result: Set<Int> = []
+    for range in speechRanges {
+      if style.excludedSpeakers.contains(range.line.originalSpeaker) {
+        result.insert(range.line.index)
+      } else if let seconds = range.seconds,
+        isCovered(seconds) || (!keys.isEmpty && keys.contains(range.line.overrideKey))
+      {
+        result.insert(range.line.index)
+      }
+    }
+    return result
   }
 
   private func textRange(for range: NSRange) -> NSTextRange? {
@@ -1692,25 +2373,24 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   }
 
   func bodyIsVisible(_ key: String) -> Bool {
-    guard let range = speechRange(matching: key), let row = localRect(for: range.bodyRange) else { return false }
+    guard let range = speechRange(matching: key), let row = localRect(for: range.paragraphRange) else { return false }
     return row.intersects(visibleRect)
   }
 
   var candidateIsMarked: Bool {
     guard let batchCandidateIndex, let range = speechRangeByLineIndex[batchCandidateIndex] else { return false }
-    return backgroundColor(for: range, snapshot: styleSnapshot) == NSColor(Tokens.Color.acSoft)
+    return backgroundColor(for: range, snapshot: styleSnapshot) == NSColor(Tokens.V1.Color.accentSoft)
   }
 
   private func backgroundColor(
     for range: RenderedSpeechRange,
     snapshot: TranscriptStyleSnapshot
   ) -> NSColor? {
-    if !isBatchSelecting, let playbackKey, playbackKey == range.line.overrideKey {
+    if isPlaying(range) { return NSColor(Tokens.V1.Color.accentSoft) }
+    if isBatchSelecting, batchCandidateIndex == range.line.index {
       return NSColor(Tokens.V1.Color.accentSoft)
     }
-    if (isBatchSelecting ? batchCandidateIndex : jumpLineIndex) == range.line.index {
-      return NSColor(Tokens.Color.acSoft)
-    }
+    if isJumpTarget(range) { return NSColor(Tokens.V1.Color.accentSoft) }
     if snapshot.selectedLineIndexes.contains(range.line.index) {
       return NSColor(Tokens.Color.me).withAlphaComponent(0.10)
     }
@@ -1720,6 +2400,93 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       ).withAlphaComponent(0.12)
     }
     return nil
+  }
+
+  /// 选段中不标正在播的那句，只留声波。
+  private func isPlaying(_ range: RenderedSpeechRange) -> Bool {
+    !isBatchSelecting && playbackKey == range.line.overrideKey
+  }
+
+  private func isJumpTarget(_ range: RenderedSpeechRange) -> Bool {
+    !isBatchSelecting && jumpLineIndex == range.line.index
+  }
+
+  /// 正在播的和刚跳到的：选中底，时码墨青。
+  private func isLit(_ range: RenderedSpeechRange) -> Bool {
+    isPlaying(range) || isJumpTarget(range)
+  }
+
+  // MARK: - 复制
+
+  /// ⌘C、右键「复制」和把选中的字拖出去都从这里写剪贴板，写成改三列之前的格式。
+  override func writeSelection(to pboard: NSPasteboard, type: NSPasteboard.PasteboardType) -> Bool {
+    guard type == .string || writablePasteboardTypes.contains(type) else {
+      return super.writeSelection(to: pboard, type: type)
+    }
+    return pboard.setString(copiedText(), forType: type)
+  }
+
+  private func copiedText() -> String {
+    let source = string as NSString
+    return selectedRanges.map { copiedText(in: $0.rangeValue, of: source) }.joined(separator: "\n")
+  }
+
+  private func copiedText(in selection: NSRange, of source: NSString) -> String {
+    let end = NSMaxRange(selection)
+    var output = ""
+    var cursor = selection.location
+    for range in speechRanges[firstSpeechIndex(endingAfter: selection.location)...] {
+      guard range.paragraphRange.location < end else { break }
+      let covered = NSIntersectionRange(range.headerRange, selection)
+      guard covered.length > 0 else { continue }
+      output += source.substring(with: NSRange(location: cursor, length: covered.location - cursor))
+      output += copiedHeader(of: range, covered: covered, source: source)
+      cursor = NSMaxRange(covered)
+    }
+    return output + source.substring(with: NSRange(location: cursor, length: end - cursor))
+  }
+
+  /// 时码和名字都选全了：「名字、两个空格、时码、两个空格、换行」，名字写全名。只选到一部分时选到什么
+  /// 是什么，制表符换成两个空格。
+  private func copiedHeader(of range: RenderedSpeechRange, covered: NSRange, source: NSString) -> String {
+    let includesSeparator = NSMaxRange(covered) == NSMaxRange(range.headerRange)
+    let hasWholeName = NSIntersectionRange(covered, range.speakerRange) == range.speakerRange
+    if covered.location == range.headerRange.location, hasWholeName {
+      return "\(range.line.speaker)  \(source.substring(with: range.timestampRange))" + (includesSeparator ? "  \n" : "")
+    }
+    var text = source.substring(with: covered)
+    if hasWholeName {
+      let beforeName = NSRange(location: covered.location, length: range.speakerRange.location - covered.location)
+      let afterName = NSRange(
+        location: NSMaxRange(range.speakerRange), length: NSMaxRange(covered) - NSMaxRange(range.speakerRange))
+      text = source.substring(with: beforeName) + range.line.speaker + source.substring(with: afterName)
+    }
+    return text.replacingOccurrences(of: "\t", with: "  ")
+  }
+
+  // MARK: - 读屏
+
+  /// 读屏按范围取字来念。截断的名字换回全名，字的位置仍按屏幕上的算。
+  override func accessibilityString(for range: NSRange) -> String? {
+    accessibilityAttributedString(for: range)?.string
+  }
+
+  override func accessibilityAttributedString(for range: NSRange) -> NSAttributedString? {
+    guard let text = super.accessibilityAttributedString(for: range), text.length == range.length,
+      let short = documentSnapshot?.shortSpeakers, !short.isEmpty
+    else { return super.accessibilityAttributedString(for: range) }
+    let spoken = NSMutableAttributedString(attributedString: text)
+    var names: [RenderedSpeechRange] = []
+    for speech in speechRanges[firstSpeechIndex(endingAfter: range.location)...] {
+      guard speech.speakerRange.location < NSMaxRange(range) else { break }
+      if short[speech.line.speaker] != nil, NSIntersectionRange(speech.speakerRange, range) == speech.speakerRange {
+        names.append(speech)
+      }
+    }
+    for speech in names.reversed() {
+      spoken.replaceCharacters(in: speech.speakerRange.shifted(by: -range.location), with: speech.line.speaker)
+    }
+    return spoken
   }
 
   private func copyMenu() -> NSMenu {
@@ -1740,20 +2507,25 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   }
 
   private func speechRange(at characterIndex: Int) -> RenderedSpeechRange? {
+    let index = firstSpeechIndex(endingAfter: characterIndex)
+    guard speechRanges.indices.contains(index),
+      NSLocationInRange(characterIndex, speechRanges[index].paragraphRange)
+    else { return nil }
+    return speechRanges[index]
+  }
+
+  private func firstSpeechIndex(endingAfter characterIndex: Int) -> Int {
     var lower = 0
     var upper = speechRanges.count
     while lower < upper {
       let middle = (lower + upper) / 2
-      let range = speechRanges[middle]
-      if characterIndex < range.paragraphRange.location {
-        upper = middle
-      } else if characterIndex >= NSMaxRange(range.paragraphRange) {
+      if NSMaxRange(speechRanges[middle].paragraphRange) <= characterIndex {
         lower = middle + 1
       } else {
-        return range
+        upper = middle
       }
     }
-    return nil
+    return lower
   }
 
   private func nearestSpeechRange(toCharacterIndex characterIndex: Int) -> RenderedSpeechRange? {
@@ -1778,7 +2550,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     // viewport anchored to the first speech range instead of hiding chrome until
     // a later bounds change.
     let firstCharacter: Int
-    if visible.minY <= textContainerInset.height {
+    if visible.minY <= textContainerOrigin.y {
       firstCharacter = 0
     } else {
       firstCharacter = characterIndexForInsertion(
@@ -1809,7 +2581,15 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     return speechRanges[firstIndex..<lastIndex]
   }
 
+  /// 屏幕外还没排过的句子要给整段的范围；从句子中间量，TextKit 不给外框。
   private func localRect(for range: NSRange) -> NSRect? {
+    var union = NSRect.null
+    enumerateSegments(of: range) { union = union.union($0) }
+    return union.isNull || union.isEmpty ? nil : union
+  }
+
+  /// 逐行给出这段文字的外框，坐标是正文视图的。
+  private func enumerateSegments(of range: NSRange, _ body: (NSRect) -> Void) {
     guard
       let start = transcriptContentStorage.location(
         transcriptContentStorage.documentRange.location,
@@ -1817,40 +2597,76 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       ),
       let end = transcriptContentStorage.location(start, offsetBy: range.length),
       let textRange = NSTextRange(location: start, end: end)
-    else { return nil }
+    else { return }
     transcriptLayoutManager.ensureLayout(for: textRange)
-    var union = NSRect.null
+    let origin = textContainerOrigin
     transcriptLayoutManager.enumerateTextSegments(
       in: textRange,
       type: .standard,
       options: [.rangeNotRequired]
     ) { _, segmentFrame, _, _ in
-      union = union.union(segmentFrame)
+      body(segmentFrame.offsetBy(dx: origin.x, dy: origin.y))
       return true
     }
-    guard !union.isNull, !union.isEmpty else { return nil }
-    return union.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
   }
 
-  func refreshViewportDecorations(installChrome: Bool = false) {
+  /// 三列合起来的左右缘。
+  private var textColumn: ClosedRange<CGFloat> {
+    let minX = textContainerOrigin.x + transcriptTextContainer.lineFragmentPadding
+    let width = transcriptTextContainer.containerSize.width - transcriptTextContainer.lineFragmentPadding * 2
+    return minX...(minX + max(0, width))
+  }
+
+  /// 状态一变，视口上面的句子可能要重排，系统先按估的高度把字画出来，排准以后不会自己挪。
+  /// 画字时的总高就是这个视图的高度，对不上就再画一次，不然底色、▶ 和字差开，要滚一下才对上。
+  private func redrawIfLayoutMoved() {
+    guard documentSnapshot != nil, abs(max(laidOutHeight, minSize.height, raisedHeight) - frame.height) >= 1 else { return }
+    transcriptLayoutManager.textViewportLayoutController.layoutViewport()
+  }
+
+  /// 按现在排出来的（没排到的是估的），整份正文多高。
+  private var laidOutHeight: CGFloat {
+    transcriptLayoutManager.usageBoundsForTextContainer.height + textContainerInset.height * 2
+  }
+
+  /// 系统把字画在里面一层，那层只在 `layout()` 里跟着变高。这个视图常在同一次排版里又长高，那层就停在原来的
+  /// 高度，把下面的字裁掉，要滚一下才补上。所以长高以后下一拍再排一次。
+  private var hasOutgrownText = false
+
+  func refreshViewportDecorations() {
+    if hasOutgrownText {
+      hasOutgrownText = false
+      needsLayout = true
+    }
     layoutSubtreeIfNeeded()
     transcriptLayoutManager.ensureLayout(for: visibleRect)
+    redrawIfLayoutMoved()
     let visibleRanges = visibleSpeechRanges()
-    if installChrome {
-      installVisibleChromeAttributes(visibleRanges)
-    }
+    let column = textColumn
+    let drop = textDrop
     visibleDecorations = visibleRanges.compactMap { range in
-      guard let paragraphRect = localRect(for: range.paragraphRange) else { return nil }
+      guard var text = localRect(for: range.paragraphRange) else { return nil }
+      if let documentSnapshot, !documentSnapshot.isStacked, wrapsMarks(range) {
+        text.size.height += marksLineHeight(documentSnapshot)
+      }
       return VisibleTranscriptDecoration(
         rendered: range,
-        paragraphRect: paragraphRect,
+        textRect: NSRect(
+          x: column.lowerBound, y: text.minY + drop.firstLine, width: column.upperBound - column.lowerBound,
+          height: text.height - drop.firstLine + drop.body),
         speakerRect: localRect(for: range.speakerRange),
-        timestampRect: localRect(for: range.timestampRange)
+        timestampRect: localRect(for: range.timestampRange),
+        markAnchor: markAnchor(for: range)?.offsetBy(dx: 0, dy: drop.firstLine)
       )
     }
+    if readerLeftJump, !isBatchSelecting, let jumpLineIndex,
+      !visibleRanges.contains(where: { $0.line.index == jumpLineIndex })
+    {
+      setJumpLine(nil)
+    }
+    refreshSpeakerToolTips()
     refreshPlayButtons()
     updateRecognitionFlagLabels()
-    updateExcludedForeground(for: visibleRanges)
     // 只量可见发言段附近的分隔行:远处的 range 去 ensureLayout 会把长转写整段排版一遍。
     let nearbyStart = (visibleRanges.first?.paragraphRange.location ?? 0) - 256
     let nearbyEnd = visibleRanges.last.map { NSMaxRange($0.paragraphRange) + 256 } ?? Int.max
@@ -1860,10 +2676,27 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       else { return nil }
       return rect
     }
+    updateCutRowCover()
     refreshAccessibilityChrome()
     reportViewportAnchor()
+    reportChapter()
     window?.invalidateCursorRects(for: self)
     needsDisplay = true
+  }
+
+  /// 截断的名字悬停出全名。提示不留住拥有者，字串由这里留着。
+  private var speakerToolTips: [(tag: NSView.ToolTipTag, name: NSString)] = []
+
+  var speakerToolTipNames: [String] { speakerToolTips.map { $0.name as String } }
+
+  private func refreshSpeakerToolTips() {
+    for tip in speakerToolTips { removeToolTip(tip.tag) }
+    speakerToolTips = visibleDecorations.compactMap { decoration in
+      let name = decoration.rendered.line.speaker
+      guard documentSnapshot?.shortSpeakers[name] != nil, let rect = decoration.speakerRect else { return nil }
+      let text = name as NSString
+      return (addToolTip(rect, owner: text, userData: nil), text)
+    }
   }
 
   private var playbackContext: OriginalQuoteContext?
@@ -1938,7 +2771,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       || previous?.recordedDuration != context?.recordedDuration else { return }
     invalidatePlaybackPermissions()
     playbackObservation = nil
-    playbackKey = nil
+    setPlaybackKey(nil)
     scheduleViewportRefresh()
     guard let player = context?.playback else { return }
     playbackObservation = player.$currentLineKey
@@ -1957,33 +2790,47 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     guard let (index, request) = pendingJumpCheck else { return }
     if let lastFollowRequest, lastFollowRequest > request.requestedAt { return }
     guard !isBatchSelecting, jumpLineIndex == index,
-      request.isLibrarySearchHit || playbackContext?.playback.followsPlayback == false,
-      let range = speechRangeByLineIndex[index], let row = localRect(for: range.bodyRange),
+      request.isLibrarySearchHit || !isFollowingPlayback,
+      let range = speechRangeByLineIndex[index], let row = localRect(for: range.paragraphRange),
       request.isLibrarySearchHit ? !visibleRect.contains(row) : !visibleRect.intersects(row) else { return }
     // TextKit 初次估算的文档高度可能偏小，首次滚动后才能量到远处段落。
     scrollToCenter(range, animated: false)
   }
 
+  private var isFollowingPlayback: Bool {
+    guard let player = playbackContext?.playback else { return false }
+    return player.followsPlayback && player.state != .idle
+  }
+
   func stopFollowingPlayback() {
     scrollGeneration &+= 1
     pendingJumpCheck = nil
-    guard let player = playbackContext?.playback, player.followsPlayback, player.state != .idle else { return }
-    player.followsPlayback = false
+    guard isFollowingPlayback else { return }
+    playbackContext?.playback.followsPlayback = false
   }
 
   override func scrollWheel(with event: NSEvent) {
     stopFollowingPlayback()
+    header?.readerTookOver()
     super.scrollWheel(with: event)
+  }
+
+  private func setPlaybackKey(_ key: String?) {
+    guard playbackKey != key else { return }
+    let previous = playbackKey
+    playbackKey = key
+    restyle([previous, key].compactMap { speechRange(matching: $0) })
   }
 
   func syncPlayback() {
     let player = playbackContext?.playback
-    playbackKey = player?.currentLineKey
+    setPlaybackKey(player?.currentLineKey)
     if !isBatchSelecting, player?.followsPlayback == true,
       let range = speechRange(matching: playbackKey) {
+      if jumpLineIndex != range.line.index { setJumpLine(nil) }
       scrollToCenter(range, animated: false)
     }
-    scheduleViewportRefresh(installChrome: true)
+    scheduleViewportRefresh()
   }
 
   // 复用可见行按钮，保持 TextKit 字符串、选区与时间码命中范围不变。
@@ -1991,16 +2838,17 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     preparePlaybackPermissions()
     var remaining = playButtons
     var showMarker = false
+    let drop = textDrop.firstLine
     if playbackContext?.hasAudio == true {
       for decoration in visibleDecorations {
         let range = decoration.rendered
         let current = playbackKey == range.line.overrideKey
         guard !isBatchSelecting || current,
-          let speaker = decoration.speakerRect, let seconds = range.seconds, canPlay(at: seconds),
-          !isExcluded(range, snapshot: styleSnapshot) else { continue }
+          let timestamp = decoration.timestampRect, let seconds = range.seconds, canPlay(at: seconds),
+          !isExcluded(range) else { continue }
         let size = Tokens.V1.Size.controlSm
-        let frame = NSRect(x: speaker.minX - Tokens.V1.Space.xs - size,
-          y: speaker.midY - size / 2, width: size, height: size)
+        let frame = NSRect(x: timestamp.minX - Tokens.V1.Space.xs - size,
+          y: timestamp.midY + drop - size / 2, width: size, height: size)
         guard frame.intersects(visibleRect) else { continue }
         if isBatchSelecting {
           showMarker = true
@@ -2040,18 +2888,15 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   }
 
   private func updateRecognitionFlagLabels() {
-    let indexes = documentSnapshot?.recognitionFlagIndexes ?? []
     let viewport = visibleRect
     let positions = visibleDecorations.compactMap { decoration -> (index: Int, frame: NSRect)? in
       let range = decoration.rendered
-      guard indexes.contains(range.line.index), let timestamp = decoration.timestampRect else {
-        return nil
-      }
-      let trailingX = isExcluded(range, snapshot: styleSnapshot)
-        ? exclusionBadgeFrame(after: timestamp).maxX : timestamp.maxX
+      guard hasRecognitionFlag(range), let anchor = decoration.markAnchor else { return nil }
+      let trailingX = isExcluded(range)
+        ? exclusionBadgeFrame(after: anchor).maxX : anchor.maxX
       let size = recognitionFlagSize
       let frame = NSRect(
-        x: trailingX + Tokens.V1.Space.xs, y: timestamp.midY - size.height / 2,
+        x: trailingX + Tokens.V1.Space.xs, y: anchor.midY - size.height / 2,
         width: size.width, height: size.height)
       return viewport.contains(frame) ? (range.line.index, frame) : nil
     }
@@ -2088,22 +2933,6 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     guard lastReportedAnchor != .some(anchor) else { return }
     lastReportedAnchor = .some(anchor)
     onViewportAnchor(anchor)
-  }
-
-  private func installVisibleChromeAttributes(
-    _ visibleRanges: ArraySlice<RenderedSpeechRange>
-  ) {
-    guard let storage = transcriptContentStorage.textStorage else { return }
-    let pending = visibleRanges.filter { !chromeAttributeLineIndexes.contains($0.line.index) }
-    guard !pending.isEmpty else { return }
-    storage.beginEditing()
-    addChromeAttributes(
-      for: pending,
-      speakers: documentSnapshot?.speakers ?? [],
-      to: storage
-    )
-    storage.endEditing()
-    chromeAttributeLineIndexes.formUnion(pending.map(\.line.index))
   }
 
   private func refreshAccessibilityChrome() {
@@ -2163,7 +2992,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   private func accessibilityStateHelp(for range: RenderedSpeechRange) -> String? {
     var states: [String] = []
-    if isExcluded(range, snapshot: styleSnapshot) { states.append("不进纪要") }
+    if isExcluded(range) { states.append("不进纪要") }
     if styleSnapshot.highlightedSpeaker == range.line.speaker { states.append("正在高亮通读") }
     if styleSnapshot.selectedLineIndexes.contains(range.line.index) { states.append("已选中，将不进纪要") }
     if let playbackKey, playbackKey == range.line.overrideKey {
@@ -2186,7 +3015,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     for _ in 0..<captureGapSeamCount {
       addMarker("transcript.document.capture-gap-seam")
     }
-    if speechRanges.contains(where: { isExcluded($0, snapshot: styleSnapshot) }) {
+    if !excludedLineIndexes.isEmpty {
       addMarker("transcript.document.excluded")
     }
     if let highlightedSpeaker = styleSnapshot.highlightedSpeaker,
@@ -2208,7 +3037,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     let marker = NSView(
       frame: NSRect(
         x: textContainerInset.width,
-        y: textContainerInset.height,
+        y: textContainerOrigin.y,
         width: 1,
         height: 1
       )

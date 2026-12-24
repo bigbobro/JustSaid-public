@@ -62,6 +62,11 @@ public struct NotesMarkToken: Hashable, Sendable {
 /// 会中笔记落盘：自由文本 + 自动会议时间戳（拍板 B6），格式与 design.md §3 一致：
 /// `- [HH:MM:SS] 自由文本`。与 `LiveTranscriptWriter` 同构（actor + 原子写入 + 追加即持久化）。
 public actor NotesWriter {
+  /// 「标记重点」提炼按下之前这么多秒的话。
+  package static let markWindow: TimeInterval = 75
+  /// 标记重点提炼出来的那一条，行尾带这个。
+  package static let markSuffix = "来自标记"
+
   private let fileURL: URL
   /// 这个写入者属于哪一场(建会时 record 的 id)。nil 只给检查程序的旧用法:不核对身份。
   private let meetingID: UUID?
@@ -165,7 +170,7 @@ public actor NotesWriter {
     }
     let timestamp = Self.timestamp(from: lines[index]) ?? "00:00:00"
     let previousLine = lines[index]
-    lines[index] = "- [\(timestamp)] \(trimmed)（来自标记）"
+    lines[index] = "- [\(timestamp)] \(trimmed)（\(Self.markSuffix)）"
     do {
       try persist()
       markLineIndexes.removeValue(forKey: token.id)
@@ -197,7 +202,7 @@ public actor NotesWriter {
     "- [\(timestamp)] 已标记，提炼中…"
   }
 
-  private static func failedMarkLine(_ timestamp: String) -> String {
+  static func failedMarkLine(_ timestamp: String) -> String {
     "- [\(timestamp)] 标记于 \(timestamp)（提炼失败，可重试）"
   }
 
@@ -209,6 +214,42 @@ public actor NotesWriter {
         || line.utf8.elementsEqual(failedMarkLine(time).utf8)
     else { return nil }
     return time
+  }
+
+  struct ResolvedMark {
+    let timestamp: String
+    let seconds: TimeInterval
+    /// 整条，换过行的含续行。
+    let text: String
+  }
+
+  /// 逐条过一遍标记重点提炼出来的，返回 nil 就去掉这一条。手写的和占位行原样留下。
+  /// 盘上只有行尾这几个字能认出来，手写时自己写上也会当成标记重点。
+  static func mapMarks(in content: String, _ transform: (ResolvedMark) -> String?) -> String {
+    var output: [String] = []
+    var entry: [String] = []
+    func flush() {
+      guard !entry.isEmpty else { return }
+      defer { entry.removeAll() }
+      // 末尾的空行不算在这一条里。
+      let body = entry.lastIndex { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map { entry[...$0] } ?? []
+      let text = body.joined(separator: "\n")
+      guard text.trimmingCharacters(in: .whitespaces).hasSuffix("（\(markSuffix)）"),
+        let head = body.first?.wholeMatch(of: /\s*[-*]\s+\[([0-9]{2,}:[0-9]{2}:[0-9]{2})\].*/),
+        let seconds = TranscriptAnchor(timecode: String(head.1)).seconds
+      else {
+        output += entry
+        return
+      }
+      if let mapped = transform(.init(timestamp: String(head.1), seconds: seconds, text: text)) { output.append(mapped) }
+      output += entry[body.endIndex...]
+    }
+    for line in content.components(separatedBy: "\n") {
+      if line.prefixMatch(of: /\s*[-*]\s+\[[0-9]{2,}:[0-9]{2}:[0-9]{2}\]/) != nil { flush() }
+      entry.append(line)
+    }
+    flush()
+    return output.joined(separator: "\n")
   }
 
   private func persist() throws {

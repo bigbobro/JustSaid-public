@@ -6,79 +6,62 @@ import SwiftUI
 
 // MARK: - 一条内容
 
-/// 一条内容的统一排法：类型列（没有就留空）、正文（封顶行宽）、标记行、展开的明细，行尾可挂处理按钮。
+/// 一条内容的统一排法：类型列（没有就留空，行动写全场序号）、正文（封顶行宽）、标记行、展开的明细。
 struct RecapLine<Detail: View>: View {
   var tag: RecapTypeTag?
   var tagProbe: String? = nil
-  /// 整块都没有类型的列表（全场行动清单）不留类型列，把宽度让给正文。
-  var reservesTagColumn = true
+  var number: Int? = nil
   let text: Text
   var quote: AnyView? = nil
   var marks: [RecapMark] = []
-  var trailing: AnyView? = nil
   /// 离屏渲染悬停态时认这一条用的标识（`recapHoverPreview`）。
   var hoverID: String? = nil
+  /// 写着「待核」：平时就露出「原话」，请人去核对就得看得到从哪里核对。
+  var isToVerify = false
   @ViewBuilder var detail: () -> Detail
-  @State private var rowWidth: CGFloat = 0
-  @State private var trailingWidth: CGFloat = 0
-
-  /// 行尾处理按钮放在旁边会把正文挤到最小可读宽以下时，改放到这条下面一行。
-  private var trailingBelow: Bool {
-    guard trailing != nil, rowWidth > 0 else { return false }
-    let tag = reservesTagColumn || self.tag != nil ? Tokens.V1.Size.meetingRecapTagWidth + Tokens.V1.Space.sm : 0
-    let gutter = Tokens.V1.Space.sm + Tokens.V1.Size.meetingRecapQuoteWidth
-    let text = rowWidth - tag - gutter - Tokens.V1.Space.sm - trailingWidth
-    return text < Tokens.V1.Size.meetingRecapTextMinWidth
-  }
+  @Environment(\.textScale) private var textScale
 
   var body: some View {
+    let measure = Tokens.V1.Size.readingMeasure(at: textScale)
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
-      if reservesTagColumn || tag != nil {
-        Group {
-          if let tag {
-            tag.recapProbe(tagProbe)
-          } else {
-            Color.clear.frame(height: 1)
-          }
+      Group {
+        if let tag {
+          tag.recapProbe(tagProbe)
+        } else if let number {
+          Text("\(number)")
+            .font(Tokens.V1.Text.meta.font.monospacedDigit())
+            .foregroundStyle(Tokens.V1.Color.ink3)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        } else {
+          Color.clear.frame(height: 1)
         }
-        .frame(width: Tokens.V1.Size.meetingRecapTagWidth, alignment: .leading)
       }
+      .frame(width: Tokens.V1.Size.meetingRecapTagWidth, alignment: .leading)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
           text
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: Tokens.V1.Size.meetingReadingMeasure, alignment: .leading)
+            .frame(maxWidth: measure, alignment: .leading)
           RecapQuoteGutter(quote: quote)
         }
         RecapMarksRow(marks: marks)
-          .frame(maxWidth: Tokens.V1.Size.meetingReadingMeasure, alignment: .leading)
+          .frame(maxWidth: measure, alignment: .leading)
         detail()
-        if trailingBelow, let trailing { measured(trailing) }
       }
       .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: 0)
-      if !trailingBelow, let trailing { measured(trailing) }
     }
-    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
-    .recapHoverHighlight(id: hoverID)
-  }
-
-  /// 处理按钮只画一份，在哪个位置都量它的自然宽度，用来决定放旁边还是下一行。
-  private func measured(_ trailing: AnyView) -> some View {
-    trailing
-      .fixedSize()
-      .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { trailingWidth = $0 }
+    .recapHoverHighlight(id: hoverID, pinsQuote: isToVerify)
   }
 }
 
 extension RecapLine where Detail == EmptyView {
   init(
-    tag: RecapTypeTag? = nil, tagProbe: String? = nil, reservesTagColumn: Bool = true, text: Text,
-    quote: AnyView? = nil, marks: [RecapMark] = [], trailing: AnyView? = nil, hoverID: String? = nil
+    tag: RecapTypeTag? = nil, tagProbe: String? = nil, number: Int? = nil, text: Text,
+    quote: AnyView? = nil, marks: [RecapMark] = [], hoverID: String? = nil
   ) {
     self.init(
-      tag: tag, tagProbe: tagProbe, reservesTagColumn: reservesTagColumn, text: text, quote: quote,
-      marks: marks, trailing: trailing, hoverID: hoverID
+      tag: tag, tagProbe: tagProbe, number: number, text: text, quote: quote, marks: marks, hoverID: hoverID
     ) { EmptyView() }
   }
 }
@@ -135,22 +118,30 @@ struct RecapTopicNumber: View {
   }
 }
 
-/// 分区标题：议题带序号；吸顶时用同一个视图。
+/// 分区标题：议题带序号；吸顶时用同一个视图。字号随阅读字号。
 struct RecapSectionHeader: View {
   let title: String
   var number: Int? = nil
   var phase: RecapTopicNumber.Phase = .upcoming
+  /// 正文里的章题用 `Text.chapter`，栏里和吸顶时用默认的。
+  var textStyle = Tokens.V1.Text.title
+  /// 吸顶时只占一行。
+  var lineLimit: Int? = nil
+  /// 标题后面还要接东西时不占满整行。
+  var fillsWidth = true
+  @Environment(\.textScale) private var textScale
 
   var body: some View {
-    HStack(alignment: .center, spacing: Tokens.V1.Space.sm) {
+    let header = HStack(alignment: .center, spacing: Tokens.V1.Space.sm) {
       if let number {
         RecapTopicNumber(number: number, phase: phase, large: true)
       }
       Text(title)
-        .font(Tokens.V1.Text.title.font)
+        .font(.system(size: textScale.size(textStyle.size), weight: textStyle.weight))
         .foregroundStyle(Tokens.V1.Color.ink)
+        .lineLimit(lineLimit)
         .fixedSize(horizontal: false, vertical: true)
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    if fillsWidth { header.frame(maxWidth: .infinity, alignment: .leading) } else { header }
   }
 }

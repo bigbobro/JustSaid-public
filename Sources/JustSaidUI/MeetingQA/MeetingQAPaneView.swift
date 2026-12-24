@@ -1,7 +1,7 @@
 import JustSaidCore
 import SwiftUI
 
-/// 右栏页签(10-09 实验性)。默认「记录」,之后记住上次用的。
+/// 右栏页签。默认「记录」,之后记住上次用的。
 enum MeetingQASidebarTab: String {
   case records
   case qa
@@ -16,6 +16,8 @@ struct MeetingQAHost {
   let meetingElapsed: () -> TimeInterval?
   let onOpenMeeting: (URL) -> Void
   var focusSource: (() -> MeetingFocusSource?)? = nil
+  /// 会中页正摆在用户面前。去设置时它只是藏起来,回来要重查一次配置。
+  var isShown = true
 }
 
 /// 右栏整栏页签「记录 / 问答 / 视角」。「记录」就是原来的替你记与补充记录,原样传进来。
@@ -31,6 +33,7 @@ struct MeetingQASidebar<Records: View>: View {
 
   @ObservedObject private var controller: MeetingQAController
   @ObservedObject private var focus: MeetingFocusController
+  @ObservedObject private var settings: ProviderSettingsStore
   @State private var editor: FocusEditorRequest?
   @AppStorage(MeetingQASettings.sidebarTabDefaultsKey) private var tabRaw =
     MeetingQASidebarTab.records.rawValue
@@ -54,6 +57,7 @@ struct MeetingQASidebar<Records: View>: View {
     let owner = MeetingQAControllerRegistry.shared.controller(for: host.meetingDirectory)
     _controller = ObservedObject(wrappedValue: owner)
     _focus = ObservedObject(wrappedValue: owner.focus)
+    _settings = ObservedObject(wrappedValue: host.settings)
   }
 
   private var tab: MeetingQASidebarTab { MeetingQASidebarTab(rawValue: tabRaw) ?? .records }
@@ -70,10 +74,13 @@ struct MeetingQASidebar<Records: View>: View {
           snapshot: snapshot,
           host: host,
           onJumpToTranscript: onJumpToTranscript,
+          onOpenRecords: { tabRaw = MeetingQASidebarTab.records.rawValue },
           offer: offer)
       case .focus:
         MeetingFocusPane(
-          controller: focus, onJump: onJumpToTranscript,
+          controller: focus, missingSetup: controller.missingSetup,
+          paths: host.meetingDirectory.map(MeetingPaths.init(directory:)),
+          onJump: onJumpToTranscript,
           edit: { editor = $0 })
       }
     }
@@ -81,6 +88,10 @@ struct MeetingQASidebar<Records: View>: View {
       MeetingFocusEditor(request: request, topics: topics, controller: focus) {
         tabRaw = MeetingQASidebarTab.focus.rawValue
       }
+    }
+    .task(id: setupKey) {
+      guard host.isShown, tab != .records else { return }
+      await controller.refreshSetup(settings: settings)
     }
     .onChange(of: host.focusSource?()?.meetingID, initial: true) { _, _ in
       focus.attach(host, owner: controller)
@@ -105,6 +116,28 @@ struct MeetingQASidebar<Records: View>: View {
     .runtimeAccessibilityIdentifier("dashboard.meeting-qa.sidebar")
   }
 
+  /// 变了就重查配置:页面出现、从设置回来、问答的渠道或密钥改了、视角更新失败。
+  private struct SetupKey: Equatable {
+    let meeting: URL?
+    let shown: Bool
+    let tab: MeetingQASidebarTab
+    let selection: RoleChannelSelection?
+    let channel: ProviderChannel?
+    let secrets: Int
+    let account: ChatGPTAccountState?
+    let focusFailed: Bool
+  }
+
+  private var setupKey: SetupKey {
+    let selection = settings.selection(for: .meetingQA)
+    let channel = selection.flatMap { settings.configuration.channel(id: $0.channelID) }
+    return SetupKey(
+      meeting: host.meetingDirectory, shown: host.isShown, tab: tab, selection: selection, channel: channel,
+      secrets: settings.secretRevision,
+      account: channel.flatMap { settings.chatGPTPlan?.snapshots[$0.id]?.state },
+      focusFailed: focus.message == MeetingFocusController.updateFailed)
+  }
+
   @Environment(\.liveSpeakerLabels) private var speakerLabels
 
   private var snapshot: () -> MeetingQASnapshot {
@@ -122,6 +155,9 @@ struct MeetingQASidebar<Records: View>: View {
   private func offer(_ question: String) {
     if let item = focus.existing(question) {
       focus.selectedID = item.id
+      tabRaw = MeetingQASidebarTab.focus.rawValue
+    } else if controller.missingSetup != nil {
+      // 现在加不了,过去看原因。
       tabRaw = MeetingQASidebarTab.focus.rawValue
     } else {
       editor = FocusEditorRequest(draft: question)
@@ -154,6 +190,7 @@ struct MeetingQAPaneView: View {
   let snapshot: () -> MeetingQASnapshot
   let host: MeetingQAHost
   let onJumpToTranscript: (TimeInterval) -> Void
+  let onOpenRecords: () -> Void
 
   let offer: (String) -> Void
   @FocusState private var inputFocused: Bool
@@ -181,7 +218,7 @@ struct MeetingQAPaneView: View {
       }
       composer
     }
-    .onAppear { if controller.focusToken > 0 { inputFocused = true } }
+    .focusedOnAppear($inputFocused, when: controller.focusToken > 0)
     .onChange(of: controller.focusToken) { _, _ in inputFocused = true }
     // 问答页出现、开始有转写、话题变多、每问一次时重新判断有没有历史纪要可带。
     .task(id: pastMinutesRefreshKey) { await controller.refreshPastMinutes(snapshot: snapshot()) }
@@ -196,7 +233,7 @@ struct MeetingQAPaneView: View {
   }
 
   private var emptyState: some View {
-    Text("只根据这场会、同项目之前的会和通用知识回答。说「搜一下」才联网。")
+    Text("根据这场会、补充记录、同项目之前的会和通用知识回答。说「搜一下」才联网。")
       .readingText(size: bodySize)
       .foregroundStyle(Tokens.V1.Color.ink2)
       .fixedSize(horizontal: false, vertical: true)
@@ -276,7 +313,7 @@ struct MeetingQAPaneView: View {
               topLeadingRadius: Tokens.V1.Radius.lg, bottomLeadingRadius: Tokens.V1.Radius.lg,
               bottomTrailingRadius: Tokens.V1.Radius.xs, topTrailingRadius: Tokens.V1.Radius.lg
             )
-            .fill(Tokens.V1.Color.accentSoft))
+            .fill(Tokens.V1.Color.paper3))
         Text(MeetingClock.label(seconds: turn.askedAt, usesHours: usesHours))
           .font(Tokens.V1.Text.timecode.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
@@ -412,8 +449,13 @@ struct MeetingQAPaneView: View {
             Text("本场")
             Text(MeetingClock.label(seconds: seconds, usesHours: usesHours)).font(Tokens.V1.Text.timecode.font)
           }
-          .modifier(
-            MeetingQAChip(background: Tokens.V1.Color.accentSoft, foreground: Tokens.V1.Color.accent))
+          // 能跳的时间写成墨青文字；浅墨青底只留给点名。
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.accent)
+          .lineLimit(1)
+          .padding(.vertical, Tokens.V1.Space.s3xs)
+          .padding(.trailing, Tokens.V1.Space.xs)
+          .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .help("跳到转写原话")
@@ -428,6 +470,17 @@ struct MeetingQAPaneView: View {
         }
         .buttonStyle(.plain)
         .help("打开这场会")
+      case .notes:
+        // 回到「记录」,不跳转写:它不是会上原话。
+        Button(action: onOpenRecords) {
+          Text("补充记录")
+            .modifier(
+              MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2))
+        }
+        .buttonStyle(.plain)
+        .help("打开「记录」")
+        .runtimeAccessibilityIdentifier(
+          "dashboard.meeting-qa.notes.source.\(turnID)", probeLabel: "补充记录")
       case .generalKnowledge:
         // 中性胶囊,同历史会议:它不是要你处理的警示(ui-polish A-19)。
         Text("通用知识")
@@ -503,7 +556,7 @@ struct MeetingQAPaneView: View {
       } label: {
         MeetingQAPresetLabel(text: preset)
       }
-      .buttonStyle(.plain)
+      .buttonStyle(V1PlainButtonStyle())
       // 和输入框回车同一条规则:一问答完才能接着问。
       .disabled(controller.isAnswering)
       .runtimeAccessibilityIdentifier("dashboard.meeting-qa.preset.\(index)")
@@ -512,13 +565,19 @@ struct MeetingQAPaneView: View {
 
   private var composer: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      suggestionsHeader
-      ScrollView {
-        VStack(alignment: .leading, spacing: 0) { presetButtons }
+      if let missing = controller.missingSetup {
+        LLMRecoveryNotice(
+          advice: missing, paths: host.meetingDirectory.map(MeetingPaths.init(directory:)),
+          affectedArea: "还不能提问")
+      } else {
+        suggestionsHeader
+        ScrollView {
+          VStack(alignment: .leading, spacing: 0) { presetButtons }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(maxHeight: Tokens.V1.Size.controlSm * CGFloat(presets.count))
+        .fixedSize(horizontal: false, vertical: true)
       }
-      .scrollBounceBehavior(.basedOnSize)
-      .frame(maxHeight: Tokens.V1.Size.controlSm * CGFloat(presets.count))
-      .fixedSize(horizontal: false, vertical: true)
       input.padding(.top, Tokens.V1.Space.s2xs)
     }
     .padding(.horizontal, Tokens.V1.Space.md)
@@ -534,7 +593,7 @@ struct MeetingQAPaneView: View {
   }
 
   private var input: some View {
-    let enabled = !controller.isAnswering
+    let enabled = controller.canAsk
       && !controller.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     return HStack(alignment: .bottom, spacing: Tokens.V1.Space.s2xs) {
       TextField(
@@ -567,19 +626,14 @@ private struct MeetingQAPresetLabel: View {
   @State private var hovering = false
 
   var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-      Image(systemName: "chevron.right")
-        .font(Tokens.V1.Text.micro.font)
-        .accessibilityHidden(true)
-      Text(text)
-        .font(Tokens.V1.Text.label.font)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .foregroundStyle(hovering && isEnabled ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
+    Text(text)
+      .font(Tokens.V1.Text.label.font)
+      .underline(hovering && isEnabled)
+      .fixedSize(horizontal: false, vertical: true)
+      .foregroundStyle(.control(Tokens.V1.Color.accent))
     .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlSm, alignment: .leading)
     .contentShape(Rectangle())
     .onHover { hovering = $0 }
-    .opacity(isEnabled ? 1 : Tokens.V1.Feedback.disabledOpacity)
     .accessibilityLabel(text)
   }
 }

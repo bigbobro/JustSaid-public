@@ -160,7 +160,9 @@ extension MainWorkspaceView {
       get: {
         // 录音异常是唯一允许打断用户的情况（ui-spec §6）；速记引擎异常改走
         // 转写区的降级细带，不弹出会打断当前操作的对话框。
-        recordingSession.phase == .failed ? recordingSession.issue : nil
+        // 点过「知道了」不再弹，红条留着。
+        recordingSession.phase == .failed && !recordingSession.isIssueAcknowledged
+          ? recordingSession.issue : nil
       },
       set: { issue in
         if issue == nil {

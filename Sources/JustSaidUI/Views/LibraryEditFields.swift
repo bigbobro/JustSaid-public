@@ -10,6 +10,11 @@ struct EditableMeetingTitle: View {
   let id: String
   let title: String
   let focus: FocusState<String?>.Binding
+  /// 按 Esc 结束编辑以后，焦点交给谁由外面定。
+  let onExit: () -> Void
+  /// 会后页头在窄列里要降字号、多给一行。
+  let textStyle: Tokens.V1.TextStyle
+  let maxLines: Int
   let onCommit: (String) -> String
 
   @State private var draft: String
@@ -20,11 +25,17 @@ struct EditableMeetingTitle: View {
     id: String,
     title: String,
     focus: FocusState<String?>.Binding,
+    textStyle: Tokens.V1.TextStyle = Tokens.V1.Text.hero,
+    maxLines: Int = 2,
+    onExit: @escaping () -> Void = {},
     onCommit: @escaping (String) -> String
   ) {
     self.id = id
+    self.onExit = onExit
     self.title = title
     self.focus = focus
+    self.textStyle = textStyle
+    self.maxLines = maxLines
     self.onCommit = onCommit
     _draft = State(initialValue: title)
   }
@@ -33,11 +44,15 @@ struct EditableMeetingTitle: View {
     HStack(spacing: Tokens.V1.Space.s2xs) {
       TextField("会议名称", text: $draft, axis: .vertical)
         .textFieldStyle(.plain)
-        .lineLimit(1...2)
-        .font(Tokens.V1.Text.hero.font)
+        .lineLimit(1...maxLines)
+        .font(textStyle.font)
         .foregroundStyle(Tokens.V1.Color.ink)
         .focused(focus, equals: id)
         .onSubmit { commit() }
+        .onFieldEscape {
+          focus.wrappedValue = nil
+          onExit()
+        }
         .onChange(of: focus.wrappedValue) { previous, current in
           if previous == id && current != id {
             commit()
@@ -48,6 +63,8 @@ struct EditableMeetingTitle: View {
             draft = newTitle
           }
         }
+        // 整页切走时等不到失焦，先存上没存的字。
+        .onDisappear { if draft != title { commit() } }
         .runtimeAccessibilityIdentifier("library.meeting-title")
       Image(systemName: "pencil")
         .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
@@ -103,7 +120,8 @@ extension MeetingTagKind {
 }
 
 /// 会议页头元信息行里的客户、项目（ui-polish B-08）。没填时是安静文字按钮「+ 客户」「+ 项目」，
-/// 填了是值加下拉箭头、宽度随内容（最宽 `panel-w`）；点开仍是待办表单那张可搜索的组合框弹层。
+/// 填了只写值、不带箭头，读起来像一行信息；宽度随内容（最宽 `popover-compact-w`），长名字悬停看全名。
+/// 点开仍是待办表单那张可搜索的组合框弹层。
 /// 原来空和已填都画成约 310 宽的组合框，比会名还显眼，把元信息行撑成一整排表单。
 struct EditableTagChip: View {
   let kind: MeetingTagKind
@@ -118,23 +136,12 @@ struct EditableTagChip: View {
     Button {
       presented = true
     } label: {
-      HStack(spacing: Tokens.V1.Space.s3xs) {
-        if current.isEmpty {
-          Text("+ \(kind.displayLabel)")
-            .foregroundStyle(Tokens.V1.Color.ink3)
-        } else {
-          Text(current)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-            .truncationMode(.tail)
-          Image(systemName: "chevron.down")
-            .imageScale(.small)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .accessibilityHidden(true)
-        }
-      }
+      // 同一行的日期、时长是 `color-ink-3`，能点的名字深两档，才分得出来。
+      Text(current.isEmpty ? "+ \(kind.displayLabel)" : current)
+        .foregroundStyle(current.isEmpty ? Tokens.V1.Color.ink2 : Tokens.V1.Color.ink)
     }
     .buttonStyle(V1ButtonStyle.v1Quiet.height(Tokens.V1.Size.controlSm).labelFont(Tokens.V1.Text.meta.font))
-    .modifier(HugWidth(maxWidth: Tokens.V1.Size.panelWidth))
+    .modifier(HugWidth(maxWidth: Tokens.V1.Size.popoverCompactWidth))
     .help(current.isEmpty ? "" : current)
     .accessibilityLabel("\(kind.displayLabel)：\(current.isEmpty ? "选择或新建" : current)")
     .runtimeAccessibilityIdentifier(kind.chipIdentifier)
@@ -197,37 +204,30 @@ struct NewSpeakerNameField: View {
   @FocusState private var isFocused: Bool
 
   var body: some View {
-    HStack(spacing: Tokens.Spacing.xs) {
+    HStack(spacing: Tokens.V1.Space.xs) {
       Text("[\(line.timestamp)] 这段的说话人是")
-        .font(.system(size: Tokens.FontSize.ui))
-        .foregroundStyle(Tokens.Color.ink3)
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+        .fixedSize()
       TextField("昵称", text: $draft)
         .textFieldStyle(.plain)
-        .font(.system(size: Tokens.FontSize.uiEmphasis))
-        .frame(width: 110)
+        .font(Tokens.V1.Text.body.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
         .focused($isFocused)
         .onSubmit { commit() }
-        .onKeyPress(.escape) {
-          onCancel()
-          return .handled
-        }
-        .padding(.horizontal, Tokens.Spacing.xsm)
-        .padding(.vertical, Tokens.Spacing.xxs)
-        .background(Tokens.Color.card, in: RoundedRectangle(cornerRadius: Tokens.Radius.control))
-        .overlay(
-          RoundedRectangle(cornerRadius: Tokens.Radius.control)
-            .stroke(isFocused ? Tokens.Color.ac : Tokens.Color.line, lineWidth: 1)
-        )
+        .onFieldEscape(onCancel)
+        .padding(.horizontal, Tokens.V1.Space.sm)
+        .frame(width: Tokens.V1.Size.libraryColProjectWide, height: Tokens.V1.Size.control)
+        .modifier(V1FormSurface(focused: isFocused))
         .accessibilityLabel("给这一段填写说话人昵称")
       Button("确定") { commit() }
+        .buttonStyle(.v1Outline)
         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       Button("取消", action: onCancel)
+        .buttonStyle(.v1Quiet)
       Spacer(minLength: 0)
     }
-    .buttonStyle(.textAction)
-    .font(.system(size: Tokens.FontSize.ui, weight: .semibold))
-    .foregroundStyle(Tokens.Color.acDeep)
-    .onAppear { isFocused = true }
+    .focusedOnAppear($isFocused)
   }
 
   private func commit() {
@@ -283,9 +283,9 @@ public enum SpeakerChannelHint {
 
   private static func text(for kind: Kind) -> String {
     switch kind {
-    case .microphoneDominant: return "· 本侧为主"
-    case .systemDominant: return "· 远端为主"
-    case .mixed: return "· 混合"
+    case .microphoneDominant: return "本侧为主"
+    case .systemDominant: return "远端为主"
+    case .mixed: return "混合"
     }
   }
 
@@ -303,30 +303,17 @@ public enum SpeakerChannelHint {
 
 // MARK: - 说话人输入框
 
-/// 一个「发言人 N」对应一个内联输入框:失焦或回车即写回 `meeting.json`。
-///
-/// 每个框自持焦点状态,而不是整行共用一个:共用的话得在焦点跳转时反推「刚才离开的是哪个框」,
-/// 多写一层账、还容易把名字记到隔壁人头上。
+/// 核对区里的昵称框:失焦或回车即写回 `meeting.json`。编号和声道来源写在框外。
+/// 栏里只有这一个框，换人时整个换掉，没存的草稿由核对栏先提交（`commitSpeakerDraft`）。
 struct SpeakerNameField: View {
   let label: String
   let name: String
-  /// 高亮通读态(08-14 chip 交互单):label 单击进/出高亮,高亮中 chip 用 ac 描边 +
-  /// acSoft 底作信号色。只占 chrome 不重排文字,与排除态(0.6 透明度+灰阶徽章)可共存。
-  var isHighlighted: Bool = false
-  var onToggleHighlight: (() -> Void)? = nil
-  /// 排除态(08-14,纯增量):整体排除的说话人降透明度 + 「不参会」灰阶徽章,
-  /// 右键给「恢复」。只占灰阶不占色相,方便发言人高亮叠加。
-  var isExcluded: Bool = false
-  var onToggleExcluded: (() -> Void)? = nil
-  /// 「只看」入口(右键第二动作);nil = 不显示该项。
-  var onFilter: (() -> Void)? = nil
-  /// 声道来源副提示(08-14);nil = 无统计/零时长,不渲染。显隐判定收在本视图内部,
-  /// 调用点无条件传入计算结果(红线 6)。
-  var channelHint: SpeakerChannelHint.Presentation? = nil
   var focusRequest: UUID?
   var savedDraft: String?
   var canCommit: Bool
   var onDraftChange: (String?) -> Void
+  /// 按 Esc 离开了框，草稿照失焦存下。焦点交给谁由外面定。
+  var onExit: () -> Void
   let onCommit: (String) -> Bool
 
   @State private var draft: String
@@ -342,27 +329,17 @@ struct SpeakerNameField: View {
   init(
     label: String,
     name: String,
-    isHighlighted: Bool = false,
-    isExcluded: Bool = false,
-    channelHint: SpeakerChannelHint.Presentation? = nil,
-    onToggleHighlight: (() -> Void)? = nil,
-    onToggleExcluded: (() -> Void)? = nil,
-    onFilter: (() -> Void)? = nil,
     focusRequest: UUID? = nil,
     savedDraft: String? = nil,
     canCommit: Bool = true,
     onDraftChange: @escaping (String?) -> Void = { _ in },
+    onExit: @escaping () -> Void = {},
     onCommit: @escaping (String) -> Bool
   ) {
     self.label = label
     self.name = name
-    self.isHighlighted = isHighlighted
-    self.isExcluded = isExcluded
-    self.channelHint = channelHint
-    self.onToggleHighlight = onToggleHighlight
-    self.onToggleExcluded = onToggleExcluded
-    self.onFilter = onFilter
     self.onCommit = onCommit
+    self.onExit = onExit
     self.focusRequest = focusRequest
     self.savedDraft = savedDraft
     self.canCommit = canCommit
@@ -372,109 +349,41 @@ struct SpeakerNameField: View {
   }
 
   var body: some View {
-    chip
+    field
       .task(id: focusRequest) {
         guard focusRequest != nil, canCommit else { return }
-        isFocused = true
+        focusNextTurn { isFocused = true }
       }
   }
 
-  private var chip: some View {
-    HStack(spacing: Tokens.V1.Space.s2xs) {
-      // 右键菜单只挂标签一侧:挂在整个 chip 上会吃掉 TextField 的编辑菜单
-      // (剪切/拷贝/粘贴),那是既有交互,不能动。
-      HStack(spacing: Tokens.V1.Space.s2xs) {
-        // 单击 label = 高亮通读(主路径);悬停态走 textAction 的下划线纪律。
-        // 热区刻意只包 label,TextField 的失焦/回车改名行为零变化。
-        if let onToggleHighlight {
-          Button(action: onToggleHighlight) {
-            Text(label)
-              .font(Tokens.V1.Text.label.font)
-              .foregroundStyle(Tokens.V1.Color.ink2)
-              .contentShape(Rectangle())
-          }
-          .buttonStyle(.v1Quiet)
-          .help("选择此人，查看发言并核对昵称")
-          .runtimeAccessibilityIdentifier("transcript.naming.target.\(label)")
-          .accessibilityLabel(
-            "核对「\(label)」的发言"
-          )
-        } else {
-          Text(label)
-            .font(Tokens.V1.Text.label.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-        }
-        if isExcluded {
-          Text("不进纪要")
-            .font(Tokens.V1.Text.micro.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .padding(.horizontal, Tokens.V1.Space.s2xs)
-            .padding(.vertical, Tokens.V1.Space.s3xs)
-            .overlay(
-              Capsule().stroke(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-            )
-            .runtimeAccessibilityIdentifier("library.speaker-chip.excluded")
-        }
-      }
-      .contentShape(Rectangle())
-      .contextMenu {
-        if let onFilter {
-          Button("只看「\(displayName)」的发言") {
-            onFilter()
-          }
-        }
-        if let onToggleExcluded {
-          Button(isExcluded ? "恢复这一组的纪要参与" : "这一组不进纪要") {
-            onToggleExcluded()
-          }
-        }
-      }
-      // 声道来源副提示(08-14):挂在 label 一侧的小字,样式与「不参会」徽章同档(ink4 小字),
-      // 不抢改名框的戏;不进右键菜单热区,既有交互零变化。nil(旧会议无统计)整条不渲染。
-      if let channelHint {
-        Text(channelHint.text)
-          .font(Tokens.V1.Text.micro.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .help(channelHint.help)
-          .runtimeAccessibilityIdentifier(channelHint.probeIdentifier)
-      }
-      TextField("填昵称", text: $draft)
-        .textFieldStyle(.plain)
-        .font(Tokens.V1.Text.body.font)
-        .frame(maxWidth: .infinity)
-        .disabled(!canCommit)
-        .focused($isFocused)
-        .onChange(of: draft) { _, _ in
-          if isFocused {
-            userDidEdit = draft != name
-            onDraftChange(userDidEdit ? draft : nil)
-          }
-        }
-        .onSubmit { commitDraft() }
-        .onChange(of: isFocused) { _, focused in
-          if !focused { commitDraft() }
-        }
-        .accessibilityLabel("给\(label)填写昵称")
-        .runtimeAccessibilityIdentifier("transcript.naming.field.\(label)")
-    }
-    .padding(.horizontal, Tokens.V1.Space.xs)
-    .padding(.vertical, Tokens.V1.Space.s2xs)
-    .background(
-      Tokens.V1.Color.raised,
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+  private var field: some View {
+    TextField(
+      "填昵称", text: $draft, prompt: Text("填昵称").foregroundColor(Tokens.V1.Color.ink3)
     )
-    .background {
-      if isHighlighted {
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md).fill(Tokens.V1.Color.accentSoft)
+    .textFieldStyle(.plain)
+    .font(Tokens.V1.Text.body.font)
+    .foregroundStyle(Tokens.V1.Color.ink)
+    .focused($isFocused)
+    .onChange(of: draft) { _, _ in
+      if isFocused {
+        userDidEdit = draft != name
+        onDraftChange(userDidEdit ? draft : nil)
       }
     }
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-        .stroke(
-          isFocused || isHighlighted ? Tokens.V1.Color.accent : Tokens.V1.Color.rule,
-          lineWidth: Tokens.V1.Size.controlRuleWidth
-        )
-    )
+    .onSubmit { commitDraft() }
+    .onFieldEscape {
+      isFocused = false
+      onExit()
+    }
+    .onChange(of: isFocused) { _, focused in
+      if !focused { commitDraft() }
+    }
+    .accessibilityLabel("给\(label)填写昵称")
+    .runtimeAccessibilityIdentifier("transcript.naming.field.\(label)")
+    .padding(.horizontal, Tokens.V1.Space.sm)
+    .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlLg, alignment: .leading)
+    .modifier(V1FormSurface(focused: isFocused))
+    .disabled(!canCommit)
     // 外部改名(换了一场会、采纳了认名建议、单段更正回写)一律把草稿拉回真值。
     // 这里不再看有没有焦点——原来带 `if !isFocused` 守卫,而面板打开时焦点正好
     // 落在第一个输入框上,于是采纳的名字同步不进来,失焦又被空草稿写回去。
@@ -495,10 +404,5 @@ struct SpeakerNameField: View {
     guard canCommit, onCommit(draft) else { return }
     userDidEdit = false
     onDraftChange(nil)
-  }
-
-  /// 右键菜单里按显示名说人话(填过昵称就用昵称),桶口径与单击高亮一致。
-  private var displayName: String {
-    name.isEmpty ? label : name
   }
 }

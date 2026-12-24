@@ -16,7 +16,8 @@ package struct VoiceprintCorrectionRow: View {
       if let line {
         Text(String(line.prefix { $0 != "#" })).font(Tokens.V1.Text.timecode.font)
       }
-      Text("自动识别为" + name).font(Tokens.V1.Text.meta.font).lineLimit(1)
+      Text("自动识别为" + name).font(Tokens.V1.Text.meta.font)
+        .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: Tokens.V1.Space.xs)
       Button("不是" + name, action: reject)
         .buttonStyle(.v1Quiet)

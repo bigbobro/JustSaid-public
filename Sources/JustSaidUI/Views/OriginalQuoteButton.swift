@@ -7,11 +7,18 @@ struct OriginalQuoteButton: View {
   let sources: [OriginalQuoteSource]
   /// 阅读投影明确撤回的条目（`MeetingRecap.withdrawn`）。只有它才写「撤回」，修订痕不算。
   let isWithdrawn: Bool
+  /// 按钮上的字，nil 写「原话」。会中记录的句末写这一句的时码。
+  var title: String? = nil
 
   @Environment(\.originalQuoteContext) private var context
   /// 「这场会」行宽右侧边距里的入口由宿主行传入：悬停才显示（票 08）；nil 为原样的独立按钮。
   @Environment(\.originalQuoteInlineReveal) private var inlineReveal
+  @Environment(\.originalQuoteOpenRequest) private var openRequest
+  @Environment(\.meetingClockUsesHours) private var usesHours
+  @Environment(\.textScale) private var textScale
   @State private var isPresented = false
+  @State private var placement = OriginalQuotePlacement()
+  @State private var anchor = WindowRoomReader.Anchor()
   @FocusState private var isFocused: Bool
 
   init(sources: [OriginalQuoteSource], isWithdrawn: Bool = false) {
@@ -26,10 +33,11 @@ struct OriginalQuoteButton: View {
       isWithdrawn: recap.withdrawn.contains(item))
   }
 
-  init(anchor: TranscriptAnchor?, isWithdrawn: Bool = false) {
+  init(anchor: TranscriptAnchor?, isWithdrawn: Bool = false, title: String? = nil) {
     self.init(
       sources: anchor.map { [OriginalQuoteSource(role: .statement, anchor: $0)] } ?? [],
       isWithdrawn: isWithdrawn)
+    self.title = title
   }
 
   /// 内嵌时平时透明（仍可点、可获焦），悬停、获焦或弹层开着时显出。
@@ -41,22 +49,118 @@ struct OriginalQuoteButton: View {
   var body: some View {
     if !sources.isEmpty, let context {
       Button {
-        isPresented = true
+        open(context)
       } label: {
         // 内嵌时字透明也要能点：点按范围按整块矩形算，不按字形。
-        Text("原话").foregroundStyle(foreground).contentShape(Rectangle())
+        Text(title ?? "原话").foregroundStyle(foreground).contentShape(Rectangle())
       }
         .buttonStyle(.textAction)
-        .font(inlineReveal == nil ? Tokens.V1.Text.strong.font : RecapReading.quoteFont)
+        .font(
+          title != nil ? Tokens.V1.Text.timecode.font
+            : inlineReveal == nil ? Tokens.V1.Text.strong.font : RecapReading.quoteFont)
+        .accessibilityLabel(title.map { "原话 \($0)" } ?? "原话")
         .focused($isFocused)
         .accessibilityHint("看这条在完整转写里的原话，可以回听")
         .runtimeAccessibilityIdentifier("original-quote.button")
-        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+        .background { WindowRoomReader(anchor: anchor).allowsHitTesting(false) }
+        .onChange(of: openRequest) { _, request in
+          if request != nil { open(context) }
+        }
+        .popover(isPresented: $isPresented, arrowEdge: placement.edge) {
           OriginalQuotePopover(
             sources: sources, isWithdrawn: isWithdrawn, context: context,
-            playback: context.playback, dismiss: { isPresented = false })
+            playback: context.playback, dismiss: { isPresented = false }, placement: placement)
         }
     }
+  }
+
+  private func open(_ context: OriginalQuoteContext) {
+    let content = OriginalQuoteContent(
+      sources: sources, spots: OriginalQuotePopover.spots(sources, in: context), isWithdrawn: isWithdrawn,
+      context: context, playback: context.playback, dismiss: {}
+    )
+    .environment(\.meetingClockUsesHours, usesHours)
+    .environment(\.textScale, textScale)
+    placement = OriginalQuotePlacement(
+      contentHeight: NSHostingView(rootView: content).fittingSize.height, room: anchor.room)
+    isPresented = true
+  }
+}
+
+private struct OriginalQuoteOpenRequestKey: EnvironmentKey {
+  static let defaultValue: Int? = nil
+}
+
+extension EnvironmentValues {
+  /// 宿主行替这一颗打开弹窗（行动行上按 Return）：换一个数就打开一次。nil 时只听点击。
+  var originalQuoteOpenRequest: Int? {
+    get { self[OriginalQuoteOpenRequestKey.self] }
+    set { self[OriginalQuoteOpenRequestKey.self] = newValue }
+  }
+}
+
+/// 弹窗开在哪一侧、最高多高：先开在「原话」下方，放不下翻到上方，两边都放不下就开在宽敞的一侧，
+/// 内容在弹窗里滚动。系统只按屏幕躲边，不管窗口，所以自己量。
+struct OriginalQuotePlacement: Equatable {
+  var edge: Edge = .bottom
+  var contentHeight: CGFloat = 0
+  var maxHeight: CGFloat = .infinity
+
+  init() {}
+
+  init(contentHeight: CGFloat, room: (above: CGFloat, below: CGFloat)?) {
+    self.contentHeight = contentHeight
+    guard let room else { return }
+    // 系统外壳连箭头上下各占 13，少留一点就会被系统翻到另一侧。
+    let above = room.above - Tokens.V1.Space.xl
+    let below = room.below - Tokens.V1.Space.xl
+    edge = below >= contentHeight || below >= above ? .bottom : .top
+    maxHeight = edge == .bottom ? below : above
+  }
+}
+
+/// 按钮上方、下方在窗口里各有多高，点开弹窗时才读。
+private struct WindowRoomReader: NSViewRepresentable {
+  final class Anchor {
+    weak var view: NSView?
+
+    @MainActor var room: (above: CGFloat, below: CGFloat)? {
+      guard let view, let window = view.window else { return nil }
+      let button = window.convertToScreen(view.convert(view.bounds, to: nil))
+      // 窗口伸到程序坞下面或屏幕外的那截也放不了：系统会按屏幕把弹窗翻到另一侧。
+      var visible = window.convertToScreen(window.contentLayoutRect)
+      if let screen = window.screen?.visibleFrame, screen.intersects(visible) { visible = visible.intersection(screen) }
+      return (visible.maxY - button.maxY, button.minY - visible.minY)
+    }
+  }
+
+  let anchor: Anchor
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView()
+    anchor.view = view
+    return view
+  }
+
+  func updateNSView(_ view: NSView, context: Context) { anchor.view = view }
+}
+
+/// 接住全应用的 Esc，直到移除。同时只留一个：`onAppear` 可能连着来两次，丢下的那个会一直吞 Esc。
+@MainActor final class EscapeKeyMonitor {
+  private var token: Any?
+
+  func install(_ action: @escaping () -> Void) {
+    remove()
+    token = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+      guard event.keyCode == 53 else { return event }
+      action()
+      return nil
+    }
+  }
+
+  func remove() {
+    token.map(NSEvent.removeMonitor)
+    token = nil
   }
 }
 
@@ -64,11 +168,76 @@ struct OriginalQuotePopover: View {
   let sources: [OriginalQuoteSource]
   let isWithdrawn: Bool
   let context: OriginalQuoteContext
+  let playback: OriginalQuotePlayback
+  let dismiss: () -> Void
+  private let maxHeight: CGFloat
+  /// 打开那一刻定位一次，之后不跟着转写变。
+  @State private var spots: [OriginalQuoteSpot]
+  @State private var contentHeight: CGFloat
+  @State private var escapeMonitor = EscapeKeyMonitor()
+
+  init(
+    sources: [OriginalQuoteSource], isWithdrawn: Bool, context: OriginalQuoteContext,
+    playback: OriginalQuotePlayback, dismiss: @escaping () -> Void,
+    placement: OriginalQuotePlacement = OriginalQuotePlacement()
+  ) {
+    self.sources = sources
+    self.isWithdrawn = isWithdrawn
+    self.context = context
+    self.playback = playback
+    self.dismiss = dismiss
+    maxHeight = placement.maxHeight
+    _spots = State(initialValue: Self.spots(sources, in: context))
+    _contentHeight = State(initialValue: placement.contentHeight)
+  }
+
+  static func spots(_ sources: [OriginalQuoteSource], in context: OriginalQuoteContext) -> [OriginalQuoteSpot] {
+    let timeline = context.timeline()
+    return sources.map { timeline.locate($0.anchor) }
+  }
+
+  var body: some View {
+    ScrollView {
+      OriginalQuoteContent(
+        sources: sources, spots: spots, isWithdrawn: isWithdrawn, context: context, playback: playback,
+        dismiss: dismiss
+      )
+      // 按量到的内容高收放；回听失败多出一行说明时跟着变高。
+      .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+    }
+    .scrollBounceBehavior(.basedOnSize)
+    // 截在一段的末尾时看不出下面还有，出现时闪一下滚动条。
+    .scrollIndicatorsFlash(onAppear: contentHeight > maxHeight)
+    .frame(width: Tokens.V1.Size.sideWidth, height: min(contentHeight, maxHeight))
+    // 弹层四周有外壳的留边，滚动内容不画进去。
+    .clipped()
+    .runtimeAccessibilityIdentifier("original-quote.popover")
+    // 弹窗里没有输入框，键盘可能还在主窗：Esc 先关弹窗，不能落到表单的「取消」上。
+    .onAppear { escapeMonitor.install(dismiss) }
+    .onDisappear { escapeMonitor.remove() }
+  }
+
+  static func title(_ role: OriginalQuoteSource.Role, isWithdrawn: Bool) -> String {
+    switch role {
+    case .statement: isWithdrawn ? "撤回前的原话" : "原话"
+    case .proposal(let speaker): "\(speaker) 的提议"
+    case .position(let speaker): "\(speaker) 的说法"
+    case .resolution: "收口处"
+    case .update(let text): "更新：\(text)"
+    case .revision: "改动处"
+    }
+  }
+}
+
+/// 弹窗里的内容，不带滚动：打开前先拿它量高。
+private struct OriginalQuoteContent: View {
+  let sources: [OriginalQuoteSource]
+  let spots: [OriginalQuoteSpot]
+  let isWithdrawn: Bool
+  let context: OriginalQuoteContext
   @ObservedObject var playback: OriginalQuotePlayback
   let dismiss: () -> Void
-
   @Environment(\.meetingClockUsesHours) private var usesHours
-  @State private var spots: [OriginalQuoteSpot] = []
 
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
@@ -77,13 +246,9 @@ struct OriginalQuotePopover: View {
         section(sources[index], spot)
       }
     }
+    .fixedSize(horizontal: false, vertical: true)
     .padding(Tokens.V1.Space.md)
-    .frame(width: Tokens.V1.Size.sideWidth)
-    .runtimeAccessibilityIdentifier("original-quote.popover")
-    .onAppear {
-      let timeline = context.timeline()
-      spots = sources.map { timeline.locate($0.anchor) }
-    }
+    .frame(width: Tokens.V1.Size.sideWidth, alignment: .leading)
   }
 
   private func timeLabel(_ raw: String) -> String {
@@ -95,8 +260,8 @@ struct OriginalQuotePopover: View {
   @ViewBuilder
   private func section(_ source: OriginalQuoteSource, _ spot: OriginalQuoteSpot) -> some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      HStack(spacing: Tokens.V1.Space.s2xs) {
-        Text(Self.title(source.role, isWithdrawn: isWithdrawn))
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
+        Text(OriginalQuotePopover.title(source.role, isWithdrawn: isWithdrawn))
           .font(Tokens.V1.Text.strong.font)
           .foregroundStyle(Tokens.V1.Color.ink)
         Text(timeLabel(source.anchor.timecode))
@@ -168,17 +333,6 @@ struct OriginalQuotePopover: View {
     .buttonStyle(.textAction)
     .font(Tokens.V1.Text.strong.font)
     .foregroundStyle(Tokens.V1.Color.accent)
-  }
-
-  static func title(_ role: OriginalQuoteSource.Role, isWithdrawn: Bool) -> String {
-    switch role {
-    case .statement: isWithdrawn ? "撤回前的原话" : "原话"
-    case .proposal(let speaker): "\(speaker) 的提议"
-    case .position(let speaker): "\(speaker) 的说法"
-    case .resolution: "收口处"
-    case .update(let text): "更新：\(text)"
-    case .revision: "改动处"
-    }
   }
 }
 

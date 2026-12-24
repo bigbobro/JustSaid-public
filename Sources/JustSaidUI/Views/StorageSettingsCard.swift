@@ -102,6 +102,12 @@ struct StorageSettingsCard: View {
 
   private var binding: RoleProviderBinding { settingsStore.binding(for: role) }
 
+  private var isConfirmingSwitch: Binding<Bool> {
+    Binding(
+      get: { switchState.pendingProviderSwitch != nil },
+      set: { if !$0 { switchState.cancel() } })
+  }
+
   private var cleanupChangePublisher: AnyPublisher<PostMeetingTaskEvent, Never> {
     postMeetingTasks?.changes.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
   }
@@ -111,7 +117,6 @@ struct StorageSettingsCard: View {
       if onDone != nil {
         SettingsSheetShell(
           "对象存储",
-          subtitle: "录音先上传到对象存储，再交给 ASR 拉取；与 AI 渠道相互独立",
           onDone: { [binding] in handleSheetDone(from: binding) }
         ) {
           cardContent
@@ -137,12 +142,12 @@ struct StorageSettingsCard: View {
       }
       refreshCleanupStatus()
     }
+    // 目标或密钥变了，上一次的结果不再说明现在的配置。没保存的改动也算：结果就写在改过的字段下面。
+    .onChange(of: settingsStore.storageProbeVersion) { _, _ in storageTestState = .idle }
+    .onChange(of: targetDrafts) { _, _ in storageTestState = .idle }
     .confirmationDialog(
       "切换对象存储？",
-      isPresented: Binding(
-        get: { switchState.pendingProviderSwitch != nil },
-        set: { if !$0 { switchState.cancel() } }
-      ),
+      isPresented: isConfirmingSwitch,
       titleVisibility: .visible,
       presenting: switchState.pendingProviderSwitch
     ) { targetKind in
@@ -153,9 +158,11 @@ struct StorageSettingsCard: View {
       Button("先不切换", role: .cancel) {
         switchState.cancel()
       }
+      .keyboardShortcut(.defaultAction)
     } message: { _ in
       Text((switchState.pendingSwitchSummary ?? cleanupSummary).switchWarningMessage)
     }
+    .escapeDismissesDialog(isConfirmingSwitch)
     .confirmationDialog(
       "切换对象存储？",
       isPresented: $isConfirmingUnsavedDone,
@@ -170,18 +177,19 @@ struct StorageSettingsCard: View {
         onDone?()
       }
       Button("继续编辑", role: .cancel) {}
+        .keyboardShortcut(.defaultAction)
     } message: {
       Text(cleanupSummary.switchWarningMessage)
     }
+    .escapeDismissesDialog($isConfirmingUnsavedDone)
   }
 
   private var cardContent: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       if !cleanupSummary.isEmpty || isCleaningRemoteAudio {
         NoticeShell(
-          level: .hint,
-          systemImage: "icloud",
-          text: cleanupSummary.overviewText(isCleaning: isCleaningRemoteAudio)
+          level: .hint, systemImage: "icloud", text: cleanupNoticeText, density: .compact,
+          actionsAtEdge: true
         ) {
           Button(isCleaningRemoteAudio ? "清理中…" : "全部重试") {
             postMeetingTasks?.startPendingRemoteAudioCleanups()
@@ -194,25 +202,33 @@ struct StorageSettingsCard: View {
               || transcriptionSettings.cleanupStorageAvailable != true
           )
           .help(transcriptionSettings.cleanupRetryHelp)
+          .environment(\.v1ControlHeight, Tokens.V1.Size.controlSm)
           .runtimeAccessibilityIdentifier("settings.storage.card.cleanup.retry-all")
         }
         .runtimeAccessibilityIdentifier("settings.storage.card.cleanup")
       }
 
-      LabeledField(label: "存储渠道") {
-        Picker("", selection: storageKindSelection) {
+      // 下拉自己带框，不套 `LabeledField`。
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        Text("存储渠道")
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .accessibilityHidden(true)
+        V1Dropdown(
+          value: binding.selectedStorageProviderKind.displayName,
+          identifier: "settings.storage.card.kind"
+        ) {
           ForEach(StorageProviderKind.allCases) { kind in
-            Text(kind.displayName).tag(kind)
+            Button(kind.displayName) { [binding] in requestStorageKindSwitch(to: kind, from: binding) }
           }
         }
-        .labelsHidden()
-        .pickerStyle(.menu)
+        .accessibilityLabel("存储渠道，\(binding.selectedStorageProviderKind.displayName)")
+        Text(binding.selectedStorageProviderKind.selectionHint)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
+          .runtimeAccessibilityIdentifier("settings.storage-kind-hint")
       }
-      Text(binding.selectedStorageProviderKind.selectionHint)
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
-        .runtimeAccessibilityIdentifier("settings.storage-kind-hint")
 
       switch binding.selectedStorageProviderKind {
       case .azureBlob:
@@ -242,6 +258,13 @@ struct StorageSettingsCard: View {
     .runtimeAccessibilityIdentifier("settings.storage")
   }
 
+  /// 场数、原因、按钮为什么点不了，各占一行；写成一句会在末尾折出几个字。
+  private var cleanupNoticeText: String {
+    let overview = cleanupSummary.overviewText(isCleaning: isCleaningRemoteAudio)
+    guard !isCleaningRemoteAudio, let reason = transcriptionSettings.cleanupBlockedReason else { return overview }
+    return "\(overview)\n\(reason)"
+  }
+
   /// 目标字段（账号/桶/容器）处于未保存草稿态时的就地确认条：
   /// 放在目标字段紧下方、密钥行之前，避免用户按自上而下顺序把新账号密钥写进旧账号的钥匙串槽位；
   /// 若编辑期间待清理录音已全部清完，转为中性提示并改配「保存修改」，与底部草稿文案保持一致。
@@ -252,40 +275,42 @@ struct StorageSettingsCard: View {
         NoticeShell(
           level: .warn,
           systemImage: "exclamationmark.triangle",
-          text: cleanupSummary.switchWarningMessage
+          text: cleanupSummary.switchWarningMessage,
+          density: .compact,
+          actionsBelowText: true
         ) {
-          Button("仍要保存") { [binding] in
-            commitTargetDrafts(from: binding)
-          }
-          .buttonStyle(.v1Outline)
-          .runtimeAccessibilityIdentifier("settings.storage.target-change.confirm")
-          Button("恢复原值") {
-            syncDraftsFromBinding()
-          }
-          .buttonStyle(.v1Quiet)
-          .runtimeAccessibilityIdentifier("settings.storage.target-change.revert")
+          targetChangeActions("仍要保存")
         }
         .runtimeAccessibilityIdentifier("settings.storage.target-change.warning")
       } else {
         NoticeShell(
           level: .hint,
           systemImage: "info.circle",
-          text: "待清理录音已全部处理完，可以保存刚才修改的存储目标。"
+          text: "待清理录音已全部处理完，可以保存刚才修改的存储目标。",
+          density: .compact,
+          actionsBelowText: true
         ) {
-          Button("保存修改") { [binding] in
-            commitTargetDrafts(from: binding)
-          }
-          .buttonStyle(.v1Outline)
-          .runtimeAccessibilityIdentifier("settings.storage.target-change.confirm")
-          Button("恢复原值") {
-            syncDraftsFromBinding()
-          }
-          .buttonStyle(.v1Quiet)
-          .runtimeAccessibilityIdentifier("settings.storage.target-change.revert")
+          targetChangeActions("保存修改")
         }
         .runtimeAccessibilityIdentifier("settings.storage.target-change.ready")
       }
     }
+  }
+
+  private func targetChangeActions(_ confirmTitle: String) -> some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Button(confirmTitle) { [binding] in
+        commitTargetDrafts(from: binding)
+      }
+      .buttonStyle(.v1Outline)
+      .runtimeAccessibilityIdentifier("settings.storage.target-change.confirm")
+      Button("恢复原值") {
+        syncDraftsFromBinding()
+      }
+      .buttonStyle(.v1Quiet)
+      .runtimeAccessibilityIdentifier("settings.storage.target-change.revert")
+    }
+    .environment(\.v1ControlHeight, Tokens.V1.Size.controlSm)
   }
 
   @ViewBuilder
@@ -305,29 +330,40 @@ struct StorageSettingsCard: View {
         .fixedSize(horizontal: false, vertical: true)
         .runtimeAccessibilityIdentifier("settings.storage.azure.secret-blocked")
     }
-    SecretRow(
-      label: "账户密钥",
-      summary: secretDigest.summary(slot: .azureAccountKey, for: binding),
-      draft: $azureAccountKeyDraft,
-      onSave: { [binding] submitted in
-        guard !hasUnsavedAzureContainerDraft else {
-          throw StorageSecretSaveError.unsavedTargetScope(
-            field: "容器地址", confirmTitle: targetConfirmButtonTitle)
-        }
-        try await settingsStore.saveSecretDraft(
-          submitted, slot: .azureAccountKey, for: binding)
-        lastSavedAt = Date()
-      },
-      identifierPrefix: "settings.storage.azure.account-key"
-    )
-    .disabled(hasUnsavedAzureContainerDraft)
-    Text("只需账户密钥；上传/删除所需的短效 SAS 由应用现场派生，无需手动准备。")
-      .font(Tokens.V1.Text.meta.font)
-      .foregroundStyle(Tokens.V1.Color.ink3)
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      SecretRow(
+        label: "账户密钥",
+        summary: secretDigest.summary(slot: .azureAccountKey, for: binding),
+        draft: $azureAccountKeyDraft,
+        onSave: { [binding] submitted in
+          guard !hasUnsavedAzureContainerDraft else {
+            throw StorageSecretSaveError.unsavedTargetScope(
+              field: "容器地址", confirmTitle: targetConfirmButtonTitle)
+          }
+          try await settingsStore.saveSecretDraft(
+            submitted, slot: .azureAccountKey, for: binding)
+          lastSavedAt = Date()
+        },
+        identifierPrefix: "settings.storage.azure.account-key"
+      )
+      .disabled(hasUnsavedAzureContainerDraft)
+      Text("只需账户密钥；上传/删除所需的短效 SAS 由应用现场派生，无需手动准备。")
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+    }
   }
 
   @ViewBuilder
   private var tosFields: some View {
+    LabeledField(label: "存储桶 Bucket", savedTrigger: binding.tosBucket) {
+      TextField("如 justsaid-audio", text: tosBucketBinding)
+        .runtimeAccessibilityIdentifier("settings.storage.tos.bucket")
+    }
+    LabeledField(label: "区域 Region", savedTrigger: binding.tosRegion) {
+      TextField("如 cn-beijing", text: tosRegionBinding)
+        .runtimeAccessibilityIdentifier("settings.storage.tos.region")
+    }
+    targetChangeNotice
     SecretRow(
       label: "Access Key",
       summary: secretDigest.summary(slot: .tosAccessKey, for: binding),
@@ -346,15 +382,6 @@ struct StorageSettingsCard: View {
         lastSavedAt = Date()
       }
     )
-    LabeledField(label: "存储桶 Bucket", savedTrigger: binding.tosBucket) {
-      TextField("如 justsaid-audio", text: tosBucketBinding)
-        .runtimeAccessibilityIdentifier("settings.storage.tos.bucket")
-    }
-    LabeledField(label: "区域 Region", savedTrigger: binding.tosRegion) {
-      TextField("如 cn-beijing", text: tosRegionBinding)
-        .runtimeAccessibilityIdentifier("settings.storage.tos.region")
-    }
-    targetChangeNotice
   }
 
   @ViewBuilder
@@ -390,24 +417,26 @@ struct StorageSettingsCard: View {
       identifierPrefix: "settings.storage.r2.access-key"
     )
     .disabled(hasUnsavedR2AccountDraft)
-    SecretRow(
-      label: "Secret Access Key",
-      summary: secretDigest.summary(slot: .r2SecretKey, for: binding),
-      draft: $r2SecretKeyDraft,
-      onSave: { [binding] submitted in
-        guard !hasUnsavedR2AccountDraft else {
-          throw StorageSecretSaveError.unsavedTargetScope(
-            field: "Account ID", confirmTitle: targetConfirmButtonTitle)
-        }
-        try await settingsStore.saveSecretDraft(submitted, slot: .r2SecretKey, for: binding)
-        lastSavedAt = Date()
-      },
-      identifierPrefix: "settings.storage.r2.secret-key"
-    )
-    .disabled(hasUnsavedR2AccountDraft)
-    Text("Access Key / Secret Key 只进钥匙串，不会写入会议档案。")
-      .font(Tokens.V1.Text.meta.font)
-      .foregroundStyle(Tokens.V1.Color.ink3)
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      SecretRow(
+        label: "Secret Access Key",
+        summary: secretDigest.summary(slot: .r2SecretKey, for: binding),
+        draft: $r2SecretKeyDraft,
+        onSave: { [binding] submitted in
+          guard !hasUnsavedR2AccountDraft else {
+            throw StorageSecretSaveError.unsavedTargetScope(
+              field: "Account ID", confirmTitle: targetConfirmButtonTitle)
+          }
+          try await settingsStore.saveSecretDraft(submitted, slot: .r2SecretKey, for: binding)
+          lastSavedAt = Date()
+        },
+        identifierPrefix: "settings.storage.r2.secret-key"
+      )
+      .disabled(hasUnsavedR2AccountDraft)
+      Text("Access Key / Secret Key 只进钥匙串，不会写入会议档案。")
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+    }
   }
 
   private var storageSegment: String {
@@ -473,9 +502,8 @@ struct StorageSettingsCard: View {
 
   /// 与角色卡同理:唯一真会不一致的是还没点保存的密钥草稿（或待确认的存储目标草稿）。
   private var pendingDraftWarning: String? {
-    if hasUnsavedSecretScopeDraft {
-      return "账号或容器地址尚未保存，点上方「\(targetConfirmButtonTitle)」或「恢复原值」后才能保存密钥。"
-    }
+    // 账号或容器地址没保存时，密钥上方已写明原因；这里照写「当前生效」。
+    if hasUnsavedSecretScopeDraft { return nil }
     let drafts = [
       tosAccessKeyDraft,
       tosSecretKeyDraft,
@@ -495,18 +523,13 @@ struct StorageSettingsCard: View {
     return nil
   }
 
-  private var storageKindSelection: Binding<StorageProviderKind> {
-    Binding(
-      get: { binding.selectedStorageProviderKind },
-      set: { [binding] newKind in
-        refreshCleanupStatus()
-        switchState.requestSwitch(
-          from: binding.selectedStorageProviderKind,
-          to: newKind,
-          summary: cleanupSummary,
-          apply: { applyStorageKindSwitch(to: $0, from: binding) }
-        )
-      }
+  private func requestStorageKindSwitch(to newKind: StorageProviderKind, from shown: RoleProviderBinding) {
+    refreshCleanupStatus()
+    switchState.requestSwitch(
+      from: shown.selectedStorageProviderKind,
+      to: newKind,
+      summary: cleanupSummary,
+      apply: { applyStorageKindSwitch(to: $0, from: shown) }
     )
   }
 
@@ -517,7 +540,6 @@ struct StorageSettingsCard: View {
     settingsStore.update(updated)
     syncDraftsFromBinding()
     lastSavedAt = Date()
-    storageTestState = .idle
     refreshCleanupStatus()
   }
 
@@ -542,8 +564,11 @@ struct StorageSettingsCard: View {
     updated.tosRegion = tosRegionDraft
     settingsStore.update(updated)
     lastSavedAt = Date()
-    storageTestState = .idle
     refreshCleanupStatus()
+  }
+
+  private var targetDrafts: [String] {
+    [azureContainerDraft, r2AccountIDDraft, r2BucketDraft, tosBucketDraft, tosRegionDraft]
   }
 
   private func syncDraftsFromBinding() {
@@ -566,14 +591,10 @@ struct StorageSettingsCard: View {
 
   private func runStorageConnectionTest() {
     storageTestState = .running
+    let drafts = targetDrafts
     Task { @MainActor in
-      await settingsStore.refreshStorageHealth(showConfigurationErrors: true)
-      if let failure = settingsStore.storageHealthFailureMessage {
-        storageTestState = .failed(message: failure)
-      } else if let message = settingsStore.storageHealthMessage {
-        storageTestState = .succeeded(latencyMilliseconds: 0, replyPreview: message)
-      } else {
-        storageTestState = .idle
+      if let result = await settingsStore.testStorageConnection(), drafts == targetDrafts {
+        storageTestState = result
       }
       refreshCleanupStatus()
     }
@@ -685,6 +706,12 @@ struct StorageSettingsRow: View {
 
   private var binding: RoleProviderBinding { settingsStore.binding(for: role) }
 
+  private var isConfirmingSwitch: Binding<Bool> {
+    Binding(
+      get: { switchState.pendingProviderSwitch != nil },
+      set: { if !$0 { switchState.cancel() } })
+  }
+
   private var cleanupChangePublisher: AnyPublisher<PostMeetingTaskEvent, Never> {
     postMeetingTasks?.changes.eraseToAnyPublisher() ?? Empty().eraseToAnyPublisher()
   }
@@ -720,6 +747,12 @@ struct StorageSettingsRow: View {
         .runtimeAccessibilityIdentifier("settings.storage.test")
     }
     .runtimeAccessibilityIdentifier("settings.storage.connection")
+    if testState != .idle {
+      ConnectionTestResult(state: testState, kind: .storage)
+        .runtimeAccessibilityIdentifier("settings.storage.test-result")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, Tokens.V1.Space.xs)
+    }
   }
 
   var body: some View {
@@ -756,6 +789,10 @@ struct StorageSettingsRow: View {
           .runtimeAccessibilityIdentifier("settings.storage.cleanup.retry-all")
         }
         .runtimeAccessibilityIdentifier("settings.storage.cleanup")
+        if !isCleaningRemoteAudio, let reason = transcriptionSettings.cleanupBlockedReason {
+          SettingsFormNote(reason, tone: .warn)
+            .runtimeAccessibilityIdentifier("settings.storage.cleanup.blocked")
+        }
       }
     }
     .runtimeAccessibilityIdentifier("settings.storage")
@@ -767,6 +804,7 @@ struct StorageSettingsRow: View {
     .onChange(of: settingsStore.configuration.storage) { _, _ in
       refreshCleanupStatus()
     }
+    .onChange(of: settingsStore.storageProbeVersion) { _, _ in testState = .idle }
     .sheet(isPresented: $isConfiguring) {
       StorageSettingsCard(
         settingsStore: settingsStore,
@@ -778,10 +816,7 @@ struct StorageSettingsRow: View {
     }
     .confirmationDialog(
       "切换对象存储？",
-      isPresented: Binding(
-        get: { switchState.pendingProviderSwitch != nil },
-        set: { if !$0 { switchState.cancel() } }
-      ),
+      isPresented: isConfirmingSwitch,
       titleVisibility: .visible,
       presenting: switchState.pendingProviderSwitch
     ) { targetKind in
@@ -792,13 +827,11 @@ struct StorageSettingsRow: View {
       Button("先不切换", role: .cancel) {
         switchState.cancel()
       }
+      .keyboardShortcut(.defaultAction)
     } message: { _ in
       Text((switchState.pendingSwitchSummary ?? cleanupSummary).switchWarningMessage)
     }
-
-    if let note = testState.settingsNote {
-      SettingsFormNote(note, tone: testState.isFailure ? .warn : .meta)
-    }
+    .escapeDismissesDialog(isConfirmingSwitch)
   }
 
   /// 「现在往哪儿传、密钥在不在」——一行说清,不用点开就知道要不要点开。
@@ -845,7 +878,6 @@ struct StorageSettingsRow: View {
     var updated = shown
     updated.storageProviderKind = newKind
     settingsStore.update(updated)
-    testState = .idle
     refreshCleanupStatus()
   }
 
@@ -857,14 +889,7 @@ struct StorageSettingsRow: View {
   private func runStorageConnectionTest() {
     testState = .running
     Task { @MainActor in
-      await settingsStore.refreshStorageHealth(showConfigurationErrors: true)
-      if let failure = settingsStore.storageHealthFailureMessage {
-        testState = .failed(message: failure)
-      } else if let message = settingsStore.storageHealthMessage {
-        testState = .succeeded(latencyMilliseconds: 0, replyPreview: message)
-      } else {
-        testState = .idle
-      }
+      if let result = await settingsStore.testStorageConnection() { testState = result }
       refreshCleanupStatus()
     }
   }
@@ -872,15 +897,32 @@ struct StorageSettingsRow: View {
 
 private extension PostMeetingTranscriptionSettings {
   var cleanupRetryHelp: String {
+    cleanupStorageAvailable == true ? "重新尝试删除当前对象存储中待清理的临时录音" : ""
+  }
+
+  /// 「全部重试」点不了的原因，写在按钮附近；还在读凭证时不写。
+  var cleanupBlockedReason: String? {
     switch cleanupStorageAvailable {
-    case .some(true): "重新尝试删除当前对象存储中待清理的临时录音"
+    case .some(true): nil
     case .some(false): "请先完成对象存储配置并保存密钥"
-    case nil: checkingStorageCredentials ? "" : "暂时无法确认凭证"
+    case nil: checkingStorageCredentials ? nil : "暂时无法确认凭证"
     }
   }
 }
 
 extension ProviderSettingsStore {
+  /// 对象存储「测试连接」，设置那一行和弹层共用。等结果时目标或密钥变了就返回 nil，不拿旧结果说新目标。
+  fileprivate func testStorageConnection() async -> ConnectionTestState? {
+    let version = storageProbeVersion
+    let result = await refreshStorageHealth(showConfigurationErrors: true)
+    guard version == storageProbeVersion else { return nil }
+    return switch result {
+    case .passed(let message): .succeeded(latencyMilliseconds: 0, replyPreview: message)
+    case .failed(let message): .failed(message: message)
+    case nil: .idle
+    }
+  }
+
   /// 只判断界面指向哪个渠道，不读取凭证，也不代替云端精转就绪检查。
   var hasAssignedBatchChannel: Bool {
     guard let id = selection(for: ProviderRole.batchASR)?.channelID,

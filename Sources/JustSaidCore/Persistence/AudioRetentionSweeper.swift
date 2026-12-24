@@ -105,6 +105,7 @@ public struct AudioRetentionSweeper {
           try store.synchronized(afterUnlock: { afterDecisionUnlock?(paths) }) {
             guard let metadata = try? store.read(from: paths) else { return "会议资料不可读" }
             guard metadata.startedAt < cutoff else { return "未超期" }
+            guard (try? store.requireSingleMeeting(at: paths, ledger: ledger)) != nil else { return "混了两场会" }
             if metadata.status == .recording || metadata.status == .processing {
               return metadata.status.rawValue
             }

@@ -72,6 +72,9 @@ public enum MeetingQAService {
     let callContext = LLMCallDiagnosticContext(
       role: ProviderRole.liveSummaryLLM.rawValue, purpose: CloudUsageRecord.meetingQAPurpose,
       origin: "liveMeeting", meetingHash: meetingHash)
+    // 来源点到闲聊的那一轮不再带上；问过之后才标的也算。
+    let exclusion = metadata.map(ExclusionPolicy.init(metadata:)) ?? .none
+    let history = input.history.filter { !$0.citedTimes.contains(where: exclusion.isExcluded(second:)) }
     let policy = MeetingQAWebSearch(
       question: input.question, enabled: input.allowsWebSearch, client: client)
     var web: MeetingQAWebLog?
@@ -83,7 +86,7 @@ public enum MeetingQAService {
       let request = LLMRequest(
         systemPrompt: MeetingQAPrompt.system,
         userPrompt: MeetingQAPrompt.user(
-          context: context, history: input.history, question: input.question,
+          context: context, history: history, question: input.question,
           askedAt: input.askedAt, allowsWebSearch: attached),
         allowsWebSearch: attached)
       // 出站署名结构检查(票 01 S7):本场转写段逐段说话人等于该段应发编号;问题、历史、往期纪要等正文照发。

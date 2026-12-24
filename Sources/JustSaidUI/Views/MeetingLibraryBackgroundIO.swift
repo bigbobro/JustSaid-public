@@ -99,7 +99,7 @@ private enum MeetingLibraryDiskSnapshot {
       // 判定在 Core(`CompletenessReport.shortCoveredSeconds`),与导出会议包的文件头共用。
       // 同一份已读出的报告里顺手取,行视图不为这个数字再碰一次盘。
       let shortCoveredSeconds = completenessReport?.shortCoveredSeconds
-      let hasChineseMinutes = hasChineseMinutes(at: paths)
+      let hasChineseMinutes = paths.hasChineseMinutes
       let hasEnglishMinutes = isNonEmptyFile(paths.minutesEnglish)
       let hasTranscript = isNonEmptyFile(paths.transcript)
       let recovery = PostMeetingRecoveryBinding(metadata: record.metadata)
@@ -121,7 +121,7 @@ private enum MeetingLibraryDiskSnapshot {
           title: record.metadata.title,
           startedAt: record.metadata.startedAt,
           endedAt: record.metadata.endedAt,
-          status: record.metadata.status,
+          status: record.metadata.statusForLibrary,
           finalized: record.metadata.finalized,
           language: record.metadata.language,
           hasAudio: microphoneOK || systemOK,
@@ -178,7 +178,10 @@ private enum MeetingLibraryDiskSnapshot {
         $0.stage == "processingStarted" && $0.detail == TranscriptSource.localOffline
       } == true
       item.localOfflineNeedsManualRetry = record.metadata.localOfflineNeedsManualRetry
+      item.isUntouchedImport = record.metadata.isUntouchedImport
       item.localOfflineNoWords = record.metadata.localOfflineNoWords == true
+      // 纪要不经 App 放回目录里时记录还在，有纪要可看就不再说。
+      item.minutesFailure = item.hasFormalMinutes ? nil : record.metadata.minutesFailure
       items.append(item)
     }
     return (items, listing.complete)
@@ -208,26 +211,6 @@ private enum MeetingLibraryDiskSnapshot {
       entry.pathExtension.lowercased() == "md" && isNonEmptyFile(entry)
     }
   }
-
-  /// Keep the list scan light: inspect only the files needed to decide whether a formal minutes
-  /// artifact exists.  Full contents are loaded lazily by `MeetingArtifactSnapshotLoader`.
-  static func hasChineseMinutes(at paths: MeetingPaths) -> Bool {
-    if isNonEmptyFile(paths.minutesFull) {
-      return true
-    }
-    if let data = try? Data(contentsOf: paths.minutesStructured),
-      (try? JSONDecoder().decode(MeetingMinutesDocument.self, from: data)) != nil
-    {
-      return true
-    }
-    guard
-      let text = try? String(contentsOf: paths.minutes, encoding: .utf8),
-      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    else {
-      return false
-    }
-    return !MinutesHistoryWriter.isQuickDraftPlaceholder(text)
-  }
 }
 
 extension MeetingArtifacts {
@@ -247,11 +230,15 @@ extension MeetingArtifacts {
 }
 
 enum MeetingArtifactProjection {
-  static func onePager(from artifacts: MeetingArtifacts) -> MeetingMinutesDocument? {
+  static func onePager(
+    from artifacts: MeetingArtifacts, exclusions: ExclusionPolicy = .none
+  ) -> MeetingMinutesDocument? {
     if let structured = artifacts.structuredMinutes {
       return structured
     }
-    guard let minutes = artifacts.minutes else { return nil }
+    guard let stored = artifacts.minutes else { return nil }
+    let minutes = PostMeetingPipeline.quickDraft(
+      stored, excluding: exclusions, snapshots: artifacts.summarySnapshots)
     let points = legacyOutline(from: minutes).map { AnchoredText(text: $0) }
     guard !points.isEmpty else { return nil }
     return MeetingMinutesDocument(

@@ -5,11 +5,15 @@ import SwiftUI
 struct HomeMeetingsView: View {
   @ObservedObject var model: MeetingLibraryModel
   @ObservedObject var coordinator: AppCoordinator
-  @Environment(\.minutesUsesChatGPTPlan) private var minutesUsesChatGPTPlan
+  let layout: HomeLayout
   @Environment(\.postMeetingTranscriptionSettings) private var transcriptionSettings
-  @State private var filter = HomeMeetingFilter.all
   @State private var renameTarget: MeetingLibraryItem?
   @State private var renamedTitle = ""
+  @State private var packageRequest: RecapOutputRequest?
+  @Environment(\.exportDirectoryChooser) private var exportDirectoryChooser
+  @FocusState private var searchFocused: Bool
+
+  private var filter: HomeMeetingFilter { coordinator.homeMeetingFilter }
 
   private var meetings: [MeetingLibraryItem] { model.meetings.filter { $0.status != .recording } }
 
@@ -20,13 +24,30 @@ struct HomeMeetingsView: View {
   /// 那句话才成立,两页的职责也才分得开。
   nonisolated static let recentLimit = 8
 
-  // 首页在 onAppear 才开始首次读取，首帧还没有 isReloading 信号。
+  // 首页在 onAppear 才开始首次读取，首帧还没有 isReloading 信号。已知是空库时直接写「还没有会议记录」。
   private var waitingForMeetings: Bool {
-    model.meetings.isEmpty && (model.reloadGeneration == 0 || model.isReloading)
+    model.meetings.isEmpty && !model.expectsNoMeetings
+      && (model.reloadGeneration == 0 || model.isReloading)
+  }
+
+  /// 确认一场会都没有：没东西可搜可筛，首行不画。还没读完、没读出来时照旧画。
+  /// 只有正在录的那一场时，列表里也还没有会。
+  private var isEmptyLibrary: Bool {
+    meetings.isEmpty && (model.expectsNoMeetings || !model.meetings.isEmpty)
+  }
+
+  /// 唯一的一场正在录：上面的卡在说它，下面不写「还没有会议记录」。
+  private var isRecordingFirstMeeting: Bool {
+    meetings.isEmpty && !model.meetings.isEmpty
   }
 
   private var hasQuery: Bool {
     !model.librarySearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  /// 带着搜索词回到首页，列表读完才开始搜。这时还不知道有没有，不写「没有找到」。
+  private var isRestoringSearch: Bool {
+    hasQuery && model.librarySearchResults.isEmpty && (model.reloadGeneration == 0 || model.isReloading)
   }
 
   private var searchMatches: [MeetingLibraryItem] {
@@ -52,99 +73,44 @@ struct HomeMeetingsView: View {
       let transcription = model.transcriptionActions(for: item).primary
       return HomeRow(
         item: item, state: state, transcription: transcription,
-        step: nextStep(item, state: state, transcription: transcription))
-    }
-    let hasAction = visibleMeetings.contains { entry in
-      if case .action = entry.step { return true }
-      return false
+        step: model.nextStep(item, state: state, transcription: transcription))
     }
     let calendar = SystemTimeZone.calendar
     let groups = Dictionary(grouping: visibleMeetings) { calendar.startOfDay(for: $0.item.startedAt) }
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-      HStack(spacing: Tokens.V1.Space.lg) {
-        Text("最近的会").font(Tokens.V1.Text.title.font)
-        HStack(spacing: Tokens.V1.Space.s2xs) {
-          ForEach(HomeMeetingFilter.allCases, id: \.self) { candidate in
-            let selected = filter == candidate
-            Button {
-              HangSentinel.shared.note("home:filter:\(candidate.rawValue)")
-              filter = candidate
-            } label: {
-              HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
-                Text(candidate.title)
-                if candidate != .all {
-                  if waitingForMeetings {
-                    Text("0").font(Tokens.V1.Text.meta.font.monospacedDigit())
-                      .hidden().accessibilityHidden(true)
-                  } else {
-                    let count = meetings.filter { candidate.matches(model.pipelineState(for: $0)) }.count
-                    Text("\(count)")
-                      .font(Tokens.V1.Text.meta.font.monospacedDigit())
-                      .runtimeAccessibilityIdentifier("home.filter.\(candidate.rawValue).count-\(count)")
-                  }
-                }
-              }
-              .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
-              .foregroundStyle(selected ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3)
-              .padding(.horizontal, Tokens.V1.Space.sm)
-              .frame(height: Tokens.V1.Size.control)
-              .background(
-                selected ? Tokens.V1.Color.paper2 : .clear,
-                in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityAddTraits(selected ? .isSelected : [])
-            .runtimeAccessibilityIdentifier("home.filter.\(candidate.rawValue)")
-          }
-        }
-        Spacer(minLength: 0)
-        if model.isLibrarySearching && !visibleMeetings.isEmpty {
-          ProgressView().controlSize(.small).accessibilityLabel("正在搜索原话")
-        }
-        if !meetings.isEmpty {
-          Button { coordinator.openLibrary() } label: {
-            HStack(spacing: Tokens.V1.Space.s3xs) {
-              Text("全部 \(meetings.count) 场")
-              Image(systemName: "chevron.right").imageScale(.small)
-            }
-            .font(Tokens.V1.Text.label.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-            .contentShape(Rectangle())
-          }
-          .buttonStyle(.plain)
-          .help("在会议库里看全部 \(meetings.count) 场")
-          .accessibilityLabel("在会议库里看全部 \(meetings.count) 场")
-        }
+    VStack(alignment: .leading, spacing: 0) {
+      let hasMessages = !messages.isEmpty || model.isImporting
+      if !isEmptyLibrary {
+        toolRow(searchingInPlace: model.isLibrarySearching && !visibleMeetings.isEmpty)
       }
-      if let error = model.importError { homeError(error) }
-      if let error = model.deletionError ?? model.titleError ?? model.exportError {
-        homeError(error)
+      if hasMessages {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          ForEach(messages, id: \.self, content: messageRow)
+          if model.isImporting { Text("正在导入录音…") }
+        }
+        .font(Tokens.V1.Text.meta.font)
+        .padding(.top, Tokens.V1.Space.sm)
       }
-      if let notice = model.exportNotice { Text(notice).font(Tokens.V1.Text.meta.font) }
-      if model.isImporting { Text("正在导入录音…").font(Tokens.V1.Text.meta.font) }
-      if visibleMeetings.isEmpty {
-        listStatus.padding(.vertical, Tokens.V1.Space.lg)
+      if visibleMeetings.isEmpty, !isRecordingFirstMeeting {
+        // 上面没有首行也没有提示时，它就是第一行，不再隔开。
+        listStatus.padding(.top, isEmptyLibrary && !hasMessages ? 0 : layout.listGap + layout.dayPadTop)
       }
       LazyVStack(alignment: .leading, spacing: 0) {
         ForEach(groups.keys.sorted(by: >), id: \.self) { day in
-          let entries = groups[day] ?? []
           Text(ChineseDateText.dayHeader(day))
             .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
-            .padding(.top, Tokens.V1.Space.md)
-            .padding(.bottom, Tokens.V1.Space.s2xs)
+            .padding(.top, layout.dayPadTop)
+            .padding(.bottom, layout.dayPadBottom)
             .accessibilityAddTraits(.isHeader)
-          ForEach(entries) { item in
-            row(item, reserveAction: hasAction)
+          ForEach(groups[day] ?? []) { entry in
+            row(entry)
               .overlay(alignment: .bottom) {
-                if item.id != entries.last?.id {
-                  Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-                }
+                Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
               }
           }
         }
       }
+      .padding(.top, layout.listGap)
     }
     .runtimeAccessibilityIdentifier("home.meetings")
     .confirmationDialog(
@@ -165,25 +131,16 @@ struct HomeMeetingsView: View {
     .onChange(of: transcriptionSettings, initial: true) { _, settings in
       model.transcriptionSettings = settings
     }
-    .confirmationDialog(
-      "生成纪要",
-      isPresented: Binding(
-        get: { model.pendingMinutesGeneration != nil },
-        set: { if !$0 { model.pendingMinutesGeneration = nil } }),
-      titleVisibility: .visible, presenting: model.pendingMinutesGeneration
-    ) { item in
-      Button(MinutesGenerationScope.chineseOnly.actionTitle(usesChatGPTPlan: minutesUsesChatGPTPlan)) {
-        model.generateMinutes(for: item, scope: .chineseOnly)
-      }
-      .disabled(!model.canGenerateMinutes(for: item))
-      Button(MinutesGenerationScope.bilingual.actionTitle(usesChatGPTPlan: minutesUsesChatGPTPlan)) {
-        model.generateMinutes(for: item, scope: .bilingual)
-      }
-      .disabled(!model.canGenerateMinutes(for: item))
-      Button("取消", role: .cancel) {}
-    } message: { _ in
-      Text("一种语言一次模型调用。只按盘上的转写生成，不重新精转、不按录音时长计费。")
+    .modifier(MinutesConfirmationDialog(model: model) { item in
+      coordinator.openSpeakerReview(directory: item.paths.directory)
+    })
+    .sheet(item: $packageRequest) { request in
+      MeetingRecapOutputSheet(
+        output: request.output, onCopied: { _ in }, onExport: request.onExport,
+        closePreview: { packageRequest = nil })
     }
+    // 等导入时开了改名或导出，落地后不翻页，免得把它关掉。
+    .onChange(of: renameTarget != nil || packageRequest != nil) { _, _ in model.stayAfterImport() }
     .alert(
       "重命名会议",
       isPresented: Binding(
@@ -196,8 +153,127 @@ struct HomeMeetingsView: View {
     }
   }
 
+  private func messageRow(_ text: String) -> some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Text(text).foregroundStyle(Tokens.V1.Color.warn)
+        .runtimeAccessibilityIdentifier("home.message", probeLabel: text)
+      if let failure = model.deletionFailure, failure.text == text, let folder = failure.mixedFolder {
+        RevealInFinderButton(folder: folder).buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm)).fixedSize()
+          .runtimeAccessibilityIdentifier("home.message.reveal")
+      }
+    }
+  }
+
+  /// 导入、删除、改名、导出没成的原因。
+  private var messages: [String] {
+    [model.importError, model.deletionError ?? model.titleError ?? model.exportError?.listText].compactMap { $0 }
+  }
+
+  /// 搜索、筛选和「全部 N 场」同一行，搜索挨着它搜的列表。
+  private func toolRow(searchingInPlace: Bool) -> some View {
+    HStack(spacing: Tokens.V1.Space.md) {
+      searchField
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        ForEach(HomeMeetingFilter.allCases, id: \.self, content: filterButton)
+      }
+      .fixedSize()
+      Spacer(minLength: 0)
+      if searchingInPlace {
+        ProgressView().controlSize(.small).accessibilityLabel("正在搜索原话")
+      }
+      if !meetings.isEmpty {
+        Button { coordinator.openLibrary() } label: {
+          HStack(spacing: Tokens.V1.Space.s3xs) {
+            Text("全部 \(meetings.count) 场")
+            Image(systemName: "chevron.right").imageScale(.small)
+          }
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.accent)
+          .padding(.horizontal, Tokens.V1.Space.sm)
+          .frame(height: Tokens.V1.Size.controlSm)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("在会议库里看全部 \(meetings.count) 场")
+        .accessibilityLabel("在会议库里看全部 \(meetings.count) 场")
+      }
+    }
+  }
+
+  private func filterButton(_ candidate: HomeMeetingFilter) -> some View {
+    let selected = filter == candidate
+    return Button {
+      HangSentinel.shared.note("home:filter:\(candidate.rawValue)")
+      coordinator.homeMeetingFilter = candidate
+    } label: {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        Text(candidate.title)
+        if candidate != .all {
+          // 还没读完时留着位置，读完不跳；没读出来时场数不知道，不写也不留位置。
+          if waitingForMeetings {
+            Text("0").hidden().accessibilityHidden(true)
+          } else if !model.couldNotReadMeetings {
+            let count = meetings.filter { candidate.matches(model.pipelineState(for: $0)) }.count
+            Text("\(count)")
+              .runtimeAccessibilityIdentifier("home.filter.\(candidate.rawValue).count-\(count)")
+          }
+        }
+      }
+      .monospacedDigit()
+      .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
+      .foregroundStyle(selected ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
+      .padding(.horizontal, Tokens.V1.Space.sm)
+      .frame(height: Tokens.V1.Size.controlSm)
+      .background(
+        selected ? Tokens.V1.Color.accentSoft : .clear,
+        in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .runtimeAccessibilityIdentifier("home.filter.\(candidate.rawValue)")
+  }
+
+  /// 搜的是全部会议 transcript.md 里的原话——不搜会名、客户、项目,
+  /// 所以占位字只说「原话」,不承诺它搜不到的东西。
+  private var searchField: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Image(systemName: "magnifyingglass").accessibilityHidden(true)
+      TextField(
+        "搜索全部会议的原话", text: $model.librarySearchQuery,
+        prompt: Text("搜索全部会议的原话").foregroundColor(Tokens.V1.Color.ink3)
+      )
+        .textFieldStyle(.plain)
+        .font(Tokens.V1.Text.label.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .focused($searchFocused)
+        .runtimeAccessibilityIdentifier("home.search")
+      if !model.librarySearchQuery.isEmpty {
+        Button { model.librarySearchQuery = "" } label: {
+          Image(systemName: "xmark.circle.fill")
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("清空搜索")
+      }
+    }
+    .modifier(WorkspaceSearchField(focused: searchFocused))
+    .contentShape(Rectangle())
+    .onTapGesture { searchFocused = true }
+    // 输入框自己不接快捷键，⇧⌘F 由垫在后面、看不见的按钮接。
+    .background {
+      Button("") { searchFocused = true }
+        .keyboardShortcut("f", modifiers: [.command, .shift])
+        .buttonStyle(.plain)
+        .opacity(0)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+    .help("搜索全部会议的原话  ⇧⌘F")
+  }
+
   @ViewBuilder private var listStatus: some View {
-    if waitingForMeetings || model.isLibrarySearching {
+    if waitingForMeetings || model.isLibrarySearching || isRestoringSearch {
       HStack(spacing: Tokens.V1.Space.xs) {
         ProgressView().controlSize(.small)
         Text(waitingForMeetings ? "正在读取会议库…" : "正在搜索原话…")
@@ -205,8 +281,16 @@ struct HomeMeetingsView: View {
           .foregroundStyle(Tokens.V1.Color.ink3)
       }
       .runtimeAccessibilityIdentifier("home.meetings.loading")
+    } else if model.couldNotReadMeetings {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        V1EmptyState(inline: "无法读取会议，请确认存放会议的磁盘已连接。").fixedSize()
+        Button("重试") { model.reload() }
+          .buttonStyle(.v1Outline)
+          .runtimeAccessibilityIdentifier("home.meetings.read-failed")
+      }
     } else if meetings.isEmpty {
       V1EmptyState(inline: "还没有会议记录")
+        .runtimeAccessibilityIdentifier("home.meetings.empty")
     } else if !hasQuery {
       V1EmptyState(inline: "没有符合当前筛选条件的会议")
     } else if filter != .all && !searchMatches.isEmpty {
@@ -214,7 +298,7 @@ struct HomeMeetingsView: View {
         Text("其他会议中有匹配的原话")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
-        Button("清除筛选") { filter = .all }
+        Button("清除筛选") { coordinator.homeMeetingFilter = .all }
           .buttonStyle(.v1Quiet)
           .runtimeAccessibilityIdentifier("home.search.clear-filter")
       }
@@ -223,30 +307,40 @@ struct HomeMeetingsView: View {
     }
   }
 
-  private func homeError(_ text: String) -> some View {
-    Text(text).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.warn)
-  }
-
-  /// 一行:整行是一个入口,点开这场会(ui-polish A-08)。「操作」列只在有一步现在就能做时出描边按钮;
-  /// 做不了的行留空,原因写在会名下一行,不藏在悬停里。看详情、看进度都是点这一行,不再各挂一颗按钮。
-  private func row(_ entry: HomeRow, reserveAction: Bool) -> some View {
+  /// 一行:整行是一个入口,点开这场会(ui-polish A-08)。现在就能做的下一步写成墨青文字,跟在状态后面;
+  /// 做不了的不出动作,原因写在会名下一行,不藏在悬停里。看详情、看进度都是点这一行。
+  private func row(_ entry: HomeRow) -> some View {
     let item = entry.item
     return Button { open(item) } label: {
-      rowLabel(entry, reserveAction: reserveAction)
+      rowLabel(entry)
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .background(HomeRowHover())
+    .help(item.isImportedRecording ? "导入录音" : "本机录制")
     .accessibilityAction(named: "打开这场会") { open(item) }
-    // 下一步有自己的点击区和键盘焦点，只盖住行尾预留的操作列。
-    .overlay(alignment: .trailing) {
+    // 下一步有自己的点击区和键盘焦点，盖在状态列里给它留的那一格上，和会名第一行同一基线。
+    .overlay(alignment: Alignment(horizontal: .trailing, vertical: .firstTextBaseline)) {
       if case .action(let title) = entry.step {
-        Button(title) { next(item, state: entry.state, transcription: entry.transcription) }
-          .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
-          // 按钮名进标识:后台检查读不到文字,靠它核对缺口没有把真实下一步盖掉
-          // (PR #381 评审:把「去确认」加回首页时没有检查变红)。只画可点的,所以总是 on。
-          .runtimeAccessibilityIdentifier("home.meeting.\(item.id).next.\(title).on")
-          .frame(width: Tokens.V1.Size.homeColAction, alignment: .trailing)
+        let width =
+          entry.showsOutcome
+          ? Tokens.V1.Size.listColState - Self.outcomeWidth - Tokens.V1.Space.sm
+          : Tokens.V1.Size.listColState
+        Button { next(item, state: entry.state, transcription: entry.transcription) } label: {
+          Text(title)
+            .font(Tokens.V1.Text.meta.font.weight(.semibold))
+            .foregroundStyle(Tokens.V1.Color.accent)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.vertical, Tokens.V1.Space.s2xs)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // 按钮名进标识:后台检查读不到文字,靠它核对缺口没有把真实下一步盖掉
+        // (PR #381 评审:把「去确认」加回首页时没有检查变红)。只画可点的,所以总是 on。
+        .runtimeAccessibilityIdentifier("home.meeting.\(item.id).next.\(title).on")
+        .frame(width: width, alignment: .leading)
+        .padding(.trailing, Tokens.V1.Space.sm)
       }
     }
     // 行尾原来常驻一枚「⋯」(owner 2026-09-21:「这个点有啥用呢?也没啥用啊」)。
@@ -265,46 +359,19 @@ struct HomeMeetingsView: View {
     .runtimeAccessibilityIdentifier("home.meeting.\(item.id)")
   }
 
-  private func rowLabel(_ entry: HomeRow, reserveAction: Bool) -> some View {
+  /// 「转写失败」这样四个字的状态占的宽，后面隔 12 接动作。
+  private static let outcomeWidth = 4 * Tokens.V1.Text.meta.size
+
+  private func rowLabel(_ entry: HomeRow) -> some View {
     let item = entry.item
-    let step = entry.step
-    return HStack(spacing: Tokens.V1.Space.sm) {
+    return HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
       Text(ChineseDateText.time(item.startedAt))
         .font(Tokens.V1.Text.timecode.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
         .frame(width: Tokens.V1.Size.homeColTime, alignment: .leading)
-      Image(systemName: item.isImportedRecording ? "square.and.arrow.up" : "waveform")
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .frame(width: Tokens.V1.Space.md)
-        .accessibilityLabel(item.isImportedRecording ? "导入录音" : "本机录制")
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-          Text(item.title).font(Tokens.V1.Text.body.font).lineLimit(1).help(item.title)
-          if let client = item.client, !client.isEmpty {
-            // 会名优先，但给客户留出最多四个字符的实际字宽，避免只剩省略号。
-            ZStack(alignment: .leading) {
-              Text(client.prefix(ClientMonogram.maxLength))
-                .fixedSize(horizontal: true, vertical: false)
-                .hidden()
-                .accessibilityHidden(true)
-              Text(client)
-            }
-            .font(Tokens.V1.Text.micro.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-            .lineLimit(1)
-            .help(client)
-            .padding(.horizontal, Tokens.V1.Space.s2xs)
-            .padding(.vertical, Tokens.V1.Size.controlRuleWidth)
-            .overlay(
-              RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs)
-                .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-            )
-            .layoutPriority(-1)
-          }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        if case .blocked(let reason?) = step {
+        titleAndTags(item)
+        if case .blocked(let reason?) = entry.step {
           Text(reason)
             .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
@@ -315,39 +382,44 @@ struct HomeMeetingsView: View {
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
-      HStack(spacing: Tokens.V1.Space.xs) {
-        if let project = item.project, !project.isEmpty {
-          Image(systemName: "folder").accessibilityHidden(true)
-          Text(project).lineLimit(1).help(project)
-        }
-      }
-      .font(Tokens.V1.Text.meta.font)
-      .foregroundStyle(Tokens.V1.Color.ink3)
-      .frame(width: Tokens.V1.Size.homeColProject, alignment: .leading)
       Text(item.compactDurationLabel)
         .font(Tokens.V1.Text.meta.font.monospacedDigit())
         .foregroundStyle(Tokens.V1.Color.ink3)
         .lineLimit(1)
         .frame(width: Tokens.V1.Size.libraryColDuration, alignment: .trailing)
       Group {
-        let outcome = MeetingOutcomePill.outcome(for: entry.state)
-        if outcome.isDone {
-          Text("已有纪要")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(outcome.foreground)
-            .padding(.horizontal, Tokens.V1.Space.xs)
-            .runtimeAccessibilityIdentifier("meeting.outcome.已有纪要")
+        if entry.showsOutcome {
+          MeetingOutcomePill(MeetingOutcomePill.outcome(for: entry.state))
         } else {
-          MeetingOutcomePill(outcome)
+          Color.clear.frame(height: 0)
         }
       }
-      .frame(width: Tokens.V1.Size.homeColState, alignment: .trailing)
-      if reserveAction {
-        Color.clear.frame(width: Tokens.V1.Size.homeColAction, height: Tokens.V1.Size.controlSm)
+      .frame(width: Tokens.V1.Size.listColState, alignment: .leading)
+    }
+    .padding(.horizontal, Tokens.V1.Space.sm)
+    .padding(.vertical, Tokens.V1.Space.xs)
+    .frame(minHeight: layout.rowHeight)
+  }
+
+  /// 会名后面跟「客户 · 项目」。一行放不下时客户、项目折到次行，会名最多两行。
+  private func titleAndTags(_ item: MeetingLibraryItem) -> some View {
+    let tags = [item.client, item.project].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    let title = Text(item.title).font(Tokens.V1.Text.body.font)
+      .accessibilityLabel("\(item.title)，\(item.isImportedRecording ? "导入录音" : "本机录制")")
+    let tagText = Text(tags)
+      .font(Tokens.V1.Text.meta.font)
+      .foregroundStyle(Tokens.V1.Color.ink3)
+      .lineLimit(1)
+    return ViewThatFits(in: .horizontal) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        title.lineLimit(1)
+        if !tags.isEmpty { tagText }
+      }
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        title.lineLimit(2).multilineTextAlignment(.leading).help(item.title)
+        if !tags.isEmpty { tagText.help(tags) }
       }
     }
-    .padding(.vertical, Tokens.V1.Space.xs)
-    .frame(minHeight: Tokens.V1.Size.rowHome)
   }
 
   /// 可见列表只算一遍可执行性，日期组之间不会因为某一组没有下一步而错列。
@@ -357,38 +429,14 @@ struct HomeMeetingsView: View {
     let transcription: TranscriptionActionOption?
     let step: HomeRowStep
     var id: String { item.id }
-  }
 
-  private enum HomeRowStep: Equatable {
-    /// 现在就能做的下一步,按钮名。
-    case action(String)
-    /// 有下一步但现在做不了;原因有就写在会名下一行。
-    case blocked(String?)
-    /// 没有要做的(或要做的就是打开这场会):操作列留空,点行。
-    case none
-  }
-
-  /// 进行中、已有正式纪要时只是「看」,点行就到;转写这一步没完成时由单场投影给名字与可用态(票 07)。
-  private func nextStep(
-    _ item: MeetingLibraryItem, state: MeetingPipelineState, transcription: TranscriptionActionOption?
-  ) -> HomeRowStep {
-    if isViewing(state) { return .none }
-    if let transcription {
-      return model.canStart(transcription, for: item)
-        ? .action(transcription.action.primaryTitle)
-        : .blocked(transcription.block?.text ?? model.minutesBlockedReason(for: item))
+    /// 现在就能生成纪要的只写动作，不再写「待纪要」。
+    @MainActor var showsOutcome: Bool {
+      if case .action = step, case .pending = MeetingOutcomePill.outcome(for: state),
+        state.transcription == .completed
+      { return false }
+      return true
     }
-    switch state.nextAction {
-    case .generateMinutes, .regenerateMinutes:
-      return model.canGenerateMinutes(for: item)
-        ? .action("生成纪要") : .blocked(model.minutesBlockedReason(for: item))
-    case .retryTranscription, .none:
-      return .none
-    }
-  }
-
-  private func isViewing(_ state: MeetingPipelineState) -> Bool {
-    state.transcription == .inProgress || state.minutes == .inProgress || state.hasFormalMinutes
   }
 
   private func next(
@@ -402,19 +450,28 @@ struct HomeMeetingsView: View {
     }
   }
 
+  /// 搜着原话点开的，停在完整转写里第一处命中的那句。
   private func open(_ item: MeetingLibraryItem) {
-    coordinator.openLibrary(focus: item.paths.directory)
+    let directory = item.paths.directory
+    if hasQuery, let hit = model.librarySearchResults.first(where: { $0.meetingID == item.id })?.hits.first {
+      coordinator.openLibrary(
+        focus: directory, from: .home, transcriptSeconds: TranscriptAnchor(timecode: hit.timestamp).seconds,
+        transcriptLineKey: TranscriptSpeakerNaming.overrideKey(timestamp: hit.timestamp, index: hit.lineIndex),
+        opensTranscript: true)
+      return
+    }
+    coordinator.openLibrary(focus: directory, from: .home)
     coordinator.librarySelectedTab = item.hasFormalMinutes ? .minutes : .onePage
   }
 
+  /// 和会议页、会议库同一个框：先说清包里有什么，再选文件夹。
   private func export(_ item: MeetingLibraryItem) {
-    let panel = NSOpenPanel()
-    panel.canChooseFiles = false
-    panel.canChooseDirectories = true
-    panel.canCreateDirectories = true
-    panel.prompt = "导出"
-    guard panel.runModal() == .OK, let url = panel.url else { return }
-    model.exportMeetingPackage(for: item, to: url)
+    packageRequest = RecapOutputRequest(
+      output: .package,
+      onExport: {
+        MeetingPackageExportFlow.run(
+          item: item, preselecting: nil, chooser: exportDirectoryChooser, model: model)
+      })
   }
 }
 
@@ -434,7 +491,9 @@ enum HomeMeetingFilter: String, CaseIterable {
   func matches(_ state: MeetingPipelineState) -> Bool {
     switch self {
     case .all: return true
-    case .transcription: return state.transcription == .notStarted || state.transcription == .failed
+    // 没有转写可做的不算没做完。
+    case .transcription:
+      return state.transcription == .failed || (state.transcription == .notStarted && !state.cannotTranscribe)
     case .minutes: return LibraryQueueFilter.awaitingMinutes.matches(state)
     }
   }
@@ -444,7 +503,7 @@ private struct HomeRowHover: View {
   @State private var hovered = false
   var body: some View {
     RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
-      .fill(hovered ? Tokens.V1.Color.paper2 : .clear)
+      .fill(hovered ? Tokens.V1.Color.rowHover : .clear)
       .onHover { hovered = $0 }
   }
 }

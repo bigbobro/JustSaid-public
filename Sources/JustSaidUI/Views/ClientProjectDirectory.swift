@@ -24,6 +24,28 @@ final class ClientProjectDirectory: ObservableObject {
     return unique(entries.filter { client.isEmpty || $0.client == client }.map(\.project))
   }
 
+  /// 会议和未移除待办里真写着的名字，不含本次运行新填、还没存进去的。
+  func recordedClients() -> [String] { unique((meetings + todos).map(\.client)).sorted() }
+
+  /// 只列这个客户下面的；nil 是没填客户的那一组。
+  func recordedProjects(client: String?) -> [String] {
+    unique((meetings + todos).filter { $0.client == client ?? "" }.map(\.project)).sorted()
+  }
+
+  /// 本次运行里填过旧名的跟着换，不然旧名会一直留在候选里，直到退出。
+  func follow(_ swap: MeetingTagSwap) {
+    guard swap.movesDrafts else { return }
+    let old = additions
+    additions = []
+    for var entry in old {
+      swap.apply(client: &entry.client, project: &entry.project)
+      entry.key = "\(entry.client)\u{0}\(entry.project)"
+      additions.removeAll { $0.key == entry.key }
+      additions.append(entry)
+    }
+    rebuild()
+  }
+
   func client(for project: String) -> String? {
     let project = clean(project)
     guard !project.isEmpty else { return nil }

@@ -4,6 +4,7 @@ import SwiftUI
 /// 会中慢路话题和个人视角共用的有序块列表。一句话沿用要点行，图形沿用七种表达，
 /// 组标题用段落小标题。见设计系统 README「会中原生块」。
 struct SummaryBlocksView: View {
+  @Environment(\.liveReferenceNames) private var names
   let blocks: [SummaryBlock]
   let fontSize: CGFloat
   var textColor: Color = Tokens.V1.Color.content
@@ -21,7 +22,7 @@ struct SummaryBlocksView: View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
         if let group = block.group, index == 0 || blocks[index - 1].group != group {
-          Text(group)
+          Text(MeetingTranscriptSnapshot.renderSpeakerReferences(group, names: names))
             .font(Tokens.V1.Text.micro.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
             .fixedSize(horizontal: false, vertical: true)

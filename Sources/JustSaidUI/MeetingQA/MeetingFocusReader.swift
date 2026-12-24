@@ -84,10 +84,13 @@ struct MeetingFocusReader: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
       if archived {
-        Label(item.pausedAt.map { "已暂停于 " + MeetingClock.label(seconds: $0, usesHours: usesHours) } ?? "我的视角",
-              systemImage: "scope")
-          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.accent)
-        Text(item.title).font(Tokens.V1.Text.title.font)
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          Text(item.title).font(Tokens.V1.Text.title.font)
+          if let time = item.pausedAt {
+            Text("已暂停于 " + MeetingClock.label(seconds: time, usesHours: usesHours))
+              .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+          }
+        }
       }
       if item.intent != item.title {
         Text(item.intent).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
@@ -96,6 +99,7 @@ struct MeetingFocusReader: View {
         // 按块组织的视角：块的种类、顺序和分组来自内容，会中和会后共用。
         if blocks.isEmpty, !awaitingJudgment {
           Text("还没有相关发言").font(Tokens.V1.Text.strong.font)
+            .runtimeAccessibilityIdentifier("focus.none")
         }
         SummaryBlocksView(
           blocks: blocks, fontSize: textScale.size(Tokens.V1.Text.body.size),
@@ -118,6 +122,7 @@ struct MeetingFocusReader: View {
     } else if !awaitingJudgment || !item.events.isEmpty {
       Text(item.events.isEmpty ? "还没有相关发言" : "暂时还不能下结论")
         .font(Tokens.V1.Text.strong.font)
+        .runtimeAccessibilityIdentifier(item.events.isEmpty ? "focus.none" : "focus.undecided")
     }
     if archived {
       archive

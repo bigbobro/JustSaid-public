@@ -1,392 +1,6 @@
 import JustSaidCore
 import SwiftUI
 
-struct MeetingCandidateRailList: View {
-  var board: MeetingCandidateBoard
-  var onJump: (TimeInterval) -> Void
-  var onRefresh: () -> Void
-  var onToggle: (UUID) -> Void
-  var onPrimary: (UUID) -> Void
-  var onEdit: (UUID) -> Void
-  var onIgnore: (UUID) -> Void
-  var onUndoAdd: (UUID) -> Void
-  var onReadd: (UUID) -> Void
-  var onRestore: (UUID) -> Void
-  var onFold: (MeetingCandidateFold) -> Void
-  var onAddSelected: () -> Void
-  var onImportLegacy: (Int) -> Void
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-      HStack(alignment: .firstTextBaseline) {
-        Text("待办候选")
-          .font(Tokens.V1.Text.heading.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
-        Spacer(minLength: Tokens.V1.Space.xs)
-        Button(action: onRefresh) {
-          Image(systemName: "arrow.clockwise")
-        }
-        .buttonStyle(.v1Quiet)
-        .accessibilityLabel("查看纪要更新后的候选")
-        .runtimeAccessibilityIdentifier("meeting.candidates.refresh")
-      }
-      .runtimeAccessibilityIdentifier("meeting.candidates")
-      ForEach(board.notices) { notice in
-        Text(notice.text)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
-          .runtimeAccessibilityIdentifier("meeting.candidates.notice.\(notice.id)")
-      }
-      if let error = board.error {
-        Text(error)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
-          .fixedSize(horizontal: false, vertical: true)
-          .runtimeAccessibilityIdentifier("meeting.candidates.error")
-      }
-      if !board.pending.isEmpty {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          SectionHeaderRow(title: "未处理", count: board.pending.count)
-            .runtimeAccessibilityIdentifier("meeting.candidates.pending")
-          ForEach(board.pending) { line in
-            candidateRow(line, selectable: line.selectable)
-          }
-        }
-      }
-      if board.selection.count >= 2 {
-        HStack(spacing: Tokens.V1.Space.xs) {
-          Text("已选择 \(board.selection.count) 条")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-          Spacer(minLength: Tokens.V1.Space.xs)
-          Button("加入所选 \(board.selection.count) 条", action: onAddSelected)
-            .buttonStyle(.v1Outline)
-            .disabled(!board.writable)
-            .runtimeAccessibilityIdentifier("meeting.candidates.add-selected")
-        }
-        .runtimeAccessibilityIdentifier("meeting.candidates.selection")
-      }
-      fold(.added, title: "已加入", rows: board.added) { line in
-        handledRow(
-          line,
-          actionTitle: line.permanentlyDeleted ? "重新加入" : "撤销加入",
-          actionID:
-            "meeting.candidates.\(line.permanentlyDeleted ? "readd" : "undo-add").\(line.id.uuidString)"
-        ) {
-          if line.permanentlyDeleted { onReadd(line.id) } else { onUndoAdd(line.id) }
-        }
-      }
-      fold(.ignored, title: "已忽略", rows: board.ignored) { line in
-        handledRow(
-          line, actionTitle: "恢复", actionID: "meeting.candidates.restore.\(line.id.uuidString)"
-        ) {
-          onRestore(line.id)
-        }
-      }
-      legacyFold
-      if !board.questions.isEmpty {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          SectionHeaderRow(title: "还没定", count: board.questions.count)
-            .runtimeAccessibilityIdentifier("meeting.candidates.questions")
-          ForEach(board.questions, id: \.id) { question in
-            HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-              Text(question.text)
-                .font(Tokens.V1.Text.body.font)
-                .foregroundStyle(Tokens.V1.Color.ink)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-              TranscriptAnchorButton(anchor: question.anchor, onJump: onJump)
-            }
-          }
-        }
-      }
-    }
-  }
-
-  private func candidateRow(_ line: MeetingCandidateLineVM, selectable: Bool) -> some View {
-    let selected = board.selection.contains(line.id)
-    return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
-        if selectable {
-          Button {
-            onToggle(line.id)
-          } label: {
-            V1CheckboxMark(isOn: selected)
-          }
-          .buttonStyle(.plain)
-          .padding(.top, Tokens.V1.Space.s3xs)
-          .accessibilityElement(children: .ignore)
-          .disabled(!board.writable)
-          .accessibilityLabel("选择候选：\(line.title)")
-          .accessibilityValue(selected ? "已选择" : "未选择")
-          .accessibilityAddTraits(.isButton)
-          .runtimeAccessibilityIdentifier("meeting.candidates.select.\(line.id.uuidString)")
-        }
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-          Text(line.title)
-            .font(Tokens.V1.Text.body.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-            Text(line.owner)
-              .font(Tokens.V1.Text.micro.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
-            Text(line.deadline)
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
-            Spacer(minLength: Tokens.V1.Space.xs)
-            TranscriptAnchorButton(anchor: line.anchor, onJump: onJump)
-          }
-          if let note = line.note {
-            Text(note)
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink2)
-          }
-        }
-      }
-      HStack(spacing: Tokens.V1.Space.xs) {
-        Spacer(minLength: Tokens.V1.Space.xs)
-        if line.primaryTitle != "核对" || !line.addable {
-          Button("忽略") { onIgnore(line.id) }
-            .buttonStyle(.v1Quiet)
-            .runtimeAccessibilityIdentifier("meeting.candidates.ignore.\(line.id.uuidString)")
-        }
-        // 信息齐全的候选一键加入；想改再点「编辑」。缺东西的直接进表单补。
-        if line.quickAdd {
-          Button("编辑") { onEdit(line.id) }
-            .buttonStyle(.v1Quiet)
-            .runtimeAccessibilityIdentifier("meeting.candidates.edit.\(line.id.uuidString)")
-        }
-        if line.addable {
-          Button(line.primaryTitle) { onPrimary(line.id) }
-            .buttonStyle(.v1Outline)
-            .runtimeAccessibilityIdentifier(line.primaryIdentifier)
-        }
-      }
-      .disabled(!board.writable)
-    }
-    .padding(.vertical, Tokens.V1.Space.s2xs)
-    .runtimeAccessibilityIdentifier("meeting.candidates.row.\(line.id.uuidString)")
-  }
-
-  private func fold<Row: View>(
-    _ fold: MeetingCandidateFold,
-    title: String,
-    rows: [MeetingCandidateLineVM],
-    @ViewBuilder row: @escaping (MeetingCandidateLineVM) -> Row
-  ) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      Button {
-        onFold(fold)
-      } label: {
-        HStack(spacing: Tokens.V1.Space.xs) {
-          Image(systemName: board.expanded.contains(fold) ? "chevron.down" : "chevron.right")
-            .font(Tokens.V1.Text.micro.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-          Text(title)
-            .font(Tokens.V1.Text.body.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
-          Text("\(rows.count)")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-        }
-        .frame(minHeight: Tokens.V1.Size.control, alignment: .leading)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .runtimeAccessibilityIdentifier("meeting.candidates.fold.\(fold.rawValue)")
-      if board.expanded.contains(fold) {
-        ForEach(rows) { line in
-          row(line)
-            .runtimeAccessibilityIdentifier(
-              "meeting.candidates.\(fold.rawValue).\(line.id.uuidString)")
-        }
-      }
-    }
-  }
-
-  private func handledRow(
-    _ line: MeetingCandidateLineVM,
-    actionTitle: String,
-    actionID: String,
-    action: @escaping () -> Void
-  ) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      Text(line.title)
-        .font(Tokens.V1.Text.body.font)
-        .foregroundStyle(Tokens.V1.Color.ink)
-        .fixedSize(horizontal: false, vertical: true)
-      HStack(spacing: Tokens.V1.Space.xs) {
-        Text(line.owner)
-        Text(line.deadline)
-      }
-      .font(Tokens.V1.Text.meta.font)
-      .foregroundStyle(Tokens.V1.Color.ink3)
-      if let note = line.note {
-        Text(note)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink2)
-          .runtimeAccessibilityIdentifier("meeting.candidates.absent.\(line.id.uuidString)")
-      }
-      if !line.permanentlyDeleted || line.addable {
-        Button(actionTitle, action: action)
-          .buttonStyle(.v1Quiet)
-          .disabled(!board.writable)
-          .runtimeAccessibilityIdentifier(actionID)
-      }
-    }
-  }
-
-  private var legacyFold: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      Button {
-        onFold(.legacy)
-      } label: {
-        HStack(spacing: Tokens.V1.Space.xs) {
-          Image(systemName: board.expanded.contains(.legacy) ? "chevron.down" : "chevron.right")
-            .font(Tokens.V1.Text.micro.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-          Text("历史已勾选")
-            .font(Tokens.V1.Text.body.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
-          Text("\(board.legacy.count)")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-        }
-        .frame(minHeight: Tokens.V1.Size.control, alignment: .leading)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .runtimeAccessibilityIdentifier("meeting.candidates.fold.legacy")
-      if board.expanded.contains(.legacy) {
-        ForEach(board.legacy) { line in
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-            Text(line.title)
-              .font(Tokens.V1.Text.body.font)
-              .foregroundStyle(Tokens.V1.Color.ink)
-              .fixedSize(horizontal: false, vertical: true)
-            Text(line.detail)
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink2)
-              .runtimeAccessibilityIdentifier("meeting.candidates.legacy.note.\(line.id)")
-            if line.canImport {
-              Button(line.permanentlyDeleted ? "重新加入" : "带入待办") { onImportLegacy(line.id) }
-                .buttonStyle(.v1Outline)
-                .disabled(!board.writable)
-                .runtimeAccessibilityIdentifier("meeting.candidates.legacy.import.\(line.id)")
-            }
-          }
-          .runtimeAccessibilityIdentifier("meeting.candidates.legacy.\(line.id)")
-        }
-      }
-    }
-  }
-}
-
-struct MeetingCandidateModelRail: View {
-  @ObservedObject var model: TodoPageModel
-  var references: [String: String] = [:]
-  var onJump: (TimeInterval) -> Void
-  var onRefresh: () -> Void
-
-  var body: some View {
-    let board = model.candidateBoard.renderingSpeakerReferences(references)
-    let selected = model.selectedCandidates
-    let undoBindings = board.added.compactMap { model.candidateUndoBinding($0.id) }
-    MeetingCandidateRailList(
-      board: board,
-      onJump: onJump,
-      onRefresh: onRefresh,
-      onToggle: { id in
-        guard let binding = board.pending.first(where: { $0.id == id })?.selectionBinding else { return }
-        model.toggleCandidateSelection(id, expected: binding)
-      },
-      onPrimary: { model.beginCandidatePrimary($0) },
-      onEdit: { model.beginCandidateClean([$0]) },
-      onIgnore: { model.ignoreCandidate($0) },
-      onUndoAdd: { id in
-        if let binding = undoBindings.first(where: { $0.candidateID == id }) {
-          model.undoAddedCandidate(binding)
-        }
-      },
-      onReadd: { model.beginCandidateReadd($0) },
-      onRestore: { model.restoreIgnored($0) },
-      onFold: { model.toggleCandidateFold($0) },
-      onAddSelected: { model.beginSelectedCandidates(selected) },
-      onImportLegacy: { model.beginLegacyImport($0) }
-    )
-  }
-}
-
-struct MeetingCandidateFallbackRail: View {
-  var document: MeetingMinutesDocument?
-  var completed: [String]
-  var onJump: (TimeInterval) -> Void
-  @State private var selection: Set<UUID> = []
-  @State private var expanded: Set<MeetingCandidateFold> = []
-
-  var body: some View {
-    let board = Self.board(
-      document: document, completed: completed, selection: selection, expanded: expanded)
-    MeetingCandidateRailList(
-      board: board,
-      onJump: onJump,
-      onRefresh: {},
-      onToggle: { id in
-        if selection.contains(id) { selection.remove(id) } else { selection.insert(id) }
-      },
-      onPrimary: { _ in },
-      onEdit: { _ in },
-      onIgnore: { _ in },
-      onUndoAdd: { _ in },
-      onReadd: { _ in },
-      onRestore: { _ in },
-      onFold: { fold in
-        if expanded.contains(fold) { expanded.remove(fold) } else { expanded.insert(fold) }
-      },
-      onAddSelected: {},
-      onImportLegacy: { _ in }
-    )
-  }
-
-  private static func board(
-    document: MeetingMinutesDocument?,
-    completed: [String],
-    selection: Set<UUID>,
-    expanded: Set<MeetingCandidateFold>
-  ) -> MeetingCandidateBoard {
-    let items = document?.actionItems ?? []
-    let hits = TodoLegacyBridge.hits(
-      completedActionItems: completed, items: items, ledger: MeetingCandidateLedger())
-    let legacyIDs = Set(hits.flatMap { $0.matches.compactMap(\.candidateID) })
-    var board = MeetingCandidateBoard()
-    board.selection = selection
-    board.expanded = expanded
-    board.pending = items.enumerated().compactMap { index, item in
-      if legacyIDs.contains(item.id) { return nil }
-      return MeetingCandidateLineVM(
-        id: item.id, title: item.text,
-        owner: item.owner?.nilIfBlank ?? (item.ownership == .me ? "我" : "待确认"),
-        deadline: item.deadline.map { "原截止：\($0)" } ?? "原截止：待确认",
-        anchor: item.recordedAt, primaryTitle: "加入待办",
-        primaryIdentifier: "meeting.candidates.add.\(item.id.uuidString)", note: nil)
-    }
-    board.legacy = hits.enumerated().map { index, hit in
-      MeetingLegacyLineVM(
-        id: index,
-        title: hit.matches.first?.item.text ?? hit.key,
-        detail: "此前在会议中勾选过",
-        canImport: false
-      )
-    }
-    board.questions = (document?.openQuestions ?? []).map {
-      ($0.id, $0.content.text, $0.content.anchor)
-    }
-    return board
-  }
-}
-
 /// 右栏和工具栏使用同一个判断，待办编辑占用章节栏时恢复工具栏的目录入口。
 struct MeetingCandidateRailSwitch<Editor: View, Normal: View>: View {
   @ObservedObject var page: TodoPageModel
@@ -405,16 +19,18 @@ struct MeetingCandidateRailSwitch<Editor: View, Normal: View>: View {
 
 extension View {
   /// 加入后的就地回执，浮在阅读列右下角、贴着右栏左沿，不换页。
+  /// `trailingInset` 是平时右栏的宽，`editorWidth` 是加入待办表单开着时的宽。
   @ViewBuilder
   func meetingCandidateReceipt(
     page: TodoPageModel?, meetingID: UUID, trailingInset: CGFloat,
+    editorWidth: CGFloat = Tokens.V1.Size.meetingEditorWidth,
     onShowTodos: @escaping () -> Void
   ) -> some View {
     if let page {
-      overlay(alignment: .bottomTrailing) {
+      receiptCorner {
         MeetingCandidateReceiptToast(
-          page: page, meetingID: meetingID, trailingInset: trailingInset, onShowTodos: onShowTodos
-        )
+          page: page, meetingID: meetingID, trailingInset: trailingInset, editorWidth: editorWidth,
+          onShowTodos: onShowTodos)
       }
     } else {
       self
@@ -426,6 +42,7 @@ private struct MeetingCandidateReceiptToast: View {
   @ObservedObject var page: TodoPageModel
   var meetingID: UUID
   var trailingInset: CGFloat
+  var editorWidth: CGFloat
   var onShowTodos: () -> Void
 
   var body: some View {
@@ -434,32 +51,18 @@ private struct MeetingCandidateReceiptToast: View {
       page.candidateContext?.meetingID == meetingID,
       let receipt = page.candidateReceipt
     {
-      HStack(spacing: Tokens.V1.Space.sm) {
-        Text(receipt.message)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
-          .lineLimit(1)
+      V1Receipt(message: receipt.message) {
         if receipt.canUndo {
           let binding = page.candidateReceiptBinding
           Button("撤销") { page.undoCandidateReceipt(binding) }
-            .buttonStyle(.v1Quiet)
             .disabled(!page.candidateWritable)
             .runtimeAccessibilityIdentifier("meeting.candidates.receipt.undo")
         }
         Button("查看待办", action: onShowTodos)
-          .buttonStyle(.v1Quiet)
           .runtimeAccessibilityIdentifier("meeting.candidates.receipt.view-todos")
       }
-      .padding(.horizontal, Tokens.V1.Space.sm)
-      .padding(.vertical, Tokens.V1.Space.s2xs)
-      .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
-      .overlay(
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md).strokeBorder(
-          Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-      )
-      .padding(Tokens.V1.Space.md)
       .runtimeAccessibilityIdentifier("meeting.candidates.receipt")
-      .padding(.trailing, page.candidateSurface == .clean ? Tokens.V1.Size.meetingEditorWidth : trailingInset)
+      .padding(.trailing, page.candidateSurface == .clean ? editorWidth : trailingInset)
     }
   }
 }
@@ -469,9 +72,11 @@ struct MeetingCandidateEditorRail: View {
   @ObservedObject var model: TodoPageModel
   var transcriptFingerprint: String?
   var references: [String: String]
-  var onJump: (TimeInterval) -> Void
+  /// 这条候选在纪要里属于哪个议题，写在原句下面。
+  var topicTitle: (UUID) -> String? = { _ in nil }
+  var width: CGFloat = Tokens.V1.Size.meetingEditorWidth
 
-  /// 表单里能滚到的位置：一条候选的框，和框里要确认负责人、要选日期的那一行。
+  /// 表单里能滚到的位置：一条候选，和它里面要确认负责人、要选日期的那一行。
   private enum ScrollTarget: Hashable {
     case line(UUID)
     case assignee(UUID)
@@ -499,9 +104,9 @@ struct MeetingCandidateEditorRail: View {
         scroll(proxy, to: .line(line.id))
       }
     }
-    .frame(width: Tokens.V1.Size.meetingEditorWidth)
+    .frame(width: width)
     .frame(maxHeight: .infinity)
-    .background(Tokens.V1.Color.paper2)
+    .background(Tokens.V1.Color.panel)
     .overlay(alignment: .leading) {
       Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.controlRuleWidth)
     }
@@ -516,7 +121,7 @@ struct MeetingCandidateEditorRail: View {
     }
   }
 
-  /// 第一处还要你处理的地方：确认负责人、选日期的那一行；事项没填就到那一条的框。
+  /// 第一处还要你处理的地方：确认负责人、选日期的那一行；事项没填就到那一条的开头。
   private func scrollToFirstConfirmation(_ proxy: ScrollViewProxy) {
     guard let first = model.cleanConfirmations.first else { return }
     switch first.kind {
@@ -529,13 +134,6 @@ struct MeetingCandidateEditorRail: View {
 
   private func header(_ proxy: ScrollViewProxy) -> some View {
     HStack(spacing: Tokens.V1.Space.sm) {
-      Button(action: model.returnToCandidates) {
-        Image(systemName: "chevron.left")
-      }
-      .buttonStyle(.v1Quiet)
-      .help("返回待办候选 Esc")
-      .accessibilityLabel("返回待办候选")
-      .runtimeAccessibilityIdentifier("meeting.clean.back")
       Text(title)
         .font(Tokens.V1.Text.barTitle.font)
         .foregroundStyle(Tokens.V1.Color.ink)
@@ -545,7 +143,7 @@ struct MeetingCandidateEditorRail: View {
       {
         let total = model.cleanLines.filter { !$0.removed }.count
         let reviewed = model.cleanReviewedCount
-        // 可点：跳到第一条没核对的框（C-20）。都核对过就只是一句状态。
+        // 可点：跳到第一条没核对的（C-20）。都核对过就只是一句状态。
         let label = "已核对 \(reviewed) / \(total)"
         Group {
           if let line = model.cleanLines.first(where: { !$0.removed && !model.cleanLineReviewed($0) }) {
@@ -593,59 +191,68 @@ struct MeetingCandidateEditorRail: View {
     let active = model.cleanLines.filter { !$0.removed }
     let batch = active.count > 1
     let firstEditable = active.first { !$0.submitted }?.id
-    // 批量时每条包成一个框，框与框之间 space-xl，备注也收在框里，一眼看得出一条在哪结束（C-20）。
-    return VStack(alignment: .leading, spacing: batch ? Tokens.V1.Space.xl : Tokens.V1.Space.lg) {
+    // 批量时每条之间一条细线，上下各留 space-lg；条头写第几条和这一条的状态。
+    return VStack(alignment: .leading, spacing: 0) {
       ForEach(Array(active.enumerated()), id: \.element.id) { index, line in
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          if batch { frameHeader(line, index: index, total: active.count) }
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+          if batch { lineHeader(line, index: index, total: active.count) }
           if let notice = model.cleanLineNotice(line) {
             Text(notice)
               .font(Tokens.V1.Text.meta.font)
               .foregroundStyle(line.submitted ? Tokens.V1.Color.ok : Tokens.V1.Color.warn)
+              .fixedSize(horizontal: false, vertical: true)
               .runtimeAccessibilityIdentifier("meeting.clean.notice.\(line.id.uuidString)")
           }
           if line.submitted {
             Text(line.draft.title).font(Tokens.V1.Text.body.font)
           } else {
-            cleanLine(line, batch: batch, focusTitle: line.id == firstEditable)
+            cleanLine(line, focusTitle: line.id == firstEditable)
           }
         }
-        .padding(batch ? Tokens.V1.Space.sm : 0)
-        .background {
-          if batch {
-            RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg).fill(Tokens.V1.Color.paper)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Tokens.V1.Space.md)
+        .padding(.top, index == 0 ? Tokens.V1.Space.md : Tokens.V1.Space.lg)
+        .padding(.bottom, index == active.count - 1 ? Tokens.V1.Space.md : Tokens.V1.Space.lg)
+        .overlay(alignment: .top) {
+          if index > 0 {
+            Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
           }
         }
         .id(ScrollTarget.line(line.id))
         .runtimeAccessibilityIdentifier("meeting.clean.frame.\(line.id.uuidString)")
       }
     }
-    .padding(Tokens.V1.Space.md)
-    .frame(maxWidth: .infinity, alignment: .leading)
     .runtimeAccessibilityIdentifier(batch ? "meeting.clean.batch" : "meeting.clean.single")
   }
 
-  /// 框头：「第 1 条，共 2 条」加这一条的状态（Q1 字样）。已提交、已跳过的照旧由下面那行说。
-  private func frameHeader(_ line: MeetingCandidateCleanLine, index: Int, total: Int) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+  /// 条头：「第 1 条，共 2 条」加这一条的状态（Q1 字样）。已提交、已跳过的照旧由下面那行说。
+  private func lineHeader(_ line: MeetingCandidateCleanLine, index: Int, total: Int) -> some View {
+    HStack(spacing: Tokens.V1.Space.sm) {
       Text("第 \(index + 1) 条，共 \(total) 条")
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink2)
+        .font(Tokens.V1.Text.strong.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
       if !line.submitted, model.cleanLineNotice(line) == nil {
         if model.cleanNeedsAssigneeConfirmation(line) {
           Text("待确认负责人")
-            .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.warn)
             .runtimeAccessibilityIdentifier("meeting.clean.frame.state.\(line.id.uuidString)")
         } else if model.cleanLineReviewed(line) {
           Text("已核对")
-            .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
             .runtimeAccessibilityIdentifier("meeting.clean.frame.state.\(line.id.uuidString)")
         }
       }
+      Spacer(minLength: 0)
+      if !line.submitted {
+        Button("取消加入这一条") { model.removeCleanLine(line.id) }
+          .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+          // 安静按钮自带横内距；往外让出这一截，字的右沿和下面输入框的右沿对齐。
+          .padding(.trailing, -Tokens.V1.Space.sm)
+          .runtimeAccessibilityIdentifier("meeting.clean.remove.\(line.id.uuidString)")
+      }
     }
-    .padding(.horizontal, Tokens.V1.Space.xs)
+    .font(Tokens.V1.Text.meta.font)
+    .frame(minHeight: Tokens.V1.Size.controlSm)
   }
 
   private var basis: TodoDeadlineBasis? {
@@ -667,9 +274,15 @@ struct MeetingCandidateEditorRail: View {
     return MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: current ? references : [:])
   }
 
-  private func cleanLine(_ line: MeetingCandidateCleanLine, batch: Bool, focusTitle: Bool)
-    -> some View
-  {
+  /// 会上原来的负责人。纪要只标了是本人、没写名字时写「我」，和行动清单一致。
+  private func sourceOwner(_ line: MeetingCandidateCleanLine) -> String? {
+    if let owner = line.ownerText?.nilIfBlank { return sourceText(owner, for: line) }
+    guard let meetingID = model.candidateContext?.meetingID, let id = line.candidateID else { return nil }
+    let candidate = model.snapshot?.state.ledger(for: meetingID)?.candidates.first { $0.id == id }
+    return candidate?.variants.last?.ownership == .me ? TodoEditorDraft.assigneeMe : nil
+  }
+
+  private func cleanLine(_ line: MeetingCandidateCleanLine, focusTitle: Bool) -> some View {
     TodoComposeForm(
       draft: Binding(
         get: { model.cleanLines.first { $0.id == line.id }?.draft ?? line.draft },
@@ -680,9 +293,11 @@ struct MeetingCandidateEditorRail: View {
         }),
       due: cleanDue(line.id),
       source: TodoComposeSource(
-        text: sourceText(line.sourceText, for: line), anchor: line.anchor, missingContext: line.missingContext,
-        identifier: "meeting.clean.source.\(line.id.uuidString)"),
-      onJump: onJump,
+        text: sourceText(line.sourceText, for: line), owner: sourceOwner(line),
+        deadline: line.deadlineText?.nilIfBlank.map { sourceText($0, for: line) },
+        topicTitle: line.candidateID.flatMap(topicTitle), anchor: line.anchor,
+        isWithdrawn: line.candidateID.map(model.candidateWithdrawn) ?? false,
+        missingContext: line.missingContext, identifier: "meeting.clean.source.\(line.id.uuidString)"),
       identifiers: .meeting(line.id),
       assigneeSuggestions: model.assigneeSuggestions(including: line.ownerText),
       clients: model.tagDirectory.clients,
@@ -696,15 +311,6 @@ struct MeetingCandidateEditorRail: View {
       spokenAssignee: line.ownerText?.nilIfBlank,
       // 在负责人框里亲手选了或新建了名字，就算确认过，不再追问和会议原话的冲突。
       onAssigneeChosen: { model.confirmCleanAssignee(line.id, useOriginal: false) },
-      sourceAccessory: {
-        if batch {
-          Button("取消加入这一条") { model.removeCleanLine(line.id) }
-            .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
-            // 安静按钮自带横内距；往外让出这一截，字的右沿和下面时间码的右沿对齐。
-            .padding(.trailing, -Tokens.V1.Space.sm)
-            .runtimeAccessibilityIdentifier("meeting.clean.remove.\(line.id.uuidString)")
-        }
-      },
       followup: { followup(line) },
       trailing: {
         if line.legacyKey != nil {
@@ -734,11 +340,14 @@ struct MeetingCandidateEditorRail: View {
         level: .warn, text: "会议里说负责人是\(spoken)",
         identifier: "meeting.clean.assignee-conflict.\(line.id.uuidString)"
       ) {
+        // 名字太长会在中间省略，悬停看全。
         Button("改用\(spoken)") { model.confirmCleanAssignee(line.id, useOriginal: true) }
           .buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm))
+          .help("改用\(spoken)")
           .runtimeAccessibilityIdentifier("meeting.clean.assignee-original.\(line.id.uuidString)")
         Button("就用\(selected)") { model.confirmCleanAssignee(line.id, useOriginal: false) }
           .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+          .help("就用\(selected)")
           .runtimeAccessibilityIdentifier("meeting.clean.assignee-selected.\(line.id.uuidString)")
       }
       .id(ScrollTarget.assignee(line.id))
@@ -878,6 +487,8 @@ struct MeetingCandidateEditorRail: View {
       }
       Button("暂不处理", action: model.deferReconcile)
         .buttonStyle(.v1Quiet)
+        // 安静按钮自带横内距，往外让出，字的左沿和上面几行对齐。
+        .padding(.leading, -Tokens.V1.Space.sm)
         .runtimeAccessibilityIdentifier("meeting.reconcile.defer")
     }
     .padding(Tokens.V1.Space.md)

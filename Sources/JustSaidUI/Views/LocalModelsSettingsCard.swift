@@ -147,7 +147,13 @@ extension LocalModelsSettingsCard {
   }
 
   fileprivate var modelsList: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      if isRecording {
+        Text(ProModeSwitchState.recordingDetail)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .runtimeAccessibilityIdentifier("settings.models.recording")
+      }
       // 一张清单：每行名称，下面「状态 · 可选 · 与当下动作相关的大小」，尾部一列动作。
       // 可选模型写「可选」（ui-polish D-17）；说明句和完整体积只在悬停提示里。
       VStack(spacing: .zero) {
@@ -195,23 +201,11 @@ extension LocalModelsSettingsCard {
             removalLead: "已登记的声音会保留。"
           )
         }
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-            Text("苹果系统语音识别")
-              .font(Tokens.V1.Text.label.font)
-              .foregroundStyle(Tokens.V1.Color.ink)
-            // 不由 JustSaid 下载，所以没有大小和动作。
-            Text("由 macOS 管理")
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
-          }
+        // 不由 JustSaid 下载，所以没有大小和动作。
+        SettingsSheetRow("苹果系统语音识别", detail: Text("由 macOS 管理")) {}
           .help("语言资源由 macOS 管理，不占用 JustSaid 模型下载。")
-          Spacer(minLength: .zero)
-        }
-        .modifier(ModelsListRowFrame(isFirst: false))
-        .runtimeAccessibilityIdentifier("settings.models.apple")
+          .runtimeAccessibilityIdentifier("settings.models.apple")
       }
-      .modifier(ModelsListBox())
     }
     .runtimeAccessibilityIdentifier("settings.models")
     // 确认框开着时开始了录音或下载:收起它。
@@ -241,70 +235,57 @@ extension LocalModelsSettingsCard {
     let running = runningPhase(capabilityID)
     let failure = preparationFailure(capabilityID)
     let needsAction = shouldShowDownload(snapshot)
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      HStack(alignment: .center, spacing: Tokens.V1.Space.sm) {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-          Text(title)
-            .font(Tokens.V1.Text.label.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
-            .lineLimit(1)
-          // 状态在前、大小在后；只给一个数：装好写占用，没装写要下载多少。
-          HStack(spacing: .zero) {
-            // 只有必需的 Qwen3-ASR 没装好才用 warn；可选模型没装是常态（ui-polish D-17）。
-            Text(running.map(progressText) ?? statusText(snapshot))
-              .foregroundStyle(
-                needsAction && running == nil && snapshot?.required == true
-                  ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
-            if isOptional {
-              Text(" · 可选").foregroundStyle(Tokens.V1.Color.ink3)
-            }
-            if running == nil, let size = sizeText(snapshot) {
-              Text(" · \(size)").foregroundStyle(Tokens.V1.Color.ink3)
-            }
-          }
-          .font(Tokens.V1.Text.meta.font)
-          .lineLimit(1)
+    let isRequired = snapshot?.required == true
+    SettingsSheetRow(isFirst: isFirst) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        SettingsSheetRowLabel(
+          title: title,
+          detail: detailText(
+            snapshot, running: running, isOptional: isOptional,
+            warns: needsAction && running == nil && isRequired))
+      }
+      .help(helpText(help, snapshot))
+    } actions: {
+      if running != nil {
+        Button("取消") {
+          HangSentinel.shared.note("models:settings:cancel:\(capabilityID)")
+          manager.cancelActivePreparation()
         }
-        .help(helpText(help, snapshot))
-        Spacer(minLength: Tokens.V1.Space.xs)
-        if running != nil {
-          Button("取消") {
-            HangSentinel.shared.note("models:settings:cancel:\(capabilityID)")
-            manager.cancelActivePreparation()
-          }
-          .buttonStyle(.v1Quiet)
-          .runtimeAccessibilityIdentifier("\(identifier).cancel")
-        } else if failure == nil, needsAction {
-          Button(actionTitle(snapshot)) { prepare(capabilityID) }
-            .buttonStyle(.v1Outline)
-          .fixedSize()
+        .buttonStyle(.v1Quiet)
+        .padding(.trailing, -Tokens.V1.Space.sm)
+        .runtimeAccessibilityIdentifier("\(identifier).cancel")
+      } else if failure == nil, needsAction {
+        // 必需的没装好是此刻唯一要做的事，用实底；其余描边。
+        Button(actionTitle(snapshot)) { prepare(capabilityID) }
+          .buttonStyle(isRequired ? .v1Primary : .v1Outline)
           .disabled(actionsLocked)
           .runtimeAccessibilityIdentifier(
             actionsLocked ? "\(identifier).download.disabled" : "\(identifier).download")
-        }
-        // 必需能力(Qwen)永远没有「删除」;可选能力装着(含需要更新、校验未通过)才有。
-        if running == nil, shouldShowRemove(snapshot, removableBytes: removableBytes) {
-          Button("删除") {
-            HangSentinel.shared.note("models:settings:remove-request:\(capabilityID)")
-            removalErrors[capabilityID] = nil
-            removalCandidate = capabilityID
-          }
-          .buttonStyle(.v1DestructiveText)
-          .fixedSize()
-          .disabled(actionsLocked)
-          .runtimeAccessibilityIdentifier(
-            actionsLocked ? "\(identifier).delete.disabled" : "\(identifier).delete")
-        }
       }
+      // 必需能力(Qwen)永远没有「删除」;可选能力装着(含需要更新、校验未通过)才有。
+      if running == nil, shouldShowRemove(snapshot, removableBytes: removableBytes) {
+        Button("删除") {
+          HangSentinel.shared.note("models:settings:remove-request:\(capabilityID)")
+          removalErrors[capabilityID] = nil
+          removalCandidate = capabilityID
+        }
+        .buttonStyle(.v1DestructiveText)
+        .disabled(actionsLocked)
+        // 无框按钮的字右缘贴正文边，和「下载并安装」的框对齐。
+        .padding(.trailing, -Tokens.V1.Space.sm)
+        .runtimeAccessibilityIdentifier(
+          actionsLocked ? "\(identifier).delete.disabled" : "\(identifier).delete")
+      }
+    } below: {
       if let running {
-        progressBar(running)
+        progressBar(running, of: snapshot)
           .runtimeAccessibilityIdentifier("\(identifier).progress")
       }
       if let (message, retryable) = failure {
         SettingsFormNote(
           ProModeSwitchState.failureText(
             message, hasInstalledModel: !isMissing(snapshot)),
-          tone: .warn, isFirst: true
+          tone: .warn
         ) {
           if retryable {
             Button("重试") { prepare(capabilityID) }
@@ -323,9 +304,20 @@ extension LocalModelsSettingsCard {
           .runtimeAccessibilityIdentifier("\(identifier).delete.error")
       }
     }
-    .modifier(ModelsListRowFrame(isFirst: isFirst))
     .runtimeAccessibilityIdentifier(identifier)
     .modifier(removalDialog(capabilityID, title: dialogTitle, message: dialogMessage))
+  }
+
+  /// 副行：状态在前、大小在后；只给一个数：装好写占用，没装写要下载多少。
+  /// 只有必需的 Qwen3-ASR 没装好才用 warn；可选模型没装是常态（ui-polish D-17）。
+  private func detailText(
+    _ snapshot: LocalModelCapabilitySnapshot?, running: LocalModelPreparationPhase?,
+    isOptional: Bool, warns: Bool
+  ) -> Text {
+    let status = Text(running.map { progressText($0, of: snapshot) } ?? statusText(snapshot)).monospacedDigit()
+      .foregroundStyle(warns ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+    let size = running == nil ? sizeText(snapshot).map { " · \($0)" } : nil
+    return Text("\(status)\(isOptional ? " · 可选" : "")\(size ?? "")")
   }
 
   private func sizeText(_ snapshot: LocalModelCapabilitySnapshot?) -> String? {
@@ -362,24 +354,44 @@ extension LocalModelsSettingsCard {
     return nil
   }
 
-  private func progressText(_ phase: LocalModelPreparationPhase) -> String {
+  /// 下载走到哪。总量和没下载时那一行写的是同一个数（整项能力），不用正在下的那一个文件的；
+  /// 排在它前面的文件算已经下好。
+  private func downloaded(
+    _ phase: LocalModelPreparationPhase, of snapshot: LocalModelCapabilitySnapshot?
+  ) -> (received: Int64, total: Int64)? {
+    guard case .downloading(let assetID, let received, let assetTotal) = phase else { return nil }
+    guard let snapshot, snapshot.downloadBytes > 0,
+      let assets = manager.catalog?.assets(forCapabilityID: snapshot.id),
+      let index = assets.firstIndex(where: { $0.id == assetID })
+    else {
+      guard let assetTotal, assetTotal > 0 else { return nil }
+      return (min(received, assetTotal), assetTotal)
+    }
+    let finished = assets[..<index].reduce(into: Int64(0)) { $0 += $1.downloadBytes }
+    return (min(finished + received, snapshot.downloadBytes), snapshot.downloadBytes)
+  }
+
+  private func progressText(
+    _ phase: LocalModelPreparationPhase, of snapshot: LocalModelCapabilitySnapshot?
+  ) -> String {
     switch phase {
     case .preflightingSpace: return "正在检查空间"
-    case .downloading(_, let received, let total):
-      guard let total, total > 0 else { return "正在下载" }
-      return "正在下载 \(Int(min(1, Double(received) / Double(total)) * 100))%"
+    case .downloading:
+      guard let (received, total) = downloaded(phase, of: snapshot) else { return "正在下载" }
+      return
+        "正在下载 \(LocalModelByteDisplay.size(received)) / \(LocalModelByteDisplay.size(total))"
     case .verifyingArchive, .inspectingArchive, .verifyingInstalledFiles: return "正在校验"
     case .extracting, .installing: return "正在安装"
     }
   }
 
-  @ViewBuilder
-  private func progressBar(_ phase: LocalModelPreparationPhase) -> some View {
-    if case .downloading(_, let received, let total) = phase, let total, total > 0 {
-      ProgressView(value: min(1, Double(received) / Double(total))).controlSize(.small)
-    } else {
-      ProgressView().progressViewStyle(.linear).controlSize(.small)
+  private func progressBar(
+    _ phase: LocalModelPreparationPhase, of snapshot: LocalModelCapabilitySnapshot?
+  ) -> SettingsProgressBar {
+    guard let (received, total) = downloaded(phase, of: snapshot) else {
+      return SettingsProgressBar(fraction: nil)
     }
+    return SettingsProgressBar(fraction: Double(received) / Double(total))
   }
 }
 
@@ -399,39 +411,7 @@ struct ModelRemovalDialog: ViewModifier {
     } message: {
       Text(message)
     }
-  }
-}
-
-/// 「本机模型」与「声纹管理」清单的一行：左边名称与副行，右边一列动作，行间细线。
-struct ModelsListRowFrame: ViewModifier {
-  let isFirst: Bool
-
-  func body(content: Content) -> some View {
-    content
-      .padding(.horizontal, Tokens.V1.Space.sm)
-      .padding(.vertical, Tokens.V1.Space.xs)
-      .frame(minHeight: Tokens.V1.Size.settingsRow)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .overlay(alignment: .top) {
-        if !isFirst {
-          Rectangle().fill(Tokens.V1.Color.rule)
-            .frame(height: Tokens.V1.Size.controlRuleWidth)
-        }
-      }
-  }
-}
-
-/// 清单外框，与 `SettingsFormGroup` 在浮层里的框同一画法（浅井底、细边、radius-md）。
-struct ModelsListBox: ViewModifier {
-  func body(content: Content) -> some View {
-    content
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(Tokens.V1.Color.paper2)
-      .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
-      .overlay {
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-          .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-      }
+    .escapeDismissesDialog($isPresented)
   }
 }
 
@@ -454,19 +434,22 @@ public struct LocalModelsSettingsRow: View {
   }
 
   public var body: some View {
-    VStack(spacing: .zero) {
-      SettingsFormRow("本机模型", labelDetail: summary) {
-        Button("管理…") { isManaging = true }
-          .buttonStyle(.v1Outline)
-          .runtimeAccessibilityIdentifier("settings.models.manage")
+    SettingsFormRow {
+      VStack(alignment: .leading, spacing: .zero) {
+        SettingsFormRowLabel(label: "本机模型")
+        // 必需的没装好时这一句用琥珀,动作就是右边的「管理…」。
+        Text(summary)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(needsAttention ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+          .runtimeAccessibilityIdentifier(
+            needsAttention ? "settings.models.needs-attention" : "settings.models.summary")
       }
-      .runtimeAccessibilityIdentifier("settings.models")
-      // 「有模型未安装」从按钮左边的小字挪到行下警示(ui-polish D-09);动作就是上面的「管理…」。
-      if needsAttention {
-        SettingsFormNote("有模型未安装", tone: .warn)
-          .runtimeAccessibilityIdentifier("settings.models.needs-attention")
-      }
+    } content: {
+      Button("管理…") { isManaging = true }
+        .buttonStyle(.v1Outline)
+        .runtimeAccessibilityIdentifier("settings.models.manage")
     }
+    .runtimeAccessibilityIdentifier("settings.models")
     // 浮层没有副题(ui-polish D-17)。
     .sheet(isPresented: $isManaging) {
       TrialSettingsSheets.models(
@@ -496,7 +479,7 @@ public struct LocalModelsSettingsRow: View {
     return "\(ready.joined(separator: "、")) 已安装"
   }
 
-  /// 「有模型未安装」只数必需能力(按快照的 `required`):可选的 SenseVoice、Pro 没装或坏了
+  /// 要不要用琥珀只数必需能力(按快照的 `required`):可选的 SenseVoice、Pro 没装或坏了
   /// 不催,它们在「管理…」里各自显示状态。
   private var needsAttention: Bool {
     manager.capabilityStates.values

@@ -157,13 +157,13 @@ struct TodoDeadlineCalendar: View {
             } label: {
               Text("\(day)")
                 .font(Tokens.V1.Text.body.font)
-                .foregroundStyle(selected(dayString) ? Tokens.V1.Color.accent : Tokens.V1.Color.ink)
+                .foregroundStyle(.control(selected(dayString) ? Tokens.V1.Color.accent : Tokens.V1.Color.ink))
                 .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.control)
                 .background(
                   selected(dayString) ? Tokens.V1.Color.accentSoft : .clear,
                   in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(V1PlainButtonStyle())
             .disabled(rejection(for: dayString) != nil)
             .help(rejection(for: dayString) ?? dayString)
             .runtimeAccessibilityIdentifier("\(identifier).day.\(dayString)")
@@ -200,15 +200,7 @@ struct TodoDeadlineCalendar: View {
           Spacer(minLength: Tokens.V1.Space.xs)
           Menu("改时区") {
             ForEach(basis.timeZones, id: \.self) { zone in
-              Button {
-                basis.onSelectTimeZone(zone)
-              } label: {
-                if zone == basis.timeZoneIdentifier {
-                  Label(zone, systemImage: "checkmark")
-                } else {
-                  Text(zone)
-                }
-              }
+              MenuChoice(zone, isCurrent: zone == basis.timeZoneIdentifier) { basis.onSelectTimeZone(zone) }
             }
           }
           .menuStyle(.borderlessButton).fixedSize()
@@ -218,7 +210,7 @@ struct TodoDeadlineCalendar: View {
       }
     }
     .padding(Tokens.V1.Space.md)
-    .frame(width: Tokens.V1.Size.meetingRailWidth)
+    .frame(width: Tokens.V1.Size.datePopoverWidth)
     .background(Tokens.V1.Color.raised)
     .onAppear { if case .date(let day) = due { explicitDay = day.day } }
     .runtimeAccessibilityIdentifier("\(identifier).popover")

@@ -29,6 +29,24 @@ public struct ExcludedRange: Codable, Equatable, Sendable, Identifiable {
     self.createdAt = createdAt
     self.transcriptLineKeys = transcriptLineKeys
   }
+
+  /// 只有整秒的时刻（转写 `[HH:MM:SS]`、替你记、标记重点）按这个范围比。
+  /// 右键标的从某一句起，那一句写进转写时去掉了小数，起点也要去掉，不然它自己留在外面。
+  /// 按开关标的不去，免得误伤按下时正在说的那句。
+  package var wholeSecondBounds: ClosedRange<TimeInterval>? {
+    guard let bounds = exactBounds else { return nil }
+    guard origin == "liveRetro" || origin == "bulletMark" else { return bounds }
+    return bounds.lowerBound.rounded(.down)...bounds.upperBound
+  }
+
+  fileprivate var exactBounds: ClosedRange<TimeInterval>? {
+    guard start.isFinite else { return nil }
+    let lower = max(0, start)
+    guard let end else { return lower...(.infinity) }
+    // 整段落在会前(end < 0)的区间不产生排除;钳成 0...0 会误删 t=0 的首行。
+    guard end.isFinite, end >= 0 else { return nil }
+    return lower...max(lower, end)
+  }
 }
 
 /// `meeting.json` 排除记录的纯值投影。执行入口共用这一份确定性判定。
@@ -36,6 +54,10 @@ public struct ExclusionPolicy: Equatable, Sendable {
   public static let none = ExclusionPolicy()
 
   public let normalizedRanges: [ClosedRange<TimeInterval>]
+  /// 见 `ExcludedRange.wholeSecondBounds`。
+  private let wholeSecondRanges: [ClosedRange<TimeInterval>]
+  /// 会后选段记的两头都是整秒，说的是这些秒里开头的句子。
+  private let selectedSeconds: [ClosedRange<TimeInterval>]
   private let transcriptTimeRanges: [ClosedRange<TimeInterval>]
   private let transcriptLineKeys: Set<String>
   private let excludedSpeakerLabels: Set<String>
@@ -44,8 +66,12 @@ public struct ExclusionPolicy: Equatable, Sendable {
     excludedRanges: [ExcludedRange] = [],
     excludedSpeakers: [String] = []
   ) {
-    normalizedRanges = Self.normalized(excludedRanges)
-    transcriptTimeRanges = Self.normalized(excludedRanges.filter { $0.transcriptLineKeys == nil })
+    normalizedRanges = Self.merged(excludedRanges.compactMap(\.exactBounds))
+    wholeSecondRanges = Self.merged(excludedRanges.compactMap(\.wholeSecondBounds))
+    selectedSeconds = Self.merged(
+      excludedRanges.filter { $0.origin == "postSelect" }.compactMap(\.exactBounds))
+    transcriptTimeRanges = Self.merged(
+      excludedRanges.filter { $0.transcriptLineKeys == nil }.compactMap(\.wholeSecondBounds))
     transcriptLineKeys = Set(excludedRanges.flatMap { $0.transcriptLineKeys ?? [] })
     excludedSpeakerLabels = Set(
       excludedSpeakers.compactMap { label in
@@ -67,6 +93,22 @@ public struct ExclusionPolicy: Equatable, Sendable {
     return normalizedRanges.contains { $0.contains(time) }
   }
 
+  /// 只有整秒的时刻。调用方不用先取整。
+  public func isExcluded(second time: TimeInterval) -> Bool {
+    guard time.isFinite else { return false }
+    let second = time.rounded(.down)
+    return wholeSecondRanges.contains { $0.contains(second) }
+  }
+
+  private func isExcluded(anchor: TranscriptAnchor?) -> Bool {
+    anchor?.seconds.map(isExcluded(second:)) ?? false
+  }
+
+  /// 条目引用的原话时间，精确到小数。会后选段只有整秒，先取整再比。
+  private func isExcluded(quoted time: TimeInterval) -> Bool {
+    isExcluded(time: time) || selectedSeconds.contains { $0.contains(time.rounded(.down)) }
+  }
+
   /// 有没有整人排除。整轨录音没法按人裁，回听据此收窄到单句。
   public var excludesSpeakers: Bool { !excludedSpeakerLabels.isEmpty }
 
@@ -84,6 +126,16 @@ public struct ExclusionPolicy: Equatable, Sendable {
       } ?? false
     return excludedByTime || transcriptLineKeys.contains(line.overrideKey)
       || isExcluded(speakerLabel: line.originalSpeaker)
+  }
+
+  /// 被排除的是哪几句，取成一个指纹：同样这几句，不管是按段、按句还是按人排除的，指纹都一样，撤销后回到原值。
+  /// 不能改用过滤后的全文算：以后换了过滤的写法，所有旧纪要会一起被当成改过排除。
+  package func excludedLinesFingerprint(in transcript: String) -> String {
+    let keys = TranscriptSpeakerNaming.rows(in: transcript).compactMap { row -> String? in
+      guard case .speech(let line) = row, isExcluded(line: line) else { return nil }
+      return line.overrideKey
+    }
+    return MinutesFingerprint.hex(of: Data(keys.sorted().joined(separator: "\n").utf8))
   }
 
   /// 只删能由固定行格式确定归属的发言；普通行与解析失败的行逐字保留。
@@ -166,64 +218,115 @@ public struct ExclusionPolicy: Equatable, Sendable {
     )
   }
 
-  /// 章节视图只按可靠锚点删除；无锚点要点保守保留，整块时间完全命中时才删。
+  // MARK: - 从闲聊写出来的内容（票 product-skeleton/02 表一）
+  // 只在读的时候过滤，不改盘上的数据；撤销标记后同样的输入原样返回。
+
+  /// 一条引用里有一句在闲聊里就整条拿掉，避免断章取义；没有来源的留下。
+  /// 话题看剩下的条目：都没有来源时，时间段全在闲聊里才拿掉。
   public func filterTopics(_ topics: [SummaryTopic]) -> [SummaryTopic] {
     guard !normalizedRanges.isEmpty else { return topics }
-
     return topics.compactMap { topic in
-      if let topicRange = Self.topicRange(topic.timeRangeLabel),
-        normalizedRanges.contains(where: {
-          $0.lowerBound <= topicRange.lowerBound && $0.upperBound >= topicRange.upperBound
-        })
-      {
-        return nil
+      let items = topic.currentBlocks
+      let kept = items.filter { !excludes($0) }
+      let isTimeExcluded = Self.topicRange(topic.timeRangeLabel).map { range in
+        wholeSecondRanges.contains {
+          $0.lowerBound <= range.lowerBound && $0.upperBound >= range.upperBound
+        }
+      } ?? false
+      if !kept.contains(where: Self.hasSource) {
+        guard !isTimeExcluded else { return nil }
+        // 没有来源的图跟着话题：话都拿掉了，不单留一张图。
+        guard kept.count == items.count || kept.contains(where: { $0.bullet != nil }) else { return nil }
       }
-
-      if let blocks = topic.blocks {
-        let kept = blocks.filter { !$0.cites(excludedBy: self) }
-        guard !kept.isEmpty else { return nil }
-        guard kept != blocks else { return topic }
-        return SummaryTopic(
-          id: topic.id, title: topic.title, timeRangeLabel: topic.timeRangeLabel, bullets: [],
-          annotations: topic.annotations, revisions: topic.revisions,
-          disagreements: topic.disagreements, actionItems: topic.actionItems, blocks: kept)
-      }
-      let bullets = topic.bullets.filter { bullet in
-        guard let anchor = bullet.sourceRef?.transcriptAnchor else { return true }
-        return !isExcluded(time: anchor)
-      }
-      guard topic.bullets.isEmpty || !bullets.isEmpty else { return nil }
-      guard bullets != topic.bullets else { return topic }
-      return SummaryTopic(
-        id: topic.id,
-        title: topic.title,
-        timeRangeLabel: topic.timeRangeLabel,
-        bullets: bullets,
-        visualizations: topic.visualizations,
+      let filtered = SummaryTopic(
+        id: topic.id, title: topic.title, timeRangeLabel: topic.timeRangeLabel,
+        bullets: topic.bullets.filter { bullet in kept.contains { $0.id == bullet.id } },
+        visualizations: topic.visualizations.filter { !excludes($0) },
         annotations: topic.annotations,
-        revisions: topic.revisions,
-        disagreements: topic.disagreements,
-        actionItems: topic.actionItems
-      )
+        revisions: topic.revisions.filter { !isExcluded(anchor: $0.revisedAt) },
+        disagreements: topic.disagreements.filter { disagreement in
+          !isExcluded(anchor: disagreement.resolvedAt)
+            && !disagreement.positions.contains { isExcluded(anchor: $0.anchor) }
+        },
+        // 自己名下的那几条，话题在就都在，不用再看话题名。
+        actionItems: filterActionItems(topic.actionItems, topics: []), blocks: topic.blocks == nil ? nil : kept)
+      return filtered == topic ? topic : filtered
     }
   }
 
-  private static func normalized(
-    _ ranges: [ExcludedRange]
-  ) -> [ClosedRange<TimeInterval>] {
-    let ordered = ranges.compactMap { range -> ClosedRange<TimeInterval>? in
-      guard range.start.isFinite else { return nil }
-      let lower = max(0, range.start)
-      let upper: TimeInterval
-      if let end = range.end {
-        // 整段落在会前(end < 0)的区间不产生排除;钳成 0...0 会误删 t=0 的首行。
-        guard end.isFinite, end >= 0 else { return nil }
-        upper = max(lower, end)
-      } else {
-        upper = .infinity
+  /// 替你记：记下的那一刻或任一次更新在闲聊里，整条拿掉。
+  /// 留下的若挂在 `topics` 里一个被拿掉的话题名下，话题名也拿掉，不然闲聊从这里漏出去。
+  public func filterActionItems(
+    _ items: [SummaryActionItem], topics: [SummaryTopic]
+  ) -> [SummaryActionItem] {
+    guard !wholeSecondRanges.isEmpty else { return items }
+    let hidden = Set(topics.map(\.title)).subtracting(filterTopics(topics).map(\.title))
+    return items.filter { item in
+      !isExcluded(anchor: item.recordedAt) && !item.updates.contains { isExcluded(anchor: $0.anchor) }
+    }.map { item in
+      item.topicTitle.map(hidden.contains) == true ? item.replacingTopicTitle(nil) : item
+    }
+  }
+
+  package enum MarkedNoteExclusion {
+    case none, partial, full
+  }
+
+  /// 标记重点只记了按下的时刻，提炼的是它之前 75 秒，整段都在闲聊里才算闲聊。
+  package func exclusion(ofMarkPressedAt time: TimeInterval) -> MarkedNoteExclusion {
+    let end = time.rounded(.down)
+    let start = max(0, end - NotesWriter.markWindow)
+    if wholeSecondRanges.contains(where: { $0.lowerBound <= start && $0.upperBound >= end }) { return .full }
+    return wholeSecondRanges.contains { $0.lowerBound <= end && $0.upperBound >= start } ? .partial : .none
+  }
+
+  /// 补充记录：手写的不动，全在闲聊里的标记重点拿掉。
+  /// `forModel` 时，只有一部分在闲聊里的换成提炼失败那一行：说得出这一刻标了重点，带不出提炼的那句。
+  package func filterNotes(_ content: String, forModel: Bool) -> String {
+    guard !wholeSecondRanges.isEmpty else { return content }
+    return NotesWriter.mapMarks(in: content) { mark in
+      switch exclusion(ofMarkPressedAt: mark.seconds) {
+      case .none: mark.text
+      case .partial: forModel ? NotesWriter.failedMarkLine(mark.timestamp) : mark.text
+      case .full: nil
       }
-      return lower...upper
-    }.sorted {
+    }
+  }
+
+  /// 待认名的线索连同引文。没有时刻的，引文只在闲聊里出现过才拿掉。
+  func filterSuggestions(
+    _ suggestions: [SpeakerNameSuggestion], transcript: String
+  ) -> [SpeakerNameSuggestion] {
+    guard !wholeSecondRanges.isEmpty else { return suggestions }
+    let visible = filterTranscript(transcript)
+    return suggestions.filter { suggestion in
+      if suggestion.anchor?.seconds != nil { return !isExcluded(anchor: suggestion.anchor) }
+      return visible.contains(suggestion.evidenceQuote) || !transcript.contains(suggestion.evidenceQuote)
+    }
+  }
+
+  private func excludes(_ item: SummaryBlock) -> Bool {
+    if let source = item.source {
+      let times = source.lines.isEmpty ? [source.transcriptAnchor].compactMap { $0 } : source.lines.map(\.timestamp)
+      if times.contains(where: isExcluded(quoted:)) { return true }
+    }
+    return item.visualization.map(excludes) ?? false
+  }
+
+  /// 图的节点和边只有整秒，有一处在闲聊里就整张拿掉，不拆图。
+  private func excludes(_ visualization: SummaryVisualization) -> Bool {
+    visualization.flowSourceStarts.contains(where: isExcluded(second:))
+  }
+
+  private static func hasSource(_ item: SummaryBlock) -> Bool {
+    if let source = item.source, !source.lines.isEmpty || source.transcriptAnchor != nil { return true }
+    return item.visualization?.flowSourceStarts.isEmpty == false
+  }
+
+  private static func merged(
+    _ ranges: [ClosedRange<TimeInterval>]
+  ) -> [ClosedRange<TimeInterval>] {
+    let ordered = ranges.sorted {
       if $0.lowerBound != $1.lowerBound {
         return $0.lowerBound < $1.lowerBound
       }

@@ -2,26 +2,49 @@ import JustSaidCore
 import SwiftUI
 
 extension MeetingLibraryView {
-  /// 空库时整栏不画(ui-polish B-06):一列全是 0 的灰复选框什么都做不了，白占 290 点。
-  @ViewBuilder
+  /// 标题行钉在窗口顶带里，下面的条件自己滚动。
   var libraryFilterPanel: some View {
-    if !model.meetings.isEmpty { libraryFilterPanelContent }
+    VStack(spacing: 0) {
+      V1SecondaryPanelHeader(title: "筛选") {
+        if hasPanelFilters {
+          // 栏宽 216，带内边距的按钮会把「筛选」挤成两行。
+          Button("清除筛选") { clearLibraryFilters() }
+            .buttonStyle(.textAction)
+            .font(Tokens.V1.Text.label.font)
+            .foregroundStyle(Tokens.V1.Color.ink2)
+            .fixedSize()
+            .runtimeAccessibilityIdentifier("library.filters.clear")
+        }
+        Button {
+          showsFilterPanel = false
+        } label: {
+          Image(systemName: "sidebar.left")
+        }
+        .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
+        .help("收起筛选").accessibilityLabel("收起筛选")
+        .runtimeAccessibilityIdentifier("library.filters.collapse")
+      }
+      .padding(.horizontal, Tokens.V1.Space.sm)
+      if model.meetings.isEmpty { Spacer(minLength: 0) } else { libraryFilterSections }
+    }
+    .modifier(V1SecondaryPanelSurface())
+    .runtimeAccessibilityIdentifier("library.filters.panel")
   }
 
-  private var libraryFilterPanelContent: some View {
+  /// 收起后的入口，在首行最右端。图标加名字，免得和轨底同样图形的侧栏开关混淆。
+  var libraryFilterButton: some View {
+    Button { showsFilterPanel = true } label: { Label("筛选", systemImage: "sidebar.left") }
+      .buttonStyle(.v1Quiet)
+      .fixedSize()
+      // 没有框，让出自带的内距，字的右缘和列表对齐。
+      .padding(.trailing, -Tokens.V1.Space.sm)
+      .help("展开筛选")
+      .runtimeAccessibilityIdentifier("library.toolbar.filter")
+  }
+
+  private var libraryFilterSections: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 0) {
-        V1SecondaryPanelHeader(title: "筛选") {
-          Button {
-            showsFilterPanel = false
-            onFilterPanelVisibilityChange?(false)
-          } label: {
-            Image(systemName: "sidebar.left")
-          }
-          .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
-          .help("收起筛选").accessibilityLabel("收起筛选")
-          .runtimeAccessibilityIdentifier("library.filters.collapse")
-        }
         filterSectionTitle("状态")
         ForEach(LibraryQueueFilter.allCases.filter { $0 != .all }, id: \.rawValue) { lane in
           filterCheckRow(
@@ -49,6 +72,8 @@ extension MeetingLibraryView {
               })
           )
           .help(client)
+          .runtimeAccessibilityIdentifier("library.filter.client.\(client)")
+          .contextMenu { tagRowMenu(MeetingTag.clean(client).map { [.client($0)] } ?? []) }
         }
         if !model.meetings.isEmpty { filterSectionTitle("项目") }
         ForEach(Array(Set(model.meetings.map { $0.project ?? "未标注" })).sorted(), id: \.self) { project in
@@ -64,6 +89,8 @@ extension MeetingLibraryView {
               })
           )
           .help(project)
+          .runtimeAccessibilityIdentifier("library.filter.project.\(project)")
+          .contextMenu { tagRowMenu(projectTags(project)) }
         }
         filterSectionTitle("时间")
         // 设计稿这里是**四格分段**(今天 / 本周 / 本月 / 全部),不是下拉。
@@ -95,8 +122,28 @@ extension MeetingLibraryView {
       .padding(.horizontal, Tokens.V1.Space.sm)
       .padding(.bottom, Tokens.V1.Space.md)
     }
-    .modifier(V1SecondaryPanelSurface())
-    .runtimeAccessibilityIdentifier("library.filters.panel")
+  }
+
+  /// 「未标注」一行没有名字可改，不给菜单。
+  @ViewBuilder
+  private func tagRowMenu(_ tags: [MeetingTag]) -> some View {
+    if let tagRename, let name = tags.first?.name, name != MeetingTagRenameText.untagged {
+      let directory = todoPage?.tagDirectory ?? model.tagDirectory
+      MeetingTagRowMenu(session: tagRename, tags: tags) { tag in
+        switch tag {
+        case .client: directory.recordedClients().filter { $0 != tag.name }
+        case .project(_, let client): directory.recordedProjects(client: client).filter { $0 != tag.name }
+        }
+      }
+    }
+  }
+
+  /// 左栏这一行「项目」来自哪几个客户，没填客户的排最后。
+  private func projectTags(_ project: String) -> [MeetingTag] {
+    guard let name = MeetingTag.clean(project) else { return [] }
+    let owners = Set(model.meetings.filter { $0.project == project }.map { MeetingTag.clean($0.client) })
+    return owners.sorted { ($0 == nil ? 1 : 0, $0 ?? "") < ($1 == nil ? 1 : 0, $1 ?? "") }
+      .map { .project(name, client: $0) }
   }
 
   /// 组名与数量用同一档辅助文字。
@@ -121,86 +168,82 @@ extension MeetingLibraryView {
     } label: {
       HStack(spacing: Tokens.V1.Space.xs) {
         V1CheckboxMark(isOn: isOn.wrappedValue)
-        Text(title)
-          .lineLimit(1)
-        Spacer(minLength: Tokens.V1.Space.xs)
-        Text("\(count)")
-          .font(Tokens.V1.Text.meta.font)
-          .monospacedDigit()
+          .opacity(isEmpty ? Tokens.V1.Feedback.disabledOpacity : 1)
+        Group {
+          Text(title)
+            .lineLimit(1)
+          Spacer(minLength: Tokens.V1.Space.xs)
+          Text("\(count)")
+            .font(Tokens.V1.Text.meta.font)
+            .monospacedDigit()
+        }
+        .modifier(DisabledInk())
       }
     }
     .buttonStyle(V1SecondaryPanelRowStyle(selected: isOn.wrappedValue))
     .disabled(isEmpty)
-    .opacity(isEmpty ? Tokens.V1.Feedback.disabledOpacity : 1)
     .accessibilityAddTraits(isOn.wrappedValue ? [.isSelected] : [])
   }
 
-  /// 有没有生效的条件。没有时整行收起,不留空行。
-  private var hasActiveFilters: Bool {
+  /// 面板里有没有生效的条件。「只看这场」不在面板里，它的胶囊在搜索的计数行。
+  private var hasPanelFilters: Bool {
     model.filterSelection != LibraryFilterSelection() || model.queueFilter != .all
-      || searchMeetingFilter != nil
   }
 
+  /// 面板收起后才出：面板开着时同一条件已经看得到。
+  @ViewBuilder
   var libraryFilterChips: some View {
-    HStack(spacing: Tokens.V1.Space.xs) {
-      ScrollView(.horizontal) {
-        HStack(spacing: Tokens.V1.Space.xs) {
-          if model.effectiveQueueFilter != .all {
-            filterChip(model.effectiveQueueFilter.title) { model.queueFilter = .all }
-          }
-          ForEach(model.filterSelection.clients.sorted(), id: \.self) { client in
-            filterChip("客户：\(client)") { model.filterSelection.clients.remove(client) }
-          }
-          ForEach(model.filterSelection.projects.sorted(), id: \.self) { project in
-            filterChip("项目：\(project)") { model.filterSelection.projects.remove(project) }
-          }
-          if model.filterSelection.period != "全部" {
-            filterChip("时间：\(model.filterSelection.period)") { model.filterSelection.period = "全部" }
-          }
-          if let imported = model.filterSelection.source {
-            filterChip(imported ? "导入录音" : "本机录制") { model.filterSelection.source = nil }
-          }
-          if searchMeetingFilter != nil {
-            filterChip("只看这场") { searchMeetingFilter = nil }
+    if !showsFilterPanel, hasPanelFilters {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        ScrollView(.horizontal) {
+          HStack(spacing: Tokens.V1.Space.xs) {
+            if model.effectiveQueueFilter != .all {
+              filterChip(model.effectiveQueueFilter.title) { model.queueFilter = .all }
+            }
+            ForEach(model.filterSelection.clients.sorted(), id: \.self) { client in
+              filterChip("客户：\(client)") { model.filterSelection.clients.remove(client) }
+            }
+            ForEach(model.filterSelection.projects.sorted(), id: \.self) { project in
+              filterChip("项目：\(project)") { model.filterSelection.projects.remove(project) }
+            }
+            if model.filterSelection.period != "全部" {
+              filterChip("时间：\(model.filterSelection.period)") {
+                model.filterSelection.period = "全部"
+              }
+            }
+            if let imported = model.filterSelection.source {
+              filterChip(imported ? "导入录音" : "本机录制") { model.filterSelection.source = nil }
+            }
           }
         }
-      }
-      .scrollBounceBehavior(.basedOnSize)
-      if hasActiveFilters {
+        .scrollBounceBehavior(.basedOnSize)
         Button("清除筛选") { clearLibraryFilters() }
-          .buttonStyle(.v1Quiet)
+          .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
           .fixedSize()
+          .padding(.trailing, -Tokens.V1.Space.sm)
           .runtimeAccessibilityIdentifier("library.filters.clear")
       }
+      .padding(.horizontal, Tokens.V1.Size.pagePad)
+      .frame(height: Tokens.V1.Size.chipsRowHeight)
+      .runtimeAccessibilityIdentifier("library.filters.chips")
     }
-    // 设计稿 .chips:固定高 40、左右 24、下边线。原来只有左右内距,
-    // 结果和上面的分组行贴在一起(owner 2026-09-20 指出)。
-    .padding(.horizontal, Tokens.V1.Space.lg)
-    .frame(height: hasActiveFilters ? Tokens.V1.Size.chipsRowHeight : 0)
-    .opacity(hasActiveFilters ? 1 : 0)
-    .clipped()
-    .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule)
-        .frame(height: Tokens.V1.Size.controlRuleWidth)
-    }
-    .runtimeAccessibilityIdentifier("library.filters.chips")
   }
 
-  /// 胶囊行与搜索结果区的「清除筛选」共用。
+  /// 面板标题行、胶囊行、筛空和搜索结果区的「清除筛选」共用。
   func clearLibraryFilters() {
     model.filterSelection = .init()
     model.queueFilter = .all
     searchMeetingFilter = nil
   }
 
-  private func filterChip(_ title: String, clear: @escaping () -> Void) -> some View {
+  func filterChip(_ title: String, clear: @escaping () -> Void) -> some View {
     Button(action: clear) {
       HStack(spacing: Tokens.V1.Space.s2xs) {
         Text(title).lineLimit(1)
         Image(systemName: "xmark")
       }
     }
-    .buttonStyle(.v1Quiet)
+    .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
     .background(Tokens.V1.Color.paper2, in: Capsule())
   }
 }

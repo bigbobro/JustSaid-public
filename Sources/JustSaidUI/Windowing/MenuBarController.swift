@@ -68,12 +68,12 @@ public final class MenuBarController: NSObject {
     observeRecordingSession()
   }
 
-  /// 相位与整场暂停一变就重画图标。验证程序不装状态栏项,直接调它再读 `iconState`。
+  /// 相位、整场暂停、录音有没有存上一变就重画图标。验证程序不装状态栏项,直接调它再读 `iconState`。
   func observeRecordingSession() {
     cancellables.removeAll()
     refreshIcon()
     recordingSession.$phase
-      .combineLatest(recordingSession.$sleepPause)
+      .combineLatest(recordingSession.$sleepPause, recordingSession.$saveFailure)
       .receive(on: RunLoop.main)
       .sink { [weak self] _ in
         self?.refreshIcon()
@@ -83,11 +83,12 @@ public final class MenuBarController: NSObject {
 
   // MARK: - 图标
 
-  /// 图标此刻画的状态:空闲、在录、整场暂停。
+  /// 图标此刻画的状态:空闲、在录、整场暂停、两路都没存上。
   enum IconState: Equatable {
     case idle
     case recording
     case paused(tooltip: String)
+    case stopped(tooltip: String)
   }
 
   private(set) var iconState: IconState = .idle
@@ -99,6 +100,11 @@ public final class MenuBarController: NSObject {
   private var currentIconState: IconState {
     if recordingSession.phase == .recording, let pause = recordingSession.sleepPause {
       return .paused(tooltip: "JustSaid · \(pause.surfaceTitle)")
+    }
+    if recordingSession.phase == .recording, let failure = recordingSession.saveFailure,
+      failure.stoppedAt != nil
+    {
+      return .stopped(tooltip: "JustSaid · \(failure.noticeText)")
     }
     return isRecording ? .recording : .idle
   }
@@ -112,7 +118,7 @@ public final class MenuBarController: NSObject {
     switch state {
     case .idle: button.toolTip = "JustSaid"
     case .recording: button.toolTip = "JustSaid · 录制中"
-    case .paused(let tooltip): button.toolTip = tooltip
+    case .paused(let tooltip), .stopped(let tooltip): button.toolTip = tooltip
     }
   }
 
@@ -136,7 +142,7 @@ public final class MenuBarController: NSObject {
   }
 
   /// 声波 + 结论线的单色剪影(与应用图标同一形状语言);录制中在右上叠一枚实心点,
-  /// 整场暂停中同一位置、同一尺寸画两道竖杠的暂停字形。
+  /// 整场暂停中同一位置、同一尺寸画两道竖杠的暂停字形,两路都没存上时画感叹号。
   static func makeTemplateImage(state: IconState, marked: Bool) -> NSImage {
     let size = NSSize(width: 20, height: 18)
     // AppKit 头文件写明 drawingHandler 可能在任何线程、任何时候调用(NSImage.h)。显式 @Sendable,
@@ -186,6 +192,11 @@ public final class MenuBarController: NSObject {
             roundedRect: NSRect(x: x, y: 13.0, width: 1.6, height: 4.5), xRadius: 0.5, yRadius: 0.5
           ).fill()
         }
+      case .stopped:
+        NSBezierPath(
+          roundedRect: NSRect(x: 16.45, y: 14.7, width: 1.6, height: 3.1), xRadius: 0.5, yRadius: 0.5
+        ).fill()
+        NSBezierPath(ovalIn: NSRect(x: 16.35, y: 12.6, width: 1.8, height: 1.8)).fill()
       }
       return true
     }

@@ -3,9 +3,14 @@ import SwiftUI
 
 struct TodoEditorView: View {
   @ObservedObject var model: TodoPageModel
+  /// 行旁弹层里四边同距；右侧栏里第一行对齐窗口顶带的中线。
+  var inPopover = false
   var onOpenSource: (URL, TimeInterval?) -> Void = { _, _ in }
   @FocusState private var focused: Field?
   private enum Field: Hashable { case title, client, project, note }
+
+  /// 右侧栏内容离窗口顶的距离：第一行按钮 26 高，中线和顶带一致。
+  static let panelTopInset = (Tokens.V1.Size.barHeight - Tokens.V1.Size.controlSm) / 2
 
   private var size: V1FormSize { model.isCreating ? .regular : .compact }
 
@@ -13,7 +18,6 @@ struct TodoEditorView: View {
     Group {
       if model.isCreating { creating } else { editing }
     }
-    .background(Tokens.V1.Color.panel)
     .onAppear { applyRequestedFocus() }
     .onChange(of: model.editorFocus) { _, _ in applyRequestedFocus() }
     .onChange(of: model.editorFocusRequest) { _, _ in applyRequestedFocus() }
@@ -27,20 +31,15 @@ struct TodoEditorView: View {
   /// 新增与会议「加入待办」是同一个表单（TodoComposeForm），这里只给顶栏和确认条。
   private var creating: some View {
     VStack(spacing: 0) {
-      HStack(spacing: Tokens.V1.Space.sm) {
-        Text("新增待办")
-          .font(Tokens.V1.Text.barTitle.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
-        Spacer()
-        Button {
-          model.cancelCreate()
-        } label: {
-          Image(systemName: "xmark")
-        }
-        .buttonStyle(.v1Icon).help("取消 Esc").accessibilityLabel("取消新增待办")
-      }
-      .padding(.horizontal, Tokens.V1.Space.md)
-      .frame(height: Tokens.V1.Size.barHeight)
+      Text("新增待办")
+        .font(Tokens.V1.Text.title.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .accessibilityAddTraits(.isHeader)
+        .allowsHitTesting(false)
+        .padding(.horizontal, Tokens.V1.Space.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: Tokens.V1.Size.barHeight)
+        .background { WindowDragArea() }
       .overlay(alignment: .bottom) {
         Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
       }
@@ -67,21 +66,19 @@ struct TodoEditorView: View {
     .onExitCommand { model.cancelCreate() }
   }
 
-  /// 已有待办：自动保存、左标签右值，属性收在与新增同款的「执行与归属」组里。
+  /// 已有待办：自动保存、左标签右值。不套卡片，标题、属性、备注、原话之间靠留白分开。
   private var editing: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-        // 来源只在最后的原话卡里说，标题下不再写「来源：」（ui-polish C-07）。
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+        // 来源只在最后的原话里说，标题下不再写「来源：」（ui-polish C-07）。
         titleHeader
-        TodoComposeGroup("执行与归属") {
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-            property("负责人") { assignee }
-            property("截止") { deadline }
-            property("优先级") { priority }
-            property("客户") { client }
-            property("项目") { project }
-          }.runtimeAccessibilityIdentifier("todos.editor.properties")
-        }
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+          property("负责人") { assignee }
+          property("截止") { deadline }
+          property("优先级") { priority }
+          property("客户") { client }
+          property("项目") { project }
+        }.runtimeAccessibilityIdentifier("todos.editor.properties")
         TodoComposeField("备注") { note }
           .runtimeAccessibilityIdentifier("todos.editor.property.备注")
         if let error = model.editor?.error {
@@ -95,7 +92,9 @@ struct TodoEditorView: View {
           onOpenSource: onOpenSource)
       }
       .font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink)
-      .padding(Tokens.V1.Space.md)
+      .padding([.horizontal, .bottom], Tokens.V1.Space.md)
+      .padding(.top, inPopover ? Tokens.V1.Space.md : Self.panelTopInset)
+      .blocksWindowDrag()
     }
   }
 
@@ -105,12 +104,9 @@ struct TodoEditorView: View {
       identifier: "todos.editor.priority"
     ) {
       ForEach([TodoPriority.high, .normal, .low], id: \.self) { priority in
-        Button {
+        MenuChoice(TodoText.priorityPhrase(priority), isCurrent: model.editor?.priority == priority) {
           model.updateEditor { $0.priority = priority }
           model.saveExistingEditor()
-        } label: {
-          menuOption(
-            TodoText.priorityPhrase(priority), selected: model.editor?.priority == priority)
         }
       }
     }.accessibilityLabel("优先级")
@@ -197,11 +193,6 @@ struct TodoEditorView: View {
       focusRequest: model.editorFocusRequest, warnsPending: true, onCommit: model.saveExistingEditor)
   }
 
-  @ViewBuilder
-  private func menuOption(_ title: String, selected: Bool) -> some View {
-    if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
-  }
-
   private var due: Binding<TodoDue> {
     Binding(
       get: {
@@ -233,7 +224,7 @@ struct TodoEditorView: View {
 
   private func applyRequestedFocus() {
     switch model.editorFocus {
-    case .title: if !model.isCreating { focused = .title }
+    case .title: if !model.isCreating { focusNextTurn { focused = .title } }
     case .assignee, .due, nil: break
     }
   }

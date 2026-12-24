@@ -1,6 +1,25 @@
 import JustSaidCore
 import SwiftUI
 
+/// 首页起会卡动作列里的大按钮：「开始记录」「返回会议」「下载并安装」「重新下载并修复」。
+struct HomeEntryButton: View {
+  let title: String
+  var systemImage: String?
+  let action: () -> Void
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        if let systemImage { Image(systemName: systemImage).accessibilityHidden(true) }
+        Text(title)
+      }
+      .frame(maxWidth: .infinity)
+    }
+    .buttonStyle(
+      V1ButtonStyle.v1Primary.height(Tokens.V1.Size.homeEntryButton).labelFont(Tokens.V1.Text.title.font))
+  }
+}
+
 /// Compact projection of the existing preparation state machine, without a second task owner.
 public struct HomeModelPreparationView: View {
   @ObservedObject var manager: LocalModelAssetManager
@@ -24,7 +43,7 @@ public struct HomeModelPreparationView: View {
   }
 
   public var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       if let error = manager.configurationError {
         Text(error).foregroundStyle(Tokens.V1.Color.warn)
       } else {
@@ -43,64 +62,67 @@ public struct HomeModelPreparationView: View {
               .lineLimit(1)
               .runtimeAccessibilityIdentifier("home.models.bytes")
             }
+          }
+          HStack(spacing: Tokens.V1.Space.s2xs) {
+            if case .downloading(_, let received, let total) = phase, let total, total > 0 {
+              SettingsProgressBar(fraction: Double(received) / Double(total))
+                .runtimeAccessibilityIdentifier("home.models.progress")
+            } else {
+              ProgressView().controlSize(.small)
+                .runtimeAccessibilityIdentifier("home.models.progress")
+              Spacer(minLength: 0)
+            }
             Button("取消") { manager.cancelActivePreparation() }
               .buttonStyle(.v1Quiet)
+              // 字的右缘和下面按钮的右缘对齐。
+              .padding(.trailing, -Tokens.V1.Space.sm)
               .runtimeAccessibilityIdentifier("home.models.cancel")
           }
-          if case .downloading(_, let received, let total) = phase, let total, total > 0 {
-            ProgressView(value: min(1, Double(received) / Double(total)))
-              .runtimeAccessibilityIdentifier("home.models.progress")
-          } else {
-            ProgressView().controlSize(.small)
-              .runtimeAccessibilityIdentifier("home.models.progress")
-          }
         case .failed(_, _, let reason, let retryable):
-          HStack(spacing: Tokens.V1.Space.xs) {
-            Text(reason).foregroundStyle(Tokens.V1.Color.warn).lineLimit(2).help(reason)
-            if !retryable, let onOpenSettings {
-              Spacer(minLength: 0)
-              Button("打开设置", action: onOpenSettings).buttonStyle(.v1Outline)
-                .runtimeAccessibilityIdentifier("home.models.open-settings")
-            }
-          }
+          Text(reason).foregroundStyle(Tokens.V1.Color.warn).lineLimit(2).help(reason)
+            .fixedSize(horizontal: false, vertical: true)
           if retryable {
-            Button("重试", action: prepare).buttonStyle(.v1Outline)
+            secondaryButton("重试", action: prepare)
               .runtimeAccessibilityIdentifier("home.models.retry")
+          } else if let onOpenSettings {
+            secondaryButton("打开设置", action: onOpenSettings)
+              .runtimeAccessibilityIdentifier("home.models.open-settings")
           }
         case .idle:
           if snapshot?.isReady == true {
-            // 和首页那颗「开始记录」同一个槽位、同一个规格(主入口档:墨青实底、44 高、撑满卡宽)。
-            // 同一个位置出现过 48 / 36 / 28 三种高度,这里不再自己定。
-            Button(action: onStart) {
-              Label("开始记录", systemImage: "waveform")
-                .labelStyle(.titleAndIcon)
-                .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(V1ButtonStyle.v1Entry)
-            .help("开始记录  ⌘R")
-            .runtimeAccessibilityIdentifier("home.start-recording")
+            HomeEntryButton(title: "开始记录", action: onStart)
+              .help("开始记录  ⌘R")
+              .runtimeAccessibilityIdentifier("home.start-recording")
           } else if snapshot == nil || snapshot?.status == .checking {
             HStack(spacing: Tokens.V1.Space.xs) {
               ProgressView().controlSize(.small)
               Text("正在检查本机模型")
             }
+            .frame(height: Tokens.V1.Size.homeEntryButton)
           } else {
             // 第一次装时先说装的是什么、多大(取清单里的实际下载量,不写死),只需一次(ui-polish D-18)。
             if !repairNeeded, let bytes = snapshot?.missingDownloadBytes, bytes > 0 {
-              Text("开会前要先下载本机识别模型（\(LocalModelByteDisplay.size(bytes))），只需一次。")
+              // 不换行空格：数字和单位不拆到两行。
+              let size = LocalModelByteDisplay.size(bytes).replacingOccurrences(of: " ", with: "\u{a0}")
+              Text("开会前要先下载本机识别模型（\(size)），只需一次。")
                 .foregroundStyle(Tokens.V1.Color.ink3)
                 .fixedSize(horizontal: false, vertical: true)
                 .runtimeAccessibilityIdentifier("home.models.download-note")
             }
-            Button(repairNeeded ? "重新下载并修复" : "下载并安装", action: prepare)
-              .buttonStyle(.v1Outline)
+            HomeEntryButton(title: repairNeeded ? "重新下载并修复" : "下载并安装", action: prepare)
               .runtimeAccessibilityIdentifier("home.models.download")
           }
         }
       }
     }
     .font(Tokens.V1.Text.meta.font)
+    .frame(maxWidth: .infinity, alignment: .leading)
     .runtimeAccessibilityIdentifier("home.models")
+  }
+
+  private func secondaryButton(_ title: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) { Text(title).frame(maxWidth: .infinity) }
+      .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.homeField))
   }
 
   private var repairNeeded: Bool {

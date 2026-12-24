@@ -17,7 +17,11 @@ final class MeetingPromptPanelController {
   private(set) var prompt: MeetingPrompt?
   /// 暂停提问(合盖醒来、主动暂停)。同一时刻只显示一种,它排在最前。
   private(set) var sleepPrompt: PausePrompt?
-  private var isShowingAny: Bool { prompt != nil || sleepPrompt != nil }
+  /// 录音没存上那一句。在场时排在暂停提问前面,录音结束才收起。
+  private(set) var saveFailureText: String?
+  private var isShowingAny: Bool {
+    prompt != nil || sleepPrompt != nil || saveFailureText != nil
+  }
   private(set) var isStackedBelowStrongAlert = false
   private var iconCache: [String: NSImage] = [:]
   private(set) lazy var panel: NSPanel = makePanel()
@@ -65,10 +69,15 @@ final class MeetingPromptPanelController {
     model.onScopeDismiss = { [weak controller] in controller?.dismissScopeNotice() }
   }
 
-  func apply(prompt: MeetingPrompt?, sleepPrompt: PausePrompt? = nil, belowStrongAlert: Bool) {
+  func apply(
+    prompt: MeetingPrompt?, sleepPrompt: PausePrompt? = nil, saveFailureText: String? = nil,
+    belowStrongAlert: Bool
+  ) {
     self.prompt = prompt
     self.sleepPrompt = sleepPrompt
+    self.saveFailureText = saveFailureText
     isStackedBelowStrongAlert = belowStrongAlert
+    model.saveFailureText = saveFailureText
     model.sleepPrompt = sleepPrompt
     model.prompt = sleepPrompt == nil ? prompt : nil
     if let prompt, sleepPrompt == nil {
@@ -98,6 +107,8 @@ final class MeetingPromptPanelController {
   func invalidate() {
     prompt = nil
     sleepPrompt = nil
+    saveFailureText = nil
+    model.saveFailureText = nil
     model.prompt = nil
     model.sleepPrompt = nil
     if isLoaded { panel.orderOut(nil) }

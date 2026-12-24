@@ -412,10 +412,12 @@ struct OriginalQuotePlayerBar: View {
       }
       .font(Tokens.V1.Text.meta.font)
       .tint(Tokens.V1.Color.accent)
-      .padding(.horizontal, Tokens.V1.Space.sm)
-      .padding(.vertical, Tokens.V1.Space.xs)
+      .padding(.horizontal, Tokens.V1.Size.pagePad)
+      .frame(height: Tokens.V1.Space.s2xl)
       .background(Tokens.V1.Color.paper2)
-      .overlay(alignment: .bottom) { Divider() }
+      .overlay(alignment: .bottom) {
+        Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      }
       .runtimeAccessibilityIdentifier("original-quote.player")
       .onDisappear { preview = nil }
     }
@@ -427,7 +429,8 @@ struct OriginalQuotePlayerBar: View {
 
   private func controls(skips: Bool) -> some View {
     HStack(spacing: Tokens.V1.Space.xs) {
-      if skips { skip(-10) }
+      // 图标左缘和正文对齐，按钮的内边距让到外面。
+      if skips { skip(-10).padding(.leading, -Tokens.V1.Space.sm) }
       Button { paused ? playback.resume() : playback.pause() } label: {
         Image(systemName: paused ? "play.fill" : "pause.fill")
           .frame(width: Tokens.V1.Size.control, height: Tokens.V1.Size.control)
@@ -484,55 +487,80 @@ struct OriginalQuotePlayerBar: View {
   }
 }
 
+/// 当前核对的人说过的每一句，点了只听这一句。自己不滚，由所在的滚动区照 `onPlaying` 滚到正在播的那句。
 struct SpeakerPlaybackLines: View {
   @Environment(\.originalQuoteContext) private var context
-  let rows: [TranscriptDisplayRow]
-  let label: String
+  let lines: [TranscriptSpeechLine]
+  /// 和正文句旁按钮同一张权限表，逐句查，不为每一行重扫全场。
+  let permissions: OriginalQuoteLinePermissions
+  var onPlaying: (String) -> Void = { _ in }
 
   var body: some View {
     if let context {
-      let timeline = context.timeline()
-      let lines = rows.compactMap { row -> TranscriptSpeechLine? in
-        guard case .speech(let line) = row, line.originalSpeaker == label else { return nil }
-        return line
-      }
-      ScrollView {
-        LazyVStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          ForEach(lines, id: \.overrideKey) { line in
-            SpeakerPlaybackRow(context: context, timeline: timeline, line: line)
-          }
+      LazyVStack(alignment: .leading, spacing: .zero) {
+        ForEach(lines, id: \.overrideKey) { line in
+          SpeakerPlaybackRow(context: context, permissions: permissions, line: line)
         }
       }
-      .frame(maxHeight: Tokens.V1.Size.meetingPlaybackListMaxHeight)
-      .font(Tokens.V1.Text.meta.font)
+      .padding(.horizontal, Tokens.V1.Space.xs)
+      .padding(.bottom, Tokens.V1.Space.xs)
+      // 换句才来一次，不跟着每 0.1 秒的进度走。
+      .onReceive(context.playback.$currentLineKey) { key in
+        guard let key, lines.contains(where: { $0.overrideKey == key }) else { return }
+        onPlaying(key)
+      }
     }
   }
 }
 
-/// 让 LazyVStack 只为进入视口的发言计算回听权限。
+/// 让 LazyVStack 只为进入视口的发言查回听权限。
 private struct SpeakerPlaybackRow: View {
   let context: OriginalQuoteContext
-  let timeline: OriginalQuoteTimeline
+  let permissions: OriginalQuoteLinePermissions
   let line: TranscriptSpeechLine
+  @Environment(\.meetingClockUsesHours) private var usesHours
+  @State private var isPlaying = false
+  @State private var isHovering = false
 
   var body: some View {
-    if case .located(let hit) = timeline.locate(TranscriptAnchor(timecode: line.timestamp)), hit.canListen {
-      Button { context.listen(line, single: true) } label: {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-          HStack {
-            Image(systemName: "play.fill")
-            Text(line.timestamp).font(Tokens.V1.Text.timecode.font)
-            Spacer()
-            Text("只听这句")
+    if let seconds = TranscriptAnchor(timecode: line.timestamp).seconds, permissions.canListenToLine(at: seconds) {
+      VStack(alignment: .leading, spacing: .zero) {
+        Rectangle().fill(Tokens.V1.Color.rule)
+          .frame(height: Tokens.V1.Size.controlRuleWidth)
+          .padding(.horizontal, Tokens.V1.Space.xs)
+        Button { context.listen(line, single: true) } label: {
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+            HStack(spacing: Tokens.V1.Space.xs) {
+              Image(systemName: isPlaying ? "waveform" : "play.fill")
+                .font(Tokens.V1.Text.micro.font)
+                .frame(width: Tokens.V1.Space.md)
+              Text(MeetingClock.label(timecode: line.timestamp, usesHours: usesHours))
+                .font(Tokens.V1.Text.timecode.font)
+              Spacer(minLength: .zero)
+              Text("只听这句").font(Tokens.V1.Text.meta.font)
+            }
+            .foregroundStyle(Tokens.V1.Color.accent)
+            Text(line.text)
+              .font(Tokens.V1.Text.action.font)
+              .foregroundStyle(Tokens.V1.Color.content)
+              .lineLimit(2)
+              .multilineTextAlignment(.leading)
           }
-          .foregroundStyle(Tokens.V1.Color.accent)
-          Text(line.text).lineLimit(2).multilineTextAlignment(.leading)
+          .padding(Tokens.V1.Space.xs)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(
+            isPlaying ? Tokens.V1.Color.accentSoft : isHovering ? V1SecondaryPanelRowSurface.hoverFill : .clear,
+            in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+          )
+          .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
+        .buttonStyle(.plain)
+        .onHover { isHovering = $0 }
+        .accessibilityAddTraits(isPlaying ? .isSelected : [])
+        .runtimeAccessibilityIdentifier(
+          "playback.review.\(line.index)", probeLabel: isPlaying ? "playing" : nil)
       }
-      .buttonStyle(.plain)
-      .runtimeAccessibilityIdentifier("playback.review.\(line.index)")
-      Divider()
+      .onReceive(context.playback.$currentLineKey) { isPlaying = $0 == line.overrideKey }
     }
   }
 }

@@ -6,8 +6,11 @@ public enum MeetingDiagnosticsExportError: LocalizedError, Sendable {
   case sourceIsSymlink
   case metadataUnreadable
   case invalidMeetingDirectory
-  case stagingFailed(String)
+  /// 带着原来的错误，界面自己写中文原因。
+  case stagingFailed(any Error)
   case archiveFailed(Int32)
+
+  public static let stagingPrefix = "本场诊断包暂时无法生成："
 
   public var errorDescription: String? {
     switch self {
@@ -19,8 +22,8 @@ public enum MeetingDiagnosticsExportError: LocalizedError, Sendable {
       return "这场会议的结构化诊断记录无法读取"
     case .invalidMeetingDirectory:
       return "无效的会议目录"
-    case .stagingFailed(let detail):
-      return "本场诊断包暂时无法生成：" + detail
+    case .stagingFailed(let underlying):
+      return Self.stagingPrefix + DiagnosticSanitizer.summary(underlying.localizedDescription)
     case .archiveFailed(let status):
       return "本场诊断包压缩失败（ditto " + String(status) + "）"
     }
@@ -223,8 +226,7 @@ public struct MeetingDiagnosticsPackageExporter: @unchecked Sendable {
         meetingHash: meetingHash,
         error: error
       )
-      throw MeetingDiagnosticsExportError.stagingFailed(
-        DiagnosticSanitizer.summary(error.localizedDescription))
+      throw MeetingDiagnosticsExportError.stagingFailed(error)
     }
   }
 

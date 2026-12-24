@@ -61,189 +61,73 @@ struct SummaryWidgetContainer<Content: View>: View {
   }
 }
 
-/// steps 部件：横排流程箱 + 细线尖角连接（ui-spec §3.8：不用字符“→”）。
+private struct IsOnPanelKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+extension EnvironmentValues {
+  /// 部件画在辅助栏的浅底上，不在纸面上。
+  var isOnPanel: Bool {
+    get { self[IsOnPanelKey.self] }
+    set { self[IsOnPanelKey.self] = newValue }
+  }
+}
+
+/// steps 部件：一律竖排，序号圈、标题、说明、待核和时码。前置条件那一步整行浅底。
 struct StepsWidgetView: View {
   let title: String
   let items: [SummaryStepItem]
   var onJumpToTranscript: ((TimeInterval) -> Void)?
-  @Environment(\.textScale) private var textScale
 
   var body: some View {
     SummaryWidgetContainer(title: title, kind: .steps) {
-      if items.count <= 4 {
-        // 少量步骤先把卡片等分到所在列；最小详情宽度仍放不下时改为纵向堆叠，
-        // 确保窄窗完整展示正文而不是裁切或强迫用户横向寻找下一张卡。
-        ViewThatFits(in: .horizontal) {
-          stepsTrack(expandsToFit: true)
-          verticalStepsTrack
-        }
-      } else {
-        HorizontalOverflowViewport(identifier: "summary.widget.steps.overflow") {
-          stepsTrack(expandsToFit: false)
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+          StepRow(number: index + 1, item: item, onJumpToTranscript: onJumpToTranscript)
         }
       }
     }
-  }
-
-  @ViewBuilder
-  private func stepsTrack(expandsToFit: Bool) -> some View {
-    if expandsToFit {
-      StepsHorizontalLayout(itemCount: items.count, minimumCardWidth: 8 * textScale.size(Tokens.V1.Text.strong.size)) {
-        stepsTrackContent(expandsToFit: true)
-      }
-      .frame(maxWidth: .infinity, alignment: .leading)
-    } else {
-      HStack(alignment: .top, spacing: 0) {
-        stepsTrackContent(expandsToFit: false)
-      }
-    }
-  }
-
-  @ViewBuilder
-  private func stepsTrackContent(expandsToFit: Bool) -> some View {
-    ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-      if index > 0 {
-        StepConnector()
-      }
-      StepBox(
-        item: item,
-        expandsToFit: expandsToFit,
-        onJumpToTranscript: onJumpToTranscript
-      )
-    }
-  }
-
-  private var verticalStepsTrack: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-        if index > 0 {
-          StepConnector(vertical: true).padding(.leading, Tokens.V1.Space.sm)
-        }
-        StepBox(
-          item: item,
-          expandsToFit: true,
-          onJumpToTranscript: onJumpToTranscript
-        )
-      }
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
-/// 宽度自适应的横向 steps 轨道。`ViewThatFits` 需要一个有确定最小宽度的
-/// 首选项，普通 HStack 的无限宽 frame 会被误判为永远不适配；这个 Layout
-/// 在有限提案下直接把卡片分配到可用宽度，只有小于最小卡宽时才让外层选择纵向形态。
-private struct StepsHorizontalLayout: Layout {
-  let itemCount: Int
-  let minimumCardWidth: CGFloat
-  private let connectorWidth = Tokens.V1.Space.md
-
-  func sizeThatFits(
-    proposal: ProposedViewSize,
-    subviews: Subviews,
-    cache: inout ()
-  ) -> CGSize {
-    let layout = metrics(proposedWidth: proposal.width, subviews: subviews)
-    return layout.size
-  }
-
-  func placeSubviews(
-    in bounds: CGRect,
-    proposal: ProposedViewSize,
-    subviews: Subviews,
-    cache: inout ()
-  ) {
-    let layout = metrics(proposedWidth: bounds.width, subviews: subviews)
-    var x = bounds.minX
-    for (index, subview) in subviews.enumerated() {
-      let width = index.isMultiple(of: 2) ? layout.cardWidth : connectorWidth
-      let childSize = subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
-      subview.place(
-        at: CGPoint(
-          x: x,
-          y: bounds.minY + max(0, (bounds.height - childSize.height) / 2)
-        ),
-        anchor: .topLeading,
-        proposal: ProposedViewSize(width: width, height: nil)
-      )
-      x += width
-    }
-  }
-
-  private func metrics(
-    proposedWidth: CGFloat?,
-    subviews: Subviews
-  ) -> (size: CGSize, cardWidth: CGFloat) {
-    let count = max(0, itemCount)
-    guard count > 0 else { return (CGSize.zero, 0) }
-    let connectorCount = max(0, count - 1)
-    let minimumWidth =
-      CGFloat(count) * minimumCardWidth
-      + CGFloat(connectorCount) * connectorWidth
-    let availableWidth = proposedWidth.flatMap { $0.isFinite ? $0 : nil } ?? minimumWidth
-    let totalWidth = max(minimumWidth, availableWidth)
-    let cardWidth = (totalWidth - CGFloat(connectorCount) * connectorWidth) / CGFloat(count)
-
-    var height: CGFloat = 0
-    for (index, subview) in subviews.enumerated() {
-      let width = index.isMultiple(of: 2) ? cardWidth : connectorWidth
-      height = max(
-        height,
-        subview.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
-      )
-    }
-    return (CGSize(width: totalWidth, height: height), cardWidth)
-  }
-}
-
-private struct StepBox: View {
+private struct StepRow: View {
+  let number: Int
   let item: SummaryStepItem
-  let expandsToFit: Bool
   let onJumpToTranscript: ((TimeInterval) -> Void)?
   @Environment(\.textScale) private var textScale
+  @Environment(\.isOnPanel) private var isOnPanel
 
   var body: some View {
-    Group {
-      if expandsToFit {
-        cardContent
-          .frame(maxWidth: .infinity, alignment: .leading)
-      } else {
-        // 溢出轨道内使用确定宽度，正文才会在卡片内部换行，而不是按理想宽度测量后被截断。
-        cardContent
-          .frame(width: 12 * textScale.size(Tokens.V1.Text.body.size), alignment: .leading)
+    let titleSize = textScale.size(Tokens.V1.Text.strong.size)
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+      RecapTopicNumber(number: number, phase: .upcoming)
+        .firstLineBullet(fontSize: titleSize)
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        Text(item.title)
+          .readingText(Tokens.V1.Text.strong, size: titleSize)
+          .foregroundStyle(Tokens.V1.Color.ink)
+          .fixedSize(horizontal: false, vertical: true)
+        Text(item.detail)
+          .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .fixedSize(horizontal: false, vertical: true)
+          .runtimeAccessibilityIdentifier("summary.widget.steps.body.\(item.id.uuidString)")
+        EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .padding(.vertical, Tokens.V1.Space.s2xs)
+    // 前置是前提条件,不是要处理的事:中性浅底,不用警示色(ui-polish A-11)。底伸出左右 8，字不缩进。
+    .background {
+      if item.isPrerequisite {
+        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+          .fill(isOnPanel ? Tokens.V1.Color.scrim : Tokens.V1.Color.paper2)
+          .padding(.horizontal, -Tokens.V1.Space.xs)
       }
     }
-    // 前置是前提条件,不是要处理的事:中性浅底,不用警示色(ui-polish A-11)。
-    .background(
-      item.isPrerequisite ? Tokens.V1.Color.paper2 : Tokens.V1.Color.raised
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-        .stroke(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-    )
-    .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
       item.isPrerequisite ? "前置条件：\(item.title)，\(item.detail)" : "\(item.title)，\(item.detail)")
-  }
-
-  private var cardContent: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      Text(item.title)
-        .readingText(Tokens.V1.Text.strong, size: textScale.size(Tokens.V1.Text.strong.size))
-        .foregroundStyle(Tokens.V1.Color.ink)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-      Text(item.detail)
-        .readingText(Tokens.V1.Text.meta, size: textScale.size(Tokens.V1.Text.meta.size))
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .runtimeAccessibilityIdentifier("summary.widget.steps.body.\(item.id.uuidString)")
-      EvidenceMarkLine(mark: item.evidence, anchor: item.anchor, onJump: onJumpToTranscript)
-    }
-    .padding(.horizontal, Tokens.V1.Space.xs)
-    .padding(.vertical, Tokens.V1.Space.xs)
   }
 }
 
@@ -283,7 +167,9 @@ struct TableWidgetView: View {
           }
         }
         Divider().gridCellColumns(max(table.headers.count, 1))
-        ForEach(table.rows) { row in
+        ForEach(Array(table.rows.enumerated()), id: \.element.id) { index, row in
+          // 最后一行下面不画线：下一块自己有上边线，两条线会紧挨着。
+          if index > 0 { Divider().gridCellColumns(max(table.headers.count, 1)) }
           GridRow {
             ForEach(Array(row.cells.enumerated()), id: \.offset) { index, cell in
               VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
@@ -308,7 +194,6 @@ struct TableWidgetView: View {
               .padding(.vertical, Tokens.V1.Space.s2xs)
             }
           }
-          Divider().gridCellColumns(max(table.headers.count, 1))
         }
       }
     }
@@ -1459,12 +1344,21 @@ private struct FlowNodeBoxView: View {
 }
 
 extension SummaryVisualization {
-  @ViewBuilder
   @MainActor
   package func makeView(
     onJumpToTranscript: ((TimeInterval) -> Void)? = nil
   ) -> some View {
-    switch self {
+    SummaryVisualizationView(visualization: self, onJumpToTranscript: onJumpToTranscript)
+  }
+}
+
+private struct SummaryVisualizationView: View {
+  let visualization: SummaryVisualization
+  let onJumpToTranscript: ((TimeInterval) -> Void)?
+  @Environment(\.liveReferenceNames) private var names
+
+  var body: some View {
+    switch visualization.renderingSpeakers(names) {
     case .steps(let title, let items):
       StepsWidgetView(
         title: title,
@@ -1506,6 +1400,7 @@ extension SummaryVisualization {
         title: title,
         nodes: nodes,
         edges: edges,
+        source: visualization,
         onJumpToTranscript: onJumpToTranscript
       )
     }

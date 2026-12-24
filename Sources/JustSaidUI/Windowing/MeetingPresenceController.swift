@@ -54,6 +54,9 @@ public final class MeetingPresenceController: ObservableObject {
   /// 会议检测给的提醒与暂停提问各存一份,胶囊上同一时刻只显示一种,暂停提问排在最前。
   private var detectionPrompt: MeetingPrompt?
   private var pausePrompt: PausePrompt?
+  private var saveFailure: RecordingSaveFailure?
+  /// 胶囊点过「知道了」时坏了几路。只坏一路时收起过,后来两路都坏再出一次。
+  private var acknowledgedLostLegs = 0
   private(set) weak var recordingSession: RecordingSession?
   private weak var mainWindow: NSWindow?
   private let sound: NameAlertSoundPlaying
@@ -138,6 +141,9 @@ public final class MeetingPresenceController: ObservableObject {
       }
   }
 
+  /// 胶囊上「录音没存上」的「结束会议」交给协调者,和结束提醒同一条路。
+  func bindSaveFailureEnd(_ end: @escaping () -> Void) { promptPanel.model.onSaveFailureEnd = end }
+
   /// 小窗暂停带「继续记录」交给协调者(`resumePausedMeeting(origin: .overlay)`),继续进行中按钮不可点。
   func bindRecordingResume(_ resume: @escaping () -> Void, isResuming: AnyPublisher<Bool, Never>) {
     resumeRecording = resume
@@ -149,6 +155,9 @@ public final class MeetingPresenceController: ObservableObject {
   private func applyPrompt() {
     promptPanel.apply(
       prompt: detectionPrompt, sleepPrompt: pausePrompt,
+      saveFailureText: saveFailure.flatMap {
+        $0.starts.count > acknowledgedLostLegs ? $0.capsuleText : nil
+      },
       belowStrongAlert: surface == .strongAlert)
   }
 
@@ -270,7 +279,7 @@ public final class MeetingPresenceController: ObservableObject {
     if let directory = recordingSession.currentMeetingDirectory {
       summaryFeed.attach(meetingDirectory: directory)
     }
-    overlayModel.update(from: summaryFeed.now)
+    overlayModel.update(from: summaryFeed.now, names: recordingSession.voiceprintReferences)
     overlayModel.isMicrophonePaused = recordingSession.isMicrophonePaused
     overlayModel.meetingClock = { [weak recordingSession] date in
       recordingSession?.meetingElapsed(at: date) ?? 0
@@ -316,17 +325,38 @@ public final class MeetingPresenceController: ObservableObject {
         summaryFeed?.ingest(segments, speakerLabels: labels)
       }
       .store(in: &cancellables)
-    summaryFeed.objectWillChange
+    // 小结没变、只是填了或撤了昵称，悬浮窗也要跟着换。
+    summaryFeed.objectWillChange.map { _ in }
+      .merge(with: recordingSession.$liveVoiceprintNames.dropFirst().removeDuplicates().map { _ in })
       .receive(on: DispatchQueue.main)
-      .sink { [weak self, weak summaryFeed] _ in
+      .sink { [weak self, weak summaryFeed, weak recordingSession] _ in
         guard let self, let summaryFeed else { return }
-        self.overlayModel.update(from: summaryFeed.now)
+        self.overlayModel.update(from: summaryFeed.now, names: recordingSession?.voiceprintReferences ?? [:])
       }
       .store(in: &cancellables)
     recordingSession.$isMicrophonePaused
       .removeDuplicates()
       .sink { [weak self] paused in
         self?.overlayModel.isMicrophonePaused = paused
+      }
+      .store(in: &cancellables)
+    // 录音没存上:胶囊不分主窗前后台,点「知道了」或录音结束才收起。
+    promptPanel.model.onSaveFailureAcknowledge = { [weak self] in
+      guard let self, let saveFailure = self.saveFailure else { return }
+      self.acknowledgedLostLegs = saveFailure.starts.count
+      self.applyPrompt()
+    }
+    recordingSession.$saveFailure
+      .combineLatest(recordingSession.$phase)
+      .map { failure, phase in phase == .recording ? failure : nil }
+      .removeDuplicates()
+      .sink { [weak self] failure in
+        guard let self, self.saveFailure != failure else { return }
+        self.saveFailure = failure
+        if failure == nil { self.acknowledgedLostLegs = 0 }
+        self.applyPrompt()
+        self.overlayModel.saveFailure = failure
+        self.recompute()
       }
       .store(in: &cancellables)
     // 整场暂停只在录音相位内有意义(与轨上录制块同一判定)。
@@ -405,7 +435,7 @@ public final class MeetingPresenceController: ObservableObject {
     }
     panels.apply(
       surface: next, isPending: hasPending, isRecording: isRecording,
-      isRecordingPaused: isRecordingPaused)
+      isRecordingPaused: isRecordingPaused, isRecordingStopped: saveFailure?.stoppedAt != nil)
     promptPanel.restack(belowStrongAlert: next == .strongAlert)
   }
 }

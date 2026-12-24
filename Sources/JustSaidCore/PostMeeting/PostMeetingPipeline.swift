@@ -626,7 +626,8 @@ public struct PostMeetingPipeline: Sendable {
       let processing = try meetingStore.beginPostMeetingProcessing(
         at: input.paths, startingCloudTranscription: true,
         runIntent: runIntent, language: input.batchLanguageDecision,
-        replacingRecovery: replacingRecovery, cloudRerunAdmission: cloudRerunAdmission)
+        replacingRecovery: replacingRecovery, cloudRerunAdmission: cloudRerunAdmission,
+        keepingRequestIDs: reusingRequestIDs.mapValues { BatchCompositeJobID.parse($0)?.primary ?? $0 })
       runGeneration = processing.postMeetingRunGeneration
       processingRun = PostMeetingRecoveryRun(processing)
       afterProcessingBegins?()
@@ -683,7 +684,7 @@ public struct PostMeetingPipeline: Sendable {
       pendingRemoteObjects = []
       let deletedCount = cleanup.deletedCount
       // D1:会后自动停在转写完成;纪要由用户点「生成纪要」触发 regenerateMinutes。
-      // writeQuickDraft 已在开头落过速记占位(不花 LLM),此处不再 completePostMeetingArtifacts。
+      // writeQuickDraft 已在开头落过速记占位(不花 LLM);续查(`resume`)同样停在这里。
       // finishPostMeetingProcessing 原子补「done」阶段事件并保留全部提交凭据(R2)。
       _ = try meetingStore.finishPostMeetingProcessing(
         at: input.paths, ifCurrentRun: processingRun)
@@ -736,15 +737,17 @@ public struct PostMeetingPipeline: Sendable {
 
   func runCloudRerun(
     _ input: PostMeetingInput, intent: String?, replacingRecovery: PostMeetingRecoveryBinding?,
-    audioLease: MeetingAudioReadLease, cloudRerunAdmission: UUID?
+    audioLease: MeetingAudioReadLease, cloudRerunAdmission: UUID?,
+    reusingRequestIDs: [AudioSource: String] = [:]
   ) async throws -> PostMeetingPipelineResult {
     try await run(
-      input, reusingRequestIDs: [:], submissionModels: [:], audioLease: audioLease,
+      input, reusingRequestIDs: reusingRequestIDs, submissionModels: [:], audioLease: audioLease,
       runIntent: intent, replacingRecovery: replacingRecovery, cloudRerunAdmission: cloudRerunAdmission)
   }
 
-  /// App 重启后的续查入口：只拿落盘 request_id 查询既有 SeedASR 任务，不上传、不提交、
-  /// 不追加 batchASR 用量。所有写盘都带启动快照；用户若已手动重转，旧恢复静默失效。
+  /// 续查入口（启动扫描和用户手动续查共用）：只拿落盘 request_id 查询既有 SeedASR 任务，不上传、不提交、
+  /// 不追加 batchASR 用量。只补齐转写，不生成纪要：花钱的事由人来按，会议进「待纪要」。
+  /// 所有写盘都带启动快照；用户若已手动重转，旧恢复静默失效。
   public func resume(
     _ candidate: PostMeetingRecoveryCandidate
   ) async throws -> PostMeetingPipelineResult {
@@ -772,8 +775,6 @@ public struct PostMeetingPipeline: Sendable {
     do {
       let published = try meetingStore.readTranscriptSnapshot(at: candidate.paths)
         .hasPublishedCurrentCloudRun
-      let needsMinutes = recoveredMetadata.postMeetingRunIntent != MeetingMetadata.transcriptOnlyRunIntent
-        && !(published && recoveredMetadata.hasAttemptedAutomaticMinutes)
       Self.logger.notice(
         "跨重启续查开始 meeting=\(context.meetingShortID, privacy: .public) jobs=\(candidate.jobs.count, privacy: .public)"
       )
@@ -793,9 +794,11 @@ public struct PostMeetingPipeline: Sendable {
         meetingStore: meetingStore
       )
       let audioTiming = await Self.audioTiming(for: input)
-      let quickDraft = needsMinutes
-        ? try Self.writeQuickDraft(input, meetingStore: meetingStore, recoveryCandidate: candidate)
-        : ""
+      // 条件同 `run()`：速记占位不花 LLM；只换转写的那一轮不碰它。
+      if recoveredMetadata.postMeetingRunIntent != MeetingMetadata.transcriptOnlyRunIntent {
+        _ = try Self.writeQuickDraft(
+          input, meetingStore: meetingStore, recoveryCandidate: candidate)
+      }
       var segmentCount = 0
       if !published {
         let transcriptions = try await recoverTranscriptions(candidate, context: context)
@@ -810,6 +813,9 @@ public struct PostMeetingPipeline: Sendable {
         // 已发布的恢复只处理剩余工作，也不重复认名。
         await extractSpeakerSuggestions(
           paths: input.paths, context: context, recoveryCandidate: candidate)
+      } else {
+        // 上次可能正好停在发布正文和改占位之间；没有自动纪要来覆盖它，这里补上(幂等)。
+        try meetingStore.markQuickDraftTranscriptReady(at: input.paths, ifCurrentRecovery: candidate)
       }
       let deletedCount = try await deleteRecoveredRemoteAudio(
         candidate: candidate,
@@ -817,20 +823,11 @@ public struct PostMeetingPipeline: Sendable {
         durations: audioTiming.durations,
         context: context
       )
-      guard needsMinutes else {
-        _ = try meetingStore.finishPostMeetingProcessing(
-          at: candidate.paths, ifCurrentRecovery: candidate)
-        return PostMeetingPipelineResult(
-          transcriptSegmentCount: segmentCount, wroteMinutesFull: false, wroteEnglishMinutes: false,
-          deletedRemoteObjectCount: deletedCount)
-      }
-      return try await completePostMeetingArtifacts(
-        input: input,
-        quickDraft: quickDraft,
-        segmentCount: segmentCount,
-        deletedRemoteObjectCount: deletedCount,
-        recoveryCandidate: candidate
-      )
+      _ = try meetingStore.finishPostMeetingProcessing(
+        at: candidate.paths, ifCurrentRecovery: candidate)
+      return PostMeetingPipelineResult(
+        transcriptSegmentCount: segmentCount, wroteMinutesFull: false, wroteEnglishMinutes: false,
+        deletedRemoteObjectCount: deletedCount)
     } catch let error as PostMeetingRecoveryError {
       throw error
     } catch {
@@ -1282,177 +1279,6 @@ public struct PostMeetingPipeline: Sendable {
     }
   }
 
-  private func completePostMeetingArtifacts(
-    input: PostMeetingInput,
-    quickDraft: String,
-    segmentCount: Int,
-    deletedRemoteObjectCount: Int,
-    recoveryCandidate: PostMeetingRecoveryCandidate?
-  ) async throws -> PostMeetingPipelineResult {
-    if let recoveryCandidate {
-      _ = try meetingStore.requireCurrentPostMeetingRecovery(recoveryCandidate)
-    }
-    let transcriptData = try Data(contentsOf: input.paths.transcript)
-    let transcript = String(decoding: transcriptData, as: UTF8.self)
-    let fingerprint = MinutesFingerprint.hex(of: transcriptData)
-    let notes = try String(contentsOf: input.paths.notes, encoding: .utf8)
-    let reviewPrefix = actionReviewPrefix(for: transcript, at: input.paths)
-    let generator: Result<PostMeetingPipeline, Error>
-    do {
-      generator = .success(try await configuredForMinutes())
-    } catch let changed as PostMeetingSettingsChanged {
-      // 本轮转写已发布。保留类型化原因和自动纪要尝试标记，重启不再续查。
-      try Task.checkCancellation()
-      _ = try meetingStore.failPostMeetingProcessing(
-        reason: changed.localizedDescription, cause: .configuration, at: input.paths,
-        ifCurrentRecovery: recoveryCandidate, automaticMinutesAttempted: true)
-      throw changed
-    } catch {
-      generator = .failure(error)
-    }
-    // 失败分两路:中文纪要是主产物,失败整场 failed;英文纪要是附加产物,失败只挂局部提示。
-    var fatalFailures: [String] = []
-    var partialFailures: [PartialArtifactFailure] = []
-    var wroteMinutesFull = false
-    var wroteEnglishMinutes = false
-
-    do {
-      let (response, modelTranscript) = try await generator.get().generateMinutes(
-        outputLanguage: .chinese,
-        transcript: transcript,
-        notes: notes,
-        frozenActionItems: input.actionItems,
-        paths: input.paths,
-        recoveryCandidate: recoveryCandidate
-      )
-      guard
-        let document = Self.parseMinutes(
-          response.text,
-          frozenActionItems: input.actionItems,
-          extraction: minutesExtractionContext(
-            transcript: transcript, harvestTranscript: modelTranscript),
-          reviewPrefix: reviewPrefix
-        )
-      else {
-        throw MinutesResponseError.malformed
-      }
-      let currentMetadata = try meetingStore.read(from: input.paths)
-      let formalMinutes = Self.renderMinutes(
-        title: currentMetadata.title,
-        document: document,
-        topics: input.summaryTopics,
-        exclusionPolicy: ExclusionPolicy(metadata: currentMetadata),
-        outputLanguage: .chinese,
-        sleepPauses: currentMetadata.sleepPauses
-      )
-      let structuredSidecar = try StructuredArtifactCodec.encode(document)
-      wroteMinutesFull = try meetingStore.commitFormalMinutes(
-        formalMinutes,
-        expectedQuickDraft: quickDraft,
-        structuredSidecar: structuredSidecar,
-        inputTranscriptFingerprint: fingerprint,
-        at: input.paths,
-        ifCurrentRecovery: recoveryCandidate
-      )
-      try applySuggestedTitleIfNeeded(
-        document.suggestedTitle,
-        at: input.paths,
-        recoveryCandidate: recoveryCandidate
-      )
-    } catch let error as PostMeetingRecoveryError {
-      throw error
-    } catch MeetingStoreError.finalized {
-      throw PostMeetingPipelineError.finalized
-    } catch {
-      if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-      if let advice = (try? generator.get())?.minutesAdvice(error, language: .chinese) {
-        report(.recoveryAdvice(advice))
-      }
-      fatalFailures.append("中文版纪要生成失败：\(error.localizedDescription)")
-    }
-
-    // 英文版只为「英文开的会」生成(2026-07-30 用户细化 F3):用户下游对客文档是英文,
-    // 英文会必须中英双份;纯中文会议不需要英文纪要,不花那份 token。
-    // 混说(auto)就高不就低照样生成——宁可多一份英文,不让下游要用时没有。
-    // 生成条件不动(属 08-07-import-external-recording B9);本单只改失败语义。
-    if input.batchLanguageDecision != .chinese {
-      do {
-        let (response, modelTranscript) = try await generator.get().generateMinutes(
-          outputLanguage: .english,
-          transcript: transcript,
-          notes: notes,
-          frozenActionItems: input.actionItems,
-          paths: input.paths,
-          recoveryCandidate: recoveryCandidate
-        )
-        guard
-          let document = Self.parseMinutes(
-            response.text,
-            frozenActionItems: input.actionItems,
-            extraction: minutesExtractionContext(
-              transcript: transcript, harvestTranscript: modelTranscript),
-            reviewPrefix: reviewPrefix
-          )
-        else {
-          throw MinutesResponseError.malformed
-        }
-        let currentMetadata = try meetingStore.read(from: input.paths)
-        let formalMinutes = Self.renderMinutes(
-          title: currentMetadata.title,
-          document: document,
-          topics: [],
-          exclusionPolicy: ExclusionPolicy(metadata: currentMetadata),
-          outputLanguage: .english
-        )
-        try meetingStore.commitEnglishMinutes(
-          formalMinutes,
-          inputTranscriptFingerprint: fingerprint,
-          at: input.paths,
-          ifCurrentRecovery: recoveryCandidate
-        )
-        wroteEnglishMinutes = true
-      } catch let error as PostMeetingRecoveryError {
-        throw error
-      } catch MeetingStoreError.finalized {
-        throw PostMeetingPipelineError.finalized
-      } catch {
-        if error is CancellationError || (error as? URLError)?.code == .cancelled { throw error }
-        if let advice = (try? generator.get())?.minutesAdvice(error, language: .english) {
-          report(.recoveryAdvice(advice))
-        }
-        // 附加产物:不进 fatalFailures,不推翻整场;落盘后照常 completed。
-        partialFailures.append(
-          PartialArtifactFailure(
-            artifact: PartialArtifactFailure.englishMinutes,
-            detail: error.localizedDescription
-          )
-        )
-      }
-    }
-
-    if !fatalFailures.isEmpty {
-      let error = PostMeetingPipelineError.minutesGenerationFailed(
-        fatalFailures.joined(separator: "；")
-      )
-      _ = try meetingStore.failPostMeetingProcessing(
-        reason: error.localizedDescription, at: input.paths,
-        ifCurrentRecovery: recoveryCandidate,
-        automaticMinutesAttempted: true)
-      throw error
-    }
-    _ = try meetingStore.finishPostMeetingProcessing(
-      at: input.paths,
-      ifCurrentRecovery: recoveryCandidate,
-      automaticMinutesFailures: partialFailures
-    )
-    return PostMeetingPipelineResult(
-      transcriptSegmentCount: segmentCount,
-      wroteMinutesFull: wroteMinutesFull,
-      wroteEnglishMinutes: wroteEnglishMinutes,
-      deletedRemoteObjectCount: deletedRemoteObjectCount
-    )
-  }
-
   /// 独立重生成纪要:只读盘上的 `transcript.md` + `notes.md` + `summary-history/`,
   /// 不上传、不 submit、不 query、不追加 batchASR 用量。供「英文版局部失败重试」与
   /// 分步化「生成纪要」共用,勿建第二套。
@@ -1661,9 +1487,20 @@ public struct PostMeetingPipeline: Sendable {
         )
         return
       }
+      // 闲聊和会后选段的原话不发；整人排除只管纪要，这里照旧。
+      let exclusion = ExclusionPolicy(excludedRanges: snapshot.metadata.excludedRanges ?? [])
+      let sentTranscript = exclusion.filterTranscript(transcript)
+      let expectedSpeakers = OutboundSpeakerCheck.expectedSpeakers(
+        transcript: transcript, exclusion: exclusion, labelsByLine: [:])
+      guard sentTranscript == transcript || !expectedSpeakers.isEmpty else {
+        Self.logger.notice(
+          "认名提取跳过(去掉闲聊后没有话) meeting=\(context.meetingShortID, privacy: .public)"
+        )
+        return
+      }
       let entries = (try? dictionaryStore.loadEntries()) ?? []
       let request = Self.speakerNamingRequest(
-        transcript: transcript,
+        transcript: sentTranscript,
         dictionaryEntries: entries
       )
       let callContext = LLMCallDiagnosticContext(
@@ -1675,10 +1512,7 @@ public struct PostMeetingPipeline: Sendable {
       // 出站署名结构检查(票 01 S7):认名请求带原文转写,每段说话人都是原始标签;
       // 不通过按认名失败降级,落到下面的总 catch。
       try OutboundSpeakerCheck.verify(
-        transcript: transcript, in: request,
-        expected: OutboundSpeakerCheck.expectedSpeakers(
-          transcript: transcript, exclusion: .none, labelsByLine: [:]),
-        context: callContext)
+        transcript: sentTranscript, in: request, expected: expectedSpeakers, context: callContext)
       let response: LLMResponse
       do {
         response = try await namingClient.complete(
@@ -1718,7 +1552,7 @@ public struct PostMeetingPipeline: Sendable {
       guard
         let suggestions = Self.parseSpeakerNamingResponse(
           response.text,
-          extraction: minutesExtractionContext(transcript: transcript, source: snapshot.verifiedSource)
+          extraction: minutesExtractionContext(transcript: sentTranscript, source: snapshot.verifiedSource)
         )
       else {
         // 响应不可用:不写 sidecar(写空数组会伪装成「诚实的没有」,压掉回落源)。
@@ -1801,7 +1635,7 @@ public struct PostMeetingPipeline: Sendable {
     else { return }
     meetingStore.synchronized {
       guard stillCurrent() else { return }
-      try? applySuggestedTitleIfNeeded(title, at: paths)
+      applySuggestedTitleIfNeeded(title, at: paths)
     }
   }
 
@@ -2482,13 +2316,13 @@ public struct PostMeetingPipeline: Sendable {
     reviewPrefix: String
   ) async throws {
     let session = try meetingStore.beginStreamingChineseMinutes(at: paths)
-    let (response, modelTranscript) = try await generateMinutes(
+    let (response, modelTranscript, sentActionItems, excludedLines) = try await generateMinutes(
       outputLanguage: .chinese,
       transcript: transcript,
       notes: notes,
       frozenActionItems: frozenActionItems,
+      topics: topics,
       paths: paths,
-      recoveryCandidate: nil,
       onAccumulatedContent: { [meetingStore] content in
         try? meetingStore.writeStreamingChineseMinutes(content, session: session)
       }
@@ -2498,7 +2332,7 @@ public struct PostMeetingPipeline: Sendable {
     guard
       let document = Self.parseMinutes(
         response.text,
-        frozenActionItems: frozenActionItems,
+        frozenActionItems: sentActionItems,
         extraction: minutesExtractionContext(
           transcript: transcript, source: source, harvestTranscript: modelTranscript),
         reviewPrefix: reviewPrefix
@@ -2522,9 +2356,10 @@ public struct PostMeetingPipeline: Sendable {
       structuredSidecar: structuredSidecar,
       document: document,
       inputTranscriptFingerprint: fingerprint,
+      inputExcludedLines: excludedLines,
       at: paths
     )
-    try applySuggestedTitleIfNeeded(document.suggestedTitle, at: paths)
+    applySuggestedTitleIfNeeded(document.suggestedTitle, at: paths)
   }
 
   /// 英文:只流式写 `minutes-en.md.partial` → 定稿 `minutes-en.md`;绝不触碰 minutes.md。
@@ -2539,13 +2374,13 @@ public struct PostMeetingPipeline: Sendable {
     reviewPrefix: String
   ) async throws {
     let partialURL = try meetingStore.beginStreamingEnglishMinutes(at: paths)
-    let (response, modelTranscript) = try await generateMinutes(
+    let (response, modelTranscript, sentActionItems, excludedLines) = try await generateMinutes(
       outputLanguage: .english,
       transcript: transcript,
       notes: notes,
       frozenActionItems: frozenActionItems,
+      topics: topics,
       paths: paths,
-      recoveryCandidate: nil,
       onAccumulatedContent: { [meetingStore] content in
         try? meetingStore.writeStreamingEnglishMinutes(content, partialURL: partialURL)
       }
@@ -2554,7 +2389,7 @@ public struct PostMeetingPipeline: Sendable {
     guard
       let document = Self.parseMinutes(
         response.text,
-        frozenActionItems: frozenActionItems,
+        frozenActionItems: sentActionItems,
         extraction: minutesExtractionContext(
           transcript: transcript, source: source, harvestTranscript: modelTranscript),
         reviewPrefix: reviewPrefix
@@ -2574,6 +2409,7 @@ public struct PostMeetingPipeline: Sendable {
       formalMinutes,
       partialURL: partialURL,
       inputTranscriptFingerprint: fingerprint,
+      inputExcludedLines: excludedLines,
       at: paths
     )
   }
@@ -2593,15 +2429,14 @@ public struct PostMeetingPipeline: Sendable {
     transcript: String,
     notes: String,
     frozenActionItems: [SummaryActionItem],
+    topics: [SummaryTopic],
     paths: MeetingPaths,
-    recoveryCandidate: PostMeetingRecoveryCandidate? = nil,
     onAccumulatedContent: (@Sendable (String) -> Void)? = nil
-  ) async throws -> (response: LLMResponse, modelTranscript: String) {
+  ) async throws -> (
+    response: LLMResponse, modelTranscript: String, sentActionItems: [SummaryActionItem], excludedLines: String
+  ) {
     guard let minutesClient else {
       throw ProviderRuntimeConfigurationError.missingRoleSelection(.minutesLLM)
-    }
-    if let recoveryCandidate {
-      _ = try meetingStore.requireCurrentPostMeetingRecovery(recoveryCandidate)
     }
     let entries = try dictionaryStore.loadEntries()
     let metadata = try meetingStore.read(from: paths)
@@ -2614,9 +2449,10 @@ public struct PostMeetingPipeline: Sendable {
     else { throw MeetingStoreError.transcriptChanged }
     let labelsByLine = snapshot.modelLabelsByLine
     // 发给模型的转写只带会内编号(local-voiceprint-naming 票 01):不套称呼,不加映射;
-    // 单段更正换成会内编号(明确指向的编号原样,其余逐段匿名),模型仍知道那一段换了人。`resume()` 和 `regenerateMinutes` 都走这里。
+    // 单段更正换成会内编号(明确指向的编号原样,其余逐段匿名),模型仍知道那一段换了人。
     // 单段更正按原文行序记键,删排除段会挪行序,由 ExclusionPolicy 统一重映射。
-    let modelTranscript = ExclusionPolicy(metadata: metadata).filterTranscriptForModel(
+    let exclusion = ExclusionPolicy(metadata: metadata)
+    let modelTranscript = exclusion.filterTranscriptForModel(
       transcript,
       labelsByLine: labelsByLine
     )
@@ -2624,7 +2460,10 @@ public struct PostMeetingPipeline: Sendable {
     // 只作提示、归属由模型斟酌;未确认不阻塞纪要,未认标签保留「发言人 N」。
     // 建议只取可出站的来源(票 01 S4):认名 sidecar,或带「未注入署名」标记的 minutes.json;
     // 建议的名和引文是模型从原文抽的正文,照发(S2)。本机显示仍读 `resolvedSuggestions`。
-    let pendingSuggestions = meetingStore.pendingTextSuggestions(at: paths, snapshot: snapshot)
+    // 从闲聊写出来的线索、替你记和标记重点都不发。对账用发出去的那份替你记，不然闲聊会从复核留痕回到行动。
+    let pendingSuggestions = exclusion.filterSuggestions(
+      meetingStore.pendingTextSuggestions(at: paths, snapshot: snapshot), transcript: transcript)
+    let sentActionItems = exclusion.filterActionItems(frozenActionItems, topics: topics)
     // 睡眠暂停的接缝只插在带给模型的这一份里,模型不会把睡前睡后的话接成一句、一个话题;
     // 认名与收割仍读不带接缝的 `modelTranscript`。
     let sentTranscript = SleepPause.insertingModelSeams(
@@ -2632,8 +2471,8 @@ public struct PostMeetingPipeline: Sendable {
     let request = Self.minutesRequest(
       outputLanguage: outputLanguage,
       transcript: sentTranscript,
-      notes: notes,
-      frozenActionItems: frozenActionItems,
+      notes: exclusion.filterNotes(notes, forModel: true),
+      frozenActionItems: sentActionItems,
       dictionaryEntries: entries,
       pendingSpeakerSuggestions: pendingSuggestions
     )
@@ -2643,8 +2482,7 @@ public struct PostMeetingPipeline: Sendable {
     try OutboundSpeakerCheck.verify(
       transcript: sentTranscript, in: request,
       expected: OutboundSpeakerCheck.expectedSpeakers(
-        transcript: transcript, exclusion: ExclusionPolicy(metadata: metadata),
-        labelsByLine: labelsByLine),
+        transcript: transcript, exclusion: exclusion, labelsByLine: labelsByLine),
       context: LLMCallDiagnosticContext(
         role: ProviderRole.minutesLLM.rawValue, purpose: "minutes", origin: "postMeeting",
         meetingHash: meetingHash)
@@ -2674,9 +2512,6 @@ public struct PostMeetingPipeline: Sendable {
           retryGroup: retryGroup,
           onAccumulatedContent: onAccumulatedContent
         )
-      } catch let error as PostMeetingRecoveryError {
-        // 续查被抢占是正常竞态,不是调用失败:不留痕、不记账、不重试。
-        throw error
       } catch let caught {
         // 发送事实取自原错误:归一成取消之后就看不出「请求根本没发出」了(PR #179 第二轮评审 F6)。
         let notSent = minutesFailureIsPreSend(caught)
@@ -2689,7 +2524,7 @@ public struct PostMeetingPipeline: Sendable {
           MinutesTransportAttempt(
             error: error, elapsed: elapsed, reasoning: callClient.configuration.reasoningEffort,
             wroteOutput: wroteOutput.isSet))
-        try recordMinutesCallFailure(
+        recordMinutesCallFailure(
           error,
           verdict: verdict,
           outputLanguage: outputLanguage,
@@ -2698,8 +2533,7 @@ public struct PostMeetingPipeline: Sendable {
           reasoning: callClient.configuration.reasoningEffort,
           configuration: minutesClient.configuration,
           notSent: notSent,
-          paths: paths,
-          recoveryCandidate: recoveryCandidate
+          paths: paths
         )
         guard case .retryable = verdict, attempt < maxCallAttempts else {
           if case .retryable = verdict {
@@ -2732,10 +2566,10 @@ public struct PostMeetingPipeline: Sendable {
           reasoningTokens: response.reasoningTokens,
           billingSource: minutesClient.configuration.billingSource
         ),
-        to: paths,
-        ifCurrentRecovery: recoveryCandidate
+        to: paths
       )
-      return (response, modelTranscript)
+      // 请求在路上时改的排除不算：这份纪要没用上，写好后要提示。
+      return (response, modelTranscript, sentActionItems, exclusion.excludedLinesFingerprint(in: transcript))
     }
   }
 
@@ -2801,7 +2635,7 @@ public struct PostMeetingPipeline: Sendable {
   }
 
   /// R2 失败痕 + R3 失败账,每一跳失败各一笔。留痕是记账不是产物:写盘失败只记日志、
-  /// 不得遮掉原始调用错误;唯一例外是续查抢占(superseded)必须上抛,交既有语义接管。
+  /// 不得遮掉原始调用错误。
   private func recordMinutesCallFailure(
     _ error: Error,
     verdict: MinutesCallVerdict,
@@ -2811,9 +2645,8 @@ public struct PostMeetingPipeline: Sendable {
     reasoning: ReasoningEffortLevel,
     configuration: LLMClientConfiguration,
     notSent: Bool,
-    paths: MeetingPaths,
-    recoveryCandidate: PostMeetingRecoveryCandidate?
-  ) throws {
+    paths: MeetingPaths
+  ) {
     do {
       _ = try meetingStore.appendMinutesFailure(
         MinutesFailureAttempt(
@@ -2825,8 +2658,7 @@ public struct PostMeetingPipeline: Sendable {
           elapsedMs: Int(elapsed * 1_000),
           reasoning: reasoning.rawValue
         ),
-        at: paths,
-        ifCurrentRecovery: recoveryCandidate
+        at: paths
       )
       // R3:请求已发出就可能已计费,失败也记一笔(token 拿不到保持 nil,不用 0 兜底);
       // 发出前的失败(端点拼装/HTTPS 校验/取令牌)不记账,只留失败痕。`notSent` 由调用方
@@ -2840,12 +2672,9 @@ public struct PostMeetingPipeline: Sendable {
             outcome: CloudUsageRecord.failedOutcome,
             billingSource: configuration.billingSource
           ),
-          to: paths,
-          ifCurrentRecovery: recoveryCandidate
+          to: paths
         )
       }
-    } catch let superseded as PostMeetingRecoveryError {
-      throw superseded
     } catch {
       Self.logger.error(
         "纪要失败留痕写盘失败 language=\(outputLanguage.rawValue, privacy: .public) attempt=\(attempt, privacy: .public) error=\(error.localizedDescription, privacy: .private)"
@@ -2855,12 +2684,8 @@ public struct PostMeetingPipeline: Sendable {
 
   private func applySuggestedTitleIfNeeded(
     _ suggestedTitle: String?,
-    at paths: MeetingPaths,
-    recoveryCandidate: PostMeetingRecoveryCandidate? = nil
-  ) throws {
-    if let recoveryCandidate {
-      _ = try meetingStore.requireCurrentPostMeetingRecovery(recoveryCandidate)
-    }
+    at paths: MeetingPaths
+  ) {
     guard let suggestedTitle else {
       Self.logger.info("纪要未返回可用的 suggestedTitle，已保留现有会议名")
       return
@@ -2869,11 +2694,8 @@ public struct PostMeetingPipeline: Sendable {
       _ = try meetingStore.renameMeeting(
         to: suggestedTitle,
         at: paths,
-        applyingSuggestion: true,
-        ifCurrentRecovery: recoveryCandidate
+        applyingSuggestion: true
       )
-    } catch let error as PostMeetingRecoveryError {
-      throw error
     } catch {
       Self.logger.warning(
         "自动会议命名失败，已保留现有会议名：\(error.localizedDescription, privacy: .public)"
@@ -3454,23 +3276,13 @@ extension PostMeetingPipeline {
     lines.append(contentsOf: SleepPause.resumed(sleepPauses).compactMap(\.minutesNoticeLine))
     lines.append(contentsOf: [
       "",
-      "## 当前话题摘要",
+      quickDraftTopicsHeading,
       "",
     ])
     if topics.isEmpty {
-      lines.append("- 暂无稳定话题块。")
+      lines.append(quickDraftNoTopics)
     } else {
-      for topic in topics {
-        lines.append(
-          "### \(TextAssetSanitizer.sanitize(topic.timeRangeLabel)) · "
-            + TextAssetSanitizer.sanitize(topic.title)
-        )
-        lines.append("")
-        for bullet in topic.bullets {
-          lines.append("- \(TextAssetSanitizer.sanitize(bullet.text.plainText))")
-        }
-        lines.append("")
-      }
+      lines += topics.flatMap(quickDraftLines)
     }
     lines.append("## 本地速记")
     lines.append("")
@@ -3482,6 +3294,39 @@ extension PostMeetingPipeline {
     }
     return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
       + "\n"
+  }
+
+  private static let quickDraftTopicsHeading = "## 当前话题摘要"
+  private static let quickDraftNoTopics = "- 暂无稳定话题块。"
+
+  private static func quickDraftLines(_ topic: SummaryTopic) -> [String] {
+    [
+      "### \(TextAssetSanitizer.sanitize(topic.timeRangeLabel)) · " + TextAssetSanitizer.sanitize(topic.title), "",
+    ] + topic.bullets.map { "- \(TextAssetSanitizer.sanitize($0.text.plainText))" } + [""]
+  }
+
+  /// 「速记要点」显示的那份：速记稿散会时就写好了，标闲聊后按当时那几个话题的原样去掉对应的要点，
+  /// 再去掉那段的速记原话，文件不改。手改过的话题认不出来，照旧显示。
+  package static func quickDraft(
+    _ content: String, excluding policy: ExclusionPolicy, snapshots: [MeetingSummarySnapshot]
+  ) -> String {
+    guard !policy.normalizedRanges.isEmpty, MinutesHistoryWriter.isQuickDraftPlaceholder(content) else { return content }
+    func text(_ topic: SummaryTopic) -> String { quickDraftLines(topic).joined(separator: "\n") + "\n" }
+    let topics = SummaryMarkdownRenderer.topics(fromHistorySnapshots: snapshots)
+    var draft = topics.reduce(content) { draft, topic in
+      draft.replacingOccurrences(of: text(topic), with: policy.filterTopics([topic]).first.map(text) ?? "")
+    }
+    if !topics.isEmpty, policy.filterTopics(topics).isEmpty {
+      // 一条要点都没有时页面会退回显示整份速记稿，闲聊又出来了；照没有话题时的写法补一句。
+      draft = draft.replacingOccurrences(
+        of: "\(quickDraftTopicsHeading)\n\n", with: "\(quickDraftTopicsHeading)\n\n\(quickDraftNoTopics)\n\n")
+    }
+    return draft.components(separatedBy: "\n").filter { line in
+      guard let stamp = line.prefixMatch(of: /\[([0-9]{2,}:[0-9]{2}:[0-9]{2})\]/),
+        let seconds = TranscriptAnchor(timecode: String(stamp.1)).seconds
+      else { return true }
+      return !policy.isExcluded(second: seconds)
+    }.joined(separator: "\n")
   }
 
   private static func normalizedSegments(

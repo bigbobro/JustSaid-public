@@ -130,6 +130,14 @@ extension MeetingLibraryModel {
     return snapshot.localOffline
   }
 
+  /// 本机任务还没真的开始：排队，或等会议结束。
+  func isLocalOfflineQueued(_ item: MeetingLibraryItem) -> Bool {
+    switch localOfflineProgress(for: item) {
+    case .queued?, .waitingForRecording?: return true
+    case .running?, nil: return false
+    }
+  }
+
   func cancelLocalOffline(for item: MeetingLibraryItem) {
     postMeetingTasks.cancelLocalOffline(at: item.paths)
   }
@@ -153,7 +161,8 @@ extension MeetingLibraryModel {
 
   /// 本机转写没跑完时会议页那一行(I14、I15、A2、A3);nil = 没有要说的。
   func localOfflineNotice(for item: MeetingLibraryItem) -> String? {
-    guard item.isImportedRecording, localOfflineProgress(for: item) == nil else { return nil }
+    guard item.isImportedRecording, localOfflineProgress(for: item) == nil, !saysMixedMeetings(item)
+    else { return nil }
     if item.localOfflineNeedsManualRetry { return "上次没转写完。" }
     if item.lastRunWasLocalOffline, case .failed = postMeetingStage(for: item) {
       // 重跑失败而原本机稿还在:转写仍算完成，不接失败原因(A3)。
@@ -167,6 +176,12 @@ extension MeetingLibraryModel {
       return "没有识别到说话内容。"
     }
     return nil
+  }
+
+  /// 没识别到说话，完整转写又没有正文：空着的那一页自己会写这句，上面的提示不再重复。
+  func transcriptBodySaysNoWords(_ item: MeetingLibraryItem) -> Bool {
+    item.localOfflineNoWords && !item.hasAuthoritativeTranscript
+      && localOfflineNotice(for: item) == transcriptEmptyHint(for: item)
   }
 
   // MARK: 单场动作投影
@@ -267,15 +282,22 @@ extension MeetingLibraryModel {
   }
 
   /// M27:云端这一轮失败了,但盘上原转写仍可用(不是本地路线的失败、也不是本轮新稿已发布只差纪要)。
+  /// 文件夹里混了两场会不算：没动手，要说的是那句原因。
   func isCloudUpgradeFailureWithUsableTranscript(_ item: MeetingLibraryItem) -> Bool {
-    guard case .failed = postMeetingStage(for: item) else { return false }
+    guard case .failed = postMeetingStage(for: item), !saysMixedMeetings(item) else { return false }
     return item.hasAuthoritativeTranscript && !item.lastRunWasLiveTranscript
       && !item.lastRunWasLocalOffline && !item.hasPublishedCurrentCloudRun
+  }
+
+  /// 这场会此刻挂着「混进了另一场会」。
+  func saysMixedMeetings(_ item: MeetingLibraryItem) -> Bool {
+    postMeetingFailureAdvice(for: item)?.mixedMeetings == true
   }
 
   /// 失败了但转写这一步仍算完成:原转写可用(M27),或本轮新稿已发布、只差纪要。
   func failureKeepsUsableTranscript(_ item: MeetingLibraryItem) -> Bool {
     guard case .failed = postMeetingStage(for: item), item.hasAuthoritativeTranscript else { return false }
+    if saysMixedMeetings(item) { return true }
     // 导入的本机重跑失败:原本机稿没动，仍可用(A3,同 M27)。
     return item.hasPublishedCurrentCloudRun || !item.lastRunWasLiveTranscript
   }
@@ -297,6 +319,14 @@ extension MeetingLibraryModel {
   /// 一页纸跟随它所依据的那份中文产物。
   func onePagerFreshnessNotice(for item: MeetingLibraryItem) -> String? {
     artifactCache[item.id]?.minutesFreshness.onePager.notice
+  }
+
+  /// 眼前这份纪要写好以后，排除的句子变了。换过转写的已经由上面两句说了，这里不会再有。
+  func minutesExclusionNotice(for item: MeetingLibraryItem, onePager: Bool) -> String? {
+    guard minutesRevisionID == nil, let detail = artifactCache[item.id] else { return nil }
+    let changed = detail.exclusionsChanged(
+      since: onePager ? \.onePager : minutesVariant == .english ? \.english : \.displayedChinese)
+    return changed ? "排除范围改过，这份纪要没跟着变。" : nil
   }
 
   // MARK: 确认框文字(M7、M28;来源是云端的现有确认框补一句)
@@ -375,14 +405,79 @@ struct TranscriptionConfirmationDialog: ViewModifier {
   }
 }
 
-/// 纪要过时一行(M25):中性提示,没有按钮。
+/// 生成纪要的确认框。首页与会议库共用，作用于打开确认时的这场会。
+struct MinutesConfirmationDialog: ViewModifier {
+  @ObservedObject var model: MeetingLibraryModel
+  /// 打开那场会的发言人核对。
+  let onGoNaming: (MeetingLibraryItem) -> Void
+  @Environment(\.minutesUsesChatGPTPlan) private var usesChatGPTPlan
+
+  func body(content: Content) -> some View {
+    content.confirmationDialog(
+      "为「\(model.pendingMinutesGeneration?.title ?? "")」生成纪要",
+      isPresented: Binding(
+        get: { model.pendingMinutesGeneration != nil },
+        set: { if !$0 { model.pendingMinutesGeneration = nil } }
+      ),
+      titleVisibility: .visible,
+      presenting: model.pendingMinutesGeneration
+    ) { item in
+      ForEach(MinutesGenerationScope.allCases, id: \.self) { scope in
+        Button(scope.actionTitle(usesChatGPTPlan: usesChatGPTPlan)) {
+          model.pendingMinutesGeneration = nil
+          model.generateMinutes(for: item, scope: scope)
+        }
+        .disabled(!model.canGenerateMinutes(for: item))
+      }
+      if model.namingReminder(for: item) != nil {
+        Button("去认名") {
+          model.pendingMinutesGeneration = nil
+          onGoNaming(item)
+        }
+      }
+      Button("取消", role: .cancel) {}
+    } message: { item in
+      // 系统确认框的说明只取文字，要点的东西必须是上面的正式按钮。
+      Text(
+        "一种语言一次模型调用。只按盘上的转写生成，不重新精转、不按录音时长计费。"
+          + (model.namingReminder(for: item).map { "\n\n" + $0 } ?? ""))
+    }
+  }
+}
+
+extension MeetingLibraryModel {
+  /// 还有认名建议没处理时的提醒，确认框和「完整转写」页签的悬停说明共用。和建议横幅同一份规则，不另数一遍。
+  func namingReminder(for item: MeetingLibraryItem) -> String? {
+    let pending = namingSuggestionRows(for: item).pendingPrefillCount
+    return pending > 0 ? "有 \(pending) 条认名建议没处理。先认名，纪要更准。" : nil
+  }
+}
+
+extension MeetingLibraryItem {
+  /// 只看有没有纪要，上次失败过也一样。
+  var minutesActionTitle: String { hasFormalMinutes ? "重新生成纪要" : "生成纪要" }
+}
+
+/// 纪要过时一行(M25)，改过排除也用它:中性提示,条内直接给「重新生成纪要」,页头就不放同一颗。
 struct MinutesFreshnessNotice: View {
   let text: String
   let probe: String
+  let canRegenerate: Bool
+  /// 不能生成时写在字后面。
+  let blockedReason: String?
+  let onRegenerate: () -> Void
 
   var body: some View {
-    NoticeShell(level: .hint, systemImage: "clock.arrow.circlepath", text: text) { EmptyView() }
-      .runtimeAccessibilityIdentifier(probe)
+    NoticeShell(
+      level: .hint, systemImage: "clock.arrow.circlepath", text: text,
+      detail: canRegenerate ? nil : blockedReason
+    ) {
+      Button("重新生成纪要", action: onRegenerate)
+        .buttonStyle(.v1Outline)
+        .disabled(!canRegenerate)
+        .runtimeAccessibilityIdentifier("library.minutes.freshness.regenerate")
+    }
+    .runtimeAccessibilityIdentifier(probe)
   }
 }
 

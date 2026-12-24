@@ -28,17 +28,29 @@ public struct MeetingPipelineState: Equatable {
   public let hasUsableAudioChannel: Bool
   /// 盘上是否已有正式纪要(欠账 lane 需要它区分「失败但盘上还有旧纪要」与「真欠着」)。
   public let hasFormalMinutes: Bool
+  /// 这一场还在录。
+  public let isRecording: Bool
+  /// 本机转写还在排队或等会议结束，没有真的开始。
+  public let isQueued: Bool
+  /// 没有转写，也没有录音，速记和原云端任务都用不上：没有转写可做。
+  public let cannotTranscribe: Bool
 
   public init(
     transcription: MeetingArtifactProgress,
     minutes: MeetingArtifactProgress,
     hasUsableAudioChannel: Bool,
-    hasFormalMinutes: Bool = false
+    hasFormalMinutes: Bool = false,
+    isRecording: Bool = false,
+    isQueued: Bool = false,
+    cannotTranscribe: Bool = false
   ) {
     self.transcription = transcription
     self.minutes = minutes
     self.hasUsableAudioChannel = hasUsableAudioChannel
     self.hasFormalMinutes = hasFormalMinutes
+    self.isRecording = isRecording
+    self.isQueued = isQueued
+    self.cannotTranscribe = cannotTranscribe
   }
 
   public var nextAction: NextAction {
@@ -73,8 +85,21 @@ extension MeetingLibraryModel {
       transcription: transcriptionProgress(for: item),
       minutes: minutesProgress(for: item),
       hasUsableAudioChannel: item.hasUsableAudioChannel,
-      hasFormalMinutes: item.hasFormalMinutes
+      hasFormalMinutes: item.hasFormalMinutes,
+      isRecording: item.status == .recording,
+      isQueued: isLocalOfflineQueued(item),
+      cannotTranscribe: cannotTranscribe(item)
     )
+  }
+
+  private func cannotTranscribe(_ item: MeetingLibraryItem) -> Bool {
+    // 速记能不能用还没读完时先不下结论。
+    guard !item.hasUsableAudioChannel, !item.hasAuthoritativeTranscript, item.status != .recording,
+      liveTranscriptAvailability(for: item) != nil
+    else { return false }
+    let actions = transcriptionActions(for: item)
+    return ((actions.primary.map { [$0] } ?? []) + actions.menu)
+      .allSatisfy { $0.action.uploadsRecording || $0.action.isLocalOffline }
   }
 }
 
@@ -153,7 +178,7 @@ public enum TranscriptionActionBlock: Equatable, Sendable {
     switch self {
     case .missing(let items): return "还需配置\(items)"
     case .credentialsUnconfirmed: return "暂时无法确认凭证"
-    case .audioDeleted: return "录音已删除"
+    case .audioDeleted: return "没有录音"
     case .finalized: return "已定稿"
     }
   }
@@ -334,7 +359,7 @@ extension MeetingPipelineState {
   }
 
   /// 导入的会议(import-local-transcription「会议页按钮」表)。定稿与待恢复云端任务已在上面先判。
-  /// 录音已删时本机动作照样出、置灰说「录音已删除」;录音在但本机读不了，不给本机动作。
+  /// 录音已删时本机动作照样出、置灰说「没有录音」;录音在但本机读不了，不给本机动作。
   private static func importedActions(
     _ inputs: TranscriptionActionInputs, local: LocalOfflineInputs, cloud: TranscriptionActionOption,
     option: (TranscriptionAction) -> TranscriptionActionOption

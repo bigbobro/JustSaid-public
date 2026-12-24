@@ -128,8 +128,8 @@ public struct ProviderSettingsView: View {
   private let recoveryRequest: Binding<RecoverySettingsRequest?>?
   @State private var recoveryDestination: RecoverySettingsDestination?
   @State private var channelEditorRequest: ChannelEditorRequest?
-  /// 会中问答(实验性):开关开着时才多一张卡。
-  @AppStorage(MeetingQASettings.defaultsKey) private var meetingQAEnabled = false
+  /// 会中问答:开关开着时才多一张卡。
+  @AppStorage(MeetingQASettings.defaultsKey) private var meetingQAEnabled = MeetingQASettings.enabledByDefault
 
   /// - Parameter secretDigest: 「这把 key 存了吗、末四位多少」的来源。
   ///   默认在后台读钥匙串并缓存摘要。验证程序注入内存摘要或隔离的凭证桩。
@@ -177,26 +177,34 @@ public struct ProviderSettingsView: View {
   }
 
   public var body: some View {
-    VStack(spacing: .zero) {
-      WorkspaceTopBar("设置").overlay { sectionTabs }
-      Group {
-        switch section {
-        case .providers:
-          providerPane
-        case .general:
-          GeneralSettingsPane(
-            settingsStore: settingsStore, nameAlertPreferences: nameAlertPreferences,
-            appUpdates: appUpdates, displayTimeZone: displayTimeZone,
-            meetingDetection: meetingDetectionPreferences)
-        case .nameAlert:
-          if let nameAlertPreferences {
-            NameAlertSettingsPane(preferences: nameAlertPreferences)
-          }
+    Group {
+      switch section {
+      case .providers:
+        providerPane
+      case .general:
+        GeneralSettingsPane(
+          settingsStore: settingsStore, nameAlertPreferences: nameAlertPreferences,
+          appUpdates: appUpdates, displayTimeZone: displayTimeZone,
+          meetingDetection: meetingDetectionPreferences)
+      case .nameAlert:
+        if let nameAlertPreferences {
+          NameAlertSettingsPane(preferences: nameAlertPreferences)
         }
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
-    .background(Tokens.V1.Color.paper)
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    // 分区排在各页顶上留出的那一条里。放在页外，换分区时位置、焦点都不动。
+    .overlay {
+      GeometryReader { geometry in
+        sectionTabs
+          .frame(height: Tokens.V1.Size.barHeight)
+          .padding(.leading, SettingsPageGeometry.contentLeading(for: geometry.size.width))
+      }
+      .accessibilitySortPriority(1)
+    }
+    .surfaceBackground(Tokens.V1.Color.paper)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("设置")
     // Esc 回到进来之前那一页——「完成」按钮拿掉后留一个键盘出口(输入框里的 Esc 先由输入框处理)。
     .onExitCommand { onDone?() }
     .onAppear { consumeRecoveryRequest() }
@@ -227,7 +235,7 @@ public struct ProviderSettingsView: View {
   private var providerPane: some View {
     ScrollViewReader { proxy in
       SettingsPage {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.xl) {
           recoveryContextNotice(for: nil)
           ChannelManagementCard(
             registry: registry, settingsStore: settingsStore, secretDigest: secretDigest,
@@ -253,17 +261,17 @@ public struct ProviderSettingsView: View {
           }
           // 会中总结拆成快、慢两张卡(10-01 三路配置),各自定位恢复锚点。
           ForEach([LLMLane.fastSummary, .slowSummary], id: \.self) { lane in
-            VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
               recoveryContextNotice(for: lane)
               ChannelRoleCard(
                 lane: lane, registry: registry, settingsStore: settingsStore,
                 secretDigest: secretDigest
               )
             }
-            .id(lane)
+            .settingsJumpTarget(lane)
           }
           if meetingQAEnabled {
-            VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
               recoveryContextNotice(for: .meetingQA)
               ChannelRoleCard(
                 role: .liveSummaryLLM, lane: .meetingQA, registry: registry, settingsStore: settingsStore,
@@ -272,7 +280,7 @@ public struct ProviderSettingsView: View {
                 MeetingQAWebSearchSettingsRow()
               }
             }
-            .id(LLMLane.meetingQA)
+            .settingsJumpTarget(LLMLane.meetingQA)
           }
           PostMeetingTranscriptionSettingsGroup(settingsStore: settingsStore) { anchor in
             // 目标那一行滚到视口中间,一眼看得到(紧挨在下面的组用 .top 几乎不动)。
@@ -292,15 +300,15 @@ public struct ProviderSettingsView: View {
             )
             .id(Self.storageAnchor)
           }
-          .id(Self.batchASRAnchor)
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+          .settingsJumpTarget(Self.batchASRAnchor)
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
             recoveryContextNotice(for: .minutes)
             ChannelRoleCard(
               lane: .minutes, registry: registry, settingsStore: settingsStore,
               secretDigest: secretDigest
             )
           }
-          .id(LLMLane.minutes)
+          .settingsJumpTarget(LLMLane.minutes)
 
         }
       }

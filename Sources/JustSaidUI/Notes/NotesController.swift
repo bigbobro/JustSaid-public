@@ -119,6 +119,10 @@ final class NotesController: ObservableObject {
   /// 与 `pendingWorkCounts` 同步增减,切换会议代次或关闭主窗都不会漏计仍在写的旧任务。
   private(set) static var pendingWriteTotal = 0
 
+  private static func reason(_ error: Error) -> String {
+    FailureReason.text(of: error, what: "写补充记录", unreadable: "无法读取会议文件", other: "无法写入会议文件")
+  }
+
   func bindMeetingClock(_ clock: @escaping (Date) -> TimeInterval) {
     meetingClock = clock
   }
@@ -155,10 +159,10 @@ final class NotesController: ObservableObject {
       // 身份核对不成：拒绝接收，不是票 01 的例外（票 01 只管身份已确认、notes.md 读不出来）。
       writer = nil
       availability = .none
-      persistenceWarning = "补充记录暂时无法写入磁盘：\(error.localizedDescription)"
+      persistenceWarning = "补充记录暂时无法写入磁盘：\(Self.reason(error))"
     } catch {
       writer = nil
-      persistenceWarning = "补充记录暂时无法写入磁盘：\(error.localizedDescription)"
+      persistenceWarning = "补充记录暂时无法写入磁盘：\(Self.reason(error))"
     }
   }
 
@@ -240,7 +244,7 @@ final class NotesController: ObservableObject {
       try MeetingIdentity.verify(directory: directory, expected: expected)
       return true
     } catch {
-      persistenceWarning = "补充记录暂时无法写入磁盘：\(error.localizedDescription)"
+      persistenceWarning = "补充记录暂时无法写入磁盘：\(Self.reason(error))"
       return false
     }
   }
@@ -337,7 +341,7 @@ final class NotesController: ObservableObject {
   }
 
   private func resolveMark(id: UUID, windowEnd: TimeInterval) {
-    let windowStart = max(0, windowEnd - 75)
+    let windowStart = max(0, windowEnd - NotesWriter.markWindow)
     let requestGeneration = meetingGeneration
     let requestWriter = writer
     let requestHandler = markDistillationHandler
@@ -363,7 +367,7 @@ final class NotesController: ObservableObject {
           }
         } catch {
           if meetingGeneration == requestGeneration {
-            persistenceWarning = "标记占位未能保存：\(error.localizedDescription)"
+            persistenceWarning = "标记占位未能保存：\(Self.reason(error))"
           }
         }
       }
@@ -376,7 +380,7 @@ final class NotesController: ObservableObject {
               try await requestWriter.resolveMark(token: token, text: text)
             } catch {
               if meetingGeneration == requestGeneration {
-                persistenceWarning = "标记未能保存：\(error.localizedDescription)"
+                persistenceWarning = "标记未能保存：\(Self.reason(error))"
               }
             }
           } else if let requestWriter {
@@ -384,11 +388,11 @@ final class NotesController: ObservableObject {
               try await requestWriter.append(
                 elapsed: windowEnd,
                 text: text,
-                suffix: "来自标记"
+                suffix: NotesWriter.markSuffix
               )
             } catch {
               if meetingGeneration == requestGeneration {
-                persistenceWarning = "标记未能保存：\(error.localizedDescription)"
+                persistenceWarning = "标记未能保存：\(Self.reason(error))"
               }
             }
           }
@@ -404,7 +408,7 @@ final class NotesController: ObservableObject {
               try await requestWriter.failMark(token: token)
             } catch {
               if meetingGeneration == requestGeneration {
-                persistenceWarning = "标记失败状态未能保存：\(error.localizedDescription)"
+                persistenceWarning = "标记失败状态未能保存：\(Self.reason(error))"
               }
             }
           }
@@ -422,7 +426,7 @@ final class NotesController: ObservableObject {
           try await requestWriter.failMark(token: token)
         } catch {
           if meetingGeneration == requestGeneration {
-            persistenceWarning = "标记失败状态未能保存：\(error.localizedDescription)"
+            persistenceWarning = "标记失败状态未能保存：\(Self.reason(error))"
           }
         }
       }
@@ -439,7 +443,7 @@ final class NotesController: ObservableObject {
     }
     items[index].text = text
     items[index].kind = .normal
-    items[index].suffixTag = "来自标记"
+    items[index].suffixTag = NotesWriter.markSuffix
   }
 
   private func failMark(id: UUID) {
@@ -461,7 +465,7 @@ final class NotesController: ObservableObject {
         try await writer.append(elapsed: elapsed, text: text, suffix: suffix)
       } catch {
         if meetingGeneration == requestGeneration {
-          persistenceWarning = "补充记录未能保存：\(error.localizedDescription)"
+          persistenceWarning = "补充记录未能保存：\(Self.reason(error))"
         }
       }
     }

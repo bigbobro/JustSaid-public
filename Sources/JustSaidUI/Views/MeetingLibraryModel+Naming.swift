@@ -267,7 +267,7 @@ extension MeetingLibraryModel {
       updateTranscriptMetadata(metadata, for: item)
       speakerNameError = nil
     } catch {
-      speakerNameError = "这次拒绝没能保存：\(error.localizedDescription)"
+      speakerNameError = "这次拒绝没能保存：\(FailureReason.speakerNames(error))"
     }
   }
 }

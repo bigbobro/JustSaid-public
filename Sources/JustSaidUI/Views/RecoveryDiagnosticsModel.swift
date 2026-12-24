@@ -83,7 +83,7 @@ public final class RecoveryDiagnosticsModel: ObservableObject {
         failure = "本场资料无法读取，可改导出全局诊断。"
         canExportGlobal = true
       } catch {
-        failure = "诊断包未能导出，请重新选择保存位置；仍失败可复制排查信息。"
+        failure = "诊断包未能导出，请重新选择保存位置。"
       }
     }
   }

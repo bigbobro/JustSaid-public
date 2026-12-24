@@ -295,18 +295,12 @@ extension MeetingMinutesDocument {
           .init(id: $0.id, speaker: render($0.speaker), proposal: render($0.proposal), anchor: $0.anchor)
         }, rationale: render(decision.rationale), anchor: decision.anchor)
       },
-      actionItems: actionItems.map { action in
-        SummaryActionItem(id: action.id, text: render(action.text), owner: action.owner.map(render),
-          deadline: action.deadline.map(render), topicTitle: action.topicTitle.map(render),
-          kind: action.kind, ownership: action.ownership, recordedAt: action.recordedAt,
-          updates: action.updates.map { .init(id: $0.id, text: render($0.text), anchor: $0.anchor) },
-          evidence: action.evidence, origin: action.origin)
-      },
+      actionItems: actionItems.map { $0.renderingSpeakers(names) },
       openQuestions: openQuestions.map {
         .init(id: $0.id, kind: $0.kind, content: anchored($0.content), disagreement: $0.disagreement.map(disagreement))
       },
       skeleton: skeleton.map {
-        MeetingSkeleton(semanticTemplate: $0.semanticTemplate, blocks: $0.blocks,
+        MeetingSkeleton(semanticTemplate: $0.semanticTemplate, blocks: $0.blocks.map { $0.renderingSpeakers(names) },
           fallbackPoints: $0.fallbackPoints.map(anchored))
       },
       unknownProperNouns: unknownProperNouns, speakerSuggestions: speakerSuggestions)

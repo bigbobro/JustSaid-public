@@ -22,6 +22,8 @@ public enum MeetingQASource: Hashable, Sendable {
   /// 本场转写里的时刻(会议计时,秒)。
   case thisMeeting(TimeInterval)
   case pastMeeting(MeetingQAPastMeeting)
+  /// 用户自己记的或标记重点提炼的,不是会上原话;不带时刻,哪一条由正文说。
+  case notes
   case generalKnowledge
   case web(LLMWebCitation?)
 
@@ -32,6 +34,8 @@ public enum MeetingQASource: Hashable, Sendable {
       return "本场 \(MeetingQATimeLabel.format(seconds))"
     case .pastMeeting(let meeting):
       return "会议 M\(meeting.index)"
+    case .notes:
+      return "补充记录"
     case .generalKnowledge:
       return "通用知识"
     case .web:
@@ -45,11 +49,16 @@ public struct MeetingQAExchange: Equatable, Sendable {
   public let question: String
   public let answer: String
   public let hasWebCitations: Bool
+  /// 回答的来源点到的本场时刻，整秒。
+  public let citedTimes: [TimeInterval]
 
-  public init(question: String, answer: String, hasWebCitations: Bool = false) {
+  public init(
+    question: String, answer: String, hasWebCitations: Bool = false, citedTimes: [TimeInterval] = []
+  ) {
     self.question = question
     self.answer = answer
     self.hasWebCitations = hasWebCitations
+    self.citedTimes = citedTimes
   }
 }
 

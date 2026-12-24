@@ -9,19 +9,24 @@ struct TodoMatrixView: View {
 
   var body: some View {
     GeometryReader { geometry in
+      let narrow = TodoRowView.isNarrow(
+        geometry.size.width / 2 - Tokens.V1.Size.pagePad - Tokens.V1.Space.lg)
+      // 弹层的箭头要落在整个四格的右缘外：左列的行还差半幅宽，两列的外内边距不同，再减掉差值。
+      let leadingOffset = geometry.size.width / 2 - (Tokens.V1.Size.pagePad - Tokens.V1.Space.lg)
       VStack(spacing: 0) {
         VStack(spacing: 0) {
           HStack(spacing: 0) {
             cell(
-              .importantUrgent, items: model.board.importantUrgent, rule: .both,
-              popoverOffset: geometry.size.width / 2)
-            cell(.importantNotUrgent, items: model.board.importantNotUrgent, rule: .bottom)
+              .importantUrgent, items: model.board.importantUrgent, narrow: narrow, rule: .both,
+              popoverOffset: leadingOffset)
+            cell(
+              .importantNotUrgent, items: model.board.importantNotUrgent, narrow: narrow, rule: .bottom)
           }.frame(maxHeight: .infinity)
           HStack(spacing: 0) {
             cell(
-              .urgentNotImportant, items: model.board.urgentNotImportant, rule: .trailing,
-              popoverOffset: geometry.size.width / 2)
-            cell(.neither, items: model.board.neither, rule: .none)
+              .urgentNotImportant, items: model.board.urgentNotImportant, narrow: narrow,
+              rule: .trailing, popoverOffset: leadingOffset)
+            cell(.neither, items: model.board.neither, narrow: narrow, rule: .none)
           }.frame(maxHeight: .infinity)
         }
         .frame(maxHeight: .infinity)
@@ -34,10 +39,12 @@ struct TodoMatrixView: View {
   private enum CellRule: Equatable { case both, bottom, trailing, none }
 
   private func cell(
-    _ quadrant: TodoQuadrant, items: [TodoItem], rule: CellRule, popoverOffset: CGFloat = 0
+    _ quadrant: TodoQuadrant, items: [TodoItem], narrow: Bool, rule: CellRule,
+    popoverOffset: CGFloat = 0
   ) -> some View {
     let hovering = model.dragHoverTarget == quadrant && model.canTargetDrag(quadrant)
     let confirming = model.move?.target == quadrant
+    let leadingColumn = quadrant == .importantUrgent || quadrant == .urgentNotImportant
     return VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       HStack(spacing: Tokens.V1.Space.xs) {
         Text(TodoText.quadrantTitle(quadrant)).font(Tokens.V1.Text.heading.font)
@@ -54,14 +61,14 @@ struct TodoMatrixView: View {
       if items.isEmpty {
         Text(model.filtering ? TodoText.quadrantFiltered : TodoText.quadrantEmpty)
           .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
           .runtimeAccessibilityIdentifier("todos.quadrant.\(quadrant.rawValue).empty")
       } else {
         ScrollView {
           VStack(spacing: 0) {
             ForEach(items) { item in
               TodoRowView(
-                model: model, item: item, narrow: true, showsPriority: false,
+                model: model, item: item, narrow: narrow, showsPriority: false,
                 popoverTrailingOffset: popoverOffset, onOpenSource: onOpenSource
               )
               .runtimeAccessibilityIdentifier(
@@ -71,7 +78,10 @@ struct TodoMatrixView: View {
         }
       }
     }
-    .padding(Tokens.V1.Space.md)
+    // 外侧和页边对齐，中线两侧收窄。
+    .padding(.vertical, Tokens.V1.Space.md)
+    .padding(.leading, leadingColumn ? Tokens.V1.Size.pagePad : Tokens.V1.Space.lg)
+    .padding(.trailing, leadingColumn ? Tokens.V1.Space.lg : Tokens.V1.Size.pagePad)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .background(hovering ? Tokens.V1.Color.accentSoft : .clear)
     .contentShape(Rectangle())
@@ -128,13 +138,16 @@ struct TodoMatrixView: View {
         } else {
           VStack(spacing: 0) {
             ForEach(model.board.duePending) { item in
-              TodoRowView(model: model, item: item, narrow: true, onOpenSource: onOpenSource)
+              TodoRowView(
+                model: model, item: item, showsPendingDue: false,
+                onOpenSource: onOpenSource)
                 .runtimeAccessibilityIdentifier("todos.cell.duePending.\(item.id.uuidString)")
             }
           }
         }
       }
-      .padding(Tokens.V1.Space.md)
+      .padding(.vertical, Tokens.V1.Space.md)
+      .padding(.horizontal, Tokens.V1.Size.pagePad)
       .frame(maxWidth: .infinity, alignment: .leading)
       .onGeometryChange(for: CGFloat.self) {
         $0.size.height

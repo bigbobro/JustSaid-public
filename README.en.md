@@ -29,7 +29,7 @@ https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
 - **Live transcription on your Mac.** Your microphone and the system audio are transcribed side by side with Qwen3-ASR running locally. Live transcription never uploads audio.
 - **Knows who is talking.** Optional on-device speaker separation labels different remote speakers as 发言人 1, 发言人 2 (Speaker 1, Speaker 2).
 - **Follow a discussion as it unfolds.** Read a quick recap of the last few minutes, review conclusions so far or revisit earlier topics. Notes can include tables, timelines, key figures, architecture diagrams and flowcharts.
-- **Track a question (experimental).** Enable 会中问答 (Live Q&A) in Settings → 通用 (General). Add a question under 视角 (Focus) in the right sidebar or choose 设为视角 after an answer. Once you confirm, Focus reviews this meeting from the start and follows new remarks. Pause at any time or revisit the results under 会中记录 → 我的视角 after the meeting.
+- **Track a question (experimental).** Add a question under 视角 (Focus) in the right sidebar or choose 设为视角 after an answer. Once you confirm, Focus reviews this meeting from the start and follows new remarks. Pause at any time or revisit the results under 会中记录 → 我的视角 after the meeting.
 - **Covered when someone calls your name.** If someone says your name, a floating window alerts you and shows what the conversation is about.
 - **Promises don't get lost.** Commitments and to-dos mentioned in the meeting are captured with owner and deadline, then land in My To-dos, where you can sort them on an Eisenhower matrix.
 - **Reminds you when a call starts.** When a meeting app starts a call, a prompt appears at the top of the screen; one click starts recording. Recordings started this way capture only that meeting app's audio by default.
@@ -37,14 +37,16 @@ https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
 
 <table>
   <tr>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/d57cbb16-f876-46bc-9fac-be88fc745f57" alt="Live organising: a table and a timeline appear before the meeting ends"><br><sub>The table is ready before the meeting ends</sub></td>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/bd9b1e70-db98-4448-bff5-a5cd729cdd58" alt="Name-call alert: a floating window says someone called you and shows the current topic"><br><sub>Called on while distracted? The floating window catches you up</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/e5447013-99ed-4c5f-a126-6bb4acee4cea" alt="Live meeting page: segment summaries already contain a table and steps, with your notes and captured commitments on the right"><br><sub>The table is ready before the meeting ends</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/bb81e76a-7f3e-40df-8f40-217c5c846bd5" alt="Home page: choose a client, project and microphone, turn on name-call alerts and start recording; recent meetings are listed below"><br><sub>Pick a client and project, then start. Name-call alerts are here too</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/60573a32-3b91-4a55-8390-4879e33f73b1" alt="Different meetings organised as tables, timelines, numbers and hierarchies"><br><sub>Each meeting takes the shape of its discussion</sub></td>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/cc1e3034-e482-4b18-a1da-ebf3cece8715" alt="My To-dos: commitments from meetings sorted on a four-quadrant matrix"><br><sub>Commitments sorted by urgency and importance</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/191ced50-d5c6-46a9-b642-519bdb726f04" alt="Meeting page: key conclusions, open questions and action items"><br><sub>Conclusions, open questions and actions on one page</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/ba2d15c2-5e52-49d8-b802-4599ff6758ec" alt="Meeting library: meetings listed by day, with filters for status, client, project and time"><br><sub>Find past meetings by client, project or time</sub></td>
   </tr>
 </table>
+
+<sub>The meetings shown are made-up examples. The app interface is in Chinese.</sub>
 
 ## Install
 
@@ -96,7 +98,7 @@ If you use cloud transcription, step-by-step guides (in Chinese) for Doubao reco
 | Echo cancellation | Your Mac | Applied live and again after the meeting; the original recording is kept |
 | Meeting files | Your Mac, `~/JustSaid/meetings` | Audio, transcripts, minutes and notes, one folder per meeting; back up or delete freely |
 | Live summaries and minutes | Your model service or ChatGPT | Transcript text is sent |
-| Live Q&A (optional) | Your Q&A model | Questions can draw on this transcript, recent exchanges and eligible past minutes. Supported services can search the web when explicitly asked. |
+| Live Q&A (optional) | Your Q&A model | Questions can draw on this transcript, its topics, your notes, recent exchanges and past minutes from the same project. Supported services can search the web when explicitly asked. |
 | Focus (optional) | The same Q&A model | Once you confirm, the model receives your question, transcript excerpts from this meeting and earlier findings in batches. Focus does not search the web. Catching up can incur charges even during silence. Records stay in the local meeting folder and are excluded from meeting packages exported by the app. |
 | Cloud transcription (optional) | Your R2 bucket and recognition service | The recording is uploaded temporarily and JustSaid deletes the transfer copy when recognition ends. If transcription is interrupted, the copy is deleted once its read link expires, about a day later. If deletion fails, the meeting still completes, the meeting page shows a notice, and the app retries at launch, after you save storage settings and periodically while running. The R2 guide shows how to add a 3-day lifecycle rule to the bucket as a backstop |
 | API keys and ChatGPT sign-in | Your Mac's keychain | Stored separately |
@@ -109,7 +111,7 @@ Recordings started from a meeting prompt capture only that meeting app's system 
 
 - **Name-call alerts.** Add your name or nicknames in Settings → 点名提醒 (Name alerts); alerts work only while recording. They reuse live transcription, so they lag a few seconds and can miss a name. The floating display can dock to an edge, float as a small window, or stay off; the strong alert shows the name with a 知道了 (Got it) button even when the floating display is off. The 点名 button in the left sidebar pauses or resumes alerts.
 - **Notes and highlights.** Add your own notes next to the transcript, or mark the current moment with a shortcut.
-- **Off-the-record.** During a recording, click 闲聊 (Small talk) in the toolbar or press `⌥⌘X` to start, and again to stop. That stretch is still recorded and transcribed but left out of the minutes. You can also exclude passages later in the full transcript.
+- **Off-the-record.** During a recording, click 闲聊 (Small talk) next to the 实时转写 (Live transcript) heading or press `⌥⌘X` to start, and again to stop. That stretch is still recorded and transcribed but left out of the minutes. You can also exclude passages later in the full transcript.
 - **Speaker naming.** Once the post-meeting transcript is ready, the app suggests who is who from the conversation (introductions, people being addressed by name), with the quote as evidence. Text suggestions change names only when you accept them.
 - **On-device voice recognition (experimental).** Download the voice model under 模型与服务 → 会中速记. Read a sentence in 声纹管理 to enroll yourself for imported recordings. You can also enroll other speakers during transcript review. Automatic names can be wrong. You can correct them, pause recognition or remove a profile.
 - **Three meeting tabs.** 这场会 (This meeting) shows the key points and minutes on one page, where you can tick off to-dos and jump back to the quote; 完整转写 (Full transcript) is for checking speakers; 会中记录 (Live record) keeps the live notes next to your own notes.

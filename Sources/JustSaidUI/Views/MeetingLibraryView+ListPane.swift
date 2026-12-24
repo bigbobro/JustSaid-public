@@ -7,145 +7,33 @@ import UniformTypeIdentifiers
 extension MeetingLibraryView {
   // MARK: - 列表
 
-  var meetingList: some View {
+  /// 列表净宽窄于这个数时，分组四档换成菜单，项目并到会名下面。
+  private static let narrowNetWidth: CGFloat = 760
+  /// 列表净宽到这个数，项目列按最长的项目名给宽。
+  private static let wideNetWidth: CGFloat = 1_200
+
+  func meetingList(netWidth: CGFloat) -> some View {
     VStack(alignment: .leading, spacing: .zero) {
-      if let deletionError = model.deletionError {
-        DegradedBanner(text: deletionError)
-      }
-      HStack(spacing: Tokens.V1.Space.xs) {
-        Text("分组").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-        // 四档:不分 / 按天 / 按客户 / 按项目(owner 2026-09-20)。
-        V1SegmentedPicker(
-          "会议分组", selection: $model.grouping,
-          options: LibraryGrouping.allCases.map { .init($0, $0.title) }
-        )
-        .runtimeAccessibilityIdentifier("library.group.toggle")
-        // 搜索提到这一行:原来它独占一行,分组一行、胶囊一行、搜索一行,三行里两行是空的。
-        Spacer(minLength: Tokens.V1.Space.xs)
-        librarySearchRow
-      }
-      .padding(.horizontal, Tokens.V1.Space.lg)
-      .frame(height: Tokens.V1.Size.barHeight)
-      .overlay(alignment: .bottom) {
-        Rectangle().fill(Tokens.V1.Color.rule)
-          .frame(height: Tokens.V1.Size.controlRuleWidth)
-      }
-      if let importError = model.importError {
-        DegradedBanner(text: importError)
-      }
-      if model.isImporting {
-        Text("正在导入录音…")
-          .font(.system(size: Tokens.V1.Text.body.size))
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .padding(.horizontal, Tokens.V1.Space.md)
-      }
-
-      // 搜索已并进上面的分组行;胶囊行只在有条件时出现,不再独占一行空位。
-      libraryFilterChips
-
-      if model.meetings.isEmpty {
-        if model.isReloading {
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-            ProgressView()
-              .controlSize(.small)
-            Text("正在读取会议库…")
-              .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
-              .foregroundStyle(Tokens.V1.Color.ink3)
-          }
-          .runtimeAccessibilityIdentifier("library.loading-list-content")
-          .padding(Tokens.V1.Space.md)
-          Spacer()
-        } else {
-          V1EmptyState(title: "还没有会议", message: "点「开始记录」开一场，或把录音拖进来。")
-            .runtimeAccessibilityIdentifier("library.empty-start-hint")
-            .runtimeAccessibilityIdentifier("library.empty-list-content")
-            .padding(.horizontal, Tokens.V1.Space.lg)
-            .padding(.vertical, Tokens.V1.Space.md)
-        }
-      } else if !normalizedLibrarySearchQuery.isEmpty {
-        // 全库搜索态:结果组代替满库列表;清空 query 即回满库(呈现切换,零落盘)。
-        librarySearchResultsList
+      if isEmptyLibrary {
+        // 没有可搜可排的就不画首行，动作跟在说明下面；顶带里的空白仍能拖窗口。
+        WindowDragArea().frame(height: Tokens.V1.Space.md)
+        listNotices
+        emptyLibrary
       } else {
-        libraryColumnHeader
-        // 容器用 List 而不是 ScrollView + LazyVStack(2026-09-20 实测)。
-        // LazyVStack 的 lazy 只是延迟创建,创建过的行一直挂在视图图里不销毁——
-        // 从头滚到尾,45 行全变成活的。List 背后是 NSTableView,做真复用,
-        // 只有可视区那十几行活着(无障碍树元素数 200 → 53)。
-        let clients = model.grouping.isSectioned ? model.clientSections : []
-        let days = model.grouping == .day ? meetingDaySections : []
-        let groups = clients.map(\.items) + days.map(\.items)
-        let rowIDs: [String?] = model.grouping == .none
-          ? model.queueFilteredMeetings.map(\.id)
-          : groups.flatMap { [nil] + $0.map { Optional($0.id) } }
-        List {
-          // 分组是纯呈现(08-17 R-b):同一份 rows、同一个容器,开了只是插节头;
-          // 方向键遍历走 model.visibleOrderedMeetings,与这里的可视顺序同源。
-          // 三种分组头同一写法(ui-polish B-02)。节头仍是普通行，吸顶单独叠画:试过 Section header,
-          // 背后的表格对没画过的组行估高 25、画出来 50,滚下去再回会议库锚点会错一到两行
-          // (`UIHierarchyVerification --library-entry-scroll` 腿 1、2 红)。
-          if model.grouping.isSectioned {
-            ForEach(clients) { section in
-              libraryGroupHeader(section.title, count: section.items.count)
-                .accessibilityLabel("客户「\(section.title)」\(section.items.count) 场会议")
-                .v1LibraryListRow()
-              ForEach(section.items) { item in
-                meetingRow(item).v1LibraryListRow()
-              }
-            }
-          } else if model.grouping == .none {
-            // 不分组:一条流水,没有任何节头。
-            ForEach(model.queueFilteredMeetings) { item in
-              meetingRow(item).v1LibraryListRow()
-            }
-          } else {
-            ForEach(days) { section in
-              // `.formatted(date: .abbreviated)` 跟系统区域走,英文机器上会画成
-              // 「Jul 28, 2026」——整个 app 是中文,这一行忽然变英文(2026-09-20
-              // 从截图装置拍出的会议库列表里看出来的)。照设计稿写死中文:
-              // 今天/昨天优先,其余「9月16日 周三」。
-              libraryGroupHeader(Self.dayHeaderLabel(section.day), count: section.items.count)
-                .v1LibraryListRow()
-              ForEach(section.items) { item in
-                meetingRow(item).v1LibraryListRow()
-              }
-            }
-          }
+        libraryFirstRow(narrow: netWidth < Self.narrowNetWidth)
+        listNotices
+        libraryFilterChips
+        if model.couldNotReadMeetings {
+          libraryReadFailed
+        } else if model.meetings.isEmpty {
+          libraryLoading
+        } else {
+          libraryContent(netWidth: netWidth)
         }
-        .modifier(
-          RememberedListScrollPositionModifier(
-            $retainedListScrollPosition, rowIDs: rowIDs, grouping: model.grouping
-          ) { index in
-            if clients.indices.contains(index) {
-              libraryGroupHeader(clients[index].title, count: clients[index].items.count)
-            } else if days.indices.contains(index) {
-              libraryGroupHeader(Self.dayHeaderLabel(days[index].day), count: days[index].items.count)
-            }
-          }
-        )
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .environment(\.defaultMinListRowHeight, Tokens.V1.Size.libraryRow)
-        .focusable(true)
-        .focused($focusedPane, equals: .list)
-        .focusEffectDisabled()
-        .onMoveCommand { direction in
-          switch direction {
-          case .up:
-            model.selectAdjacent(offset: -1)
-          case .down:
-            model.selectAdjacent(offset: 1)
-          default:
-            break
-          }
-        }
-        .onKeyPress(.return) {
-          if let item = model.selectedItem { openMeetingPage(item) }
-          return .handled
-        }
-        .accessibilityElement(children: .contain)
       }
     }
-    .background(Tokens.V1.Color.paper)
+    .surfaceBackground(Tokens.V1.Color.paper)
+    .receipt(showsMeetingPage ? nil : model.exportNotice, identifier: "library.list.export.receipt")
     .confirmationDialog(
       "删除「\(model.pendingDeletion?.title ?? "")」?",
       isPresented: Binding(
@@ -171,6 +59,243 @@ extension MeetingLibraryView {
     }
   }
 
+  /// 首行：左边找和排，右缘是动作；筛选面板收起后，它的开关在最右端。
+  private func libraryFirstRow(narrow: Bool) -> some View {
+    WorkspaceFirstRow {
+      // 先缩搜索框，按钮和分组不缩。
+      librarySearchRow.layoutPriority(1)
+      Group {
+        if narrow { groupingMenu } else { groupingPicker }
+      }
+      .fixedSize()
+      // 搜索结果本来就按场排。
+      .disabled(!normalizedLibrarySearchQuery.isEmpty)
+    } trailing: {
+      listHeader
+      if !showsFilterPanel { libraryFilterButton }
+    }
+    .runtimeAccessibilityIdentifier("library.toolbar")
+  }
+
+  // 四档:不分 / 按天 / 按客户 / 按项目(owner 2026-09-20)。
+  private var groupingPicker: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Text("分组")
+        .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+        .allowsHitTesting(false)
+      V1SegmentedPicker(
+        "会议分组", selection: $model.grouping,
+        options: LibraryGrouping.allCases.map { .init($0, $0.title) }
+      )
+      .runtimeAccessibilityIdentifier("library.group.toggle")
+    }
+  }
+
+  private var groupingMenu: some View {
+    Menu {
+      ForEach(LibraryGrouping.allCases, id: \.self) { grouping in
+        Toggle(
+          grouping.title,
+          isOn: Binding(get: { model.grouping == grouping }, set: { _ in model.grouping = grouping }))
+      }
+    } label: {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        Text("分组").font(Tokens.V1.Text.meta.font).foregroundStyle(.control(Tokens.V1.Color.ink3))
+        Text(model.grouping.title)
+        Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(.control(Tokens.V1.Color.ink3))
+      }
+    }
+    .menuStyle(.button).buttonStyle(.v1Quiet).menuIndicator(.hidden)
+    .accessibilityLabel("会议分组：\(model.grouping.title)")
+    .runtimeAccessibilityIdentifier("library.group.toggle")
+    .runtimeAccessibilityIdentifier("library.group.menu")
+  }
+
+  /// 会话级提示在前，会议库自己的失败和导入进度在后，都和列表同宽。
+  private var listNotices: some View {
+    VStack(spacing: 0) {
+      if !showsMeetingPage { notices(at: .list) }
+      NoticeStack {
+        if let failure = model.deletionFailure {
+          NoticeShell(level: .warn, systemImage: "exclamationmark.triangle.fill", text: failure.text) {
+            if let folder = failure.mixedFolder { RevealInFinderButton(folder: folder).buttonStyle(.v1Outline) }
+          }
+          .runtimeAccessibilityIdentifier("library.list.delete.failure", probeLabel: failure.text)
+        }
+        if let importError = model.importError { DegradedBanner(text: importError) }
+        if let tagError = model.tagError {
+          DegradedBanner(text: tagError.listText)
+            .runtimeAccessibilityIdentifier("library.list.tag.error", probeLabel: tagError.listText)
+        }
+        if let exportError = model.exportError {
+          DegradedBanner(text: exportError.listText)
+            .runtimeAccessibilityIdentifier("library.list.export.failure", probeLabel: exportError.listText)
+        }
+        if let tagRename { MeetingTagRenameNotice(session: tagRename) }
+        if model.isImporting {
+          HintBanner(systemImage: "square.and.arrow.down", text: "正在导入录音…") { EmptyView() }
+        }
+      }
+    }
+    .padding(.horizontal, Tokens.V1.Size.pagePad)
+  }
+
+  /// 还没读完时不知道是不是空库，照有会的样子先画首行。
+  private var libraryLoading: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      ProgressView().controlSize(.small)
+      Text("正在读取会议库…")
+        .font(Tokens.V1.Text.body.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+    }
+    .runtimeAccessibilityIdentifier("library.loading-list-content")
+    .padding(.horizontal, Tokens.V1.Size.pagePad)
+    .padding(.top, Tokens.V1.Space.lg)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+  }
+
+  private var libraryReadFailed: some View {
+    V1EmptyState(
+      title: "无法读取会议", message: "请确认存放会议的磁盘已连接，再点「重试」。",
+      action: .init("重试", accessibilityIdentifier: "library.read-failed.retry") { model.reload() }
+    )
+    .padding(.horizontal, Tokens.V1.Size.pagePad)
+    .padding(.top, Tokens.V1.Space.lg)
+    .runtimeAccessibilityIdentifier("library.read-failed")
+  }
+
+  private var emptyLibrary: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+      V1EmptyState(title: "还没有会议", message: "点「开始记录」开一场，或把录音拖进来。")
+        .fixedSize(horizontal: false, vertical: true)
+        .runtimeAccessibilityIdentifier("library.empty-start-hint")
+        .runtimeAccessibilityIdentifier("library.empty-list-content")
+      emptyActions
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, Tokens.V1.Size.pagePad)
+    .padding(.top, Tokens.V1.Space.lg)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+  }
+
+  @ViewBuilder
+  private func libraryContent(netWidth: CGFloat) -> some View {
+    let items = model.queueFilteredMeetings
+    if !normalizedLibrarySearchQuery.isEmpty {
+      // 全库搜索态:结果组代替满库列表;清空 query 即回满库(呈现切换,零落盘)。
+      librarySearchResultsList
+    } else if items.isEmpty {
+      V1EmptyState(
+        title: "没有符合当前筛选条件的会议",
+        action: .init("清除筛选", accessibilityIdentifier: "library.filtered-out.clear") {
+          clearLibraryFilters()
+        }
+      )
+      .padding(.horizontal, Tokens.V1.Size.pagePad)
+      .padding(.top, Tokens.V1.Space.lg)
+      .runtimeAccessibilityIdentifier("library.filtered-out")
+    } else {
+      let columns = LibraryColumns(
+        grouping: model.grouping, items: items, netWidth: netWidth,
+        project: netWidth < Self.narrowNetWidth
+          ? nil
+          : netWidth < Self.wideNetWidth
+            ? Tokens.V1.Size.libraryColProject : LibraryColumns.projectWidth(items))
+      libraryColumnHeader(columns, count: items.count)
+      meetingRows(columns)
+    }
+  }
+
+  private func meetingRows(_ columns: LibraryColumns) -> some View {
+    // 容器用 List 而不是 ScrollView + LazyVStack(2026-09-20 实测)。
+    // LazyVStack 的 lazy 只是延迟创建,创建过的行一直挂在视图图里不销毁——
+    // 从头滚到尾,45 行全变成活的。List 背后是 NSTableView,做真复用,
+    // 只有可视区那十几行活着(无障碍树元素数 200 → 53)。
+    let clients = model.grouping.isSectioned ? model.clientSections : []
+    let days = model.grouping == .day ? meetingDaySections : []
+    let groups = clients.map(\.items) + days.map(\.items)
+    let rowIDs: [String?] = model.grouping == .none
+      ? model.queueFilteredMeetings.map(\.id)
+      : groups.flatMap { [nil] + $0.map { Optional($0.id) } }
+    return List {
+      // 分组是纯呈现(08-17 R-b):同一份 rows、同一个容器,开了只是插节头;
+      // 方向键遍历走 model.visibleOrderedMeetings,与这里的可视顺序同源。
+      // 三种分组头同一写法(ui-polish B-02)。节头仍是普通行，吸顶单独叠画:试过 Section header,
+      // 背后的表格对没画过的组行估高 25、画出来 50,滚下去再回会议库锚点会错一到两行
+      // (`UIHierarchyVerification --library-entry-scroll` 腿 1、2 红)。
+      if model.grouping.isSectioned {
+        ForEach(clients) { section in
+          libraryGroupHeader(section.title, count: section.items.count)
+            .accessibilityLabel("客户「\(section.title)」\(section.items.count) 场会议")
+            .v1LibraryListRow()
+          ForEach(section.items) { item in
+            meetingRow(item, columns).v1LibraryListRow()
+          }
+        }
+      } else if model.grouping == .none {
+        // 不分组:一条流水,没有任何节头。
+        ForEach(model.queueFilteredMeetings) { item in
+          meetingRow(item, columns).v1LibraryListRow()
+        }
+      } else {
+        ForEach(days) { section in
+          // `.formatted(date: .abbreviated)` 跟系统区域走,英文机器上会画成
+          // 「Jul 28, 2026」——整个 app 是中文,这一行忽然变英文(2026-09-20
+          // 从截图装置拍出的会议库列表里看出来的)。照设计稿写死中文:
+          // 今天/昨天优先,其余「9月16日 周三」。
+          libraryGroupHeader(Self.dayHeaderLabel(section.day), count: section.items.count)
+            .v1LibraryListRow()
+          ForEach(section.items) { item in
+            meetingRow(item, columns).v1LibraryListRow()
+          }
+        }
+      }
+    }
+    .modifier(
+      RememberedListScrollPositionModifier(
+        $retainedListScrollPosition, rowIDs: rowIDs, grouping: model.grouping
+      ) { index in
+        if clients.indices.contains(index) {
+          libraryGroupHeader(clients[index].title, count: clients[index].items.count)
+        } else if days.indices.contains(index) {
+          libraryGroupHeader(Self.dayHeaderLabel(days[index].day), count: days[index].items.count)
+        }
+      }
+    )
+    // 滚到底时最后一行不压在导出回执下面。
+    .contentMargins(.bottom, V1ReceiptMetrics.listBottomRoom, for: .scrollContent)
+    .listStyle(.plain)
+    .scrollContentBackground(.hidden)
+    .environment(\.defaultMinListRowHeight, Tokens.V1.Size.libraryRow)
+    .focusable(true)
+    .focused($focusedPane, equals: .list)
+    .focusEffectDisabled()
+    .onMoveCommand { direction in
+      switch direction {
+      case .up:
+        moveSelection(by: -1)
+      case .down:
+        moveSelection(by: 1)
+      default:
+        break
+      }
+    }
+    .onKeyPress(.return) {
+      if let item = model.selectedItem { openMeetingPage(item) }
+      return .handled
+    }
+    .accessibilityElement(children: .contain)
+  }
+
+  /// 上下键：选中的行看得见就只换选中，露不全才滚到刚好露全。
+  private func moveSelection(by offset: Int) {
+    let previous = model.selectedID
+    model.selectAdjacent(offset: offset)
+    guard let selected = model.selectedID, selected != previous else { return }
+    suppressNextSelectionScroll = true
+    retainedListScrollPosition = LibraryListAnchor.revealPrefix + selected
+  }
+
   /// 按天分组走一遍列表就够。原来是「先求出所有日子,再为每一天把整份列表 filter 一遍」,
   /// 天数 × 会议数次 `Calendar.current` + `isDate`,每次 body 求值都重来一遍。
   private var meetingDaySections: [MeetingDaySection] {
@@ -188,25 +313,30 @@ extension MeetingLibraryView {
     ChineseDateText.dayHeader(day)
   }
 
-  private var libraryColumnHeader: some View {
-    HStack(spacing: Tokens.V1.Space.xs) {
-      Text("会议").frame(maxWidth: .infinity, alignment: .leading)
+  private func libraryColumnHeader(_ columns: LibraryColumns, count: Int) -> some View {
+    HStack(spacing: columns.spacing) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        Text("会议")
+        V1CountText("\(count) 场").runtimeAccessibilityIdentifier("library.columns.count")
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
       Text("客户").frame(width: Tokens.V1.Size.libraryColClient, alignment: .leading)
-      Text("项目").frame(width: Tokens.V1.Size.libraryColProject, alignment: .leading)
-      Text("时间").frame(width: Tokens.V1.Size.libraryColTime, alignment: .leading)
-      Text("时长").frame(width: Tokens.V1.Size.libraryColDuration, alignment: .leading)
-      Text("状态").frame(width: Tokens.V1.Size.libraryColOutcome, alignment: .trailing)
+      if let project = columns.project {
+        Text("项目").frame(width: project, alignment: .leading)
+      }
+      Text("时间").frame(width: columns.time, alignment: .leading)
+      Text("时长").frame(width: Tokens.V1.Size.libraryColDuration, alignment: .trailing)
+      Text("状态").frame(width: Tokens.V1.Size.listColState, alignment: .leading)
     }
     .font(Tokens.V1.Text.micro.font)
     .foregroundStyle(Tokens.V1.Color.ink3)
-    // macOS plain List retains an 8pt native row inset even with zero listRowInsets.
-    // Match that inset in the header; screenshot checks pin both column edges.
-    .padding(.horizontal, Tokens.V1.Space.md + Tokens.V1.Space.xs)
-    .padding(.vertical, Tokens.V1.Space.xs)
+    .padding(.horizontal, Tokens.V1.Space.sm)
+    .frame(height: Tokens.V1.Size.control)
     .overlay(alignment: .bottom) {
       Rectangle().fill(Tokens.V1.Color.rule)
         .frame(height: Tokens.V1.Size.controlRuleWidth)
     }
+    .padding(.horizontal, Tokens.V1.Size.pagePad)
     .runtimeAccessibilityIdentifier("library.columns")
   }
 
@@ -239,10 +369,11 @@ extension MeetingLibraryView {
 
   /// 一行会议:满库列表与分组态共用同一构造——分组只是插节头,不换行本体。
   /// 焦点/滚动抑制留在这里;选中绘制与 AX 由 `LibraryMeetingRowButton` 直接观察 model。
-  private func meetingRow(_ item: MeetingLibraryItem) -> some View {
+  private func meetingRow(_ item: MeetingLibraryItem, _ columns: LibraryColumns) -> some View {
     LibraryMeetingRowButton(
       model: model,
       item: item,
+      columns: columns,
       // 单击只选中(owner 2026-09-20):原来一点就换页,想挑一行看看都做不到。
       // 打开走双击或回车,和 Finder 一致。选中不动滚动位置——点哪一行,列表就待在原处。
       onSelect: {
@@ -262,13 +393,13 @@ extension MeetingLibraryView {
         suppressNextSelectionScroll = model.selectedID != item.id
         model.select(item.id)
         openMeetingPage(item)
-        focusedMeetingTitleID = item.id
+        focusNextTurn { focusedMeetingTitleID = item.id }
       },
       onExport: { requestPackageOutput(for: item, preselecting: nil) }
     )
   }
 
-  /// 原生列表与吸顶覆盖层共用同一行，四周留出纸面以分清相邻日期。
+  /// 原生列表与吸顶覆盖层共用同一行，不垫灰底；吸顶时由覆盖层垫纸面底。
   private func libraryGroupHeader(_ title: String, count: Int) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
       Text(title)
@@ -282,13 +413,53 @@ extension MeetingLibraryView {
         .fixedSize(horizontal: true, vertical: false)
       Spacer(minLength: 0)
     }
-    .padding(.horizontal, Tokens.V1.Space.xs)
-    .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlLg, alignment: .leading)
-    .background(Tokens.V1.Color.panel, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
-    .padding(.horizontal, Tokens.V1.Space.xs)
+    .padding(.horizontal, Tokens.V1.Space.sm)
     .frame(height: Tokens.V1.Size.libraryRow)
+    .libraryRowMargin()
     .accessibilityElement(children: .combine)
     .runtimeAccessibilityIdentifier("library.group.header")
+  }
+}
+
+/// 一次渲染里各行共用的列。
+private struct LibraryColumns {
+  let time: CGFloat
+  /// 没有日期组头时，时间列写出日期。
+  let showsDate: Bool
+  /// nil:净宽不够，项目写在会名下面。
+  let project: CGFloat?
+  /// 会名下面写不写项目：按项目分组时组头已经写了。
+  let projectUnderTitle: Bool
+  /// 列距。会名列到阅读宽就够，再宽出来的平分到各列之间，免得会名和后面的列隔开一大片。
+  let spacing: CGFloat
+
+  /// 放得下最长的项目名，太长的到两倍列宽为止。
+  static func projectWidth(_ items: [MeetingLibraryItem]) -> CGFloat {
+    let font = NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size)
+    let longest = Set(items.compactMap(\.project))
+      .map { ceil(($0 as NSString).size(withAttributes: [.font: font]).width) }.max() ?? 0
+    let base = Tokens.V1.Size.libraryColProjectWide
+    return min(max(longest + Tokens.V1.Space.s3xs, base), base * 2)
+  }
+
+  init(grouping: LibraryGrouping, items: [MeetingLibraryItem], netWidth: CGFloat, project: CGFloat?) {
+    self.project = project
+    projectUnderTitle = project == nil && grouping != .project
+    showsDate = grouping != .day
+    let thisYear = SystemTimeZone.calendar.dateInterval(of: .year, for: .now)
+    if !showsDate {
+      time = Tokens.V1.Size.homeColTime
+    } else if items.allSatisfy({ thisYear?.contains($0.startedAt) == true }) {
+      time = Tokens.V1.Size.libraryColDateTime
+    } else {
+      // 多出「2025-」五个等宽字，合 132。
+      time = Tokens.V1.Size.libraryColDateTime + Tokens.V1.Space.xl + Tokens.V1.Space.xs
+    }
+    let gaps: CGFloat = project == nil ? 4 : 5
+    let title =
+      netWidth - Tokens.V1.Space.sm * (2 + gaps) - Tokens.V1.Size.libraryColClient - (project ?? 0)
+      - time - Tokens.V1.Size.libraryColDuration - Tokens.V1.Size.listColState
+    spacing = Tokens.V1.Space.sm + max(0, (title - Tokens.V1.Size.readingMeasure) / gaps).rounded(.down)
   }
 }
 
@@ -296,18 +467,34 @@ extension MeetingLibraryView {
 private struct LibraryMeetingRowButton: View {
   @ObservedObject var model: MeetingLibraryModel
   let item: MeetingLibraryItem
+  let columns: LibraryColumns
   let onSelect: () -> Void
   let onOpen: () -> Void
   let onRename: () -> Void
   let onExport: () -> Void
   @State private var isHovering = false
   @State private var activeStatus: String?
-  @State private var statusHover: String?
+  @FocusState private var outcomeFocused: Bool
   @State private var lastTapAt: Date?
 
   private var isSelected: Bool { model.selectedID == item.id }
 
+  /// 会名下一行:做不了的原因、来源，窄窗再加项目（按项目分组时不加）。放不下时先截后面的。
+  private func secondLine(_ step: HomeRowStep) -> String {
+    var parts: [String] = []
+    if case .blocked(let reason?) = step { parts.append(reason) }
+    if item.isImportedRecording { parts.append("导入录音") }
+    if columns.projectUnderTitle, let project = item.project { parts.append(project) }
+    return parts.joined(separator: " · ")
+  }
+
   var body: some View {
+    let state = model.pipelineState(for: item)
+    let transcription = model.transcriptionActions(for: item).primary
+    // 正在录的这一场还没有下一步，也不写做不了的原因。
+    let step = item.status == .recording
+      ? .none : model.nextStep(item, state: state, transcription: transcription)
+    let secondLine = secondLine(step)
     ZStack {
       // 单击立刻选中,第二下才打开。不用 onTapGesture(count: 2):那样 SwiftUI 必须
       // 等满系统双击间隔确认没有第二下,单击才生效,换选中要等半秒(owner 实测)。
@@ -330,23 +517,19 @@ private struct LibraryMeetingRowButton: View {
         .accessibilityAction { onSelect() }
         .accessibilityAction(named: "打开") { onOpen() }
         .runtimeAccessibilityIdentifier("library.row.select")
-      HStack(spacing: Tokens.V1.Space.xs) {
-        HStack(spacing: Tokens.V1.Space.sm) {
-          Image(systemName: item.isImportedRecording ? "square.and.arrow.up" : "waveform")
-            .font(Tokens.V1.Text.meta.font)
-            .frame(width: Tokens.V1.Space.md)
-            .accessibilityHidden(true)
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-            Text(item.title)
-              .font(Tokens.V1.Text.body.font)
-              .fontWeight(isSelected ? Tokens.V1.Text.strong.weight : Tokens.V1.Text.body.weight)
-              .foregroundStyle(Tokens.V1.Color.ink)
+      HStack(spacing: columns.spacing) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+          Text(item.title)
+            .font(Tokens.V1.Text.body.font)
+            .fontWeight(isSelected ? Tokens.V1.Text.strong.weight : Tokens.V1.Text.body.weight)
+            .foregroundStyle(Tokens.V1.Color.ink)
+            .lineLimit(1)
+          if !secondLine.isEmpty {
+            Text(secondLine)
+              .font(Tokens.V1.Text.meta.font)
               .lineLimit(1)
-            if item.isImportedRecording {
-              Text("导入录音")
-                .font(Tokens.V1.Text.meta.font)
-                .lineLimit(1)
-            }
+              .truncationMode(.tail)
+              .runtimeAccessibilityIdentifier("library.row.second-line")
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -372,38 +555,46 @@ private struct LibraryMeetingRowButton: View {
         .allowsHitTesting(false)
         // 项目列:与客户并列的第二个标签维度。筛选面板与分组都已经按它分,
         // 列表里却没有它,槽位空着(owner 2026-09-20 框出)。
-        Group {
-          if let project = item.project {
-            Text(project).runtimeAccessibilityIdentifier("library.row.project-chip")
-          } else { Text("") }
-        }
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .lineLimit(1)
-        .truncationMode(.tail)
-        .frame(width: Tokens.V1.Size.libraryColProject, alignment: .leading)
-        .allowsHitTesting(false)
-        Text(ChineseDateText.time(item.startedAt))
-          .font(Tokens.V1.Text.timecode.font)
-          .frame(width: Tokens.V1.Size.libraryColTime, alignment: .leading)
-          .allowsHitTesting(false)
-        Text(item.compactDurationLabel)
-          .font(Tokens.V1.Text.meta.font.monospacedDigit())
+        if let width = columns.project {
+          Group {
+            if let project = item.project {
+              Text(project).runtimeAccessibilityIdentifier("library.row.project-chip")
+            } else { Text("") }
+          }
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.ink3)
           .lineLimit(1)
-          .frame(width: Tokens.V1.Size.libraryColDuration, alignment: .leading)
+          .truncationMode(.tail)
+          .frame(width: width, alignment: .leading)
           .allowsHitTesting(false)
-          .runtimeAccessibilityIdentifier("library.row.duration")
+        }
+        Text(columns.showsDate ? item.compactStartedLabel : ChineseDateText.time(item.startedAt))
+          .font(Tokens.V1.Text.timecode.font)
+          .lineLimit(1)
+          .frame(width: columns.time, alignment: .leading)
+          .allowsHitTesting(false)
+        // 正在录的那场状态已经写着「录制中」，时长空着，列宽照留。
+        if item.status == .recording {
+          Color.clear.frame(width: Tokens.V1.Size.libraryColDuration, height: 0)
+        } else {
+          Text(item.compactDurationLabel)
+            .font(Tokens.V1.Text.meta.font.monospacedDigit())
+            .lineLimit(1)
+            .frame(width: Tokens.V1.Size.libraryColDuration, alignment: .trailing)
+            .allowsHitTesting(false)
+            .runtimeAccessibilityIdentifier("library.row.duration")
+        }
         // 三列过程收敛成一列结论(owner 2026-09-20)。点它仍然弹补做浮层,
-        // 哪一步缺、要做什么在浮层里说;列表只回答「这场会好了没有」。
-        outcomeButton
+        // 哪一步缺、要做什么在浮层里说;现在就能做的下一步接在后面，和首页同一份。
+        outcomeAndStep(state, step: step, transcription: transcription)
       }
       .foregroundStyle(Tokens.V1.Color.ink3)
-      .padding(.horizontal, Tokens.V1.Space.md)
+      .padding(.horizontal, Tokens.V1.Space.sm)
     }
     .frame(height: Tokens.V1.Size.libraryRow)
     .background(
-      isSelected ? Tokens.V1.Color.accentSoft : (isHovering ? Tokens.V1.Color.scrim : .clear),
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+      isSelected ? Tokens.V1.Color.accentSoft : (isHovering ? Tokens.V1.Color.rowHover : .clear),
+      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
     .overlay(alignment: .bottom) {
       Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
     }
@@ -424,6 +615,7 @@ private struct LibraryMeetingRowButton: View {
       Button("删除这场会议…", role: .destructive) { model.pendingDeletion = item }
         .disabled(!model.isDeletable(item))
     }
+    .libraryRowMargin()
     .id(item.id)
     .accessibilityElement(children: .contain)
     .accessibilityAddTraits(isSelected ? [.isSelected] : [])
@@ -442,15 +634,7 @@ private struct LibraryMeetingRowButton: View {
     }()
     Menu(current.map { "\(title)：\($0)" } ?? "设置\(title)…") {
       ForEach(values, id: \.self) { value in
-        Button {
-          model.updateTag(kind, to: value, of: item)
-        } label: {
-          if value == current {
-            Label(value, systemImage: "checkmark")
-          } else {
-            Text(value)
-          }
-        }
+        MenuChoice(value, isCurrent: value == current) { model.updateTag(kind, to: value, of: item) }
       }
       if current != nil {
         Divider()
@@ -460,37 +644,88 @@ private struct LibraryMeetingRowButton: View {
     .disabled(values.isEmpty && current == nil)
   }
 
-  /// 一列结论。点开的浮层里才是三步明细与补做动作——列表只回答「这场会好了没有」。
+  /// 状态和下一步合成一列，左对齐。已经能生成纪要的只写动作，不再写「待纪要」。
+  private func outcomeAndStep(
+    _ state: MeetingPipelineState, step: HomeRowStep, transcription: TranscriptionActionOption?
+  ) -> some View {
+    HStack(spacing: 0) {
+      if case .action(let title) = step {
+        if state.transcription == .completed, state.minutes == .notStarted {
+          stepButton(title, transcription: transcription)
+          outcomeButton(state, showsText: false)
+        } else {
+          outcomeButton(state, showsText: true)
+          stepButton(title, transcription: transcription).padding(.leading, Tokens.V1.Space.sm)
+        }
+      } else {
+        outcomeButton(state, showsText: true)
+      }
+    }
+    .frame(width: Tokens.V1.Size.listColState, alignment: .leading)
+  }
+
+  /// 点它只做这一步，不选中也不打开这一行。
+  private func stepButton(_ title: String, transcription: TranscriptionActionOption?) -> some View {
+    Button {
+      HangSentinel.shared.note("library:next:\(transcription?.action.rawValue ?? "minutes")")
+      if let transcription {
+        model.request(transcription, for: item)
+      } else {
+        model.requestMinutes(for: item)
+      }
+    } label: {
+      Text(title)
+        .font(Tokens.V1.Text.meta.font.weight(.semibold))
+        .foregroundStyle(Tokens.V1.Color.accent)
+        .lineLimit(1)
+        .frame(height: Tokens.V1.Size.controlSm)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.textAction)
+    .runtimeAccessibilityIdentifier("library.row.next.\(title)")
+  }
+
+  /// 点开的浮层里才是三步明细与补做动作。
   /// 浮层只挂在真打开的那一行。每行常驻一个 .popover,等于每行都搭一套 AppKit 桥接,
   /// 滚动时每帧都要过一遍(owner 2026-09-20 实测:摘掉浮层与菜单,滑动从「阻滞」变成
   /// 「能接受」)。按需挂载之后平时零成本,锚点与外观和以前一样。
-  private var outcomeButton: some View {
-    Group {
-      if activeStatus == "outcome" {
-        outcomePill.popover(isPresented: Binding(
-          get: { activeStatus == "outcome" }, set: { if !$0 { activeStatus = nil } }
-        )) {
-          outcomePopover
-        }
-      } else {
-        outcomePill
+  @ViewBuilder
+  private func outcomeButton(_ state: MeetingPipelineState, showsText: Bool) -> some View {
+    if activeStatus == "outcome" {
+      outcomeLabelButton(state, showsText: showsText).popover(isPresented: Binding(
+        get: { activeStatus == "outcome" }, set: { if !$0 { activeStatus = nil } }
+      )) {
+        outcomePopover
       }
+    } else {
+      outcomeLabelButton(state, showsText: showsText)
     }
-    // 右对齐(owner 2026-09-21):胶囊宽窄不一,左对齐时右边空出一大块。列宽仍按最宽的
-    // 「正在生成纪要」留,短胶囊的余量落在左边。frame 挂在浮层外面,浮层箭头对准胶囊本身。
-    .frame(width: Tokens.V1.Size.libraryColOutcome, alignment: .trailing)
   }
 
-  private var outcomePill: some View {
-    let state = model.pipelineState(for: item)
+  /// 下箭头贴着状态，和后面的下一步隔 12，看得出它属于状态。平时透明但占位。
+  private func outcomeLabelButton(_ state: MeetingPipelineState, showsText: Bool) -> some View {
+    let outcome = MeetingOutcomePill.outcome(for: state)
+    let showsArrow = isHovering || isSelected || outcomeFocused || activeStatus != nil
     return Button {
       HangSentinel.shared.note("library:outcome")
       activeStatus = activeStatus == nil ? "outcome" : nil
     } label: {
-      MeetingOutcomePill(
-        MeetingOutcomePill.outcome(for: state))
+      HStack(spacing: showsText ? Tokens.V1.Space.s3xs : 0) {
+        if showsText { MeetingOutcomePill(outcome) }
+        Image(systemName: "chevron.down")
+          .font(Tokens.V1.Text.micro.font)
+          .imageScale(.small)
+          .foregroundStyle(Tokens.V1.Color.ink3)
+          .frame(width: showsText ? nil : Tokens.V1.Space.lg)
+          .opacity(showsArrow ? 1 : 0)
+          .accessibilityHidden(true)
+      }
+      .frame(height: Tokens.V1.Size.controlSm)
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+    .focused($outcomeFocused)
+    .accessibilityLabel(outcome.text)
     .runtimeAccessibilityIdentifier("library.row.outcome")
   }
 
@@ -524,7 +759,7 @@ struct LibraryOutcomePopover: View {
       let pending = steps.filter { $0.2 != .done }
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
         if pending.isEmpty {
-          Label("已完成", systemImage: "checkmark")
+          Label("已有纪要", systemImage: "checkmark")
             .font(Tokens.V1.Text.strong.font)
             .foregroundStyle(Tokens.V1.Color.ok)
           Text(
@@ -554,7 +789,7 @@ struct LibraryOutcomePopover: View {
           }
           ForEach(pending, id: \.1) { step in
             VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-              Text("\(step.0)：\(stateLabel(step.2))").font(Tokens.V1.Text.strong.font)
+              Text("\(step.0)：\(isQueued(step.1) ? "排队中" : stateLabel(step.2))").font(Tokens.V1.Text.strong.font)
               if let text = statusExplanation(step.1) {
                 Text(text)
                   .font(Tokens.V1.Text.meta.font)
@@ -580,7 +815,7 @@ struct LibraryOutcomePopover: View {
         }
       }
       .padding(Tokens.V1.Space.md)
-      .frame(width: Tokens.V1.Size.panelWidth)
+      .frame(width: Tokens.V1.Size.popoverCompactWidth)
     }
   }
 
@@ -600,7 +835,7 @@ struct LibraryOutcomePopover: View {
 
   /// 转写一步的按钮:名字、可用态、置灰原因都出自单场投影。
   private func transcriptionAction(_ option: TranscriptionActionOption, title: String) -> some View {
-    HStack(spacing: Tokens.V1.Space.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       Button(title) {
         dismiss()
         model.select(item.id)
@@ -615,20 +850,26 @@ struct LibraryOutcomePopover: View {
       )
       .runtimeAccessibilityIdentifier("library.row.status.transcription.\(option.probeKey)")
       if let block = option.block {
-        Text(block.text)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-        switch block.exit {
-        case .openSettings?:
-          Button("去设置") { openStorageSettings?() }
-            .buttonStyle(.v1Quiet)
-            .disabled(openStorageSettings == nil)
-        case .recheck?:
-          Button("重新检查") { recheckCloudTranscription?() }
-            .buttonStyle(.v1Quiet)
-            .disabled(recheckCloudTranscription == nil)
-        case nil:
-          EmptyView()
+        // 原因可以折行，出口按钮不缩:三样挤在一行时「去设置」会被压成「去…」。
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+          Text(block.text)
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+            .fixedSize(horizontal: false, vertical: true)
+          switch block.exit {
+          case .openSettings?:
+            Button("去设置") { openStorageSettings?() }
+              .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+              .fixedSize()
+              .disabled(openStorageSettings == nil)
+          case .recheck?:
+            Button("重新检查") { recheckCloudTranscription?() }
+              .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+              .fixedSize()
+              .disabled(recheckCloudTranscription == nil)
+          case nil:
+            EmptyView()
+          }
         }
       }
     }
@@ -656,7 +897,7 @@ struct LibraryOutcomePopover: View {
       case .verifyCloudTask:
         return primary.needsBillingConfirmation
           ? "先查原任务；查不到会重新上传，按全长计费，下一步会再确认。"
-          : "录音已删除，只查原任务。"
+          : "没有录音，只查原任务。"
       case .cloudTranscribe, .cloudUpgrade, .cloudRerun:
         return "\(model.transcriptionStatusLabel(for: item))。将按全长计费，下一步会再确认。"
       case .localTranscribe, .localRerun:
@@ -668,6 +909,10 @@ struct LibraryOutcomePopover: View {
       if !item.hasAuthoritativeTranscript { return "先生成转写。" }
       return model.canGenerateMinutes(for: item) ? "可以生成纪要，下一步选语言。" : nil
     }
+  }
+
+  private func isQueued(_ key: String) -> Bool {
+    key == "transcription" && model.isLocalOfflineQueued(item)
   }
 
   private func stateLabel(_ state: StatusGlyph.State) -> String {
@@ -700,6 +945,12 @@ private struct MeetingDaySection: Identifiable {
 
 
 extension View {
+  /// 列表占满正文列，滚动条贴右缘；行自己让出页边距。
+  /// macOS plain List retains an 8pt native row inset even with zero listRowInsets，页边距要扣掉它。
+  fileprivate func libraryRowMargin() -> some View {
+    padding(.horizontal, Tokens.V1.Size.pagePad - Tokens.V1.Space.xs)
+  }
+
   /// List 的行:内边距、分隔线、底色全部交还给行自己画,和 LazyVStack 时代一致。
   fileprivate func v1LibraryListRow() -> some View {
     listRowInsets(EdgeInsets())

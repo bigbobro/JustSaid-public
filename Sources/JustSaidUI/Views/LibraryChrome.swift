@@ -93,12 +93,12 @@ struct ImportRecordingForm: View {
     return isAvailable(preferred) || !isAvailable(other) ? preferred : other
   }
 
-  /// 表单(ui-polish B-26):标签一列、控件左缘对齐，控件同高 `control-h`;
-  /// 标题下不放副标题(B-27)。
+  /// 弹窗表单(README「弹窗和表单的排法」):标签一列、控件左缘对齐，控件同高 `control-h`;
+  /// 说明贴着它解释的控件，总能放下所以头尾不钉。
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
       Text("导入录音")
-        .font(Tokens.V1.Text.heading.font)
+        .font(Tokens.V1.Text.title.font)
         .foregroundStyle(Tokens.V1.Color.ink)
 
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
@@ -110,7 +110,6 @@ struct ImportRecordingForm: View {
               get: { editedTitle ?? suggestedTitle },
               set: { editedTitle = $0 == suggestedTitle ? nil : $0 }),
             identifier: "import.title")
-          .frame(minWidth: 260)
         }
         formRow {
           formLabel("开始时间")
@@ -118,56 +117,52 @@ struct ImportRecordingForm: View {
         }
         formRow {
           formLabel("会议语言")
-          // 用词和首页统一为 Auto / 中 / 英(owner 2026-09-21)。导入的 Auto 交给火山自动判语种,
+          // 用词和首页一样。导入的「自动」交给火山判语种,
           // 日语等中英以外的录音选它(2026-11-29)。
           V1SegmentedPicker(
             "会议语言", selection: $language,
-            options: [
-              .init(MeetingLanguage.auto, "Auto"), .init(MeetingLanguage.chinese, "中"),
-              .init(MeetingLanguage.english, "英"),
-            ]
+            options: MeetingLanguage.allCases.map { .init($0, $0.displayName) }
           )
           .fixedSize()
         }
-        formRow {
-          formLabel("转写")
-          V1SegmentedPicker(
-            "转写", selection: $transcription,
-            options: [
-              .init(ExternalRecordingImport.Transcription.localOffline, "本机"),
-              .init(ExternalRecordingImport.Transcription.cloud, "云端精转"),
-            ],
-            optionIdentifier: { "import.transcription.\($0.rawValue)" },
-            optionEnabled: isAvailable
-          )
-          .fixedSize()
-          .runtimeAccessibilityIdentifier("import.transcription")
-        }
-        formRow {
-          formLabel("")
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          formRow {
+            formLabel("转写")
+            V1SegmentedPicker(
+              "转写", selection: $transcription,
+              options: [
+                .init(ExternalRecordingImport.Transcription.localOffline, "本机"),
+                .init(ExternalRecordingImport.Transcription.cloud, "云端精转"),
+              ],
+              optionIdentifier: { "import.transcription.\($0.rawValue)" },
+              optionEnabled: isAvailable
+            )
+            .fixedSize()
+            .runtimeAccessibilityIdentifier("import.transcription")
+          }
+          formNote {
             VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
               ForEach(transcriptionNotes, id: \.self) { note in
                 Text(note).fixedSize(horizontal: false, vertical: true)
               }
             }
             .runtimeAccessibilityIdentifier("import.transcription.notes")
-            Text(fileSummary)
-              .runtimeAccessibilityIdentifier("import.file-summary")
           }
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+        }
+        formNote {
+          Text(fileSummary)
+            .runtimeAccessibilityIdentifier("import.file-summary")
         }
       }
 
       // 与确认弹窗同一条件:超过体积闸门且本机压不了。能压的不论多大都会先压再传,不提示。
       if transcription == .cloud, probe.needsDirectUploadConfirmation {
-        Text(
-          "文件超过 \(ExternalRecordingImport.volumeGateBytes / (1_024 * 1_024)) MB 且本机无法压缩，将直接上传原文件；确认导入后会再提示一次风险。"
-        )
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.warn)
-        .fixedSize(horizontal: false, vertical: true)
+        NoticeShell(
+          level: .warn, systemImage: "exclamationmark.triangle",
+          text:
+            "文件超过 \(ExternalRecordingImport.volumeGateBytes / (1_024 * 1_024)) MB 且本机无法压缩，将直接上传原文件；确认导入后会再提示一次风险。",
+          density: .compact
+        ) { EmptyView() }
         .runtimeAccessibilityIdentifier("import.direct-upload-risk")
       }
 
@@ -186,7 +181,8 @@ struct ImportRecordingForm: View {
       }
     }
     .padding(Tokens.V1.Space.lg)
-    .frame(minWidth: 420)
+    .frame(width: Tokens.V1.Size.meetingEditorWidth)
+    .background(Tokens.V1.Color.raised)
     .onAppear {
       // Q4:默认取录音自己的时间，读不出才用此刻;用户仍可改。
       startedAt = probe.recordedAt ?? Date()
@@ -198,14 +194,24 @@ struct ImportRecordingForm: View {
     HStack(alignment: .center, spacing: Tokens.V1.Space.sm) { content() }
   }
 
+  /// 控件列里的一段小字，没有标签。
+  private func formNote<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    formRow {
+      formLabel("")
+      content()
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+    }
+  }
+
   /// 标签列固定四个字宽(按最长的「会议语言」量),控件左缘一条线。
   private func formLabel(_ text: String) -> some View {
     ZStack(alignment: .leading) {
       Text("会议语言").hidden()
       Text(text)
     }
-    .font(Tokens.V1.Text.body.font)
-    .foregroundStyle(Tokens.V1.Color.ink)
+    .font(Tokens.V1.Text.label.font)
+    .foregroundStyle(Tokens.V1.Color.ink2)
     .fixedSize()
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(text)

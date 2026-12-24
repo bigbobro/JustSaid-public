@@ -68,6 +68,21 @@ public struct LLMFailureContext: Hashable, Sendable {
     self.occurredAt = context.occurredAt
   }
 
+  /// 从会议目录里的记录还原。没有记下渠道的按历史失败处理，不指向任何一路设置。
+  init(_ failure: MinutesFailure) {
+    let known = failure.providerID != nil
+    self.feature = .minutes
+    self.role = known ? .minutesLLM : nil
+    self.lane = known ? .minutes : nil
+    self.channelID = failure.channelID
+    self.providerID = failure.providerID
+    self.providerFingerprint = failure.providerFingerprint
+    self.model = failure.model
+    self.modelFingerprint = failure.modelFingerprint
+    self.endpointFingerprint = failure.endpointFingerprint
+    self.occurredAt = failure.failedAt
+  }
+
   public func withFeature(_ feature: Feature) -> Self { Self(feature: feature, copying: self) }
 
   /// 失败所属的用途:显式 lane 优先,否则按旧角色对应(会中总结 = 快路)。
@@ -135,8 +150,8 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .chatGPTUsageLimit:
       return "ChatGPT 计划用量已达上限，可能是整个计划或本应用的额度"
     case .chatGPTSignIn: return "ChatGPT 授权不可用，需要重新登录或开启计划用量"
-    case .missingKey: return "这个渠道还没有保存 API 密钥"
-    case .missingModel: return "这次操作尚未选择模型，请填写或选择模型"
+    case .missingKey: return "这个渠道还没保存 API Key"
+    case .missingModel: return "还没选择模型"
     case .configuration: return "渠道或模型配置不完整，请检查本次使用的配置"
     case .insecureEndpoint: return LLMEndpointPolicy.openAICompatible.rejectionMessage
     case .httpsRequired: return LLMEndpointPolicy.httpsOnly.rejectionMessage
@@ -154,8 +169,18 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .contentRefused: return "模型拒绝处理这次内容，已生成的部分未采用"
     case .outputTooLong: return "模型输出达到长度上限，内容不完整，未采用"
     case .unknown: return "暂时无法判断失败原因，请导出诊断包交给 JustSaid 开发者排查"
-    case .history: return "历史失败缺少精确上下文，请导出诊断包交给 JustSaid 开发者排查"
+    case .history: return "没有记下失败原因，请导出诊断包交给 JustSaid 开发者排查"
     case .speakerNameBlocked: return OutboundNameGuardError.message
+    }
+  }
+  /// 原因不明、又能重试时条上写的话；原因明确要先处理的是 nil。
+  public var retryMessage: String? {
+    let next = "可以重试；仍失败，在详情里导出诊断包。"
+    switch cause {
+    case .history: return "没有记下失败原因，" + next
+    case .connection: return "连接未完成，原因尚不明确；" + next
+    case .unknown: return "暂时无法判断失败原因，" + next
+    default: return nil
     }
   }
   public var actionTitle: String {
@@ -209,11 +234,11 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
       return ["检查本机网络是否已连接，再按原入口重试。", "若网络恢复后仍失败，可导出诊断包。"]
     case .reasoningTooLong:
       return [
-        "在这一路的设置里把推理档位调低一档，再点「重新生成纪要」。",
+        "在这一路的设置里把推理档位调低一档，再重试。",
         "长会议在高推理档位下的思考时间可能超过连接能维持的时长。",
       ]
     case .connectionInterrupted:
-      return ["检查网络或代理后，点「重新生成纪要」重试。", "反复在相近时长断开时，导出诊断包交给 JustSaid 开发者。"]
+      return ["检查网络或代理后重试。", "反复在相近时长断开时，导出诊断包交给 JustSaid 开发者。"]
     case .contentRefused:
       return ["拒答随内容与模型而定，原样重试通常仍会被拒。", "可在这一路换一个模型或渠道后重试。"]
     case .outputTooLong:
@@ -227,7 +252,7 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
           "若提示应用注册配置无效，请保留渠道排查信息联系 JustSaid 开发者。",
         ]
       }
-      return ["检查本次失败使用的渠道、模型和已保存密钥。", "配置修改需要明确保存，查看本提示不会发起请求。"]
+      return ["检查这里用的渠道、模型和已保存的密钥。", "配置修改需要明确保存，查看本提示不会发起请求。"]
     default:
       return ["直接导出诊断包，无需先测试渠道。", "请将诊断包发送给 JustSaid 开发者；应用不会自动上传。"]
     }
@@ -477,6 +502,54 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
       if status == 429, rate.contains(code) { return (code, .rateLimit) }
       return nil
     }
+  }
+}
+
+/// 还没有纪要可看时，最近一次生成纪要为什么没成（`meeting.json` 的 `minutesFailure`）。
+/// 只存闭合的原因短码、HTTP 状态和渠道身份，地址只存指纹；不存密钥、服务商返回的文字和会议内容，
+/// 所以也不带 `providerCode`：有的渠道那里放的是服务商原文。
+/// 原因存成字符串、解码从不抛错：以后版本新加的原因或坏掉的记录按历史失败显示，不能让整场会读不出来。
+public struct MinutesFailure: Codable, Equatable, Sendable {
+  let cause: String
+  let failedAt: Date?
+  let httpStatus: Int?
+  let channelID: String?
+  let providerID: String?
+  let model: String?
+  let providerFingerprint: String?
+  let modelFingerprint: String?
+  let endpointFingerprint: String?
+
+  init(_ advice: LLMRecoveryAdvice, failedAt: Date) {
+    cause = advice.cause.rawValue
+    self.failedAt = failedAt
+    httpStatus = advice.httpStatus
+    channelID = advice.context.channelID
+    providerID = advice.context.providerID
+    model = advice.context.model
+    providerFingerprint = advice.context.providerFingerprint
+    modelFingerprint = advice.context.modelFingerprint
+    endpointFingerprint = advice.context.endpointFingerprint
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try? decoder.container(keyedBy: CodingKeys.self)
+    func value<T: Decodable>(_ key: CodingKeys) -> T? { try? container?.decodeIfPresent(T.self, forKey: key) }
+    cause = value(.cause) ?? LLMRecoveryAdvice.Cause.history.rawValue
+    failedAt = value(.failedAt)
+    httpStatus = value(.httpStatus)
+    channelID = value(.channelID)
+    providerID = value(.providerID)
+    model = value(.model)
+    providerFingerprint = value(.providerFingerprint)
+    modelFingerprint = value(.modelFingerprint)
+    endpointFingerprint = value(.endpointFingerprint)
+  }
+
+  public var advice: LLMRecoveryAdvice {
+    LLMRecoveryAdvice(
+      cause: LLMRecoveryAdvice.Cause(rawValue: cause) ?? .history, context: LLMFailureContext(self),
+      httpStatus: httpStatus, providerCode: nil, eventID: nil)
   }
 }
 

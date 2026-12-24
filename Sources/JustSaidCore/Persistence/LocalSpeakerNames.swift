@@ -411,10 +411,56 @@ extension MeetingTranscriptSnapshot {
   }
 
   package static func renderSpeakerReferences(_ text: String, names: [String: String]) -> String {
-    guard text.contains("{{") else { return text }
-    return text.replacing(/\{\{(发言人 [1-9][0-9]*)\}\}/) { match in
+    renderSpeakerReferences([text], names: names)[0]
+  }
+
+  /// 同一句被样式切成几段时一起换，段数不变。
+  /// 换成昵称后，两头都是中文时去掉夹在中间的空格；写编号的和两个标记之间的空格不动。
+  package static func renderSpeakerReferences(_ parts: [String], names: [String: String]) -> [String] {
+    guard parts.contains(where: { $0.contains("{{") }) else { return parts }
+    let text = parts.joined()
+    var edits: [(range: Range<String.Index>, replacement: String)] = []
+    for match in text.matches(of: /\{\{(发言人 [1-9][0-9]*)\}\}/) {
       let label = String(match.1)
-      return names[label] ?? label
+      guard let name = names[label] else {
+        edits.append((match.range, label))
+        continue
+      }
+      let before = text[..<match.range.lowerBound]
+      let head = before.reversed().prefix { $0 == " " }.count
+      if head > 0, isChinese(name.first), isChinese(before.dropLast(head).last) {
+        edits.append((text.index(match.range.lowerBound, offsetBy: -head)..<match.range.lowerBound, ""))
+      }
+      edits.append((match.range, name))
+      let after = text[match.range.upperBound...]
+      let tail = after.prefix { $0 == " " }
+      if !tail.isEmpty, isChinese(name.last), isChinese(after[tail.endIndex...].first) {
+        edits.append((tail.startIndex..<tail.endIndex, ""))
+      }
     }
+    var next = edits[...]
+    var start = text.startIndex
+    return parts.map { part in
+      let end = text.utf8.index(start, offsetBy: part.utf8.count)
+      var result = ""
+      while let edit = next.first, edit.range.lowerBound < end {
+        if edit.range.lowerBound >= start {
+          result += text[start..<edit.range.lowerBound] + edit.replacement
+        }
+        start = min(edit.range.upperBound, end)
+        // 跨段的一处留给后面几段接着跳过。
+        guard edit.range.upperBound <= end else { break }
+        next.removeFirst()
+      }
+      result += text[start..<end]
+      start = end
+      return result
+    }
+  }
+
+  /// 汉字或中文标点。破折号和间隔号常拿来分隔，两边的空格是有意留的，不算。
+  private static func isChinese(_ character: Character?) -> Bool {
+    guard let character, let scalar = character.unicodeScalars.first else { return false }
+    return scalar.properties.isIdeographic || "々，。、；：？！…“”‘’「」『』（）《》〈〉【】〔〕".contains(character)
   }
 }

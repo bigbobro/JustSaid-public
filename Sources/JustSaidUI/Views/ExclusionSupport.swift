@@ -15,7 +15,8 @@ enum ExclusionUI {
     static let postSelect = "postSelect"
   }
 
-  /// 转写传原文行键以精确匹配；会中无行键继续按时间判定。
+  /// 完整转写传原文行键以精确匹配，没记行键的按整秒比（和 `ExclusionPolicy` 同一份边界）；
+  /// 会中传的是精确时间，不带行键。
   /// 必须用原始 excludedRanges 自己判:
   /// `ExclusionPolicy` 把区间归并了,按 id 撤销时拿不到归并前的记录。
   /// 多条同时覆盖(会中开区间压住会前已封口的段)时,优先撤会中标记
@@ -26,8 +27,9 @@ enum ExclusionUI {
     transcriptLineKey: String? = nil
   ) -> ExcludedRange? {
     let covering = ranges.filter { range in
-      if let keys = range.transcriptLineKeys, let transcriptLineKey {
-        return keys.contains(transcriptLineKey)
+      if let transcriptLineKey {
+        return range.transcriptLineKeys?.contains(transcriptLineKey)
+          ?? range.wholeSecondBounds?.contains(time) ?? false
       }
       return range.start <= time && time <= (range.end ?? .infinity)
     }
@@ -49,6 +51,7 @@ enum ExclusionUI {
   /// 解析话题块的 `timeRangeLabel`(如 "00:12:03–00:18:40")。
   /// 镜像 Core `ExclusionPolicy.topicRange` 的私有逻辑(分隔符集一致);
   /// 它是 private 的,UI 侧只能自写一份。解析失败返回 nil,菜单项据此置灰。
+  /// 标签只有整秒,终点把那一秒整个算进来:「整块排除」时,最后一秒里才开口的那句也要排掉。
   static func topicRangeSeconds(_ label: String) -> ClosedRange<TimeInterval>? {
     let parts =
       label
@@ -63,7 +66,7 @@ enum ExclusionUI {
     else {
       return nil
     }
-    return start...end
+    return start...(end + 0.999)
   }
 }
 
@@ -78,6 +81,27 @@ struct ExcludedMarker: View {
       .padding(.horizontal, Tokens.Spacing.xxs)
       .padding(.vertical, Tokens.Spacing.hairline)
       .overlay(Capsule().stroke(Tokens.Color.line, lineWidth: 1))
+  }
+}
+
+/// 右键排除一条或整块话题以后的回执。内容当场就没了，得说一声是谁拿走的，还能拿回来。
+struct ChatExclusionReceipt: View {
+  /// 这次加的那条排除记录。
+  let rangeID: UUID
+  let onUndo: (UUID) -> Void
+  let onExpire: () -> Void
+
+  var body: some View {
+    let message = "已排除这段闲聊"
+    V1Receipt(message: message) {
+      Button("撤销") { onUndo(rangeID) }
+        .runtimeAccessibilityIdentifier("cockpit.exclusion.receipt.undo")
+    }
+    .runtimeAccessibilityIdentifier("cockpit.exclusion.receipt", probeLabel: message)
+    .task(id: rangeID) {
+      do { try await Task.sleep(for: .seconds(Tokens.V1.Motion.receipt)) } catch { return }
+      onExpire()
+    }
   }
 }
 
@@ -103,9 +127,7 @@ public struct ChatExclusionBanner: View {
         text: "闲聊中：从 \(MeetingClock.label(seconds: openRangeStart)) 起的内容不进纪要"
       ) {
         Button("结束闲聊", action: onClose)
-          .buttonStyle(.textAction)
-          .fontWeight(.semibold)
-          .foregroundStyle(Tokens.V1.Color.warn)
+          .buttonStyle(.v1Outline)
           .accessibilityLabel("结束闲聊，之后的会议内容重新进纪要")
           .runtimeAccessibilityIdentifier("toolbar.chat-banner.close")
       }
