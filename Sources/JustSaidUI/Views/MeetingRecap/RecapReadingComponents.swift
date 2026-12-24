@@ -14,6 +14,7 @@ struct RecapLine<Detail: View>: View {
   let text: Text
   var quote: AnyView? = nil
   var marks: [RecapMark] = []
+  var inlineMarks = false
   /// 离屏渲染悬停态时认这一条用的标识（`recapHoverPreview`）。
   var hoverID: String? = nil
   /// 写着「待核」：平时就露出「原话」，请人去核对就得看得到从哪里核对。
@@ -23,6 +24,7 @@ struct RecapLine<Detail: View>: View {
 
   var body: some View {
     let measure = Tokens.V1.Size.readingMeasure(at: textScale)
+    let tagColumn = Tokens.V1.Size.meetingRecapTagWidth + Tokens.V1.Space.sm
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
       Group {
         if let tag {
@@ -39,13 +41,21 @@ struct RecapLine<Detail: View>: View {
       .frame(width: Tokens.V1.Size.meetingRecapTagWidth, alignment: .leading)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
-          text
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: measure, alignment: .leading)
+          Group {
+            if inlineMarks {
+              RecapMarksRow(marks: marks, leadingText: text)
+            } else {
+              text.fixedSize(horizontal: false, vertical: true)
+            }
+          }
+          .frame(maxWidth: tag == nil ? measure : measure - tagColumn, alignment: .leading)
+          .recapProbe(hoverID.map { "meeting.recap.text.\($0)" })
           RecapQuoteGutter(quote: quote)
         }
-        RecapMarksRow(marks: marks)
-          .frame(maxWidth: measure, alignment: .leading)
+        if !inlineMarks {
+          RecapMarksRow(marks: marks)
+            .frame(maxWidth: measure, alignment: .leading)
+        }
         detail()
       }
       .fixedSize(horizontal: false, vertical: true)

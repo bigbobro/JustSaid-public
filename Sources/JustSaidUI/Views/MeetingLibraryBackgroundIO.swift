@@ -167,6 +167,7 @@ private enum MeetingLibraryDiskSnapshot {
           shortCoveredSeconds: shortCoveredSeconds,
           remoteAudioCleanupNotice: store.remoteAudioCleanupNotice(for: record)
         )
+      item.hasMeetingQA = MeetingQALog.hasContent(paths)
       item.liveTranscriptMetadataAvailability = LiveTranscriptRoute.metadataAvailability(record.metadata)
       item.transcriptSource = transcriptSource
       item.pendingRecovery = recovery

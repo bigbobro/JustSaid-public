@@ -73,7 +73,7 @@ enum SummaryFailurePolicy {
     // ChatGPT 计划用量:授权、额度与能力问题不提前重试(等用户处理);暂时性问题照常恢复。
     if let unavailable = error as? ChatGPTPlanUnavailable {
       switch unavailable {
-      case .credentialsUnavailable: return .networkService
+      case .credentialsUnavailable, .refreshNetworkFailed: return .networkService
       case .accountChanged: return .unknown
       default: return .configuration
       }

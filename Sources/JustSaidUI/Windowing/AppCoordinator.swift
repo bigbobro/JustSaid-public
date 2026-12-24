@@ -30,6 +30,20 @@ public struct TodoSourceSession: Equatable, Sendable {
 /// 会议页的返回去哪：从哪来，回哪去。待办的会议页由 `TodoDestinationView` 挂，来处记在 `todoSourceSession`。
 public enum MeetingReturn: Equatable, Sendable {
   case home, library, dictionary, cockpit, todos
+  /// 从一场会的问答来源点开的，回那一场。会议页自己退，不经过协调者。
+  case previousMeeting
+}
+
+/// 从 `from` 的问答来源点开了 `to`，和当时「会中记录」滚到哪。只有问答来源会一层层叠，别的入口只记一个来处。
+/// 眼前那场不是 `to`，就是从别处换过来的，这一层作废。
+struct MeetingTrailStop: Equatable {
+  /// 会议库里那一行的编号。
+  let from: String
+  let to: String
+  var bodyOffset: CGFloat = 0
+  var railOffset: CGFloat = 0
+  /// 页头收起了多少。
+  var headerAmount: CGFloat = 0
 }
 
 /// 主窗停在哪：哪一页；在会议库时，还有开着哪场会、这场从哪来。
@@ -37,6 +51,7 @@ private struct WorkspacePlace {
   var mode = WorkspaceMode.home
   var meeting: URL?
   var origin = MeetingReturn.library
+  var trail: [MeetingTrailStop] = []
 
   /// 一路返回会经过词典：就在词典，或开着从词典点开的会。
   var isUnderDictionary: Bool { mode == .dictionary || (meeting != nil && origin == .dictionary) }
@@ -53,8 +68,14 @@ public final class AppCoordinator: ObservableObject {
   private var placeBeforeDictionary = WorkspacePlace()
   /// 会议库里眼前打开的那场；停在列表时是 nil。会议库重建时按它恢复。
   @Published public var openedMeetingDirectory: URL? {
-    didSet { if openedMeetingDirectory == nil { meetingOrigin = .library } }
+    didSet {
+      guard openedMeetingDirectory == nil else { return }
+      meetingOrigin = .library
+      meetingTrail = []
+    }
   }
+  /// 从问答来源一场接一场点开的，返回时一层一层退。从列表、首页、搜索、词典、待办或左侧栏另开就清掉。
+  @Published var meetingTrail: [MeetingTrailStop] = []
   /// 眼前那场从哪来。
   @Published public private(set) var meetingOrigin = MeetingReturn.library
   /// 词典「最近」带进会议库的转写定位。有秒数就定位；只要 `libraryOpensTranscript`
@@ -142,6 +163,8 @@ public final class AppCoordinator: ObservableObject {
   /// 补充记录(列表、「标记」状态机、notes.md 写入者)的唯一所有者。关主窗不停录音,
   /// 挂在主窗上时重开会另起一个控制器和一个写入者(repo-review-2026-12 票 02)。
   let notesController = NotesController()
+  /// 只有 App 入口调：会后存下的补充记录两台电脑各存过时怎么合。
+  public func setSyncConflicts(_ conflicts: SyncConflictCopies) { notesController.conflicts = conflicts }
   /// 应用更新入口(设置页卡片)。由 App 层在启动时设置一次;开发构建为 nil。
   public var appUpdates: AppUpdatesModel?
   /// 待办文件与页面状态。多窗口共用这一份,写成功后替换快照,各窗一起刷新。
@@ -151,7 +174,14 @@ public final class AppCoordinator: ObservableObject {
   /// 会议库里给客户、项目改名和合并的这一次。
   let tagRename: MeetingTagRenameSession
   /// 非空时待办页让出来源会议,模式仍是 `.todos`。
-  @Published public var todoSourceSession: TodoSourceSession?
+  @Published public var todoSourceSession: TodoSourceSession? {
+    didSet {
+      todoOpenedMeeting = nil
+      meetingTrail = []
+    }
+  }
+  /// 待办的会议页里从问答来源换过的那场；没换过是 nil。去设置再回来按它恢复。
+  var todoOpenedMeeting: URL?
   /// 「结束会议」收尾(停止录制 → 补充记录落盘 → 启动会后处理)进行中的次数。应用更新的
   /// 退出守卫只读,覆盖补充记录写完到会后任务登记之间的交接;两条收尾入口各自成对增减。
   public private(set) var finishingMeetingCount = 0
@@ -223,6 +253,8 @@ public final class AppCoordinator: ObservableObject {
   private var remoteAudioExpirySchedule: RemoteAudioExpiryCheckSchedule?
   private var remoteAudioExpiryTimer: Timer?
   private var remoteAudioExpiryWakeObserver: NSObjectProtocol?
+  private var voiceprintReviewMountObserver: NSObjectProtocol?
+  private var voiceprintReviewQuitObserver: NSObjectProtocol?
   /// 暂停提问:合盖暂停醒来且仍在暂停(`docs/features/sleep-pause/prd.md`「醒来」),或主动暂停满 15 分钟、
   /// 通话在暂停中结束、主动暂停中合盖醒来(`docs/features/manual-pause/prd.md`「忘了继续」)时非 nil。
   /// 会议提醒胶囊读它;合盖暂停的主窗提示条也读它。选完一起收起。见 `AppCoordinator+SleepPause`。
@@ -850,6 +882,7 @@ public final class AppCoordinator: ObservableObject {
     clearLibraryJump()
     openedMeetingDirectory = focus?.standardizedFileURL
     meetingOrigin = focus == nil ? .library : origin
+    meetingTrail = []
     libraryRefreshGeneration &+= 1
     workspaceMode = .library
   }
@@ -862,13 +895,14 @@ public final class AppCoordinator: ObservableObject {
     case .dictionary: workspaceMode = .dictionary
     case .cockpit: showCockpit()
     case .todos: closeTodoSource()
-    case .library: break
+    case .library, .previousMeeting: break
     }
   }
 
   private var place: WorkspacePlace {
-    guard workspaceMode == .library else { return WorkspacePlace(mode: workspaceMode) }
-    return WorkspacePlace(mode: .library, meeting: openedMeetingDirectory, origin: meetingOrigin)
+    guard workspaceMode == .library else { return WorkspacePlace(mode: workspaceMode, trail: meetingTrail) }
+    return WorkspacePlace(
+      mode: .library, meeting: openedMeetingDirectory, origin: meetingOrigin, trail: meetingTrail)
   }
 
   private func restore(_ place: WorkspacePlace) {
@@ -877,6 +911,7 @@ public final class AppCoordinator: ObservableObject {
       openedMeetingDirectory = place.meeting
       meetingOrigin = place.origin
     }
+    meetingTrail = place.trail
     workspaceMode = place.mode
     activateMainWindow()
   }
@@ -999,6 +1034,21 @@ public final class AppCoordinator: ObservableObject {
     ) { _ in
       MainActor.assumeIsolated { schedule.tick() }
     }
+  }
+
+  /// 接着做散会后漏掉的声音核对。启动时找一次，之后每次接上盘再找一次，会议可能就在那块盘上。
+  public func startVoiceprintReviews(dictionary: DictionaryStore) {
+    LiveVoiceprintReview.shared.resume(meeting: meetingStore, dictionary: dictionary)
+    guard voiceprintReviewMountObserver == nil else { return }
+    voiceprintReviewMountObserver = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didMountNotification, object: nil, queue: .main
+    ) { [meetingStore] _ in
+      Task { @MainActor in LiveVoiceprintReview.shared.resume(meeting: meetingStore, dictionary: dictionary) }
+    }
+    // 必须在通知里同步做完，之后进程就没了。
+    voiceprintReviewQuitObserver = NotificationCenter.default.addObserver(
+      forName: NSApplication.willTerminateNotification, object: nil, queue: nil
+    ) { _ in LiveVoiceprintReview.willQuit() }
   }
 
   /// 启动时先找出有 request_id 的精转任务，再修复真正的孤儿过程态；顺序不能反，

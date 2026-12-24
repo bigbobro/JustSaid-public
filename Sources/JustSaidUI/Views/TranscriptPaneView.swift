@@ -31,6 +31,7 @@ public struct TranscriptPaneView: View {
   @Environment(\.liveTranscriptListening) private var isListening
   @Environment(\.meetingClockUsesHours) private var usesHours
   @Environment(\.liveColumns) private var columns
+  @Environment(\.liveReferenceNames) private var referenceNames
   @State private var position = ScrollPosition(idType: LiveTranscriptRowID.self)
   @State private var visibleRows: [LiveTranscriptRowID] = []
   @State private var isUserScrolling = false
@@ -188,6 +189,8 @@ public struct TranscriptPaneView: View {
                   isLatest: row.index == segments.count - 1,
                   excludedRangeID: ExclusionUI.coveringRange(
                     at: row.segment.t0, in: excludedRanges)?.id,
+                  restorable: ExclusionUI.restorable(
+                    quoting: row.segment.t0, in: excludedRanges, names: referenceNames),
                   onMarkChatFrom: onMarkChatFrom,
                   onRemoveExclusion: onRemoveExclusion
                 )
@@ -342,6 +345,7 @@ private struct TranscriptRow: View {
   var isLatest = false
   /// 覆盖本段 t0 的排除区间 id;nil = 没被排除。
   let excludedRangeID: UUID?
+  let restorable: [ExclusionUI.Restorable]
   let onMarkChatFrom: ((TimeInterval) -> Void)?
   let onRemoveExclusion: ((UUID) -> Void)?
 
@@ -478,6 +482,10 @@ private struct TranscriptRow: View {
     if let excludedRangeID, let onRemoveExclusion {
       Button("撤销排除") {
         onRemoveExclusion(excludedRangeID)
+      }
+    } else if let onRemoveExclusion {
+      ForEach(restorable) { entry in
+        Button(entry.title) { onRemoveExclusion(entry.id) }
       }
     }
     // 已落入区间的段不再提供「从这里开始」——在它内部再开一段没有新语义。

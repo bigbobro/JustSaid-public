@@ -18,17 +18,62 @@ extension View {
   }
 }
 
+extension View {
+  /// 整页按 Esc 离开，不管焦点在哪。只写 `onExitCommand` 不够：从侧栏点进来、或点过空白处以后，
+  /// 页面里没有焦点，它收不到，要先按一次 Tab。框里的 Esc、输入法选字、弹层照旧先接；窄窗里展开的侧栏盖着页面时先收侧栏。
+  func exitsPage(perform exit: @escaping () -> Void) -> some View { modifier(PageExit(exit: exit)) }
+}
+
+private struct PageExit: ViewModifier {
+  let exit: () -> Void
+  @Environment(\.isCoveredByRail) private var isCovered
+
+  func body(content: Content) -> some View {
+    content
+      .background {
+        if !isCovered {
+          Button("", action: exit)
+            .keyboardShortcut(.cancelAction)
+            .buttonStyle(.plain)
+            .focusable(false)
+            .frame(width: 0, height: 0)
+            .opacity(0)
+            .accessibilityHidden(true)
+        }
+      }
+      .onExitCommand(perform: exit)
+  }
+}
+
+private struct IsCoveredByRailKey: EnvironmentKey {
+  static let defaultValue = false
+}
+
+extension EnvironmentValues {
+  /// 窄窗里展开的侧栏正盖着这一页（`AppShellView`）。
+  var isCoveredByRail: Bool {
+    get { self[IsCoveredByRailKey.self] }
+    set { self[IsCoveredByRailKey.self] = newValue }
+  }
+}
+
 /// 同一轮里刚加进来的框还接不住焦点，隔一轮再给。见 `focusedOnAppear`。
 @MainActor
 func focusNextTurn(_ focus: @escaping @MainActor () -> Void) {
   DispatchQueue.main.async { focus() }
 }
 
+extension NSEvent {
+  var movesKeyFocus: Bool {
+    keyCode == 48 && modifierFlags.isDisjoint(with: [.command, .control, .option])
+  }
+}
+
 extension NSWindow {
   /// 有的地方要接焦点，但看不出焦点停在上面。按 Tab 走到那里就接着去下一处；点出来的、代码给的焦点照留。
   /// 在本地按键监听里调，按键照常往下走。SwiftUI 的焦点回调来得晚，那时已经不知道是不是 Tab 带来的。
   func passesTab(_ event: NSEvent, over hides: @escaping @MainActor (NSView) -> Bool) {
-    guard event.keyCode == 48, event.window === self else { return }
+    guard event.movesKeyFocus, event.window === self else { return }
     let isBackward = event.modifierFlags.contains(.shift)
     // 等焦点先走完这一步。
     DispatchQueue.main.async { [weak self] in
@@ -64,7 +109,7 @@ struct RestingFocus: NSViewRepresentable {
 
     override func keyDown(with event: NSEvent) {
       switch event.keyCode {
-      case 48:
+      case 48 where event.movesKeyFocus:
         if event.modifierFlags.contains(.shift) {
           window?.selectKeyView(preceding: self)
         } else {

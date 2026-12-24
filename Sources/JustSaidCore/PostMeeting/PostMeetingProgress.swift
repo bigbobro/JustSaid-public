@@ -50,19 +50,11 @@ public enum PostMeetingProgress: Sendable, Equatable {
     case .submitting:
       return "提交精转任务…"
     case .awaitingTranscription(let vendorState, let origin, let elapsed):
-      let vendorLabel: String =
-        switch vendorState {
-        case .pending: "火山排队中"
-        case .processing: "火山处理中"
-        }
-      // 状态在前。续查原任务时不加前缀:「查看转写进度」是顶栏那颗按钮的名字,
-      // 写进状态句里读起来像一颗按钮(ui-polish T5 评审)。
-      switch origin {
-      case .newSubmission:
-        return "已提交，\(vendorLabel) · 已等 \(Self.formatElapsed(elapsed))"
-      case .recovery:
-        return "\(vendorLabel) · 已等 \(Self.formatElapsed(elapsed))"
+      let prefix = origin == .newSubmission ? "已提交，" : ""
+      if vendorState == .pending {
+        return "\(prefix)云端精转排队中 · \(Self.queueWait(elapsed))"
       }
+      return "\(prefix)云端精转处理中 · 已等 \(Self.formatElapsed(elapsed))"
     case .writingTranscript:
       return "写入转写…"
     case .cleaningRemote:
@@ -116,6 +108,14 @@ public enum PostMeetingProgress: Sendable, Equatable {
     // 进度条展示文案,auto 不进纪要生成路径;给个中性兜底,不为展示层断言。
     case .auto: return "纪要"
     }
+  }
+
+  private static func queueWait(_ seconds: TimeInterval) -> String {
+    let minutes = Int(seconds / 60)
+    if minutes < 1 { return "刚开始排队" }
+    if minutes < 60 { return "已等 \(minutes) 分钟" }
+    if minutes < 1_440 { return "已等 \(minutes / 60) 小时" }
+    return "已等 \(minutes / 1_440) 天"
   }
 
   private static func formatElapsed(_ seconds: TimeInterval) -> String {

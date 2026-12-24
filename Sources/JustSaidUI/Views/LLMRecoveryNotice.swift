@@ -51,12 +51,14 @@ public struct LLMRecoveryNotice: View {
   var retryDisabled = false
   /// 给了名字，又原因不明、现在能重试：条上只放重试，导出诊断包留在详情里。
   var retryTitle: String?
+  var returnToChinese: (() -> Void)?
   private let diagnostics: RecoveryDiagnosticsModel?
 
   public init(
     advice: LLMRecoveryAdvice, paths: MeetingPaths? = nil, recovering: String? = nil,
     affectedArea: String? = nil, retry: (() -> Void)? = nil,
-    retryDisabled: Bool = false, retryTitle: String? = nil, diagnostics: RecoveryDiagnosticsModel? = nil
+    retryDisabled: Bool = false, retryTitle: String? = nil, returnToChinese: (() -> Void)? = nil,
+    diagnostics: RecoveryDiagnosticsModel? = nil
   ) {
     self.advice = advice
     self.paths = paths
@@ -65,13 +67,15 @@ public struct LLMRecoveryNotice: View {
     self.retry = retry
     self.retryDisabled = retryDisabled
     self.retryTitle = retryTitle
+    self.returnToChinese = returnToChinese
     self.diagnostics = diagnostics
   }
 
   public var body: some View {
     RecoveryNoticeContents(
       advice: advice, paths: paths, recovering: recovering, affectedArea: affectedArea,
-      retry: retry, retryDisabled: retryDisabled, retryTitle: retryTitle, diagnostics: diagnostics
+      retry: retry, retryDisabled: retryDisabled, retryTitle: retryTitle,
+      returnToChinese: returnToChinese, diagnostics: diagnostics
     )
     .id(PresentationIdentity(advice: advice, directory: paths?.directory))
   }
@@ -92,15 +96,18 @@ private struct RecoveryNoticeContents: View {
   var retryDisabled = false
   /// 给了名字，又原因不明、现在能重试：条上只放重试，导出诊断包留在详情里。
   var retryTitle: String?
+  var returnToChinese: (() -> Void)?
   @Environment(\.llmRecoveryServices) private var services
   @State private var showsDetails = false
+  @State private var showsSupportText = false
   @State private var copied = false
   @StateObject private var diagnostics: RecoveryDiagnosticsModel
 
   public init(
     advice: LLMRecoveryAdvice, paths: MeetingPaths? = nil, recovering: String? = nil,
     affectedArea: String? = nil, retry: (() -> Void)? = nil,
-    retryDisabled: Bool = false, retryTitle: String? = nil, diagnostics: RecoveryDiagnosticsModel? = nil
+    retryDisabled: Bool = false, retryTitle: String? = nil, returnToChinese: (() -> Void)? = nil,
+    diagnostics: RecoveryDiagnosticsModel? = nil
   ) {
     self.advice = advice
     self.paths = paths
@@ -109,6 +116,7 @@ private struct RecoveryNoticeContents: View {
     self.retry = retry
     self.retryDisabled = retryDisabled
     self.retryTitle = retryTitle
+    self.returnToChinese = returnToChinese
     _diagnostics = StateObject(wrappedValue: diagnostics ?? RecoveryDiagnosticsModel())
   }
 
@@ -122,7 +130,9 @@ private struct RecoveryNoticeContents: View {
     retryTitle != nil && retry != nil && !retryDisabled && recovering == nil && advice.retryMessage != nil
   }
   private var message: String {
-    recovering ?? (retriesInline ? advice.retryMessage : nil) ?? advice.message
+    if let recovering { return recovering }
+    if advice.cause == .authentication { return "密钥没通过渠道验证" }
+    return (retriesInline ? advice.retryMessage : nil) ?? advice.message
   }
 
   private var steps: [String] {
@@ -162,6 +172,11 @@ private struct RecoveryNoticeContents: View {
               .disabled(diagnostics.isExporting || (advice.action == .retry && retryDisabled))
               .runtimeAccessibilityIdentifier("recovery.primary.\(advice.action.rawValue)")
           }
+          if let returnToChinese {
+            Button("回到最新中文版", action: returnToChinese)
+              .buttonStyle(.v1Quiet)
+              .runtimeAccessibilityIdentifier("meeting.version.latest")
+          }
           Button("查看详情") { showsDetails.toggle() }
             .buttonStyle(.v1Quiet)
             .runtimeAccessibilityIdentifier("recovery.details")
@@ -176,14 +191,18 @@ private struct RecoveryNoticeContents: View {
                 .runtimeAccessibilityIdentifier("recovery.step", probeLabel: $0)
             }
             if advice.channelIssue, services != nil {
-              Button("修改本次使用的渠道配置") { perform(.editKey) }.buttonStyle(.v1Quiet)
+              Button("修改渠道设置") { perform(.editKey) }.buttonStyle(.v1Quiet)
             }
             if let retry, advice.action != .retry, !retriesInline {
               Button("重试…", action: retry).buttonStyle(.v1Quiet)
                 .disabled(retryDisabled)
                 .runtimeAccessibilityIdentifier("recovery.retry")
             }
-            Text(supportText).textSelection(.enabled).font(Tokens.V1.Text.meta.font)
+            Button(showsSupportText ? "收起排查信息" : "查看排查信息") { showsSupportText.toggle() }
+              .buttonStyle(.v1Quiet)
+            if showsSupportText {
+              Text(supportText).textSelection(.enabled).font(Tokens.V1.Text.meta.font)
+            }
             HStack {
               actions {
                 Button(copied ? "已复制" : advice.channelIssue ? "复制渠道排查信息" : "复制排查信息") { copy() }

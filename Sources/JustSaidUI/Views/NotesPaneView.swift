@@ -25,6 +25,7 @@ struct NotesPaneView: View {
       list
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+    .onDisappear { controller.deletion.dismiss() }
   }
 
   /// 栏头:名字,右端「标记重点」。条数只给读屏,条目就在下面。2026-11-11 设计走查(截图「驾驶舱-细条」):
@@ -39,7 +40,16 @@ struct NotesPaneView: View {
     }
   }
 
-  private var items: [NotesController.NoteItem] { Self.visible(controller.items, under: exclusions) }
+  private var items: [NotesController.NoteItem] {
+    Self.ordered(Self.visible(controller.items, under: exclusions))
+  }
+
+  /// 按时间从早到晚，和会后一样只看到秒；同一秒按记下的先后。
+  static func ordered(_ items: [NotesController.NoteItem]) -> [NotesController.NoteItem] {
+    items.enumerated()
+      .sorted { (Int($0.element.elapsed), $0.offset) < (Int($1.element.elapsed), $1.offset) }
+      .map(\.element)
+  }
 
   private var header: some View {
     HStack(spacing: Tokens.V1.Space.sm) {
@@ -104,18 +114,30 @@ struct NotesPaneView: View {
     ScrollView {
       LazyVStack(alignment: .leading, spacing: 0) {
         // 空着时不写说明:栏头「标记重点」和输入框占位已经说了这里记重点(ui-polish A-13)。
-        ForEach(items) { item in
+        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
           NoteRow(
             item: item,
+            index: index,
             fontSize: textScale.size(Tokens.V1.Text.body.size),
             availability: controller.availability,
             onJump: { onJumpToTranscript(item.elapsed) },
             onRetry: { controller.retryMark(item.id) }
           )
+          .modifier(
+            NoteDeleteAction(
+              deletion: controller.deletion, id: item.id, identifier: "notes.row.\(index).delete",
+              enabled: controller.availability == .accepting && item.kind != .markPending,
+              delete: { controller.delete(item) },
+              failureIndent: item.kind == .normal ? Tokens.V1.Size.transcriptColTime : 0)
+          )
+          .padding(.vertical, Tokens.V1.Space.sm)
           rowRule
         }
       }
+      .padding(.trailing, Tokens.V1.Space.md)
     }
+    // 滚动条放进栏的外侧留白，避免盖住删除按钮。
+    .padding(.trailing, -Tokens.V1.Space.md)
   }
 
   private var rowRule: some View {
@@ -135,6 +157,7 @@ struct NotesPaneView: View {
 
 private struct NoteRow: View {
   let item: NotesController.NoteItem
+  let index: Int
   let fontSize: CGFloat
   let availability: NotesController.Availability
   let onJump: () -> Void
@@ -157,11 +180,7 @@ private struct NoteRow: View {
           .fixedSize()
           .frame(width: Tokens.V1.Size.transcriptColTime, alignment: .leading)
           .accessibilityLabel("回跳到补充记录时刻 \(timeLabel)")
-          Text(item.text)
-            .readingText(size: fontSize)
-            .foregroundStyle(Tokens.V1.Color.ink)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
+          NoteBodyText(text: item.text, color: Tokens.V1.Color.ink, identifier: "notes.row.\(index)", labelsPlainText: false)
           if let suffixTag = item.suffixTag {
             RecapTypeTag(label: suffixTag)
               .fixedSize()
@@ -198,7 +217,6 @@ private struct NoteRow: View {
         }
       }
     }
-    .padding(.vertical, Tokens.V1.Space.sm)
   }
 }
 

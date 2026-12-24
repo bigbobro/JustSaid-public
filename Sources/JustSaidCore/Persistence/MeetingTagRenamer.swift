@@ -70,10 +70,10 @@ public struct MeetingTagSurvey: Sendable {
       todos: matched.count, trashedTodos: matched.count { $0.removedAt != nil })
   }
 
-  /// 已经有人在用的名字：改成它就是合并。只在回收箱里出现的不算。
+  /// 改名也会写回收箱里的待办，目标名只在那里出现时同样要确认合并。
   public func isInUse(_ tag: MeetingTag) -> Bool {
     let usage = usage(of: tag)
-    return usage.meetings > 0 || usage.todos > usage.trashedTodos
+    return usage.meetings > 0 || usage.todos > 0
   }
 
   /// 两个客户下面都有的项目，合并后会变成同一个。

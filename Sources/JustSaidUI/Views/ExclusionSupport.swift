@@ -29,9 +29,9 @@ enum ExclusionUI {
     let covering = ranges.filter { range in
       if let transcriptLineKey {
         return range.transcriptLineKeys?.contains(transcriptLineKey)
-          ?? range.wholeSecondBounds?.contains(time) ?? false
+          ?? range.wholeSecondBounds.contains { $0.contains(time) }
       }
-      return range.start <= time && time <= (range.end ?? .infinity)
+      return range.exactBounds.contains { $0.contains(time) }
     }
     let live = covering.filter {
       $0.origin == Origin.liveRetro || $0.origin == Origin.liveToggle
@@ -42,6 +42,39 @@ enum ExclusionUI {
     }
   }
 
+  struct Restorable: Identifiable, Equatable {
+    /// 要撤的那条排除记录。
+    let id: UUID
+    let title: String
+  }
+
+  /// 这句没被排除，但引用过它的话题或要点排除了：这句别的内容也在用，所以留着、不变灰。
+  /// 回执收了以后，从这句的右键菜单还能撤回来：一个话题一项；单独排除的几条名字一样，只列最近的，撤了再列下一条。
+  static func restorable(
+    quoting time: TimeInterval, in ranges: [ExcludedRange], names: [String: String] = [:]
+  ) -> [Restorable] {
+    var latest: [UUID?: Restorable] = [:]
+    var order: [UUID?] = []
+    for range in ranges {
+      guard let topic = range.topic, topic.covers(second: time) else { continue }
+      let key = topic.itemID == nil ? topic.id : nil
+      if latest[key] == nil { order.append(key) }
+      latest[key] = Restorable(id: range.id, title: restoreTitle(topic, names: names))
+    }
+    return order.compactMap { latest[$0] }
+  }
+
+  private static func restoreTitle(_ topic: ExcludedTopic, names: [String: String]) -> String {
+    guard topic.itemID == nil else { return "恢复已排除的一条" }
+    let name = MeetingTranscriptSnapshot.renderSpeakerReferences(topic.title ?? "", names: names)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty else { return "恢复已排除的话题" }
+    return "恢复已排除的话题「\(name.count > nameLimit ? name.prefix(nameLimit) + "…" : name)」"
+  }
+
+  /// 菜单里话题名最多写这么多字。
+  private static let nameLimit = 16
+
   /// 最近的未封口区间(start 最大者)。「结束闲聊」与散会兜底封的都是它;
   /// 不限 origin——liveRetro 追标的开区间同样靠这个开关封口。
   static func openRange(in ranges: [ExcludedRange]) -> ExcludedRange? {
@@ -50,8 +83,7 @@ enum ExclusionUI {
 
   /// 解析话题块的 `timeRangeLabel`(如 "00:12:03–00:18:40")。
   /// 镜像 Core `ExclusionPolicy.topicRange` 的私有逻辑(分隔符集一致);
-  /// 它是 private 的,UI 侧只能自写一份。解析失败返回 nil,菜单项据此置灰。
-  /// 标签只有整秒,终点把那一秒整个算进来:「整块排除」时,最后一秒里才开口的那句也要排掉。
+  /// 它不对外,UI 侧只能自写一份。解析失败返回 nil。只用来取起点和显示,排除不看它。
   static func topicRangeSeconds(_ label: String) -> ClosedRange<TimeInterval>? {
     let parts =
       label
@@ -66,7 +98,7 @@ enum ExclusionUI {
     else {
       return nil
     }
-    return start...(end + 0.999)
+    return start...end
   }
 }
 
@@ -88,11 +120,13 @@ struct ExcludedMarker: View {
 struct ChatExclusionReceipt: View {
   /// 这次加的那条排除记录。
   let rangeID: UUID
+  /// 排除的是一条要点，不是整个话题。
+  var isOneItem = false
   let onUndo: (UUID) -> Void
   let onExpire: () -> Void
 
   var body: some View {
-    let message = "已排除这段闲聊"
+    let message = isOneItem ? "已排除这一条" : "已排除这个话题"
     V1Receipt(message: message) {
       Button("撤销") { onUndo(rangeID) }
         .runtimeAccessibilityIdentifier("cockpit.exclusion.receipt.undo")

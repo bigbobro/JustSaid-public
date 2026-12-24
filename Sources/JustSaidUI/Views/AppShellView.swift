@@ -70,6 +70,7 @@ struct AppShellView<Rail: View, Content: View>: View {
           .zIndex(1)
 
         content()
+          .environment(\.isCoveredByRail, narrow && previewing)
           .accessibilityHidden(true, isEnabled: narrow && previewing)
           .frame(maxWidth: .infinity, maxHeight: .infinity)
           .overlay {

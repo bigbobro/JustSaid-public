@@ -13,7 +13,7 @@ extension MeetingLibraryView {
       CandidateFormReader(page: todoPage, meetingID: selected.meetingID) { hasOpenForm in
         // 只读取父视口，列宽从它一次算好往下传；正文排版后的宽度不回写。
         GeometryReader { viewport in
-          let parts = detailParts(selected)
+          let parts = detailParts(selected, hasOpenForm: hasOpenForm)
           let columns = detailColumns(
             selected, parts: parts, width: viewport.size.width, hasOpenForm: hasOpenForm)
           HStack(alignment: .top, spacing: .zero) {
@@ -23,16 +23,27 @@ extension MeetingLibraryView {
               }
             }
             detailColumn(selected, parts: uncoveringRail(parts, columns: columns), columns: columns)
-              // 复制和导出成功的回执贴正文列右下，不压右栏。导出那句一直留着，换会时才清。
-              .receipt(model.exportNotice, identifier: "library.export.receipt")
+              .overlay {
+                if model.tab == .inMeeting, let saved = currentSavedNotes(selected) {
+                  MeetingNoteReceipts(deletion: saved.deletion, notice: model.exportNotice)
+                    .id(ObjectIdentifier(saved))
+                } else {
+                  MeetingExportReceipt(notice: model.exportNotice)
+                }
+              }
             if columns.railWidth > 0 { detailRail(selected, parts: parts, columns: columns) }
           }
+          .focusedSceneValue(\.meetingQuestion, questionAction(selected, columns: columns))
           // 同一场的时码只有一种写法，三栏一样。
           .environment(
             \.meetingClockUsesHours, (selected.endedAt.map(selected.recordedDuration(until:)) ?? 0) >= 3_600)
           .meetingCandidateReceipt(
             page: model.canProcessActions(selected) ? todoPage : nil, meetingID: selected.meetingID,
             trailingInset: columns.railWidth, editorWidth: columns.railWidth, onShowTodos: { onShowTodos?() })
+        }
+        .onChange(of: selected.id) { _, _ in questionController = nil }
+        .onChange(of: questionsEnabled) { _, enabled in
+          if !enabled { questionController = nil }
         }
         .onChange(of: selected.id, initial: true) { _, _ in syncCandidates(selected) }
         .onChange(of: model.artifactLoadRevision) { _, _ in syncCandidates(selected) }
@@ -85,11 +96,75 @@ extension MeetingLibraryView {
   }
 
   /// 眼前这一签的正文、目录、右栏。
-  private func detailParts(_ item: MeetingLibraryItem) -> MeetingDetailParts {
-    switch model.tab {
+  func questionAction(_ item: MeetingLibraryItem, columns: MeetingDetailColumns) -> MeetingQuestionAction {
+    let enabled = questionsEnabled && item.hasAuthoritativeTranscript && qaServices?.settings != nil
+      && columns.mode != .form && !isProcessingCandidates(item)
+    return MeetingQuestionAction(enabled: enabled) {
+      guard enabled else { return }
+      let controller = FinishedMeetingQARegistry.shared.controller(
+        paths: item.paths, meetingID: item.meetingID, store: model.meetingStore)
+      questionController = controller
+      controller.requestFocus()
+    }
+  }
+
+  func asking(_ item: MeetingLibraryItem) -> Bool {
+    questionsEnabled && questionController?.finishedMeetingID == item.meetingID
+      && questionController?.meetingDirectory == item.paths.directory.standardizedFileURL
+      && !isProcessingCandidates(item)
+  }
+
+  private func detailParts(_ item: MeetingLibraryItem, hasOpenForm: Bool) -> MeetingDetailParts {
+    var parts = switch model.tab {
     case .transcript: transcriptParts(item)
     case .inMeeting: inMeetingParts(item)
     case .onePage, .minutes: recapParts(item)
+    }
+    guard asking(item), !hasOpenForm, let controller = questionController,
+      let settings = qaServices?.settings else { return parts }
+    parts.isBare = false
+    parts.rail = MeetingDetailRail(
+      title: "问答", isRequested: true, staysStandard: true, showsEntry: false,
+      panel: { width in AnyView(questionPanel(item, controller: controller, settings: settings, width: width)) })
+    return parts
+  }
+
+  private func questionPanel(
+    _ item: MeetingLibraryItem, controller: MeetingQAController, settings: ProviderSettingsStore, width: CGFloat
+  ) -> some View {
+    let duration = item.endedAt.map(item.recordedDuration(until:)) ?? 0
+    let host = MeetingQAHost(
+      settings: settings, meetingDirectory: item.paths.directory, meetingID: item.meetingID,
+      notesController: notesController, meetingElapsed: { duration },
+      onOpenMeeting: { directory in
+        if let previous = model.meetings.first(where: { $0.paths.directory == directory }) {
+          openMeetingFromSource(previous)
+        }
+      })
+    return V1DetailPanel(
+      title: "问答", width: width, onCollapse: { questionController = nil },
+      collapseIdentifier: "meeting.qa.collapse"
+    ) {
+      EmptyView()
+    } content: {
+      MeetingQAPaneView(
+        controller: controller,
+        snapshot: {
+          MeetingQASnapshot(segments: [], topics: [], meetingDirectory: item.paths.directory, meetingElapsed: duration)
+        }, host: host, onJumpToTranscript: model.jumpToTranscript,
+        onOpenRecords: {
+          questionController = nil
+          model.tab = .inMeeting
+          meetingPageMemory.contents.request = .section("notes")
+        }, offer: { _ in })
+        .environment(\.liveReferenceNames, model.liveTopicReferences(for: item))
+        .environment(\.finishedReferenceNames, finishedReferences(item))
+        .task(id: item.id) {
+          await controller.restore(duration: duration, pastMeeting: pastMeeting)
+          await controller.refreshSetup(settings: settings)
+          if savedNotes?.meetingID != item.meetingID { await openSavedNotes(item) }
+          controller.useSavedNotes(savedNotes)
+        }
     }
   }
 
@@ -245,7 +320,8 @@ extension MeetingLibraryView {
         readFailureNotice(item)
         minutesGenerationBanner(item)
         // 附加产物局部失败:只在 EN 提示 + 重试,不惊动全局状态(D2)。
-        if model.minutesVariant == .english, item.englishMinutesPartialFailure != nil {
+        let showsEnglishFailure = model.minutesVariant == .english && item.englishMinutesPartialFailure != nil
+        if showsEnglishFailure {
           partialEnglishMinutesBanner(item)
         }
         if let freshness = freshnessNotice(for: item) {
@@ -254,7 +330,9 @@ extension MeetingLibraryView {
             blockedReason: model.minutesBlockedReason(for: item),
             onRegenerate: { model.requestMinutes(for: item) })
         }
-        if !model.isReadingLatestChinese { selectedVersionNote(item) }
+        if !model.isReadingLatestChinese && (!showsEnglishFailure || item.hasEnglishMinutes) {
+          selectedVersionNote(item)
+        }
       }
     }
   }
@@ -336,7 +414,9 @@ extension MeetingLibraryView {
         paths: item.paths,
         retry: model.offersEnglishRetry(for: item)
           ? { model.retryEnglishMinutes(for: item) } : nil,
-        retryDisabled: !model.canRetryEnglishMinutes(for: item), retryTitle: "重试英文版")
+        retryDisabled: !model.canRetryEnglishMinutes(for: item), retryTitle: "重试英文版",
+        returnToChinese: !item.hasEnglishMinutes && item.hasChineseMinutes
+          ? { model.returnToLatestChineseMinutes() } : nil)
     } else {
       partialEnglishMinutesStatusRow(item)
     }
@@ -363,6 +443,11 @@ extension MeetingLibraryView {
       )
     }
     return NoticeShell(level: level, systemImage: systemImage, text: text) {
+      if !item.hasEnglishMinutes && item.hasChineseMinutes {
+        Button("回到最新中文版") { model.returnToLatestChineseMinutes() }
+          .buttonStyle(.v1Quiet)
+          .runtimeAccessibilityIdentifier("meeting.version.latest")
+      }
       // 按钮始终露出(只要有局部失败且未在跑),无管线时 disable——避免验证/只读打开时
       // 提示条「看得见却点不到」被误判成静默吞掉。
       if !stage.isRunning, item.canRetryEnglishMinutes {
@@ -533,12 +618,12 @@ extension MeetingLibraryView {
   func exclusionStateLabel(rangeCount: Int, speakerCount: Int) -> String {
     var parts: [String] = []
     if rangeCount > 0 {
-      parts.append("排除 \(rangeCount) 条记录")
+      parts.append("\(rangeCount) 段")
     }
     if speakerCount > 0 {
-      parts.append("排除 \(speakerCount) 组发言")
+      parts.append("\(speakerCount) 组发言")
     }
-    return "排除态：\(parts.joined(separator: " · "))（灰显保留）"
+    return "已排除 \(parts.joined(separator: "、"))"
   }
 
   // 旧 Markdown 留痕每次解析会生成新的话题 ID，直接使用所点章节的时间。
@@ -688,7 +773,7 @@ struct RecapOutputRequest: Identifiable {
 /// 「这场会」的阅读记忆:只属于一场;按语言、实际版本与正文块分开记位置和展开态。
 @MainActor @Observable
 final class MeetingPageMemory {
-  enum Block { case recap, actionPreview, actionProcessing, quickDraft, document, notes }
+  enum Block { case recap, actionPreview, actionProcessing, quickDraft, document, notes, record }
   struct Key: Hashable {
     let directory: String
     /// 会中记录的右栏不分纪要版本。
@@ -696,6 +781,9 @@ final class MeetingPageMemory {
     let block: Block
 
     func with(block: Block) -> Key { .init(directory: directory, edition: edition, block: block) }
+
+    static func inMeetingBody(_ meeting: String) -> Key { .init(directory: meeting, edition: nil, block: .record) }
+    static func inMeetingRail(_ meeting: String) -> Key { .init(directory: meeting, edition: nil, block: .notes) }
   }
 
   /// 目录和右栏的收起，三个页签共用。换会、去别的页都留着，重启恢复展开。

@@ -1,283 +1,354 @@
-import AppKit
+import Foundation
 import JustSaidCore
 
-/// 只有关系可以无歧义地走线时才画。未适配的拓扑、过长文字和过窄窗口由同一份明细接手。
+extension SummaryFlowEdge {
+  var diagramLabel: String? {
+    guard status == .proposed else { return label }
+    return [label, "提议"].compactMap { $0 }.joined(separator: " · ")
+  }
+}
+
+extension SummaryFlowNode {
+  func diagramEvidence(_ edges: [SummaryFlowEdge]) -> [SummaryEvidenceMark] {
+    var marks = [evidence].compactMap { $0 }
+    if evidence != .corrected && edges.contains(where: { $0.to == nodeID && $0.revision != nil }) {
+      marks.append(.corrected)
+    }
+    return marks
+  }
+}
+
+/// 一次求出完整画布。画笔和命中区域共用坐标，任何一条边放不下都由列表接手。
 struct MeetingDiagramLayout {
   typealias Space = Tokens.V1.Space
-  typealias TypeStyle = Tokens.V1.Text
 
   struct Band {
     let title: String
     let frame: CGRect
+    let heading: CGRect
   }
 
   struct Route {
     let points: [CGPoint]
-    let accented: Bool
     let dashed: Bool
+    /// 在这条线段中间断开，保留底下的渐变或分层底色。
+    let gap: CGRect?
+
+    var strokes: [[CGPoint]] {
+      guard let gap else { return [points] }
+      for i in points.indices.dropFirst() {
+        let a = points[i - 1], b = points[i]
+        guard Self.segment(a, b).contains(CGPoint(x: gap.midX, y: gap.midY)) else { continue }
+        var before = CGPoint(x: gap.midX, y: gap.midY)
+        var after = before
+        if a.x == b.x {
+          guard gap.minY >= min(a.y, b.y), gap.maxY <= max(a.y, b.y) else { return [] }
+          before.y = a.y < b.y ? gap.minY : gap.maxY
+          after.y = a.y < b.y ? gap.maxY : gap.minY
+        } else {
+          guard gap.minX >= min(a.x, b.x), gap.maxX <= max(a.x, b.x) else { return [] }
+          before.x = a.x < b.x ? gap.minX : gap.maxX
+          after.x = a.x < b.x ? gap.maxX : gap.minX
+        }
+        return [Array(points[..<i]) + [before], [after] + Array(points[i...])]
+      }
+      return []
+    }
+
+    static func segment(_ a: CGPoint, _ b: CGPoint) -> CGRect {
+      CGRect(x: min(a.x, b.x), y: min(a.y, b.y), width: abs(a.x - b.x), height: abs(a.y - b.y))
+        .insetBy(dx: -0.75, dy: -0.75)
+    }
   }
 
   let width: CGFloat
-  private let scale: TextScale
+  private let metrics: MeetingDiagramMetrics
   private(set) var height: CGFloat = 0
   private(set) var bands: [Band] = []
   private(set) var boxes: [String: CGRect] = [:]
   private(set) var labels: [Int: CGRect] = [:]
   private(set) var routes: [Route] = []
-  private(set) var highlighted = Set<String>()
-
-  private var line: CGFloat { ceil(scale.size(TypeStyle.meta.lineHeight)) }
-  private var boxHeight: CGFloat { ceil(scale.size(TypeStyle.strong.lineHeight)) + 2 * Space.sm }
-  private var gap: CGFloat { line + 2 * Space.sm }
-  private var bounds: CGRect { CGRect(x: 0, y: 0, width: width, height: height) }
+  private(set) var entry: [CGPoint] = []
 
   init?(nodes: [SummaryFlowNode], edges: [SummaryFlowEdge], width: CGFloat, scale: TextScale) {
-    guard width.isFinite, width > 0, !nodes.isEmpty,
-      nodes.allSatisfy({ !$0.title.contains(where: \.isNewline) }),
-      edges.allSatisfy({ $0.label?.contains(where: \.isNewline) != true }) else { return nil }
+    let ids = Set(nodes.map(\.nodeID))
+    guard width.isFinite, width > 0, (1...8).contains(nodes.count), edges.count <= 12,
+      ids.count == nodes.count, edges.allSatisfy({ ids.contains($0.from) && ids.contains($0.to) && $0.from != $0.to }),
+      let metrics = MeetingDiagramMetrics(nodes: nodes, edges: edges, scale: scale) else { return nil }
     self.width = width
-    self.scale = scale
-    let plan = FlowLayouter.plan(nodes: nodes, edges: edges)
-    if nodes.first?.group != nil {
-      guard architecture(nodes, edges, plan) else { return nil }
+    self.metrics = metrics
+    if nodes.contains(where: { $0.group != nil }) {
+      guard architecture(nodes, edges) else { return nil }
     } else {
-      guard workflow(nodes, edges, plan) else { return nil }
-    }
-    guard boxes.count == nodes.count, routes.count == edges.count else { return nil }
-    // 同一条轨迹不能代表两个条件。共享一段线只用于明确的分发和汇合。
-    for (i, route) in routes.enumerated() {
-      for j in routes.indices where j < i {
-        guard route.points != routes[j].points else { return nil }
-        if route.points.prefix(2).elementsEqual(routes[j].points.prefix(2)),
-          edges[i].label != edges[j].label || edges[i].anchor?.seconds != edges[j].anchor?.seconds {
-          return nil
+      let plan = MeetingDiagramTopology(nodes: nodes, edges: edges)
+      guard plan.backwardEdges.count <= 1 else { return nil }
+      let order = plan.layers.flatMap { $0 }
+      if plan.layers.allSatisfy({ $0.count == 1 }), adjacent(order, edges, excluding: plan.backwardEdges),
+        rowWidth(order, edges) + Space.lg <= width {
+        height = placeRow(order, edges, left: Space.lg, right: width, top: 0)
+        if !plan.backwardEdges.isEmpty { height += metrics.line + Space.lg }
+      } else {
+        guard edges.count != 1 else { return nil }
+        let rail = plan.backwardEdges.map { metrics.labelWidths[$0, default: 0] + Space.md }.max() ?? 0
+        height = Space.lg
+        guard placeLayers(plan.layers, edges, left: rail + Space.s3xs, right: width - Space.s3xs) else { return nil }
+        if rail > 0, let left = boxes.values.map(\.minX).min(), let right = boxes.values.map(\.maxX).max() {
+          let shift = (width - (left - rail) - right) / 2
+          boxes = boxes.mapValues { $0.offsetBy(dx: shift, dy: 0) }
+        }
+      }
+      if plan.layers.first?.count == 1, let id = order.first, let first = boxes[id] {
+        if first.minY == 0 || order.allSatisfy({ boxes[$0]?.midY == first.midY }) {
+          entry = [CGPoint(x: first.minX - 18, y: first.midY), CGPoint(x: first.minX, y: first.midY)]
+        } else {
+          entry = [CGPoint(x: first.midX, y: 5), CGPoint(x: first.midX, y: first.minY)]
         }
       }
     }
-    // 即使某段跨层，线也不能穿过第三个节点。标签不借截断、缩字或叠压来适配。
-    var occupied = Array(boxes.values) + Array(labels.values)
-    for band in bands {
-      occupied.append(CGRect(x: Space.sm, y: band.frame.minY + Space.sm,
-        width: measure(band.title), height: line))
+    guard boxes.count == nodes.count, height <= 460, connect(edges), fits(edges) else { return nil }
+  }
+
+  private func adjacent(_ row: [String], _ edges: [SummaryFlowEdge], excluding: Set<Int> = []) -> Bool {
+    edges.indices.allSatisfy { i in
+      excluding.contains(i) || zip(row, row.dropFirst()).contains { $0 == edges[i].from && $1 == edges[i].to }
     }
-    for (i, rect) in occupied.enumerated() {
-      guard bounds.contains(rect), !occupied.prefix(i).contains(where: { $0.intersects(rect) })
-      else { return nil }
-      for route in routes {
-        for (a, b) in zip(route.points, route.points.dropFirst()) {
-          let segment = CGRect(x: min(a.x, b.x), y: min(a.y, b.y),
-            width: abs(a.x - b.x), height: abs(a.y - b.y))
-          if segment.insetBy(dx: -0.5, dy: -0.5).intersects(rect.insetBy(dx: 1, dy: 1)) {
-            return nil
+  }
+
+  private func interval(after id: String, edges: [SummaryFlowEdge]) -> CGFloat {
+    let label = edges.indices.first { edges[$0].from == id && !edges[$0].feedbackMarked }
+    return Space.xl + (label.flatMap { metrics.labelWidths[$0] } ?? 0)
+  }
+
+  private func rowWidth(_ row: [String], _ edges: [SummaryFlowEdge]) -> CGFloat {
+    row.reduce(0) { $0 + metrics.sizes[$1]!.width }
+      + row.dropLast().reduce(0) { $0 + interval(after: $1, edges: edges) }
+  }
+
+  @discardableResult
+  private mutating func placeRow(_ row: [String], _ edges: [SummaryFlowEdge], left: CGFloat,
+    right: CGFloat, top: CGFloat) -> CGFloat {
+    let h = row.map { metrics.sizes[$0]!.height }.max() ?? 0
+    var x = left + (right - left - rowWidth(row, edges)) / 2
+    for id in row {
+      let size = metrics.sizes[id]!
+      boxes[id] = CGRect(x: x, y: top + (h - size.height) / 2, width: size.width, height: size.height)
+      x += size.width + interval(after: id, edges: edges)
+    }
+    return top + h
+  }
+
+  /// 先排每层，再由下向上把分支的父框对准子框。只有一条去路的汇入端保留本层位置。
+  private mutating func placeLayers(_ layers: [[String]], _ edges: [SummaryFlowEdge],
+    left: CGFloat, right: CGFloat) -> Bool {
+    for (index, row) in layers.enumerated() {
+      if index > 0 {
+        let labeled = edges.contains { row.contains($0.to) && $0.diagramLabel != nil }
+        let merge = row.map { id in edges.filter { $0.to == id }.count }.max() ?? 0
+        height += (labeled ? metrics.line + 42 : 32) + CGFloat(max(0, merge - 2)) * 8
+      }
+      let sizes = row.map { metrics.sizes[$0]! }
+      let lineHeight = sizes.map(\.height).max() ?? 0
+      let spare = right - left - sizes.reduce(0) { $0 + $1.width }
+      guard spare >= CGFloat(row.count - 1) * Space.md else { return false }
+      let gap = min(72, spare / CGFloat(max(1, row.count - 1)))
+      var x = left + (spare - gap * CGFloat(row.count - 1)) / 2
+      for (id, size) in zip(row, sizes) {
+        boxes[id] = CGRect(x: x, y: height, width: size.width, height: size.height)
+        x += size.width + gap
+      }
+      height += lineHeight
+    }
+    for row in layers.reversed() {
+      for id in row {
+        guard var box = boxes[id] else { return false }
+        let children = edges.filter { $0.from == id }.compactMap { boxes[$0.to] }.filter { $0.minY > box.maxY }
+        if let lo = children.map(\.midX).min(), let hi = children.map(\.midX).max(),
+          children.count > 1 || row.count == 1 {
+          box.origin.x = (lo + hi - box.width) / 2
+          boxes[id] = box
+        }
+      }
+    }
+    alignSuccessors(layers, edges, left: left, right: right)
+    return true
+  }
+
+  /// 单入单出沿用上级的中线。分叉沿同一中线展开，汇合取两侧来源的中点。
+  /// 若下一层的宽框相撞，拉开上游分支。列宽不够时保留原来的折线布局。
+  private mutating func alignSuccessors(_ layers: [[String]], _ edges: [SummaryFlowEdge],
+    left: CGFloat, right: CGFloat) {
+    let ids = layers.flatMap { $0 }
+    let forward = edges.filter { edge in
+      ids.contains(edge.from) && ids.contains(edge.to) && boxes[edge.from]!.maxY < boxes[edge.to]!.minY
+    }
+    let parents = Dictionary(grouping: forward, by: \.to)
+    let children = Dictionary(grouping: forward, by: \.from)
+    guard forward.contains(where: { parents[$0.to]?.count == 1 && children[$0.from]?.count == 1 })
+    else { return }
+
+    var candidate = boxes
+    var spacing: CGFloat = 0
+    for _ in layers {
+      var needed: CGFloat = 0
+      for row in layers {
+        for id in row {
+          let sources = parents[id, default: []].map { candidate[$0.from]!.midX }
+          guard let first = sources.min(), let last = sources.max() else { continue }
+          let center: CGFloat
+          if sources.count == 1, let parent = parents[id]?.first?.from {
+            let siblings = children[parent, default: []].map(\.to).sorted { boxes[$0]!.midX < boxes[$1]!.midX }
+            let index = CGFloat(siblings.firstIndex(of: id)!)
+            let offset = siblings.count == 1 ? 0 : boxes[id]!.midX - boxes[parent]!.midX
+            center = first + offset + spacing * (index - CGFloat(siblings.count - 1) / 2)
+          } else {
+            center = (first + last) / 2
           }
+          candidate[id]!.origin.x = center - boxes[id]!.width / 2
+        }
+        for (a, b) in zip(row, row.dropFirst()) {
+          needed = max(needed, candidate[a]!.maxX + Space.md - candidate[b]!.minX)
         }
       }
+      let minX = ids.map { candidate[$0]!.minX }.min()!
+      let maxX = ids.map { candidate[$0]!.maxX }.max()!
+      guard maxX - minX <= right - left else { return }
+      if needed > 0 {
+        spacing += max(needed, Space.s3xs)
+        continue
+      }
+      // 分支直接指向共享下游时，汇合点的移动也会改变父框需要对准的中线。
+      for (parent, branches) in children where branches.count > 1 {
+        let centers = branches.map { candidate[$0.to]!.midX }
+        guard (centers.min()! + centers.max()!) / 2 == candidate[parent]!.midX else { return }
+      }
+      let shift = (left + right - minX - maxX) / 2
+      for id in ids { boxes[id] = candidate[id]!.offsetBy(dx: shift, dy: 0) }
+      return
     }
   }
 
-  private func measure(_ text: String, strong: Bool = false) -> CGFloat {
-    let size = scale.size(strong ? TypeStyle.strong.size : TypeStyle.meta.size)
-    let font = NSFont.systemFont(ofSize: size, weight: strong ? .semibold : .regular)
-    return ceil((text as NSString).size(withAttributes: [.font: font]).width) + Space.s2xs
-  }
-
-  private func size(_ node: SummaryFlowNode) -> CGSize {
-    let text = measure(node.title, strong: true)
-    if node.decision == true {
-      return CGSize(width: text * 2 + Space.sm, height: boxHeight + 2 * Space.md)
-    }
-    return CGSize(width: max(boxHeight + Space.md, text + 2 * Space.sm), height: boxHeight)
-  }
-
-  private mutating func place(_ node: SummaryFlowNode, x: CGFloat, y: CGFloat) {
-    let size = size(node)
-    boxes[node.nodeID] = CGRect(x: x - size.width / 2, y: y - size.height / 2,
-      width: size.width, height: size.height)
-  }
-
-  /// 同一层的连续节点可横排，分发/合流按层内深度纵排。归属决定色带，箭头仍由明确的边决定。
-  private mutating func architecture(
-    _ nodes: [SummaryFlowNode], _ edges: [SummaryFlowEdge], _ plan: FlowLayoutPlan
-  ) -> Bool {
+  private mutating func architecture(_ nodes: [SummaryFlowNode], _ edges: [SummaryFlowEdge]) -> Bool {
     var groups: [String] = []
     for node in nodes {
       guard let group = node.group, !group.contains(where: \.isNewline) else { return false }
       if !groups.contains(group) { groups.append(group) }
     }
-    guard groups.count > 1 else { return false }
-    var level: [String: Int] = [:]
+    let levels = Dictionary(uniqueKeysWithValues: nodes.map { ($0.nodeID, groups.firstIndex(of: $0.group!)!) })
+    let upward = edges.filter { levels[$0.from]! > levels[$0.to]! }
+    let targets = Set(upward.map(\.to))
+    guard targets.count <= 1 else { return false }
+    let rail = targets.first.map { metrics.sizes[$0]!.width + Space.lg } ?? 0
     for (index, group) in groups.enumerated() {
-      let members = nodes.filter { $0.group == group }
-      for node in members { level[node.nodeID] = index }
-    }
-    let returns = edges.filter { level[$0.to, default: 0] < level[$0.from, default: 0] }
-    guard Set(returns.map(\.to)).count <= 1 else { return false }
-    let rail: CGFloat = returns.isEmpty ? 0 : Space.lg
-    for (index, group) in groups.enumerated() {
-      let members = nodes.filter { $0.group == group }
-      let local = edges.filter { level[$0.from] == index && level[$0.to] == index }
-      let layers = FlowLayouter.plan(nodes: members, edges: local).layers
-      let ordered = layers.flatMap { ids in members.filter { ids.contains($0.nodeID) } }
-      // 独立的汇入端可以放在短链旁边。仅当一条边跨过另一节点时才需要另起一行。
-      let adjacent = local.allSatisfy { edge in
-        zip(members, members.dropFirst()).contains { $0.nodeID == edge.from && $1.nodeID == edge.to }
-      }
-      let flat = adjacent ? members : ordered
-      let singleRow = (adjacent || layers.allSatisfy { $0.count <= 1 })
-        && rowWidth(flat) <= width - 2 * Space.sm - rail
-      let rows = singleRow ? [flat] : layers.map { ids in members.filter { ids.contains($0.nodeID) } }
       let top = height
-      height += Space.sm + line + Space.sm
-      for (row, items) in rows.enumerated() {
-        if row > 0 { height += gap + Space.sm }
-        let room = width - 2 * Space.sm - rail
-        guard room >= rowWidth(items) else { return false }
-        let spare = room - items.reduce(CGFloat.zero) { $0 + size($1).width }
-        let interval = spare / CGFloat(items.count)
-        var x = Space.sm + interval / 2
-        for item in items {
-          let itemWidth = size(item).width
-          place(item, x: x + itemWidth / 2, y: height + boxHeight / 2)
-          x += itemWidth + interval
-        }
-        height += boxHeight
-      }
-      height += Space.sm + rail
-      bands.append(Band(title: group, frame: CGRect(x: 0, y: top, width: width, height: height - top)))
-      if index + 1 < groups.count { height += edges.isEmpty ? Space.xs : gap }
-    }
-    for (i, edge) in edges.enumerated() {
-      guard let a = boxes[edge.from], let b = boxes[edge.to],
-        let start = level[edge.from], let end = level[edge.to] else { return false }
-      let changed = edge.revision != nil
-      if start > end {
-        let outer = width - Space.sm
-        let lane = bands[start].frame.maxY - Space.sm
-        let landing = bands[end].frame.maxY - Space.sm
-        let points = [CGPoint(x: a.midX, y: a.maxY), CGPoint(x: a.midX, y: lane),
-          CGPoint(x: outer, y: lane), CGPoint(x: outer, y: landing),
-          CGPoint(x: b.midX, y: landing), CGPoint(x: b.midX, y: b.maxY)]
-        routes.append(Route(points: points, accented: true, dashed: plan.backwardEdges.contains(i)))
-        highlighted.insert(edge.to)
-        if let label = edge.label {
-          let w = measure(label)
-          labels[i] = CGRect(x: outer - Space.xs - w, y: bands[end].frame.maxY + Space.sm,
-            width: w, height: line)
-        }
-      } else if start == end && a.midY == b.midY {
-        guard a.midX < b.midX else { return false }
-        horizontal(i, edge, a, b)
+      let heading = CGRect(x: Space.sm, y: top + Space.xs, width: metrics.textWidth(group), height: metrics.line)
+      height = heading.maxY + Space.xs
+      let members = nodes.filter { $0.group == group && !targets.contains($0.nodeID) }
+      let ids = members.map(\.nodeID)
+      let local = edges.filter { ids.contains($0.from) && ids.contains($0.to) }
+      let right = width - rail - Space.sm
+      if adjacent(ids, local), rowWidth(ids, edges) <= right - Space.sm {
+        height = placeRow(ids, edges, left: Space.sm, right: right, top: height)
       } else {
-        guard a.maxY < b.minY else { return false }
-        let middle = start == end ? (a.maxY + b.minY) / 2 : bands[start].frame.maxY + gap / 2
-        let points = [CGPoint(x: a.midX, y: a.maxY), CGPoint(x: a.midX, y: middle),
-          CGPoint(x: b.midX, y: middle), CGPoint(x: b.midX, y: b.minY)]
-        routes.append(Route(points: points, accented: start != end || changed, dashed: false))
-        if let label = edge.label {
-          let shared = edges.indices.first { j in
-            edges[j].from == edge.from && edges[j].label == label && edges[j].anchor == edge.anchor
-          }
-          guard shared == i else { continue }
-          let w = measure(label)
-          let x = a.midX > w + Space.sm ? a.midX - w - Space.xs : a.midX + Space.xs
-          let top = a.midX == b.midX ? middle - line / 2 : middle - line - Space.s2xs
-          labels[i] = CGRect(x: x, y: top, width: w, height: line)
-        }
+        let plan = MeetingDiagramTopology(nodes: members, edges: local)
+        guard placeLayers(plan.layers, edges, left: Space.sm, right: right) else { return false }
       }
+      if let target = targets.first, levels[target] == index {
+        let size = metrics.sizes[target]!
+        boxes[target] = CGRect(x: width - Space.sm - size.width, y: heading.maxY + Space.xs,
+          width: size.width, height: size.height)
+        height = max(height, heading.maxY + Space.xs + size.height)
+      }
+      let exits = upward.filter { levels[$0.from] == index }.count
+      height += Space.sm + CGFloat(exits) * Space.md
+      bands.append(Band(title: group, frame: CGRect(x: 0, y: top, width: width, height: height - top), heading: heading))
+      if index + 1 < groups.count { height += edges.isEmpty ? Space.xs : metrics.line + Space.lg }
     }
     return true
   }
 
-  private func rowWidth(_ items: [SummaryFlowNode]) -> CGFloat {
-    items.reduce(0) { $0 + size($1).width } + CGFloat(max(0, items.count - 1)) * Space.xl
-  }
-
-  private mutating func horizontal(
-    _ i: Int, _ edge: SummaryFlowEdge, _ a: CGRect, _ b: CGRect
-  ) {
-    routes.append(Route(points: [CGPoint(x: a.maxX, y: a.midY), CGPoint(x: b.minX, y: b.midY)],
-      accented: edge.revision != nil, dashed: false))
-    if let label = edge.label {
-      let w = measure(label)
-      labels[i] = CGRect(x: (a.maxX + b.minX - w) / 2, y: a.midY - Space.s2xs - line,
-        width: w, height: line)
-    }
-  }
-
-  /// 主干顺着未结束的分支往下，已结束的一路排在判断右边。宽窗可把首个动作移到判断左边。
-  private mutating func workflow(
-    _ nodes: [SummaryFlowNode], _ edges: [SummaryFlowEdge], _ plan: FlowLayoutPlan
-  ) -> Bool {
-    guard let first = plan.layers.first, first.count == 1, var current = first.first,
-      plan.backwardEdges.count <= 1 else { return false }
-    let byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.nodeID, $0) })
-    let forward = edges.indices.filter { !plan.backwardEdges.contains($0) }
-    var trunk: [SummaryFlowNode] = []
-    var sides: [String: SummaryFlowNode] = [:]
-    var sideGap = Space.xl
-    while let node = byID[current], trunk.count < nodes.count {
-      trunk.append(node)
-      let next = forward.filter { edges[$0].from == current }
-      guard next.count <= 2 else { return false }
-      if next.isEmpty { break }
-      let end = next.first { i in !edges.contains { $0.from == edges[i].to } }
-      if let end, next.count == 2 || node.decision == true {
-        sides[current] = byID[edges[end].to]
-        if let label = edges[end].label { sideGap = max(sideGap, measure(label) + Space.sm) }
-        guard let continuation = next.first(where: { $0 != end }) else { break }
-        current = edges[continuation].to
-      } else {
-        guard next.count == 1 else { return false }
-        current = edges[next[0]].to
-      }
-    }
-    guard trunk.count + sides.count == nodes.count else { return false }
-    let left = plan.backwardEdges.isEmpty ? Space.s2xs : Space.lg
-    let middle = trunk.map { size($0).width }.max() ?? 0
-    let right = sides.isEmpty ? 0 : sideGap + (sides.values.map { size($0).width }.max() ?? 0)
-    let spare = width - left - middle - right - Space.s2xs
-    guard spare >= 0 else { return false }
-    let wide = trunk.count > 1 && trunk[0].decision != true && trunk[1].decision == true
-      && spare >= size(trunk[0]).width + Space.xl
-    let lead = wide ? size(trunk[0]).width + Space.xl : 0
-    let padding = (spare - lead) / (sides.isEmpty ? 2 : 4)
-    let center = left + padding + lead + middle / 2
-    height = Space.s2xs
-    for (i, node) in trunk.enumerated() where !wide || i > 0 {
-      let side = sides[node.nodeID]
-      let h = max(size(node).height, side.map { size($0).height } ?? 0)
-      let y = height + h / 2
-      if wide && i == 1 {
-        place(trunk[0], x: left + padding + size(trunk[0]).width / 2, y: y)
-      }
-      place(node, x: center, y: y)
-      if let side {
-        place(side, x: center + middle / 2 + sideGap + 2 * padding + size(side).width / 2, y: y)
-      }
-      height += h + gap
-    }
-    height -= gap - Space.s2xs
+  private mutating func connect(_ edges: [SummaryFlowEdge]) -> Bool {
     for (i, edge) in edges.enumerated() {
       guard let a = boxes[edge.from], let b = boxes[edge.to] else { return false }
-      if edge.revision != nil { highlighted.insert(edge.to) }
-      if plan.backwardEdges.contains(i) {
-        let lane = Space.s2xs
-        let points = [CGPoint(x: a.minX, y: a.midY), CGPoint(x: lane, y: a.midY),
-          CGPoint(x: lane, y: b.midY), CGPoint(x: b.minX, y: b.midY)]
-        routes.append(Route(points: points, accented: true, dashed: true))
-        if let label = edge.label {
-          labels[i] = CGRect(x: a.maxX + Space.xs, y: a.midY - line / 2,
-            width: measure(label), height: line)
+      let incoming = edges.indices.filter { edges[$0].to == edge.to }.sorted {
+        boxes[edges[$0].from]!.midX < boxes[edges[$1].from]!.midX
+      }
+      let rank = incoming.firstIndex(of: i)!
+      let offset = (CGFloat(rank) - CGFloat(incoming.count - 1) / 2) * 16
+      let points: [CGPoint]
+      let labelCenter: CGPoint
+      if a.midY == b.midY {
+        if a.midX < b.midX {
+          points = [CGPoint(x: a.maxX, y: a.midY), CGPoint(x: b.minX, y: b.midY)]
+          labelCenter = CGPoint(x: (a.maxX + b.minX) / 2, y: a.midY)
+        } else {
+          let y = height - metrics.line / 2
+          points = [CGPoint(x: a.midX, y: a.maxY), CGPoint(x: a.midX, y: y),
+            CGPoint(x: b.midX, y: y), CGPoint(x: b.midX, y: b.maxY)]
+          labelCenter = CGPoint(x: (a.midX + b.midX) / 2, y: y)
         }
-      } else if a.midY == b.midY && a.maxX < b.minX {
-        horizontal(i, edge, a, b)
+      } else if a.midY > b.midY {
+        if let band = bands.first(where: { $0.frame.contains(a) }) {
+          let y = band.frame.maxY - Space.sm - CGFloat(rank) * 16
+          let x = b.midX - offset
+          points = [CGPoint(x: a.midX, y: a.maxY), CGPoint(x: a.midX, y: y),
+            CGPoint(x: x, y: y), CGPoint(x: x, y: b.maxY)]
+          labelCenter = CGPoint(x: x, y: (y + b.maxY) / 2)
+        } else {
+          let x = (boxes.values.map(\.minX).min() ?? 0) - Space.md - metrics.labelWidths[i, default: 0] / 2
+          points = [CGPoint(x: a.minX, y: a.midY), CGPoint(x: x, y: a.midY),
+            CGPoint(x: x, y: b.midY), CGPoint(x: b.minX, y: b.midY)]
+          labelCenter = CGPoint(x: x, y: (a.midY + b.midY) / 2)
+        }
       } else {
-        guard a.midX == b.midX, a.maxY < b.minY else { return false }
-        let points = [CGPoint(x: a.midX, y: a.maxY), CGPoint(x: b.midX, y: b.minY)]
-        routes.append(Route(points: points, accented: edge.revision != nil, dashed: false))
-        if let label = edge.label {
-          labels[i] = CGRect(x: a.midX + Space.sm, y: (a.maxY + b.minY - line) / 2,
-            width: measure(label), height: line)
+        let x = b.midX + offset
+        let turn = a.maxY + Space.md + max(0, abs(offset) - 8)
+        guard turn <= b.minY - Space.sm else { return false }
+        points = [CGPoint(x: a.midX, y: a.maxY), CGPoint(x: a.midX, y: turn),
+          CGPoint(x: x, y: turn), CGPoint(x: x, y: b.minY)]
+        let acrossBands = bands.first { $0.frame.contains(a) }
+        if let upper = acrossBands, let lower = bands.first(where: { $0.frame.contains(b) }),
+          upper.frame.maxY < lower.frame.minY {
+          labelCenter = CGPoint(x: x, y: (upper.frame.maxY + lower.frame.minY) / 2)
+        } else {
+          labelCenter = CGPoint(x: x, y: (turn + b.minY) / 2)
+        }
+      }
+      if let w = metrics.labelWidths[i] {
+        labels[i] = CGRect(x: labelCenter.x - w / 2, y: labelCenter.y - metrics.line / 2,
+          width: w, height: metrics.line)
+      }
+      let route = Route(points: points, dashed: edge.status == .proposed,
+        gap: labels[i]?.insetBy(dx: -Space.s2xs, dy: -Space.s3xs))
+      routes.append(route)
+    }
+    return true
+  }
+
+  private func fits(_ edges: [SummaryFlowEdge]) -> Bool {
+    let canvas = CGRect(x: 0, y: 0, width: width, height: height)
+    let occupied = Array(boxes.values) + Array(labels.values) + bands.map(\.heading)
+    for (index, rect) in occupied.enumerated() {
+      guard canvas.contains(rect), !occupied.prefix(index).contains(where: { $0.intersects(rect) }) else { return false }
+    }
+    var segments: [(from: String, frame: CGRect)] = []
+    for (i, route) in routes.enumerated() {
+      let strokes = route.strokes
+      guard let last = strokes.last, let tip = last.last, let base = last.dropLast().last,
+        hypot(tip.x - base.x, tip.y - base.y) >= 8 else { return false }
+      for j in 0..<i {
+        let other = routes[j].points
+        if edges[i].to == edges[j].to, let end = other.last,
+          hypot(tip.x - end.x, tip.y - end.y) < 16 { return false }
+        if edges[i].from == edges[j].from, route.points.first == other.first,
+          route.points[1].y != other[1].y { return false }
+      }
+      for stroke in strokes {
+        for (a, b) in zip(stroke, stroke.dropFirst()) where a != b {
+          let segment = Route.segment(a, b)
+          guard !occupied.contains(where: { segment.intersects($0.insetBy(dx: 1, dy: 1)) }),
+            !segments.contains(where: { $0.from != edges[i].from && $0.frame.intersects(segment) })
+          else { return false }
+          segments.append((edges[i].from, segment))
         }
       }
     }

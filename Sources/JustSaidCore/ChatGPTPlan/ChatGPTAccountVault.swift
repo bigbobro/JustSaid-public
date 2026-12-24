@@ -230,6 +230,9 @@ public actor ChatGPTAccountVault {
     } catch ChatGPTRefreshFailure.clientConfiguration {
       finishRefresh(startGeneration)
       throw ChatGPTPlanUnavailable.clientConfigurationInvalid
+    } catch ChatGPTRefreshFailure.network {
+      finishRefresh(startGeneration)
+      throw ChatGPTPlanUnavailable.refreshNetworkFailed
     } catch is CancellationError {
       finishRefresh(startGeneration)
       throw CancellationError()

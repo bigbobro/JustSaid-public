@@ -79,11 +79,13 @@ struct RecapMark: Identifiable {
 /// 内容下一行：标记按类别排好，一行放不下就折行。
 struct RecapMarksRow: View {
   let marks: [RecapMark]
+  var leadingText: Text? = nil
 
   var body: some View {
     let ordered = marks.enumerated().sorted { ($0.element.kind, $0.offset) < ($1.element.kind, $1.offset) }.map(\.element)
-    if !ordered.isEmpty {
+    if leadingText != nil || !ordered.isEmpty {
       RecapFlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s3xs) {
+        if let leadingText { leadingText.fixedSize(horizontal: false, vertical: true) }
         ForEach(ordered) { mark in
           markView(mark)
         }

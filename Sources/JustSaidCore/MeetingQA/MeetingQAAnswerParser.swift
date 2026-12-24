@@ -2,6 +2,7 @@ import Foundation
 
 public struct MeetingQAAnswer: Equatable, Sendable {
   /// 去掉来源行之后的正文。
+  package var transcriptFingerprint: String?
   public let body: String
   /// 校验通过的来源,按出现顺序去重。网页来源只放编号 1 到 3(胶囊最多 3 颗)。
   public let sources: [MeetingQASource]
@@ -21,7 +22,13 @@ public struct MeetingQAAnswer: Equatable, Sendable {
   }
 
   // 来源栏会过滤非法标记，但不能因此把混合来源误判成纯本场。
-  fileprivate var hasUnresolvedSource = false
+  fileprivate(set) var hasUnresolvedSource = false
+
+  /// 会后从 `qa.jsonl` 还原。
+  init(body: String, sources: [MeetingQASource], hasUnresolvedSource: Bool) {
+    self.init(body: body, sources: sources)
+    self.hasUnresolvedSource = hasUnresolvedSource
+  }
 
   /// 来源是整答级别。只有来源明确且全属本场才能把编号关联到本场人物。
   package func displayText(_ text: String, names: [String: String]) -> String {
@@ -208,6 +215,13 @@ public enum MeetingQAAnswerParser {
       return .pastMeeting(meeting)
     }
     return nil
+  }
+
+  /// 会后从 `qa.jsonl` 还原的网页来源。文件可能被改过,和会中同一道检查:不是 HTTP(S)、没有主机的不能点,只写「网上」。
+  static func storedWebSources(_ citations: [LLMWebCitation]) -> [MeetingQASource] {
+    let pages = number(citations) { _ in nil }.map(\.citation)
+    let hasRejected = citations.contains { citation in !pages.contains { $0.url == citation.url } }
+    return pages.prefix(3).map { .web($0) } + (pages.isEmpty || hasRejected ? [.web(nil)] : [])
   }
 
   private static func webSources(_ numbered: [LLMWebCitation], marked: Bool) -> [MeetingQASource] {

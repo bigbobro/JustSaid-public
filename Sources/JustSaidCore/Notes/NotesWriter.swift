@@ -66,11 +66,17 @@ public actor NotesWriter {
   package static let markWindow: TimeInterval = 75
   /// 标记重点提炼出来的那一条，行尾带这个。
   package static let markSuffix = "来自标记"
+  /// 存下的问答回答和视角判断，后面接「：依据」。格式和认法都在 `SavedNote`。
+  package static let answerSuffix = "来自问答"
+  package static let focusSuffix = "来自视角"
 
   private let fileURL: URL
   /// 这个写入者属于哪一场(建会时 record 的 id)。nil 只给检查程序的旧用法:不核对身份。
   private let meetingID: UUID?
+  private var original = Data()
+  private var persisted = Data()
   private var lines: [String] = []
+  private var itemIndexes: [UUID: Int] = [:]
   private var markLineIndexes: [UUID: Int] = [:]
 
   /// `meetingID` 给出时,建文件、读旧行和之后每次写盘之前都先核对目录里 `meeting.json` 的身份;
@@ -89,10 +95,8 @@ public actor NotesWriter {
 
     do {
       let existing = try String(contentsOf: fileURL, encoding: .utf8)
-      lines =
-        existing
-        .split(separator: "\n", omittingEmptySubsequences: true)
-        .map(String.init)
+      original = Data(existing.utf8)
+      persisted = original
     } catch CocoaError.fileReadNoSuchFile {
       try Data().write(to: fileURL, options: .withoutOverwriting)
     }
@@ -103,16 +107,15 @@ public actor NotesWriter {
   public func append(
     elapsed: TimeInterval,
     text: String,
-    suffix: String? = nil
+    suffix: String? = nil,
+    itemID: UUID? = nil
   ) throws -> String {
     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
       throw NotesWriterError.emptyText
     }
 
-    let timestamp = Self.formatTimestamp(elapsed)
-    let suffixText = suffix.map { "（\($0)）" } ?? ""
-    let line = "- [\(timestamp)] \(trimmed)\(suffixText)"
+    let line = Self.line(elapsed: elapsed, text: trimmed, suffix: suffix)
     lines.append(line)
     do {
       try persist()
@@ -121,12 +124,26 @@ public actor NotesWriter {
       lines.removeLast()
       throw error
     }
+    if let itemID { itemIndexes[itemID] = lines.count - 1 }
     return line
+  }
+
+  /// 正在录的那场存一条回答或判断。已经有这一条就不写，返回 false。
+  package func append(_ note: SavedNote, itemID: UUID) throws -> Bool {
+    let existing = String(decoding: original, as: UTF8.self).components(separatedBy: "\n")
+    guard !lines.contains(where: note.matches), !existing.contains(where: note.matches) else { return false }
+    try append(elapsed: note.elapsed, text: note.text, suffix: note.suffix, itemID: itemID)
+    return true
+  }
+
+  package static func line(elapsed: TimeInterval, text: String, suffix: String?) -> String {
+    "- [\(formatTimestamp(elapsed))] \(text)" + (suffix.map { "（\($0)）" } ?? "")
   }
 
   /// 「标记」先落一个可见占位行；重试时复用原 token 原地替换，避免产生重复笔记。
   public func writeMarkPlaceholder(
     token: NotesMarkToken? = nil,
+    itemID: UUID? = nil,
     elapsed: TimeInterval
   ) throws -> NotesMarkToken {
     let token = token ?? NotesMarkToken()
@@ -151,6 +168,7 @@ public actor NotesWriter {
         throw error
       }
     }
+    if let itemID { itemIndexes[itemID] = markLineIndexes[token.id] }
     return token
   }
 
@@ -196,6 +214,46 @@ public actor NotesWriter {
       lines[index] = previous
       throw error
     }
+  }
+
+  package struct Removal: Sendable {
+    fileprivate let id: UUID
+    fileprivate let index: Int
+    fileprivate let line: String
+    fileprivate let token: UUID?
+  }
+
+  /// 一行在内存里是一条完整记录（可以有续行）。先写盘，成功后再移动在途标记的下标。
+  package func delete(id: UUID, elapsed: TimeInterval, text: String, suffix: String?, failed: Bool) throws -> Removal {
+    let expected = failed ? Self.failedMarkLine(Self.formatTimestamp(elapsed))
+      : Self.line(elapsed: elapsed, text: text.trimmingCharacters(in: .whitespacesAndNewlines), suffix: suffix)
+    guard let index = itemIndexes[id], lines[index].utf8.elementsEqual(expected.utf8) else { throw NoteChanged() }
+    let token = markLineIndexes.first { $0.value == index }?.key
+    guard token == nil || failed else { throw NoteChanged() }
+    let line = lines.remove(at: index)
+    do { try persist(checkSnapshot: true) } catch {
+      lines.insert(line, at: index)
+      throw error
+    }
+    itemIndexes[id] = nil
+    if let token { markLineIndexes[token] = nil }
+    itemIndexes = itemIndexes.mapValues { $0 > index ? $0 - 1 : $0 }
+    markLineIndexes = markLineIndexes.mapValues { $0 > index ? $0 - 1 : $0 }
+    return Removal(id: id, index: index, line: line, token: token)
+  }
+
+  package func restore(_ removal: Removal) throws {
+    let index = removal.index
+    guard index <= lines.count, itemIndexes[removal.id] == nil else { throw NoteChanged() }
+    lines.insert(removal.line, at: index)
+    do { try persist(checkSnapshot: true) } catch {
+      lines.remove(at: index)
+      throw error
+    }
+    itemIndexes = itemIndexes.mapValues { $0 >= index ? $0 + 1 : $0 }
+    markLineIndexes = markLineIndexes.mapValues { $0 >= index ? $0 + 1 : $0 }
+    itemIndexes[removal.id] = index
+    if let token = removal.token { markLineIndexes[token] = index }
   }
 
   private static func pendingMarkLine(_ timestamp: String) -> String {
@@ -252,15 +310,21 @@ public actor NotesWriter {
     return output.joined(separator: "\n")
   }
 
-  private func persist() throws {
+  private func persist(checkSnapshot: Bool = false) throws {
     if let meetingID {
       try MeetingIdentity.verify(directory: fileURL.deletingLastPathComponent(), expected: meetingID)
     }
     let content = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
-    guard let data = content.data(using: .utf8) else {
-      return
+    var data = original
+    if !data.isEmpty, data.last != 10, !content.isEmpty { data.append(10) }
+    data.append(contentsOf: content.utf8)
+    // 只有删除和撤销依赖上次写入的快照。外部存盘后仍接受本场的普通写入。
+    if checkSnapshot {
+      guard try Data(contentsOf: fileURL) == persisted else { throw NoteChanged() }
+      guard FileManager.default.isWritableFile(atPath: fileURL.path) else { throw CocoaError(.fileWriteNoPermission) }
     }
     try data.write(to: fileURL, options: .atomic)
+    persisted = data
   }
 
   private static func formatTimestamp(_ seconds: TimeInterval) -> String {

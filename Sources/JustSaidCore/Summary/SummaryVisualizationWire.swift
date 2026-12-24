@@ -4,7 +4,7 @@ import Foundation
 ///
 /// 抄第二份的具体代价:D1 的方向约定(spec `ui/design-system.md`「flow 原语」)
 /// 一旦两处措辞漂开，同一场会的会中图与一页纸图可能方向相反——而渲染端只判层序、
-/// 不判语义，**无从发现**。上限(8/12)与负例克制(线性流程用 chain/steps)同理:
+/// 不判语义，**无从发现**。上限(8/12)与直线流转的选择同理:
 /// 两条链路对「什么时候该出 flow」给出不同口径，等于同一个模型被要求守两套契约。
 ///
 /// 位置在 wire 旁边是刻意的:提示词与解码器是同一份契约的两头(spec
@@ -15,7 +15,7 @@ import Foundation
 enum SummaryVisualizationPrompt {
   static let flowClause = """
     flow 用 nodes+edges，适合分支、汇合、共享依赖、反馈回路或有明确分层的系统。
-    一条线用 chain 或 steps。只有一个组件，或归属和连线都不清楚时写要点，不猜后续。
+    一件事在几个人、几个部门、几个系统之间转，一条线也用 flow；同一个人做的几步用 steps。只有一个组件，或归属和连线都不清楚时写要点，不猜后续。
     同一节点只写一次，按出现顺序编号 n1、n2……，更新时沿用 id，边用 from/to 引用。
     node 和 edge 各自的 anchor 必须是支持它的原话起点。明确至少两层归属时，每个节点
     填 group 层名。只知归属时明确写 "edges":[]，知道传输方向才连线。分层图不混判断。
@@ -273,6 +273,37 @@ struct VizDiagnostic {
 }
 
 extension SummaryVisualization {
+  /// 只在接收模型新回复时折成一句。旧档解码和回放仍保留原图。
+  var singleRelation: (text: String, anchors: [TranscriptAnchor])? {
+    func endpoint(_ title: String, _ detail: String?, _ evidence: SummaryEvidenceMark?) -> String {
+      let mark = evidence.map { $0 == .toVerify ? " 待核" : "[\($0.text)]" } ?? ""
+      return title + (detail.map { "：\($0)" } ?? "") + mark
+    }
+    let from: String
+    let to: String
+    let condition: String
+    let starts: Set<TimeInterval>
+    switch self {
+    case .flow(_, let nodes, let edges) where nodes.count == 2 && edges.count == 1:
+      let edge = edges[0]
+      guard edge.from != edge.to, let first = nodes.first(where: { $0.nodeID == edge.from }),
+        let last = nodes.first(where: { $0.nodeID == edge.to }) else { return nil }
+      from = endpoint(first.title, first.detail, first.evidence)
+      to = endpoint(last.title, last.detail, last.evidence)
+      condition = edge.relationText
+      starts = flowSourceStarts
+    case .chain(_, let items) where items.count == 2:
+      from = endpoint(items[0].title, items[0].detail, items[0].evidence)
+      to = endpoint(items[1].title, items[1].detail, items[1].evidence)
+      condition = items[0].relationToNext ?? ""
+      starts = Set(items.compactMap { $0.anchor?.seconds })
+    default:
+      return nil
+    }
+    let text = "\(from) → \(to)" + (condition.isEmpty ? "" : "（\(condition)）")
+    return (text, starts.sorted().map(TranscriptAnchor.init(seconds:)))
+  }
+
   /// 节点与边都按会内整秒定位。改口依赖旧去向和更正两处原话。
   var flowSourceStarts: Set<TimeInterval> {
     guard case .flow(_, let nodes, let edges) = self else { return [] }
@@ -299,6 +330,19 @@ struct VizNormalization {
   /// 不变式:`visualization == nil` 与 `rejectedByContract` 同真同假。
   var rejectedByContract: Bool {
     diagnostics.contains { $0.kind.isContractFailure }
+  }
+
+  /// 拒收原因：类型加我们自己的字段名，没有模型写的内容。没有拒收时为 nil。
+  var rejection: String? {
+    for diagnostic in diagnostics where diagnostic.kind.isContractFailure {
+      switch diagnostic.kind {
+      case .missingRequiredFields(let type, let fields): return "\(type):\(fields.joined(separator: ","))"
+      case .itemsDroppedByContract(let type, _, _): return "\(type):itemFields"
+      case .emptyAfterNormalization(let type): return "\(type):empty"
+      default: return "type"
+      }
+    }
+    return nil
   }
 
   fileprivate static func rejected(_ diagnostics: [VizDiagnostic]) -> VizNormalization {

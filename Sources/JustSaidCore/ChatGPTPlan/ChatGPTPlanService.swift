@@ -264,7 +264,7 @@ public final class ChatGPTPlanService: ObservableObject {
         return try await vault.accessToken(for: identity, now: now())
       } catch let error as ChatGPTPlanUnavailable {
         if error == .reauthorizationRequired || error == .planUsageNotGranted
-          || error == .credentialsUnavailable
+          || error == .credentialsUnavailable || error == .refreshNetworkFailed
         {
           await self?.reloadSnapshot(account: identity.account)
         }

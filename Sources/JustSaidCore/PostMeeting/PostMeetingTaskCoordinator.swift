@@ -280,6 +280,13 @@ public final class PostMeetingTaskCoordinator {
     tasks[Self.identity(for: directory)] != nil
   }
 
+  /// 稿子已经写好、可以看了，还在后台认名和起标题。这期间不放行生成纪要和重转。
+  public func isNamingAfterPublication(directory: URL) -> Bool {
+    let identity = Self.identity(for: directory)
+    guard tasks[identity] != nil, case .finished? = snapshots[identity]?.stage else { return false }
+    return true
+  }
+
   public func snapshot(forIdentity identity: String) -> PostMeetingTaskSnapshot? {
     snapshots[identity]
   }
@@ -887,7 +894,7 @@ public final class PostMeetingTaskCoordinator {
     }
     let candidate = PostMeetingRecoveryCandidate(paths: paths, binding: expected)
     do {
-      _ = try store.beginPostMeetingRecovery(candidate)
+      _ = try store.beginPostMeetingRecovery(candidate, automatic: automatic)
     } catch PostMeetingRecoveryError.superseded {
       return .changed
     } catch {
@@ -917,8 +924,8 @@ public final class PostMeetingTaskCoordinator {
       },
       body: { pipeline in
         expected.action == .verifySubmission
-          ? try await pipeline.resolveUncertainSubmission(candidate).notice
-          : try await pipeline.resume(candidate).notice
+          ? try await pipeline.resolveUncertainSubmission(candidate, automatic: automatic).notice
+          : try await pipeline.resume(candidate, automatic: automatic).notice
       }
     )
     return started ? .started : .unavailable

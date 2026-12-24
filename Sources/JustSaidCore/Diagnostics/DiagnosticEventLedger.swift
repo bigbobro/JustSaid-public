@@ -22,12 +22,26 @@ public struct DiagnosticWebSearch: Codable, Equatable, Sendable {
   public let outcome: Outcome
 }
 
+/// 会中整理和个人视角一次回复里的块计数。原因是代码里的固定词，不含模型写的字。
+/// 视角没有话题这一层，`droppedTopics` 恒为 0。
+public struct DiagnosticSummaryBlocks: Codable, Equatable, Sendable {
+  public let texts: Int
+  public let charts: Int
+  public let chartsApplied: Int
+  public let chartRejections: [String: Int]?
+  public let merged: Int
+  public let rejected: Int
+  /// 整个话题解不开、里面的块连类型都没数到。
+  public let droppedTopics: Int
+}
+
 /// 统一诊断事件的固定字段白名单。
 ///
 /// 这里刻意不用 `[String: Any]`：Codable 的自由字典很容易把 prompt、响应正文或
 /// provider body 顺手带进诊断包。新增字段必须先在这个类型里立契约。
 public struct DiagnosticEventFields: Codable, Equatable, Sendable {
   public var webSearch: DiagnosticWebSearch?
+  public var summaryBlocks: DiagnosticSummaryBlocks?
   public var family: String?
   public var operation: String?
   public var role: String?

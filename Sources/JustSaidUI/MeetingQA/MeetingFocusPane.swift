@@ -63,19 +63,25 @@ struct MeetingFocusPane: View {
           stalled: missingSetup != nil || controller.message == MeetingFocusController.updateFailed,
           onJump: onJump).id(item.id)
         HStack(spacing: Tokens.V1.Space.s2xs) {
-          Text("不随会议包导出")
+          // 窄栏一行放不下就换行，右边两颗按钮保持原样。
+          let note = "只有存为补充记录的会随会议包导出"
+          Text(note)
             .font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
+            .fixedSize(horizontal: false, vertical: true)
+            .runtimeAccessibilityIdentifier("focus.export-note", probeLabel: note)
           Spacer(minLength: 0)
           Button(item.pausedAt == nil ? "暂停整理" : "继续整理") { controller.toggle(item.id) }
             .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
             .disabled(controller.current == nil)
+            .fixedSize()
             .runtimeAccessibilityIdentifier("focus.pause")
           Button { edit(FocusEditorRequest(draft: item.title, editing: item)) } label: {
             Image(systemName: "ellipsis")
           }
           .buttonStyle(.v1Icon).help("管理视角").accessibilityLabel("管理视角")
+          .runtimeAccessibilityIdentifier("focus.manage")
         }
-        .frame(height: Tokens.V1.Size.stripHeight)
+        .frame(minHeight: Tokens.V1.Size.stripHeight)
         .overlay(alignment: .top) {
           // 底行贴栏底，线通到两边。
           Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
@@ -103,14 +109,18 @@ struct MeetingFocusPane: View {
     .padding(.horizontal, Tokens.V1.Space.md)
     .padding(.top, Tokens.V1.Space.xs)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    // 前置条件的浅底在这一栏要换一种，不然和栏底几乎同色。
+    // 视角栏用实色图底和窄栏排法。
     .environment(\.isOnPanel, true)
+    .environment(\.liveFigure, true)
     .runtimeAccessibilityIdentifier("focus.pane")
   }
 }
 
 /// 首轮直接展示。已有内容时保持快照，用户决定何时读取下一版。
 private struct FocusReadingSession: View {
+  @State private var figures = FigureReading()
+  @State private var position = ScrollPosition()
+  @State private var scrolling = false
   @Environment(\.meetingClockUsesHours) private var usesHours
   @ObservedObject var controller: MeetingFocusController
   let item: MeetingFocus
@@ -158,7 +168,20 @@ private struct FocusReadingSession: View {
             item: visible, archived: false, onJump: onJump, held: $held,
             awaitingJudgment: awaitingJudgment || (stalled && controller.neverOrganized(item.id)))
             .id(item.id)
+            .environment(\.figureReading, $figures)
+            .preserveReading(position: $position, enabled: !scrolling)
+            // 滚动区通到栏边，块尾的图标画在这条边距里。
+            .padding(.trailing, Tokens.V1.Space.md)
         }
+        .scrollPosition($position)
+        .onScrollPhaseChange { _, phase in scrolling = phase.isScrolling }
+        .onChange(of: visible.blocks, initial: true) { _, blocks in
+          let charts = (blocks ?? []).filter { $0.visualization != nil }
+          figures.update(Array(charts.reversed()), current: Set(charts.map(\.id)), reading: false)
+        }
+        // 滚动条留在正文右缘原来的位置，不压住图标。
+        .contentMargins(.trailing, Tokens.V1.Space.md, for: .scrollIndicators)
+        .padding(.trailing, -Tokens.V1.Space.md)
         .onChange(of: held) { _, _ in proxy.scrollTo(item.id, anchor: .top) }
       }
     }

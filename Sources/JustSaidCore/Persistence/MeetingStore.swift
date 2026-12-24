@@ -2,9 +2,7 @@ import Foundation
 
 public enum MeetingStoreError: LocalizedError, Sendable {
   case finalized
-  case editedFormalMinutesAlreadyExists
   case emptyTitle
-  case formalMinutesPairRecoveryFailed
   case unsafeTranscriptPublicationPath
   case transcriptPublicationRecoveryFailed
   case transcriptChanged
@@ -15,12 +13,8 @@ public enum MeetingStoreError: LocalizedError, Sendable {
     switch self {
     case .finalized:
       return "会议纪要已定稿"
-    case .editedFormalMinutesAlreadyExists:
-      return "已有被编辑的完整版纪要，自动管线不会覆盖"
     case .emptyTitle:
       return "会议名称不能为空"
-    case .formalMinutesPairRecoveryFailed:
-      return "纪要结构化文件写入失败，且正文回滚失败；请保留会议目录并重试"
     case .unsafeTranscriptPublicationPath:
       return "转写发布路径不是普通文件或目录，已停止写入"
     case .transcriptPublicationRecoveryFailed:
@@ -269,7 +263,7 @@ package struct MinutesExclusionSnapshot: Equatable, Sendable {
 }
 
 public struct MeetingDetailSnapshot: Sendable {
-  public let artifacts: MeetingArtifacts
+  public private(set) var artifacts: MeetingArtifacts
   public var transcript: MeetingTranscriptSnapshot {
     didSet {
       let (old, new) = (oldValue.metadata, transcript.metadata)
@@ -295,6 +289,9 @@ public struct MeetingDetailSnapshot: Sendable {
     self.minutesExclusions = minutesExclusions
     excludedLines = currentExcludedLines()
   }
+
+  /// 会后存进一条补充记录时只换这一样，别的都不重读。
+  package mutating func replaceNotes(_ notes: String?) { artifacts.notes = notes }
 
   /// 这份纪要写好以后，排除的句子变了。
   package func exclusionsChanged(since minutes: KeyPath<MinutesExclusionSnapshot, String?>) -> Bool {
@@ -776,7 +773,12 @@ public final class MeetingStore: @unchecked Sendable {
       try requireSingleMeeting(at: paths)
       let confirmedID = id.flatMap { (try? read(from: paths).id) == $0 ? $0 : nil }
       try fileManager.removeItem(at: paths.directory)
-      if let confirmedID { try? removeLocalNames(for: confirmedID) }
+      if let confirmedID {
+        try? removeLocalNames(for: confirmedID)
+        if voiceprintReviews()[confirmedID.uuidString] != nil {
+          try? editVoiceprintReviews { $0[confirmedID.uuidString] = nil }
+        }
+      }
     }
   }
 
@@ -1198,20 +1200,38 @@ public final class MeetingStore: @unchecked Sendable {
     expectedTranscriptFingerprint: String? = nil,
     transcriptLineKeys: [String]? = nil
   ) throws -> ExcludedRange {
-    let excludedRange = ExcludedRange(
-      start: start,
-      end: end,
-      reason: reason,
-      origin: origin,
-      transcriptLineKeys: transcriptLineKeys
-    )
+    try append(
+      ExcludedRange(
+        start: start, end: end, reason: reason, origin: origin, transcriptLineKeys: transcriptLineKeys),
+      at: paths, expectedTranscriptFingerprint: expectedTranscriptFingerprint)
+  }
+
+  /// 会中右键排除一个话题或一条要点，记成一条，撤销时一起回来。
+  /// 首尾给不认识 `topic` 的旧版 App：终点是最后一个该拿掉的整秒，旧版两头都算，也碰不到下一句。
+  /// 原话都和别的内容共用时没有时间段可记，首尾写在会前，照约定不排除任何原话。
+  @discardableResult
+  public func addExcludedTopic(_ topic: ExcludedTopic, at paths: MeetingPaths) throws -> ExcludedRange {
+    let last = topic.chat.map { max($0.start, $0.wholeSeconds.upperBound + 0.999) }.max()
+    return try append(
+      ExcludedRange(start: topic.chat.first?.start ?? -1, end: last ?? -1, origin: "bulletMark", topic: topic),
+      at: paths, expectedTranscriptFingerprint: nil)
+  }
+
+  private func append(
+    _ excludedRange: ExcludedRange, at paths: MeetingPaths, expectedTranscriptFingerprint: String?
+  ) throws -> ExcludedRange {
+    var receipt = excludedRange
     _ = try mutateMetadata(at: paths) {
       try requireTranscriptFingerprint(expectedTranscriptFingerprint, at: paths)
       var ranges = $0.excludedRanges ?? []
+      if let item = excludedRange.topic?.itemID, let existing = ranges.first(where: { $0.topic?.itemID == item }) {
+        receipt = existing
+        return
+      }
       ranges.append(excludedRange)
       $0.excludedRanges = ranges
     }
-    return excludedRange
+    return receipt
   }
 
   /// 给会中尚未封口的排除区间补上结束时刻；找不到 id 时保持原样。
@@ -1242,7 +1262,12 @@ public final class MeetingStore: @unchecked Sendable {
     try mutateMetadata(at: paths) {
       try requireTranscriptFingerprint(expectedTranscriptFingerprint, at: paths)
       guard var ranges = $0.excludedRanges else { return }
-      ranges.removeAll { $0.id == id }
+      // 旧会议可能为同一要点写过多条记录。
+      if let item = ranges.first(where: { $0.id == id })?.topic?.itemID {
+        ranges.removeAll { $0.topic?.itemID == item }
+      } else {
+        ranges.removeAll { $0.id == id }
+      }
       $0.excludedRanges = ranges.isEmpty ? nil : ranges
     }
   }
@@ -1367,18 +1392,24 @@ public final class MeetingStore: @unchecked Sendable {
 
   /// 续查开始只清失败横幅并恢复 processing；绝不能调用 `clearPostMeetingDiagnostics()`，
   /// 因为 request_id 正是跨重启继续查询的唯一任务身份。
+  ///
+  /// `automatic`：App 启动时自己发起的只核对、不写盘，盘上留着上次的失败，等真有进展再写。
+  /// 不然没配存储、断着网时每次打开都重写一遍，同步时显得比另一台电脑的新。中途退出不影响下次接着查。
   @discardableResult
   public func beginPostMeetingRecovery(
-    _ candidate: PostMeetingRecoveryCandidate
+    _ candidate: PostMeetingRecoveryCandidate, automatic: Bool = false
   ) throws -> MeetingMetadata {
-    try mutateMetadata(at: candidate.paths) {
-      try Self.requireCurrentRecovery(candidate, in: $0)
-      try Self.requireRecoveryBinding(candidate.binding, in: $0)
-      $0.postMeetingFailureReason = nil
-      $0.postMeetingFailureLogID = nil
-      $0.postMeetingFailureCause = nil
-      $0.postMeetingFailedAt = nil
-      $0.status = .processing
+    try synchronized {
+      var metadata = try read(from: candidate.paths)
+      try Self.requireCurrentRecovery(candidate, in: metadata)
+      try Self.requireRecoveryBinding(candidate.binding, in: metadata)
+      metadata.postMeetingFailureReason = nil
+      metadata.postMeetingFailureLogID = nil
+      metadata.postMeetingFailureCause = nil
+      metadata.postMeetingFailedAt = nil
+      metadata.status = .processing
+      if !automatic { try write(metadata, to: candidate.paths) }
+      return metadata
     }
   }
 
@@ -1489,6 +1520,9 @@ public final class MeetingStore: @unchecked Sendable {
     try synchronized {
       var metadata = try read(from: paths)
       try Self.requireCurrentRecovery(expected, in: metadata)
+      // 上次也是查不清、失败，中间没有别的进展：不再添一条一样的。
+      let last = metadata.postMeetingStageHistory?.last { $0.stage != "failed" }
+      if last?.stage == "submitUncertain", last?.detail == detail { return metadata }
       guard metadata.appendPostMeetingStage("submitUncertain", detail: detail) else {
         return metadata
       }
@@ -1913,6 +1947,7 @@ public final class MeetingStore: @unchecked Sendable {
       try Self.requireCurrentRecovery(expected, in: $0)
       try Self.requireCurrentRun(run, in: $0)
       guard !$0.finalized else { return }
+      let recorded = $0
       Self.markPostMeetingFailed(&$0, reason: reason, cause: cause, at: failedAt)
       if (run != nil || expected?.run != nil),
         $0.hasTerminalFailureForCurrentPostMeetingJobs
@@ -1920,6 +1955,10 @@ public final class MeetingStore: @unchecked Sendable {
       {
         $0.postMeetingRunIntent = nil
       }
+      // 和盘上记着的是同一次失败，只差时间：没有进展，留着原来那份。
+      var repeated = $0
+      repeated.postMeetingFailedAt = recorded.postMeetingFailedAt
+      if repeated == recorded, recorded.postMeetingFailedAt != nil { $0 = recorded }
     }
   }
 
@@ -1961,90 +2000,6 @@ public final class MeetingStore: @unchecked Sendable {
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
       $0.finalized = finalized
-    }
-  }
-
-  /// 在与 `setFinalized` 相同的锁内检查定稿状态并提交正式版，防止应用内的
-  /// “定稿”动作与自动生成发生 check-then-write 竞态。可选 sidecar 只在正文被接受后
-  /// 原子写入,并与定稿检查共用这把锁;调用方传已经编码好的通用 `Data`,Store 不依赖业务类型。
-  /// sidecar 失败时正文恢复到写前字节，避免新 Markdown 与旧 JSON 静默配对。
-  public func commitFormalMinutes(
-    _ content: String,
-    expectedQuickDraft: String,
-    structuredSidecar: Data? = nil,
-    inputTranscriptFingerprint: String? = nil,
-    inputExcludedLines: String? = nil,
-    at paths: MeetingPaths,
-    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
-  ) throws -> Bool {
-    try synchronized {
-      let metadata = try read(from: paths)
-      try Self.requireCurrentRecovery(expected, in: metadata)
-      guard !metadata.finalized else {
-        throw MeetingStoreError.finalized
-      }
-      let currentDraft = try String(contentsOf: paths.minutes, encoding: .utf8)
-      let wroteMinutesFull = currentDraft != expectedQuickDraft
-      let target = wroteMinutesFull ? paths.minutesFull : paths.minutes
-      var shouldWriteTarget = true
-      if wroteMinutesFull, fileManager.fileExists(atPath: target.path) {
-        let existing = try String(contentsOf: target, encoding: .utf8)
-        guard existing == content else {
-          throw MeetingStoreError.editedFormalMinutesAlreadyExists
-        }
-        shouldWriteTarget = false
-      }
-
-      let targetExisted = fileManager.fileExists(atPath: target.path)
-      let previousTarget = targetExisted ? try Data(contentsOf: target) : nil
-      var didWriteTarget = false
-      do {
-        if shouldWriteTarget {
-          try Data(content.utf8).write(to: target, options: .atomic)
-          didWriteTarget = true
-        }
-        if let structuredSidecar {
-          try structuredSidecar.write(to: paths.minutesStructured, options: .atomic)
-        }
-      } catch {
-        guard didWriteTarget else { throw error }
-        do {
-          if let previousTarget {
-            try previousTarget.write(to: target, options: .atomic)
-          } else if fileManager.fileExists(atPath: target.path) {
-            try fileManager.removeItem(at: target)
-          }
-        } catch {
-          throw MeetingStoreError.formalMinutesPairRecoveryFailed
-        }
-        throw error
-      }
-      try recordMinutesInputs(
-        content: content, target: target, structuredSidecar: structuredSidecar,
-        transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
-        metadata: metadata, at: paths)
-      return wroteMinutesFull
-    }
-  }
-
-  public func commitEnglishMinutes(
-    _ content: String,
-    inputTranscriptFingerprint: String? = nil,
-    inputExcludedLines: String? = nil,
-    at paths: MeetingPaths,
-    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
-  ) throws {
-    try synchronized {
-      let metadata = try read(from: paths)
-      try Self.requireCurrentRecovery(expected, in: metadata)
-      guard !metadata.finalized else {
-        throw MeetingStoreError.finalized
-      }
-      try Data(content.utf8).write(to: paths.minutesEnglish, options: .atomic)
-      try recordMinutesInputs(
-        content: content, target: paths.minutesEnglish,
-        transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
-        metadata: metadata, at: paths)
     }
   }
 

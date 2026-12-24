@@ -173,6 +173,10 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .speakerNameBlocked: return OutboundNameGuardError.message
     }
   }
+  /// 会中总结隔一会儿自己再跑一轮，网络断一下不用人管。只在还会再跑时用；会后的更新记录写 `message`。
+  public var selfRetryMessage: String? {
+    cause == .connectionInterrupted ? "网络连接断开，会自动重试" : nil
+  }
   /// 原因不明、又能重试时条上写的话；原因明确要先处理的是 nil。
   public var retryMessage: String? {
     let next = "可以重试；仍失败，在详情里导出诊断包。"
@@ -192,7 +196,7 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .missingModel: return "选择模型"
     case .configuration: return "检查配置"
     case .insecureEndpoint, .httpsRequired: return "修改渠道地址"
-    case .authentication: return "检查密钥有效性"
+    case .authentication: return "检查密钥"
     case .permission: return "检查渠道权限"
     case .quota: return "检查额度"
     case .concurrency, .rateLimit: return "检查上游并发限制"
@@ -215,7 +219,11 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
     case .chatGPTSignIn:
       return ["在渠道管理里打开这个 ChatGPT 渠道，重新登录并允许使用计划用量。", "退出或在 ChatGPT 设置里断开过授权时，都需要重新登录。"]
     case .authentication:
-      return ["到获取密钥的渠道后台核对密钥归属和有效性。", "如需替换 App 中的密钥，打开本次出错的渠道配置。", "仍被拒绝时，复制渠道排查信息交给渠道服务商。"]
+      return [
+        "到渠道后台确认这个密钥还有效、属于当前账号。",
+        "要换密钥，点「修改渠道设置」。",
+        "还是不行，把排查信息发给渠道服务商。",
+      ]
     case .permission:
       if context.providerID == ChatGPTPlanContract.providerID {
         return [
@@ -349,6 +357,7 @@ public struct LLMRecoveryAdvice: Hashable, Sendable {
       case .notSignedIn, .planUsageNotGranted, .reauthorizationRequired: cause = .chatGPTSignIn
       case .usageLimitPaused: cause = .chatGPTUsageLimit
       case .credentialsUnavailable, .accountChanged: cause = .unavailable
+      case .refreshNetworkFailed: cause = .connectionInterrupted
       case .clientConfigurationInvalid, .modelNotInCatalog, .reasoningCapabilityUnknown,
         .reasoningLevelUnsupported:
         cause = .configuration

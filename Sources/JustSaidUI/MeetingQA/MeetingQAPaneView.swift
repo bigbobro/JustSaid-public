@@ -12,6 +12,9 @@ enum MeetingQASidebarTab: String {
 struct MeetingQAHost {
   let settings: ProviderSettingsStore
   let meetingDirectory: URL?
+  var meetingID: UUID?
+  /// 「存为补充记录」经它写。nil 就不出这个入口。
+  var notesController: NotesController?
   /// 此刻的会议时刻(扣掉睡眠暂停);nil = 不在会中。提问时现取。
   let meetingElapsed: () -> TimeInterval?
   let onOpenMeeting: (URL) -> Void
@@ -96,6 +99,10 @@ struct MeetingQASidebar<Records: View>: View {
     .onChange(of: host.focusSource?()?.meetingID, initial: true) { _, _ in
       focus.attach(host, owner: controller)
     }
+    .onChange(of: host.meetingID, initial: true) { _, id in
+      controller.attachNotes(host.notesController, meetingID: id)
+    }
+    .environment(\.savedNotes, controller.savedNotes)
     .onChange(of: excludedRanges, initial: true) { _, ranges in
       if ranges != nil { focus.refreshExclusions(for: host) }
     }
@@ -186,6 +193,7 @@ struct MeetingQASidebar<Records: View>: View {
 /// 问答页:线程(问题靠右的气泡、回答左侧通栏)+ 底部输入框。
 struct MeetingQAPaneView: View {
   @Environment(\.liveReferenceNames) private var names
+  @Environment(\.finishedReferenceNames) private var finishedNames
   @ObservedObject var controller: MeetingQAController
   let snapshot: () -> MeetingQASnapshot
   let host: MeetingQAHost
@@ -195,7 +203,6 @@ struct MeetingQAPaneView: View {
   let offer: (String) -> Void
   @FocusState private var inputFocused: Bool
   @Environment(\.textScale) private var textScale
-  @Environment(\.meetingClockUsesHours) private var usesHours
   @State private var followsLatest = true
 
   private var bodySize: CGFloat { textScale.size(Tokens.V1.Text.body.size) }
@@ -206,7 +213,8 @@ struct MeetingQAPaneView: View {
   static let pastMeetingPreset = "上次会留了哪些事没了结？"
 
   private var presets: [String] {
-    Self.presets + (controller.hasPastMinutes ? [Self.pastMeetingPreset] : [])
+    let base = controller.finishedMeetingID == nil ? Self.presets : ["这场定了哪几件事？", Self.presets[2]]
+    return base + (controller.hasPastMinutes ? [Self.pastMeetingPreset] : [])
   }
 
   var body: some View {
@@ -233,7 +241,8 @@ struct MeetingQAPaneView: View {
   }
 
   private var emptyState: some View {
-    Text("根据这场会、补充记录、同项目之前的会和通用知识回答。说「搜一下」才联网。")
+    let intro = "根据这场会、补充记录、同项目之前的会和通用知识回答。说「搜一下」才联网。"
+    return Text(controller.finishedMeetingID == nil ? intro : intro + "每次提问都会用你的模型服务，可能产生费用。")
       .readingText(size: bodySize)
       .foregroundStyle(Tokens.V1.Color.ink2)
       .fixedSize(horizontal: false, vertical: true)
@@ -245,12 +254,14 @@ struct MeetingQAPaneView: View {
     ScrollViewReader { proxy in
       ScrollView {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
+          let divider = firstAfterMeeting
           ForEach(controller.items) { item in
             switch item {
             case .turn(let turn):
+              if turn.id == divider { MeetingQADivider(title: "会后") }
               turnView(turn).id(turn.id)
             case .divider(let id):
-              divider.id(id)
+              MeetingQADivider(title: "新问题").id(id)
             }
           }
         }
@@ -279,48 +290,32 @@ struct MeetingQAPaneView: View {
     }
   }
 
-  private var divider: some View {
-    HStack(spacing: Tokens.V1.Space.xs) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-      Text("新问题")
-        .font(Tokens.V1.Text.micro.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize()
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+  private var firstAfterMeeting: UUID? {
+    guard controller.finishedMeetingID != nil else { return nil }
+    var sawLive = false
+    for item in controller.items {
+      guard case .turn(let turn) = item else { continue }
+      if turn.recordedAt != nil { return sawLive ? turn.id : nil }
+      sawLive = true
     }
+    return nil
   }
 
   private func turnView(_ turn: MeetingQATurn) -> some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      question(turn)
+      HStack(spacing: 0) {
+        Spacer(minLength: 0)
+        MeetingQAQuestionBubble(question: turn.question, askedAt: turn.askedAt, recordedAt: turn.recordedAt)
+          // 气泡最宽为栏内宽的 84%。
+          .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in width * 0.84 }
+      }
       answer(turn)
+        .environment(\.liveReferenceNames, references(turn))
     }
   }
 
-  private func question(_ turn: MeetingQATurn) -> some View {
-    HStack(spacing: 0) {
-      Spacer(minLength: 0)
-      VStack(alignment: .trailing, spacing: Tokens.V1.Space.s3xs) {
-        Text(turn.question)
-          .readingText(size: bodySize)
-          .foregroundStyle(Tokens.V1.Color.ink)
-          .textSelection(.enabled)
-          .fixedSize(horizontal: false, vertical: true)
-          .padding(.horizontal, Tokens.V1.Space.sm)
-          .padding(.vertical, Tokens.V1.Space.s2xs)
-          .background(
-            UnevenRoundedRectangle(
-              topLeadingRadius: Tokens.V1.Radius.lg, bottomLeadingRadius: Tokens.V1.Radius.lg,
-              bottomTrailingRadius: Tokens.V1.Radius.xs, topTrailingRadius: Tokens.V1.Radius.lg
-            )
-            .fill(Tokens.V1.Color.paper3))
-        Text(MeetingClock.label(seconds: turn.askedAt, usesHours: usesHours))
-          .font(Tokens.V1.Text.timecode.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-      }
-      // 气泡最宽为栏内宽的 84%。
-      .containerRelativeFrame(.horizontal, alignment: .trailing) { width, _ in width * 0.84 }
-    }
+  private func references(_ turn: MeetingQATurn) -> [String: String] {
+    turn.recordedAt == nil ? names : finishedNames[turn.fingerprint ?? ""] ?? [:]
   }
 
   @ViewBuilder
@@ -340,7 +335,12 @@ struct MeetingQAPaneView: View {
 
   private func webFallbackNotice(_ turn: MeetingQATurn) -> String? {
     if case .failed = turn.state { return nil }
-    switch turn.webSearch {
+    return Self.fallbackNotice(turn.webSearch)
+  }
+
+  /// 会后「会中记录」也用这几句。
+  static func fallbackNotice(_ webSearch: MeetingQAWebSearch) -> String? {
+    switch webSearch {
     case .fallback(.unsupported): return "这个模型不能联网，下面按已有知识回答。"
     case .fallback(.rejected): return "模型服务没开联网，下面按已有知识回答。"
     case .fallback(.timedOut): return "联网太久没结果，下面按已有知识回答。"
@@ -368,7 +368,7 @@ struct MeetingQAPaneView: View {
     case .answered(let answer):
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         if answer.citationMarks.isEmpty || answer.body.isEmpty {
-          answerText(answer.body.isEmpty ? "模型没有给出正文" : answer.displayText(answer.body, names: names))
+          MeetingQAAnswerText(text: MeetingQAAnswerText.shown(answer, names: references(turn)))
         } else {
           // 整段写完才画角标；流式写出时走上面的 `.answering`，不带角标。
           MeetingQACitedText(
@@ -377,18 +377,41 @@ struct MeetingQAPaneView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         if !answer.sources.isEmpty {
-          sourceChips(answer.sources, answer: answer, turnID: turn.id)
+          MeetingQASourceChips(
+            answer: answer,
+            identifier: { source, index in
+              switch source {
+              case .notes: "dashboard.meeting-qa.notes.source.\(turn.id)"
+              case .web: "dashboard.meeting-qa.web.source.\(turn.id).\(index)"
+              default: "dashboard.meeting-qa.source.\(turn.id).\(index)"
+              }
+            },
+            onJumpToTranscript: onJumpToTranscript, onOpenMeeting: host.onOpenMeeting,
+            onOpenNotes: onOpenRecords, notesHelp: "打开「记录」")
         }
-        Button {
-          offer(turn.question)
-        } label: {
-          Label(controller.focus.existing(turn.question) == nil ? "设为视角" : "查看视角", systemImage: "scope")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.accent)
+        let saving = controller.savedNotes.flatMap { notes in
+          SavedNote(question: turn.question, askedAt: turn.askedAt, answer: answer, afterMeeting: turn.recordedAt != nil).map { (notes, $0) }
         }
-        .buttonStyle(.plain)
-        .frame(minHeight: Tokens.V1.Size.controlSm)
-        .runtimeAccessibilityIdentifier("dashboard.meeting-qa.focus.\(turn.id)")
+        HStack(spacing: Tokens.V1.Space.md) {
+          if controller.finishedMeetingID == nil {
+            Button {
+              offer(turn.question)
+            } label: {
+              Label(controller.focus.existing(turn.question) == nil ? "设为视角" : "查看视角", systemImage: "scope")
+                .font(Tokens.V1.Text.meta.font)
+                .foregroundStyle(Tokens.V1.Color.accent)
+            }
+            .buttonStyle(.plain)
+            .frame(minHeight: Tokens.V1.Size.controlSm)
+            .runtimeAccessibilityIdentifier("dashboard.meeting-qa.focus.\(turn.id)")
+          }
+          if let (notes, note) = saving {
+            SaveAsNoteButton(note: note, notes: notes, identifier: "dashboard.meeting-qa.save.\(turn.id)")
+          }
+        }
+        if let (notes, note) = saving {
+          SaveAsNoteFailure(note: note, notes: notes, identifier: "dashboard.meeting-qa.save.\(turn.id)")
+        }
       }
     case .failed(let advice, let message):
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
@@ -411,120 +434,6 @@ struct MeetingQAPaneView: View {
         .runtimeAccessibilityIdentifier("dashboard.meeting-qa.retry")
       }
     }
-  }
-
-  private func answerText(_ text: String) -> some View {
-    let isMiss = text.hasPrefix("会里没提到")
-    return Text(text)
-      .readingText(size: bodySize)
-      .foregroundStyle(isMiss ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
-      .textSelection(.enabled)
-      .fixedSize(horizontal: false, vertical: true)
-      .frame(maxWidth: .infinity, alignment: .leading)
-  }
-
-  private func sourceChips(
-    _ sources: [MeetingQASource], answer: MeetingQAAnswer, turnID: UUID
-  ) -> some View {
-    // 胶囊不折行;放不下时整行换到下一行由 ViewThatFits 退成竖排。
-    ViewThatFits(in: .horizontal) {
-      HStack(spacing: Tokens.V1.Space.s2xs) { chips(sources, answer: answer, turnID: turnID) }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        chips(sources, answer: answer, turnID: turnID)
-      }
-    }
-  }
-
-  @ViewBuilder
-  private func chips(_ sources: [MeetingQASource], answer: MeetingQAAnswer, turnID: UUID)
-    -> some View
-  {
-    ForEach(Array(sources.enumerated()), id: \.element) { index, source in
-      switch source {
-      case .thisMeeting(let seconds):
-        Button {
-          onJumpToTranscript(seconds)
-        } label: {
-          HStack(spacing: Tokens.V1.Space.s2xs) {
-            Text("本场")
-            Text(MeetingClock.label(seconds: seconds, usesHours: usesHours)).font(Tokens.V1.Text.timecode.font)
-          }
-          // 能跳的时间写成墨青文字；浅墨青底只留给点名。
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.accent)
-          .lineLimit(1)
-          .padding(.vertical, Tokens.V1.Space.s3xs)
-          .padding(.trailing, Tokens.V1.Space.xs)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("跳到转写原话")
-      case .pastMeeting(let meeting):
-        Button {
-          host.onOpenMeeting(meeting.directory)
-        } label: {
-          Text("\(Self.dayLabel(meeting.startedAt)) \(meeting.title)")
-            .truncationMode(.tail)
-            .modifier(
-              MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2))
-        }
-        .buttonStyle(.plain)
-        .help("打开这场会")
-      case .notes:
-        // 回到「记录」,不跳转写:它不是会上原话。
-        Button(action: onOpenRecords) {
-          Text("补充记录")
-            .modifier(
-              MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2))
-        }
-        .buttonStyle(.plain)
-        .help("打开「记录」")
-        .runtimeAccessibilityIdentifier(
-          "dashboard.meeting-qa.notes.source.\(turnID)", probeLabel: "补充记录")
-      case .generalKnowledge:
-        // 中性胶囊,同历史会议:它不是要你处理的警示(ui-polish A-19)。
-        Text("通用知识")
-          .modifier(
-            MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2))
-          .help("这一条不是会上说的")
-      case .web(let citation):
-        webChip(
-          citation, number: citation.flatMap(answer.number(of:)),
-          identifier: "dashboard.meeting-qa.web.source.\(turnID).\(index)")
-      }
-    }
-  }
-
-  @ViewBuilder
-  private func webChip(_ citation: LLMWebCitation?, number: Int?, identifier: String) -> some View {
-    let style = MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2)
-    let siteName = citation?.siteName?.trimmingCharacters(in: .whitespacesAndNewlines)
-    let domain = citation?.url.host(percentEncoded: false).map { host in
-      host.lowercased().hasPrefix("www.") ? String(host.dropFirst(4)) : host
-    }
-    let label = siteName.flatMap { $0.isEmpty ? nil : $0 } ?? domain ?? "网上"
-    if let citation {
-      // 站点名前是编号，和正文角标同号（prd §3.9 W2）。
-      let spoken = number.map { "\($0) \(label)" } ?? label
-      Link(destination: citation.url) {
-        HStack(spacing: Tokens.V1.Space.s2xs) {
-          if let number { Text("\(number)").fontWeight(.semibold) }
-          Text(label)
-        }
-        .modifier(style)
-      }
-      .buttonStyle(.plain)
-      .help(citation.title)
-      .accessibilityLabel(spoken)
-      .runtimeAccessibilityIdentifier(identifier, probeLabel: spoken)
-    } else {
-      Text(label).modifier(style).runtimeAccessibilityIdentifier(identifier, probeLabel: label)
-    }
-  }
-
-  private static func dayLabel(_ date: Date) -> String {
-    let parts = Calendar.current.dateComponents([.month, .day], from: date)
-    return "\(parts.month ?? 0) 月 \(parts.day ?? 0) 日"
   }
 
   private var suggestionsHeader: some View {
@@ -558,7 +467,7 @@ struct MeetingQAPaneView: View {
       }
       .buttonStyle(V1PlainButtonStyle())
       // 和输入框回车同一条规则:一问答完才能接着问。
-      .disabled(controller.isAnswering)
+      .disabled(!controller.canAsk)
       .runtimeAccessibilityIdentifier("dashboard.meeting-qa.preset.\(index)")
     }
   }
@@ -638,6 +547,175 @@ private struct MeetingQAPresetLabel: View {
   }
 }
 
+/// 问题气泡和下面的提问时刻，会中问答页和会后「会中记录」共用；外面定最宽多少。
+struct MeetingQAQuestionBubble: View {
+  let question: String
+  let askedAt: TimeInterval
+  var recordedAt: Date?
+  @Environment(\.textScale) private var textScale
+  @Environment(\.meetingClockUsesHours) private var usesHours
+
+  var body: some View {
+    VStack(alignment: .trailing, spacing: Tokens.V1.Space.s3xs) {
+      Text(question)
+        .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .textSelection(.enabled)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, Tokens.V1.Space.sm)
+        .padding(.vertical, Tokens.V1.Space.s2xs)
+        .background(
+          UnevenRoundedRectangle(
+            topLeadingRadius: Tokens.V1.Radius.lg, bottomLeadingRadius: Tokens.V1.Radius.lg,
+            bottomTrailingRadius: Tokens.V1.Radius.xs, topTrailingRadius: Tokens.V1.Radius.lg
+          )
+          .fill(Tokens.V1.Color.paper3))
+      Text(recordedAt.map { ChineseDateText.dayAndTime($0) } ?? MeetingClock.label(seconds: askedAt, usesHours: usesHours))
+        .font(Tokens.V1.Text.timecode.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+    }
+  }
+}
+
+/// 没有角标的回答正文，会中和会后共用。
+struct MeetingQAAnswerText: View {
+  let text: String
+  @Environment(\.textScale) private var textScale
+
+  static func shown(_ answer: MeetingQAAnswer, names: [String: String]) -> String {
+    answer.body.isEmpty ? "模型没有给出正文" : answer.displayText(answer.body, names: names)
+  }
+
+  var body: some View {
+    Text(text)
+      .readingText(size: textScale.size(Tokens.V1.Text.body.size))
+      .foregroundStyle(text.hasPrefix("会里没提到") ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
+      .textSelection(.enabled)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+/// 一条回答的来源，会中和会后共用：点了去哪由放它的那一页给。
+struct MeetingQASourceChips: View {
+  let answer: MeetingQAAnswer
+  let identifier: (MeetingQASource, Int) -> String
+  let onJumpToTranscript: (TimeInterval) -> Void
+  let onOpenMeeting: (URL) -> Void
+  let onOpenNotes: () -> Void
+  let notesHelp: String
+  @Environment(\.meetingClockUsesHours) private var usesHours
+
+  var body: some View {
+    // 胶囊不折行;放不下时整行换到下一行由 ViewThatFits 退成竖排。
+    ViewThatFits(in: .horizontal) {
+      HStack(spacing: Tokens.V1.Space.s2xs) { chips }
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) { chips }
+    }
+  }
+
+  @ViewBuilder
+  private var chips: some View {
+    ForEach(Array(answer.sources.enumerated()), id: \.element) { index, source in
+      let identifier = identifier(source, index)
+      switch source {
+      case .thisMeeting(let seconds):
+        let time = MeetingClock.label(seconds: seconds, usesHours: usesHours)
+        Button {
+          onJumpToTranscript(seconds)
+        } label: {
+          HStack(spacing: Tokens.V1.Space.s2xs) {
+            Text("本场")
+            Text(time).font(Tokens.V1.Text.timecode.font)
+          }
+          // 能跳的时间写成墨青文字；浅墨青底只留给点名。
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.accent)
+          .lineLimit(1)
+          .padding(.vertical, Tokens.V1.Space.s3xs)
+          .padding(.trailing, Tokens.V1.Space.xs)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("跳到转写原话")
+        .runtimeAccessibilityIdentifier(identifier, probeLabel: "本场 \(time)")
+      case .pastMeeting(let meeting):
+        let name = "\(Self.dayLabel(meeting.startedAt)) \(meeting.title)"
+        Button {
+          onOpenMeeting(meeting.directory)
+        } label: {
+          Text(name)
+            .truncationMode(.tail)
+            .modifier(
+              MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2))
+        }
+        .buttonStyle(.plain)
+        .help("打开这场会")
+        .runtimeAccessibilityIdentifier(identifier, probeLabel: name)
+      case .missingPastMeeting:
+        Text("往期会议")
+          .modifier(
+            MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2))
+          .help("找不到这场会。可能已经删除，或当时没记下是哪场。")
+          .runtimeAccessibilityIdentifier(identifier, probeLabel: "往期会议")
+      case .notes:
+        // 回到「记录」,不跳转写:它不是会上原话。
+        Button(action: onOpenNotes) {
+          Text("补充记录")
+            .modifier(
+              MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2))
+        }
+        .buttonStyle(.plain)
+        .help(notesHelp)
+        .runtimeAccessibilityIdentifier(identifier, probeLabel: "补充记录")
+      case .generalKnowledge:
+        // 中性胶囊,同历史会议:它不是要你处理的警示(ui-polish A-19)。
+        Text("通用知识")
+          .modifier(
+            MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2))
+          .help("这一条不是会上说的")
+          .runtimeAccessibilityIdentifier(identifier, probeLabel: "通用知识")
+      case .web(let citation):
+        webChip(
+          citation, number: citation.flatMap(answer.number(of:)),
+          identifier: identifier)
+      }
+    }
+  }
+
+  @ViewBuilder
+  private func webChip(_ citation: LLMWebCitation?, number: Int?, identifier: String) -> some View {
+    let style = MeetingQAChip(background: Tokens.V1.Color.paper3, foreground: Tokens.V1.Color.ink2)
+    let siteName = citation?.siteName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let domain = citation?.url.host(percentEncoded: false).map { host in
+      host.lowercased().hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    }
+    let label = siteName.flatMap { $0.isEmpty ? nil : $0 } ?? domain ?? "网上"
+    if let citation {
+      // 站点名前是编号，和正文角标同号（prd §3.9 W2）。
+      let spoken = number.map { "\($0) \(label)" } ?? label
+      Link(destination: citation.url) {
+        HStack(spacing: Tokens.V1.Space.s2xs) {
+          if let number { Text("\(number)").fontWeight(.semibold) }
+          Text(label)
+        }
+        .modifier(style)
+      }
+      .buttonStyle(.plain)
+      .help(citation.title)
+      .accessibilityLabel(spoken)
+      .runtimeAccessibilityIdentifier(identifier, probeLabel: spoken)
+    } else {
+      Text(label).modifier(style).runtimeAccessibilityIdentifier(identifier, probeLabel: label)
+    }
+  }
+
+  private static func dayLabel(_ date: Date) -> String {
+    let parts = Calendar.current.dateComponents([.month, .day], from: date)
+    return "\(parts.month ?? 0) 月 \(parts.day ?? 0) 日"
+  }
+}
+
 /// 来源胶囊:`radius-pill`、`type-micro`、不折行;颜色只表示来源。
 private struct MeetingQAChip: ViewModifier {
   let background: Color
@@ -651,5 +729,30 @@ private struct MeetingQAChip: ViewModifier {
       .padding(.horizontal, Tokens.V1.Space.xs)
       .padding(.vertical, Tokens.V1.Space.s3xs)
       .background(Capsule().fill(background))
+  }
+}
+
+private struct FinishedNamesKey: EnvironmentKey {
+  static let defaultValue: [String: [String: String]] = [:]
+}
+
+extension EnvironmentValues {
+  var finishedReferenceNames: [String: [String: String]] {
+    get { self[FinishedNamesKey.self] }
+    set { self[FinishedNamesKey.self] = newValue }
+  }
+}
+
+struct MeetingQADivider: View {
+  let title: String
+  var body: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      Text(title)
+        .font(Tokens.V1.Text.micro.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+        .fixedSize()
+      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+    }
   }
 }

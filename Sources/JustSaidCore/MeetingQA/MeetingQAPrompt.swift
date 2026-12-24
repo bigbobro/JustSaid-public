@@ -23,6 +23,7 @@ public enum MeetingQAPrompt {
     规则：
     - 会上的事实只根据转写和纪要回答：谁说了什么、定了什么、客户环境里的具体配置和数字、时间、人员、承诺。转写、纪要和【补充记录】都没有提到时说「会里没提到」，不要用通用知识去猜这些。
     - 【补充记录】不能证明会上说过。转写里找得到原话的，按转写答并标 [本场 时间]。只在记录里有的，正文写「你在记录里写了」，带「（来自标记）」的写「标记重点里提到」，来源标 [补充记录]；不说成会上说的，不以「会里没提到」开头，不拿记录的时间写 [本场 时间]。
+    - 【补充记录】里行尾带「（来自问答」「（来自视角」的，是用户之前存下的模型回答和判断，不是会上说的，也不是用户写的，不当成新的证据。转写里找得到的，仍按转写答并标 [本场 时间]。只在这里有的，正文写「你存下的问答里提到」或「你存下的视角里提到」，不写「你在记录里写了」，来源标 [补充记录]。
     - 【补充记录】和转写不一致时，两边都摆出来，不替用户判断谁对。
     - 用户问技术原理、一般怎么做、某个说法或做法对不对、某家公司或产品是什么，用通用知识正面回答，可以结合会上的情况给出判断和技术建议。不要停在「会里没提到」或「会上没人验证」。
     - 通用知识和会上内容混在一起时，正文里点明哪部分是通用知识（例如「按通用做法」），并说明会上没确认的前提（例如项目实际用的是哪种方案）。通用知识没把握或可能过时（版本、组织关系、价格）时直说。
@@ -42,6 +43,9 @@ public enum MeetingQAPrompt {
       - [通用知识]：答案用到了你自己的知识。
       - 没有任何依据（例如只回答了「会里没提到」）时写：来源：无
     """
+
+  package static let finishedSystem = "会议已经结束，用户在回看。" + system.drop(while: { $0 != "\n" })
+    .replacingOccurrences(of: "「（来自问答」", with: "「（来自问答」「（来自会后问答」")
 
   /// `askedAt`:提问时的会议计时(秒),和问题气泡下的时刻同一个数。
   public static func user(
@@ -66,8 +70,9 @@ public enum MeetingQAPrompt {
           .joined(separator: "\n"))
     }
     let webPermission = allowsWebSearch ? "这一问可以联网\n" : ""
-    sections.append(
-      "【现在的问题】会议进行到 \(MeetingQATimeLabel.format(askedAt)) 时提问\n\(webPermission)\(question)")
+    let timing = context.duration.map { "会后提问，本场共 \(MeetingQATimeLabel.format($0))" }
+      ?? "会议进行到 \(MeetingQATimeLabel.format(askedAt)) 时提问"
+    sections.append("【现在的问题】\(timing)\n\(webPermission)\(question)")
     return sections.joined(separator: "\n\n")
   }
 }

@@ -59,7 +59,7 @@ public enum ActionItemsRenderer {
   }
 
   private static func pending(_ action: SummaryActionItem) -> String {
-    action.evidence == .toVerify ? " [待核]" : ""
+    action.evidence == .toVerify ? " 待核" : ""
   }
 
   // The title is user text. Only generated action lines carry speaker references.

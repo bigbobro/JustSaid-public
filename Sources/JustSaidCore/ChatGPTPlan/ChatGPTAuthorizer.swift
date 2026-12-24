@@ -56,6 +56,9 @@ public enum ChatGPTAuthorizationError: LocalizedError, Equatable, Sendable {
 enum ChatGPTRefreshFailure: Error, Equatable {
   case terminal(code: String)
   case clientConfiguration
+  /// 连不上或断在半路，没收到回应。
+  case network
+  /// 收到了回应，但服务暂不可用或读不懂。
   case transient
 }
 
@@ -304,6 +307,8 @@ struct ChatGPTAuthorizer: Sendable {
         ])
     } catch is CancellationError {
       throw CancellationError()
+    } catch is URLError {
+      throw ChatGPTRefreshFailure.network
     } catch {
       throw ChatGPTRefreshFailure.transient
     }

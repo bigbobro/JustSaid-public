@@ -213,7 +213,9 @@ public struct ChannelRoleCard<Extra: View>: View {
         }
       } else if isVolcengineASR {
         asrResourceRow
-      } else if role != .liveTranscriber || descriptor?.requiresAPIKey == true {
+      } else if role.isLLMRole ? channel?.supportedRoles.contains(role) == true
+        : role != .liveTranscriber || descriptor?.requiresAPIKey == true
+      {
         modelRow
       }
 
@@ -231,7 +233,7 @@ public struct ChannelRoleCard<Extra: View>: View {
       }
 
       // 缺失引用不能让出厂渠道看起来已经生效。
-      if let selectionIssue {
+      if let selectionIssue, selection != nil {
         SettingsFormNote(selectionIssue, tone: .warn)
       }
 
@@ -346,9 +348,7 @@ public struct ChannelRoleCard<Extra: View>: View {
   @ViewBuilder
   private var modelRow: some View {
     SettingsFormRow("模型") {
-      if role.isLLMRole && channel?.supportedRoles.contains(role) != true {
-        Text("请先选择渠道").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-      } else if isChatGPTChannel, effectiveChannel.availableModels.isEmpty {
+      if isChatGPTChannel, effectiveChannel.availableModels.isEmpty {
         Text("先在渠道管理里用 ChatGPT 登录，获取模型目录")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
@@ -378,7 +378,7 @@ public struct ChannelRoleCard<Extra: View>: View {
     if let executed = registry.provider(id: effectiveChannel.providerID, for: role)?
       .reasoningExecutionLevels[level], executed != level
     {
-      return "\(level.displayName)（按 \(executed.rawValue) 执行）"
+      return "\(level.displayName)（实际用\(executed.displayName)档）"
     }
     return level.displayName
   }
@@ -503,7 +503,10 @@ public struct ChannelRoleCard<Extra: View>: View {
 
   private var currentChannelLabel: String {
     if missingBatchChannel { return selection == nil ? "请选择渠道" : "原渠道不可用" }
-    if role.isLLMRole && channel == nil { return selection == nil ? "请选择渠道" : "原渠道已删除" }
+    if role.isLLMRole && channel == nil {
+      if selection != nil { return "原渠道已删除" }
+      return channels.isEmpty ? "请先新建渠道" : "请选择渠道"
+    }
     return channelLabel(effectiveChannel)
   }
 
@@ -607,11 +610,10 @@ public struct ChannelRoleCard<Extra: View>: View {
       // 高档思考可能拖过会中总结的首帧墙(等不到首帧 45 秒即放弃本轮)——
       // 不拦用户选(快的渠道如 DeepSeek 用得上),但选到「中」及以上要照实提示。
       if effectiveReasoning >= .medium, lane == .meetingQA {
-        return "中高推理档会让回答变慢：等不到首帧 45 秒即放弃这一问。"
+        return "中、高两档会更慢。45 秒内没收到响应，就停止等待这次回答。"
       }
       if effectiveReasoning >= .medium {
-        return "中高推理档会让每轮总结变慢：会中总结等不到首帧 45 秒即放弃本轮，"
-          + "高档可能导致总结延时或缺轮。"
+        return "中、高两档会更慢。45 秒内没收到响应，就跳过这一轮总结。"
       }
       return nil
     case .minutesLLM:

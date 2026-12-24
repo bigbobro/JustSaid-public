@@ -69,7 +69,7 @@ struct VoiceprintTrialEnrollmentView: View {
           // 隐私与试用风险在开麦前看得到，不靠悬停；重录时说明会替换。
           Text(
             (replacing ? "成功后替换原来的声音。" : "")
-              + "只在本机识别，不保存录音，不上传。试用期识别可能出错。"
+              + "只在本机识别，不保存录音，不上传。识别可能出错。"
           )
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)

@@ -206,7 +206,7 @@ public struct ProviderSettingsView: View {
     .accessibilityElement(children: .contain)
     .accessibilityLabel("设置")
     // Esc 回到进来之前那一页——「完成」按钮拿掉后留一个键盘出口(输入框里的 Esc 先由输入框处理)。
-    .onExitCommand { onDone?() }
+    .exitsPage { onDone?() }
     .onAppear { consumeRecoveryRequest() }
     .onChange(of: recoveryRequest?.wrappedValue?.id) { _, _ in consumeRecoveryRequest() }
     .sheet(item: $channelEditorRequest, onDismiss: consumeRecoveryRequest) { request in

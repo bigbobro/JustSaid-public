@@ -12,16 +12,19 @@ struct HistoryPaneView: View {
   let organizedThrough: TimeInterval?
   let isSessionLive: Bool
   let isPaused: Bool
+  let isShown: Bool
+  let meetingID: UUID?
   @Binding var scrollRequest: UUID?
   let onSaveSourceAsNote: (SummarySourceReference) -> Void
   let onJumpToTranscript: (TimeInterval) -> Void
-  var onExcludeBulletAnchor: ((TimeInterval) -> Void)? = nil
-  var onExcludeTopicRange: ((ClosedRange<TimeInterval>) -> Void)? = nil
+  var onExcludeBullet: ((UUID) -> Void)? = nil
+  var onExcludeTopic: ((SummaryTopic) -> Void)? = nil
 
   @Environment(\.textScale) private var textScale
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.meetingClockUsesHours) private var usesHours
   @Environment(\.liveColumns) private var columns
+  @State private var figures = FigureReading()
   @State private var atTop = true
   @State private var openSourceBulletID: UUID?
   @State private var highlightedTopicID: UUID?
@@ -32,6 +35,10 @@ struct HistoryPaneView: View {
   @State private var beforeResize: CGFloat?
   @State private var selectionFrame: CGRect = .zero
   @State private var userScrolling = false
+  // 手势和惯性滚动共用同一份布局。只延迟展示，数据源持续接收最新一轮。
+  @State private var scrollingTopics: [SummaryTopic]?
+  private var displayedTopics: [SummaryTopic] { scrollingTopics ?? topics }
+
   /// 只记用户自己展开（true）、收起（false）过的分段；没动过的跟着 `opensTopics` 走。换宽度、开合转写时不改写。
   @State private var folds: [UUID: Bool] = [:]
   @State private var readingOrder: [UUID] = []
@@ -45,7 +52,7 @@ struct HistoryPaneView: View {
 
   // 慢总结第一次到来前，引擎为章节导航保留一份实时小结。只有完全相同的占位段才合在一起。
   private var repeatsCurrent: Bool {
-    guard organizedThrough == nil, topics.count == 1, let only = topics.first,
+    guard organizedThrough == nil, displayedTopics.count == 1, let only = displayedTopics.first,
       only.title == current.context?.topicTitle, !current.lines.isEmpty,
       only.visualizations.isEmpty, only.disagreements.isEmpty, only.revisions.isEmpty,
       only.bullets.allSatisfy({ $0.sourceRef == nil && $0.annotations.isEmpty
@@ -55,12 +62,18 @@ struct HistoryPaneView: View {
   }
 
   // 只持有定位信息。新一轮在原位更新，图已撤回或被另一张替代时不沿用旧内容。
-  private var chartTopic: SummaryTopic? {
-    guard let target = diagramTarget, let topic = topics.first(where: { $0.id == target.topic }),
-      topic.visualizations.indices.contains(target.index),
-      topic.visualizations[target.index].id == target.chart
-    else { return nil }
-    return topic
+  private var selectedChart: (topic: SummaryTopic, index: Int, block: SummaryBlock)? {
+    guard let target = diagramTarget, let topic = topics.first(where: { $0.id == target.topic }) else { return nil }
+    let charts = topic.currentBlocks.filter { $0.visualization != nil }
+    guard let index = charts.firstIndex(where: { $0.id == target.chart }) else { return nil }
+    return (topic, index, charts[index])
+  }
+
+  private func refreshFigures() {
+    guard isSessionLive else { return }
+    let current = displayedTopics.last(where: \.isInProgress)
+    let blocks = ordered.flatMap { $0.currentBlocks.reversed() }
+    figures.update(blocks, current: Set(current?.currentBlocks.map(\.id) ?? []), reading: !atTop)
   }
 
   private var showsReview: Bool { reviewThrough != nil && moments.count > 1 }
@@ -93,12 +106,17 @@ struct HistoryPaneView: View {
 
   // 回看时不把后来讨论的旧议题突然挪到眼前。回到顶部再按当前话题排序。
   private var ordered: [SummaryTopic] {
-    let latest = topics.reversed()
+    let latest = displayedTopics.reversed()
     let ranked = latest.filter(\.isInProgress) + latest.filter { !$0.isInProgress }
     guard !atTop, !readingOrder.isEmpty else { return ranked }
-    let byID = Dictionary(topics.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
+    let byID = Dictionary(displayedTopics.map { ($0.id, $0) }, uniquingKeysWith: { _, b in b })
     let known = Set(readingOrder)
     return readingOrder.compactMap { byID[$0] } + ranked.filter { !known.contains($0.id) }
+  }
+
+  private func finishScrolling() {
+    userScrolling = false
+    scrollingTopics = nil
   }
 
   var body: some View {
@@ -108,9 +126,20 @@ struct HistoryPaneView: View {
       }
       .scrollPosition($readingPosition)
       .onScrollPhaseChange { _, phase in
-        userScrolling = phase.isScrolling && phase != .animating
-        if userScrolling { beforeResize = nil }
+        guard isShown, phase.isScrolling, phase != .animating else {
+          finishScrolling()
+          return
+        }
+        userScrolling = true
+        beforeResize = nil
+        if isSessionLive, diagramTarget == nil, !showsReview, scrollingTopics == nil {
+          scrollingTopics = topics
+        }
       }
+      .modifier(ScrollRecovery(active: userScrolling, finish: finishScrolling))
+      .onChange(of: isShown) { _, shown in if !shown { finishScrolling() } }
+      .onChange(of: meetingID) { _, _ in finishScrolling() }
+      .onChange(of: isSessionLive) { _, _ in finishScrolling() }
       .onScrollGeometryChange(for: ScrollGeometry?.self) { [reviewing = showsReview] in
         reviewing ? $0 : nil
       } action: { old, new in
@@ -209,11 +238,18 @@ struct HistoryPaneView: View {
       .onChange(of: moments.isEmpty) { _, empty in
         if empty { reviewThrough = nil; selectedMoment = nil }
       }
-      .onChange(of: chartTopic?.id) { _, id in
+      .onChange(of: displayedTopics, initial: true) { _, _ in refreshFigures() }
+      .onChange(of: atTop) { _, top in if top { refreshFigures() } }
+      .onChange(of: selectedChart?.topic.id) { _, id in
         if id == nil { closeDiagram() }
       }
       .onChange(of: topics.isEmpty) { _, empty in
-        if empty { folds.removeAll(); readingOrder.removeAll(); openSourceBulletID = nil }
+        if empty {
+          finishScrolling()
+          folds.removeAll()
+          readingOrder.removeAll()
+          openSourceBulletID = nil
+        }
       }
     }
     .surfaceBackground(Tokens.V1.Color.paper)
@@ -256,7 +292,15 @@ struct HistoryPaneView: View {
 
   private func readingColumn(_ proxy: ScrollViewProxy) -> some View {
     Group {
-      if showsReview { reviewColumn } else { discussionColumn(proxy) }
+      if showsReview {
+        reviewColumn
+      } else {
+        discussionColumn(proxy)
+          .environment(\.liveFigure, isSessionLive)
+          .environment(\.figureReading, isSessionLive ? $figures : nil)
+          .preserveReading(position: $readingPosition, enabled: isSessionLive && !atTop
+            && !userScrolling && refolded == nil && scrollRequest == nil && diagramTarget == nil)
+      }
     }
     // 左右分时收起转写，整列放宽给表格和图，文字各自仍封顶。
     .frame(
@@ -286,16 +330,19 @@ struct HistoryPaneView: View {
       currentSummary
         .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
 
-      if let target = diagramTarget, let topic = chartTopic {
-        topic.visualizations[target.index]
-          .makeView(onJumpToTranscript: onJumpToTranscript)
+      if let target = diagramTarget, let selected = selectedChart {
+        SummaryBlocksView(blocks: [selected.block], fontSize: textScale.size(Tokens.V1.Text.body.size),
+          openSourceID: $openSourceBulletID, onSaveSourceAsNote: onSaveSourceAsNote,
+          onJumpToTranscript: onJumpToTranscript)
+          .environment(\.figureReading, nil)
+          .environment(\.figureTopic, selected.topic.title)
           .runtimeAccessibilityIdentifier("cockpit.diagram.selected")
           .id(target)
-        topicBlock(topic, shownChart: target.index)
-      } else if !topics.isEmpty, !repeatsCurrent {
+        topicBlock(selected.topic, shownChart: selected.index)
+      } else if !displayedTopics.isEmpty, !repeatsCurrent {
         if organizedThrough != nil {
           MeetingProgressView(
-            topics: ordered, onJump: onJumpToTranscript,
+            topics: ordered, figureOrder: figures.order, onJump: onJumpToTranscript,
             showTopic: { scrollRequest = $0 },
             showDiagram: { target in
               openSourceBulletID = nil
@@ -316,7 +363,7 @@ struct HistoryPaneView: View {
   }
 
   private var sectionHeading: some View {
-    let titlesOnly = topics.allSatisfy { !isExpanded($0.id) }
+    let titlesOnly = displayedTopics.allSatisfy { !isExpanded($0.id) }
     return HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
       Text("分段小结")
         .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
@@ -325,7 +372,7 @@ struct HistoryPaneView: View {
       EngineStatusChip(status: engineStatus, through: organizedThrough)
       Spacer(minLength: 0)
       LiveFoldButton(title: titlesOnly ? "展开全部" : "只看标题", isExpanded: !titlesOnly) {
-        for topic in topics { folds[topic.id] = titlesOnly }
+        for topic in displayedTopics { folds[topic.id] = titlesOnly }
         openSourceBulletID = nil
       }
       .runtimeAccessibilityIdentifier("cockpit.topics.collapse")
@@ -352,8 +399,8 @@ struct HistoryPaneView: View {
       openSourceBulletID: $openSourceBulletID,
       onSaveSourceAsNote: onSaveSourceAsNote,
       onJumpToTranscript: onJumpToTranscript,
-      onExcludeBulletAnchor: onExcludeBulletAnchor,
-      onExcludeTopicRange: onExcludeTopicRange,
+      onExcludeBullet: onExcludeBullet,
+      onExcludeTopic: onExcludeTopic,
       isCollapsed: shownChart == nil && !isExpanded(topic.id),
       shownChart: shownChart,
       onToggle: shownChart != nil ? nil : {
@@ -418,20 +465,17 @@ struct EngineStatusChip: View {
   }
 }
 
-/// 话题块整体排除(08-14):时间范围解析不出时置灰而不是藏掉——
+/// 话题块整体排除(08-14):没有来源、时间范围也解析不出时置灰而不是藏掉——
 /// 藏起来用户会以为这个功能不存在。没有回调则整条菜单不存在(不是空菜单)。
 private struct TopicExcludeContextMenu: ViewModifier {
-  let timeRangeLabel: String
-  let onExcludeTopicRange: ((ClosedRange<TimeInterval>) -> Void)?
+  let topic: SummaryTopic
+  let onExcludeTopic: ((SummaryTopic) -> Void)?
 
   func body(content: Content) -> some View {
-    if let onExcludeTopicRange {
-      let range = ExclusionUI.topicRangeSeconds(timeRangeLabel)
+    if let onExcludeTopic {
       content.contextMenu {
-        Button("这个话题是闲聊，整块排除") {
-          if let range { onExcludeTopicRange(range) }
-        }
-        .disabled(range == nil)
+        Button("这个话题是闲聊，整块排除") { onExcludeTopic(topic) }
+          .disabled(ExcludedTopic(topic, others: [], segments: []) == nil)
       }
     } else {
       content
@@ -440,6 +484,7 @@ private struct TopicExcludeContextMenu: ViewModifier {
 }
 
 struct SummaryTopicCardView: View {
+  @Environment(\.figureReading) private var reading
   @Environment(\.liveReferenceNames) private var names
   private var displayTitle: String {
     MeetingTranscriptSnapshot.renderSpeakerReferences(topic.title, names: names)
@@ -457,8 +502,8 @@ struct SummaryTopicCardView: View {
   let onSaveSourceAsNote: ((SummarySourceReference) -> Void)?
   let onJumpToTranscript: (TimeInterval) -> Void
   /// 排除入口(08-14),optional:留痕页不传 = 无菜单,不污染只读留痕。
-  var onExcludeBulletAnchor: ((TimeInterval) -> Void)? = nil
-  var onExcludeTopicRange: ((ClosedRange<TimeInterval>) -> Void)? = nil
+  var onExcludeBullet: ((UUID) -> Void)? = nil
+  var onExcludeTopic: ((SummaryTopic) -> Void)? = nil
   var isCollapsed = false
   var shownChart: Int? = nil
   var onToggle: (() -> Void)? = nil
@@ -578,8 +623,8 @@ struct SummaryTopicCardView: View {
     // 没有回调就整条菜单不挂：空的右键菜单让人以为这里本该有东西、是坏了。
     .modifier(
       TopicExcludeContextMenu(
-        timeRangeLabel: topic.timeRangeLabel,
-        onExcludeTopicRange: onExcludeTopicRange
+        topic: topic,
+        onExcludeTopic: onExcludeTopic
       ))
   }
 
@@ -633,7 +678,8 @@ struct SummaryTopicCardView: View {
           textMeasure: textMeasure,
           openSourceID: $openSourceBulletID, hiddenChart: shownChart,
           onSaveSourceAsNote: onSaveSourceAsNote, onJumpToTranscript: onJumpToTranscript,
-          onExcludeBulletAnchor: onExcludeBulletAnchor)
+          onExcludeBullet: onExcludeBullet)
+        .environment(\.figureTopic, displayTitle)
         topicTraces
       }
     } else {
@@ -665,14 +711,18 @@ struct SummaryTopicCardView: View {
           },
           onSaveSourceAsNote: onSaveSourceAsNote,
           onJumpToTranscript: onJumpToTranscript,
-          onExcludeBulletAnchor: onExcludeBulletAnchor
+          onExcludeBullet: onExcludeBullet
         )
         .frame(maxWidth: textMeasure, alignment: .leading)
+        .readingRow(bullet.id, enabled: reading != nil)
       }
 
-      ForEach(Array(topic.visualizations.enumerated()), id: \.offset) { index, visualization in
-        if index != shownChart {
+      let charts = topic.currentBlocks.filter { $0.visualization != nil }
+      ForEach(Array(charts.enumerated()), id: \.element.id) { index, block in
+        if index != shownChart, let visualization = block.visualization {
           visualization.makeView(onJumpToTranscript: onJumpToTranscript)
+            .environment(\.figureTopic, displayTitle)
+            .liveChart(block.id, reading: reading)
         }
       }
 
@@ -713,9 +763,8 @@ struct BulletRow: View {
   let onToggleSource: () -> Void
   let onSaveSourceAsNote: ((SummarySourceReference) -> Void)?
   let onJumpToTranscript: (TimeInterval) -> Void
-  /// bullet 右键排除(08-14):回调 `sourceRef.transcriptAnchor`;无锚点的
-  /// bullet 不出这个菜单项——锚不到时间轴的排除区间是瞎排。
-  var onExcludeBulletAnchor: ((TimeInterval) -> Void)? = nil
+  /// bullet 右键排除(08-14):回调这一条的 id;没有来源的 bullet 不出这个菜单项——不知道该排除哪几句。
+  var onExcludeBullet: ((UUID) -> Void)? = nil
   @State private var isRevisionExpanded = false
 
   var body: some View {
@@ -760,10 +809,8 @@ struct BulletRow: View {
       }
     }
     .contextMenu {
-      if let onExcludeBulletAnchor, let anchor = bullet.sourceRef?.transcriptAnchor {
-        Button("这段是闲聊，排除") {
-          onExcludeBulletAnchor(anchor)
-        }
+      if let onExcludeBullet, bullet.sourceRef != nil {
+        Button("这段是闲聊，排除") { onExcludeBullet(bullet.id) }
       }
     }
   }
@@ -893,7 +940,7 @@ struct SummaryMarkerBadge: View {
     switch kind {
     case .highlight: return label ?? "★ 重点"
     case .disagreement: return label ?? "⚑ 分歧"
-    case .convergence: return label ?? "✓ 已收敛"
+    case .convergence: return label ?? "✓ 已说定"
     case .revision: return label ?? "✎ 已修正"
     case .inProgress: return label ?? "● 进行中"
     // 「[待核]」去括号(ui-polish A-17)。
@@ -986,7 +1033,7 @@ struct DisagreementTraceView: View {
   var body: some View {
     let resolved = disagreement.status == .resolved
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      SummaryMarkerBadge(kind: resolved ? .convergence : .disagreement)
+      SummaryMarkerBadge(kind: resolved ? .convergence : .disagreement, label: resolved ? "✓ 分歧已解决" : nil)
       ForEach(disagreement.positions) { position in
         let speaker = MeetingTranscriptSnapshot.renderSpeakerReferences(position.speaker, names: names)
         let said = MeetingTranscriptSnapshot.renderSpeakerReferences(position.text, names: names)
@@ -1027,5 +1074,37 @@ private struct GeneratingTopicNode: View {
     .padding(.bottom, Tokens.V1.Space.lg)
     .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
     .accessibilityLabel("正在归纳新话题")
+  }
+}
+
+/// 滚动的结束通知可能随窗口隐藏而丢失。只在滚动中跟踪位置，避免每帧刷新分段正文。
+private struct ScrollRecovery: ViewModifier {
+  let active: Bool
+  let finish: () -> Void
+  @State private var offset: CGFloat = 0
+  @State private var windowID: ObjectIdentifier?
+
+  func body(content: Content) -> some View {
+    content
+      .background(WindowAccessor { window in windowID = window.map(ObjectIdentifier.init) })
+      .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in
+        if active { offset = y }
+      }
+      .task(id: active ? offset : nil) {
+        guard active else { return }
+        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+        finish()
+      }
+      .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { event in
+        if active, let window = event.object as? NSWindow, ObjectIdentifier(window) == windowID { finish() }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { event in
+        if active, let window = event.object as? NSWindow, ObjectIdentifier(window) == windowID,
+          !window.occlusionState.contains(.visible) { finish() }
+      }
+      .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in
+        if active { finish() }
+      }
+      .onDisappear(perform: finish)
   }
 }

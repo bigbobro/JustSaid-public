@@ -85,6 +85,10 @@ final class NotesController: ObservableObject {
   var markDistillationHandler:
     (@MainActor @Sendable (UUID, TimeInterval, TimeInterval) async throws -> String)?
 
+  /// 两台电脑的冲突副本怎么合。只有 App 入口带上，验证程序不碰真实文件。
+  var conflicts: SyncConflictCopies?
+  let deletion = NoteDeletion()
+  weak var liveSavedNotes: SavedNotes?
   private var writer: NotesWriter?
   /// 当前挂着的那一场和它的目录；同一身份再挂一次是空操作，见 `attachWriter(directory:meetingID:)`。
   private var attachedOwner: Owner?
@@ -123,6 +127,12 @@ final class NotesController: ObservableObject {
     FailureReason.text(of: error, what: "写补充记录", unreadable: "无法读取会议文件", other: "无法写入会议文件")
   }
 
+  /// 「没存上：」后面那句。
+  static func savingReason(_ error: Error) -> String {
+    if case .mixedMeetings? = error as? MeetingStoreError { return "这场会的文件夹里混进了另一场会" }
+    return reason(error)
+  }
+
   func bindMeetingClock(_ clock: @escaping (Date) -> TimeInterval) {
     meetingClock = clock
   }
@@ -136,6 +146,7 @@ final class NotesController: ObservableObject {
     if let incoming, incoming == attachedOwner {
       return
     }
+    deletion.dismiss()
     attachedOwner = incoming
     attachedDirectory = directory
     meetingGeneration &+= 1
@@ -198,6 +209,7 @@ final class NotesController: ObservableObject {
     let closing = Owner(meetingID: meetingID, directory: directory)
     conclusions[closing] = .closing
     guard availability == .accepting, attachedOwner == closing else { return }
+    deletion.dismiss()
     availability = .closing
     if !Self.keepsListWhileClosing {
       items = []
@@ -266,8 +278,9 @@ final class NotesController: ObservableObject {
       return false
     }
     let elapsed = elapsedOverride ?? currentElapsed()
-    items.append(NoteItem(elapsed: elapsed, text: trimmed, kind: .normal))
-    persist(text: trimmed, elapsed: elapsed, suffix: nil)
+    let item = NoteItem(elapsed: elapsed, text: trimmed, kind: .normal)
+    items.append(item)
+    persist(item)
     return true
   }
 
@@ -283,6 +296,89 @@ final class NotesController: ObservableObject {
       .map { "\(SummaryQuoteSpeaker.name(for: $0, labels: speakerLabels))：\($0.text)" }
       .joined(separator: " ")
     return addNote(composed, elapsedOverride: reference.transcriptAnchor)
+  }
+
+  /// 存一条问答回答或视角判断，会中、会后都走这里。已经有这一条就什么都不写。
+  /// 正在录的那场交给它自己的 writer；别的会只往文件末尾加一行。抛错就是没存上。
+  func save(_ note: SavedNote, to paths: MeetingPaths, meetingID: UUID, store: MeetingStore) async throws {
+    let target = Owner.meeting(meetingID)
+    if canAcceptNotes, attachedOwner == target {
+      // 这一场的记录现在只在内存里，存进去也落不了盘。
+      guard let writer else { throw CocoaError(.fileWriteUnknown) }
+      let generation = meetingGeneration
+      beginPendingWork(for: generation)
+      defer { finishPendingWork(for: generation) }
+      let id = UUID()
+      let added = try await writer.append(note, itemID: id)
+      if added, meetingGeneration == generation {
+        deletion.saved(note)
+        items.append(NoteItem(id: id, elapsed: note.elapsed, text: "\(note.text)（\(note.suffix)）", kind: .normal))
+      }
+      return
+    }
+    try await writeAfterMeeting(target) {
+      try store.requireSingleMeeting(at: paths)
+      try SavedNoteFile.append(note, to: paths, meetingID: meetingID)
+    }
+  }
+
+  func delete(_ item: NoteItem) {
+    guard canAcceptNotes, item.kind != .markPending, let index = items.firstIndex(of: item) else { return }
+    let generation = meetingGeneration
+    let line = NotesWriter.line(elapsed: item.elapsed, text: item.text, suffix: item.suffixTag)
+    deletion.remove(id: item.id, text: line) { [self] in
+      guard generation == meetingGeneration, canAcceptNotes, items.contains(item) else { throw NoteChanged() }
+      guard let writer else { throw CocoaError(.fileWriteUnknown) }
+      beginPendingWork(for: generation)
+      defer { finishPendingWork(for: generation) }
+      let removal = try await writer.delete(
+        id: item.id, elapsed: item.elapsed, text: item.text, suffix: item.suffixTag, failed: item.kind == .markFailed)
+      guard generation == meetingGeneration else { throw NoteChanged() }
+      let token = markTokens.removeValue(forKey: item.id)
+      items.removeAll { $0.id == item.id }
+      await liveSavedNotes?.refresh()
+      return { [weak self] in
+        guard let self, self.meetingGeneration == generation, self.canAcceptNotes else { throw NoteChanged() }
+        self.beginPendingWork(for: generation)
+        defer { self.finishPendingWork(for: generation) }
+        try await writer.restore(removal)
+        guard self.meetingGeneration == generation else { return }
+        self.items.insert(item, at: min(index, self.items.count))
+        self.markTokens[item.id] = token
+        await self.liveSavedNotes?.refresh()
+      }
+    }
+  }
+
+  func edit(_ record: NoteRecord, restore: Bool, paths: MeetingPaths, meetingID: UUID, store: MeetingStore) async throws {
+    let target = Owner.meeting(meetingID)
+    guard attachedOwner != target else { throw NoteChanged() }
+    try await writeAfterMeeting(target) {
+      try store.requireSingleMeeting(at: paths)
+      if restore {
+        try SavedNoteFile.restore(record, to: paths, meetingID: meetingID)
+      } else {
+        try SavedNoteFile.delete(record, from: paths, meetingID: meetingID)
+      }
+    }
+  }
+
+  /// 另一台电脑也存过时，把它那份多出来的几条接进来。返回文件有没有变。
+  func mergeConflictCopies(_ paths: MeetingPaths, meetingID: UUID, store: MeetingStore) async -> Bool {
+    let target = Owner.meeting(meetingID)
+    guard let conflicts, attachedOwner != target else { return false }
+    return (try? await writeAfterMeeting(target) {
+      try store.requireSingleMeeting(at: paths)
+      return SavedNoteFile.mergeConflictCopies(paths, meetingID: meetingID, using: conflicts)
+    }) ?? false
+  }
+
+  /// 刚散会时那一场可能还有没写完的标记重点，它手里是整份内容，先等它写完，不然会盖掉这一次。
+  private func writeAfterMeeting<Value: Sendable>(
+    _ target: Owner, _ write: @escaping @Sendable () throws -> Value
+  ) async throws -> Value {
+    await flushPendingWrites(for: target)
+    return try await Task.detached(priority: .userInitiated, operation: write).value
   }
 
   /// 返回这一次标记有没有被接收；只有接收了才发「已标记」回执（票 02「已标记」回执）。
@@ -303,7 +399,7 @@ final class NotesController: ObservableObject {
 
   func retryMark(_ id: UUID) {
     guard
-      canAcceptNotes,
+      canAcceptNotes, !deletion.busy,
       let index = items.firstIndex(where: { $0.id == id }),
       items[index].kind == .markFailed,
       entryIdentityHolds()
@@ -359,7 +455,7 @@ final class NotesController: ObservableObject {
       if let requestWriter {
         do {
           token = try await requestWriter.writeMarkPlaceholder(
-            token: token,
+            token: token, itemID: id,
             elapsed: windowEnd
           )
           if meetingGeneration == requestGeneration {
@@ -388,7 +484,7 @@ final class NotesController: ObservableObject {
               try await requestWriter.append(
                 elapsed: windowEnd,
                 text: text,
-                suffix: NotesWriter.markSuffix
+                suffix: NotesWriter.markSuffix, itemID: id
               )
             } catch {
               if meetingGeneration == requestGeneration {
@@ -453,7 +549,7 @@ final class NotesController: ObservableObject {
     items[index].kind = .markFailed
   }
 
-  private func persist(text: String, elapsed: TimeInterval, suffix: String?) {
+  private func persist(_ item: NoteItem) {
     guard let writer else {
       return
     }
@@ -462,7 +558,7 @@ final class NotesController: ObservableObject {
     Task {
       defer { finishPendingWork(for: requestGeneration) }
       do {
-        try await writer.append(elapsed: elapsed, text: text, suffix: suffix)
+        try await writer.append(elapsed: item.elapsed, text: item.text, itemID: item.id)
       } catch {
         if meetingGeneration == requestGeneration {
           persistenceWarning = "补充记录未能保存：\(Self.reason(error))"

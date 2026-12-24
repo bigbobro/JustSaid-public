@@ -47,8 +47,10 @@ struct NowPaneView: View {
           .padding(.top, Tokens.V1.Space.s2xs)
         let start = since.map { "\(MeetingClock.label(seconds: $0, usesHours: usesHours)) 起" }
         if isSessionLive, !isPaused, let speaker = context.speaker, !speaker.isEmpty {
-          let speaking = context.speakingAbout.map { "\(display(speaker)) 正在就\(display($0))发言" }
-            ?? "\(display(speaker)) 正在发言"
+          // 模型给的词有时自己带着「正在」，那就照它的说，不再套一层。
+          let speaking = context.speakingAbout.map(display).map {
+            $0.hasPrefix("正在") ? "\(display(speaker)) \($0)" : "\(display(speaker)) 正在就\($0)发言"
+          } ?? "\(display(speaker)) 正在发言"
           contextLine([start, speaking].compactMap { $0 }.joined(separator: " · "))
             .runtimeAccessibilityIdentifier("cockpit.now.speaker")
         } else if let start {

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 首页、会议库与待办沿用各自的查询与焦点，只共享搜索框表面。标准宽也是最大宽，这一行放不下时往下缩；
+/// 首页、会议库、待办与词典沿用各自的查询与焦点，只共享搜索框表面。标准宽也是最大宽，这一行放不下时往下缩；
 /// 缩到多窄由所在的页给下限。
 struct WorkspaceSearchField: ViewModifier {
   let focused: Bool

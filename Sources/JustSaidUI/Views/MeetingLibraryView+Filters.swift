@@ -186,7 +186,7 @@ extension MeetingLibraryView {
   }
 
   /// 面板里有没有生效的条件。「只看这场」不在面板里，它的胶囊在搜索的计数行。
-  private var hasPanelFilters: Bool {
+  var hasPanelFilters: Bool {
     model.filterSelection != LibraryFilterSelection() || model.queueFilter != .all
   }
 

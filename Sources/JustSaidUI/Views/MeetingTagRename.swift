@@ -131,8 +131,9 @@ final class MeetingTagRenameSession {
 
   func undo() {
     guard !isBusy, var batch, batch.canUndo else { return }
+    let unfinished = batch.isFinished ? nil : batch
     batch.beginUndo()
-    write(batch)
+    write(batch, undoingPartial: unfinished)
   }
 
   func dismiss() {
@@ -163,7 +164,7 @@ final class MeetingTagRenameSession {
     }
   }
 
-  private func write(_ requested: MeetingTagBatch) {
+  private func write(_ requested: MeetingTagBatch, undoingPartial: MeetingTagBatch? = nil) {
     guard !isBusy else { return }
     autoDismiss?.cancel()
     (isBusy, isWriting, refusal, batch) = (true, true, nil, requested)
@@ -174,6 +175,12 @@ final class MeetingTagRenameSession {
         renamer.writeMeetings(&batch)
         return batch
       }.value
+      // 断盘且一项都没改回时，保留原清单，接上盘后仍能选「接着改」或「撤销」。
+      if batch.storageUnavailable, batch.changedMeetings.isEmpty, var original = undoingPartial {
+        original.failure = batch.failure
+        (self.batch, isBusy, isWriting) = (original, false, false)
+        return
+      }
       if !batch.storageUnavailable, !batch.pendingTodos.isEmpty {
         do { try todoPage.replaceTags(&batch) } catch { batch.failure = batch.failure ?? error }
       }
@@ -235,9 +242,13 @@ enum MeetingTagRenameText {
 
   static func mergeNote(_ merge: MeetingTagRenameSession.Merge) -> String {
     let batch = merge.batch
+    let target = merge.survey.usage(of: batch.tag.renamed(to: batch.newName))
+    let onlyInTrash = target.meetings == 0 && target.todos > 0 && target.todos == target.trashedTodos
     return lines(
-      "「\(batch.tag.name)」的 \(usage(merge.survey.usage(of: batch.tag)))会改成「\(batch.newName)」。",
-      pastMinutes(merge), unreadable(merge.survey), "已写好的纪要不变。", "合并后，列表上方的提示还在时可以撤销。")
+      "会把「\(batch.tag.name)」的 \(usage(merge.survey.usage(of: batch.tag)))改成「\(batch.newName)」。",
+      pastMinutes(merge), unreadable(merge.survey),
+      onlyInTrash ? "「\(batch.newName)」现在只用在回收箱的待办里。" : nil,
+      "已写好的纪要不变。", "合并后，列表上方的提示还在时可以撤销。")
   }
 
   static func result(_ batch: MeetingTagBatch) -> String {

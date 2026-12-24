@@ -9,6 +9,7 @@ package enum VoiceprintRecognition {
   }
 
   private static let rules = VoiceprintQuality.uncalibratedV1
+  private static let keeping = VoiceprintKeeping.uncalibratedV1
 
   package static func evaluate(_ vectors: [[Float]], profiles: [VoiceprintProfile]) -> Verdict {
     let profiles = profiles.filter(\.participates)
@@ -36,11 +37,40 @@ package enum VoiceprintRecognition {
     package let label: String
     package let key: String
     package let vector: [Float]?
-    package init(label: String, key: String, vector: [Float]?) {
+    /// 取不到能认人的声音时，整句听着什么样，一小段一份。只当反证，不当证据。
+    package let sounds: [[Float]]
+    package init(label: String, key: String, vector: [Float]?, sounds: [[Float]] = []) {
       self.label = label
       self.key = key
       self.vector = vector
+      self.sounds = sounds
     }
+  }
+
+  /// 会中这个编号写着他，全场听下来有没有相反的证据：有一句认成了另一个登记过的人，
+  /// 或者听着明显是别人的句子占到一定比例。取不到声音、分数不够、没听成的都不算。
+  static func contradicts(_ rows: [Evidence], profile: VoiceprintProfile, profiles: [VoiceprintProfile]) -> Bool {
+    for vector in rows.compactMap(\.vector) {
+      if case .match(let id) = evaluate([vector], profiles: profiles), id != profile.id { return true }
+    }
+    let known = known(profile, rows: rows, profiles: profiles)
+    let heard = rows.compactMap { likeness($0, known) }
+    let others = heard.count { $0 < keeping.clearlyOther }
+    return others > 0 && Double(others) >= keeping.otherShare * Double(heard.count)
+  }
+
+  /// 他登记的声音，和本场认出他的句子。登记可能是另一场、另一个麦克风，和哪个像都算像他。
+  static func known(_ profile: VoiceprintProfile, rows: [Evidence], profiles: [VoiceprintProfile]) -> [[Float]] {
+    let own = rows.compactMap(\.vector).filter { evaluate([$0], profiles: profiles) == .match(profile.id) }
+    guard !own.isEmpty, let here = try? VoiceprintFusion.fuse(meetings: [own]) else { return [profile.fused] }
+    return [profile.fused, here]
+  }
+
+  /// 这一句最不像他的一小段有多像。没听成的句子没有。
+  static func likeness(_ row: Evidence, _ known: [[Float]]) -> Float? {
+    (row.vector.map { [$0] } ?? row.sounds).map { sound in
+      known.map { (try? VoiceprintFusion.cosine(sound, $0)) ?? -1 }.max() ?? -1
+    }.min()
   }
 
   package static func decide(
@@ -129,9 +159,10 @@ package enum VoiceprintRecognition {
   }
 
   /// 共享取段逻辑，不触发发布。调用方校验正文和来源，这里核对时间线与重放输入相同。
+  /// `listening` 是会中写着名字的编号：它们取不到声音的句子也整句听一遍，看是不是别人。
   package static func evidence(
     prepared: LiveTranscriptRoute.Prepared, timeline bytes: Data, systemAudio: URL,
-    engine: VoiceprintExtractor, allowMultipleSpans: Bool = false
+    engine: VoiceprintExtractor, allowMultipleSpans: Bool = false, listening: Set<String> = []
   ) async throws -> [Evidence] {
     guard prepared.speakerFallback == nil,
       prepared.speakerFingerprint == MinutesFingerprint.hex(of: bytes)
@@ -144,6 +175,20 @@ package enum VoiceprintRecognition {
     var result: [Evidence] = []
     let intervals = timeline.intervals.sorted { $0.t0 < $1.t0 }
     var cursor = 0
+    /// 录音只顺着读一遍。已经读过去的取不回来，返回 nil；录音比要的短，返回读得到的。
+    func read(_ range: Range<Int>) throws -> [Float]? {
+      guard range.lowerBound >= reader.sampleCount - block.count else { return nil }
+      var samples: [Float] = []
+      while true {
+        let offset = reader.sampleCount - block.count
+        let slice = range.clamped(to: offset..<reader.sampleCount)
+        samples += block[(slice.lowerBound - offset)..<(slice.upperBound - offset)]
+        if reader.sampleCount >= range.upperBound { return samples }
+        try Task.checkCancellation()
+        guard let next = try reader.next() else { return samples }
+        block = next
+      }
+    }
     for (index, segment) in publication.segments.enumerated() {
       try Task.checkCancellation()
       guard segment.source == .others else { continue }
@@ -154,27 +199,29 @@ package enum VoiceprintRecognition {
       while cursor < intervals.count, intervals[cursor].t1 <= segment.t0 { cursor += 1 }
       let spans = intervals[cursor...].prefix { $0.t0 < segment.t1 }.filter { $0.t1 > segment.t0 }
       var vector: [Float]?
-      if allowMultipleSpans || spans.count == 1,
-        segment.t1 <= timeline.coveredUntil,
+      var sounds: [[Float]] = []
+      if segment.t1 <= timeline.coveredUntil,
         !timeline.uncovered.contains(where: { $0.t0 < segment.t1 && $0.t1 > segment.t0 }) {
-        if let range = cleanSampleRange(spans, slot: slot, sentence: segment.t0..<segment.t1),
-          range.lowerBound >= reader.sampleCount - block.count {
-          var samples: [Float] = []
-          while true {
-            let offset = reader.sampleCount - block.count
-            let slice = range.clamped(to: offset..<reader.sampleCount)
-            samples += block[(slice.lowerBound - offset)..<(slice.upperBound - offset)]
-            if reader.sampleCount >= range.upperBound { break }
-            try Task.checkCancellation()
-            guard let next = try reader.next() else { throw VoiceprintFailure.unavailable }
-            block = next
+        let clip = allowMultipleSpans || spans.count == 1
+          ? cleanSampleRange(spans, slot: slot, sentence: segment.t0..<segment.t1) : nil
+        // 有人插话的整句不听，听到的可能是插话的人。
+        var whole: Range<Int>?
+        if listening.contains(segment.speaker), !spans.isEmpty, spans.allSatisfy({ $0.slot == slot }),
+          let start = Int(exactly: (segment.t0 * 16_000).rounded()), let end = Int(exactly: (segment.t1 * 16_000).rounded()) {
+          whole = start..<end
+        }
+        if let range = whole ?? clip, let samples = try read(range) {
+          if let clip {
+            guard clip.upperBound <= range.lowerBound + samples.count else { throw VoiceprintFailure.unavailable }
+            let own = samples[(clip.lowerBound - range.lowerBound)..<(clip.upperBound - range.lowerBound)]
+            do { vector = try await engine.extract(mono16k: Array(own)) }
+            catch VoiceprintFailure.unavailable { throw VoiceprintFailure.unavailable }
+            catch is VoiceprintFailure { vector = nil }
           }
-          do { vector = try await engine.extract(mono16k: samples) }
-          catch VoiceprintFailure.unavailable { throw VoiceprintFailure.unavailable }
-          catch is VoiceprintFailure { vector = nil }
+          if vector == nil, whole != nil { sounds = try await engine.sounds(mono16k: samples) }
         }
       }
-      result.append(Evidence(label: segment.speaker, key: key, vector: vector))
+      result.append(Evidence(label: segment.speaker, key: key, vector: vector, sounds: sounds))
     }
     try Task.checkCancellation()
     return result

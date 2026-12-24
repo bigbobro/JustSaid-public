@@ -128,7 +128,7 @@ public enum LocalModelPrepareError: Error, Equatable, Sendable {
     case .installFailed:
       return "无法完成安装，已保留原来的模型。"
     case .unsafePath:
-      return "安装路径不安全，已停止写入。"
+      return "模型文件夹读不了或位置不对，已停止安装。"
     }
   }
 }

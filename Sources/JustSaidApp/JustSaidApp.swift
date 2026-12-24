@@ -142,6 +142,7 @@ struct JustSaidApp: App {
       postMeetingTasks: postMeetingTasks,
       todoStore: TodoStore(conflicts: conflicts)
     )
+    appCoordinator.setSyncConflicts(conflicts)
     // 运行期云端临时录音过期检查(票 06):计时器只在 App 入口带起,随 App 存活。
     appCoordinator.startRemoteAudioExpiryChecks()
     _appCoordinator = StateObject(
@@ -199,6 +200,7 @@ struct JustSaidApp: App {
             .filter { $0.providerID == ChatGPTPlanContract.providerID }.map(\.id))
         await modelAssetManager.refresh()
         appCoordinator.postMeetingTasks.resumePendingLocalOffline()
+        appCoordinator.startVoiceprintReviews(dictionary: dictionaryStore)
         providerSettings.refreshCloudTranscriptionReadiness()
         await providerSettings.refreshStorageHealthForStartup()
         startupStorageFailure = providerSettings.storageHealthFailureMessage

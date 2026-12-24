@@ -339,6 +339,16 @@ extension MeetingLibraryView {
               .padding(.vertical, Tokens.V1.Space.sm)
           } controls: {
             VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+              // 已有昵称或被排除的人用不着等。放在会滚的这一块：核完消失时，名单和昵称框的位置、排法都不变。
+              if entry.isUnnamed, !item.excludedSpeakers.contains(entry.label),
+                LiveVoiceprintReview.shared.isPending(item.paths)
+              {
+                Text("声音还没核对完，认出来会自动填上昵称。")
+                  .font(Tokens.V1.Text.meta.font)
+                  .foregroundStyle(Tokens.V1.Color.ink3)
+                  .fixedSize(horizontal: false, vertical: true)
+                  .runtimeAccessibilityIdentifier("transcript.naming.reviewing")
+              }
               speakerSuggestions(entry, item: item)
               speakerReviewActions(entry, item: item)
             }
@@ -364,7 +374,7 @@ extension MeetingLibraryView {
   }
 
   /// 存不上时草稿留着，回到这个人还在。
-  private func commitSpeakerDraft(_ label: String?, of item: MeetingLibraryItem) {
+  func commitSpeakerDraft(_ label: String?, of item: MeetingLibraryItem) {
     guard let label, let draft = model.speakerReviewDrafts[label], model.selectedID == item.id,
       model.tab == .transcript, model.canEditTranscript(for: item), model.namingAvailable(for: item)
     else { return }
@@ -625,7 +635,7 @@ extension MeetingLibraryView {
         .buttonStyle(.v1Outline)
         .disabled(!model.canEditTranscript(for: item))
         .runtimeAccessibilityIdentifier("transcript.naming.exclude")
-        Text("作用于原始 \(entry.label) 的全部 \(entry.segmentCount) 段，含单段更正给他人的发言；原文保留。")
+        Text("原来标为「\(entry.label)」的 \(entry.segmentCount) 段都不进纪要，包括后来改给别人的。原文保留。")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
@@ -643,7 +653,8 @@ extension MeetingLibraryView {
 
   @ViewBuilder
   private func speakerRailFooter(_ item: MeetingLibraryItem) -> some View {
-    let error = model.namingError(for: item)
+    let namingError = model.namingError(for: item)
+    let error = namingError == MeetingLibraryModel.staleSpeakerNotice ? nil : namingError
     if error != nil || item.hasFormalMinutes {
       Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {

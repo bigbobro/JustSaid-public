@@ -44,7 +44,8 @@ extension VoiceprintStore {
         evidence.allSatisfy({ keys[$0.key] == $0.label }) else { throw Error.stale }
       let coverage = Set(evidence.map(\.key))
       try meeting.editLocalNames(at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint) { entry in
-        let suggestions = SpeakerSuggestionsSidecar.resolvedSuggestions(paths: paths, local: entry.suggestions)
+        let candidates = SpeakerSuggestionsSidecar.resolvedSuggestions(paths: paths, local: entry.suggestions)
+        let suggestions = policy.filterSuggestions(candidates, transcript: text)
         let strong = suggestions.filter { $0.isStrong(in: suggestions, roster: roster) }
         var labels: [String: LocalSpeakerNames.Automatic] = [:]
         var lines: [String: LocalSpeakerNames.Automatic] = [:]
@@ -58,7 +59,14 @@ extension VoiceprintStore {
             labels[label] = prior
             continue
           }
-          let whole = decision.labels[label]
+          // 会中写着的名字默认留着，有相反的证据才退回。
+          var kept: LocalSpeakerNames.Automatic?
+          if decision.labels[label] == nil, let prior = entry.automaticLabels[label], prior.source == LocalSpeakerNames.duringMeeting,
+            let profile = byID[prior.profileID],
+            !VoiceprintRecognition.contradicts(evidence.filter { $0.label == label }, profile: profile, profiles: profiles) {
+            kept = prior
+          }
+          let whole = decision.labels[label] ?? kept?.profileID
           let available = rowKeys.filter { key in
             !excluded.contains(key) && entry.corrections[key] == nil
               && raw.metadata.speakerOverrides?[key] == nil
@@ -77,7 +85,7 @@ extension VoiceprintStore {
               entry.rejectedLines[key]?.contains(id) != true,
               !strong.contains(where: { $0.label == label && $0.name != profile.nickname })
             else { continue }
-            lines[key] = .init(profileID: id, source: imported ? TranscriptSource.localOffline : TranscriptSource.liveTranscript,
+            lines[key] = kept ?? .init(profileID: id, source: imported ? TranscriptSource.localOffline : TranscriptSource.liveTranscript,
               generation: snapshot.generation, modelVersion: profile.modelVersion)
           }
           if !hasPausedLine, whole != nil, rowKeys.allSatisfy({ lines[$0] != nil }) {

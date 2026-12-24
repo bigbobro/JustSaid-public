@@ -1783,7 +1783,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     switch event.keyCode {
     case 53:
       actions.onCancelBatch?()
-    case 48:
+    case 48 where event.movesKeyFocus:
       if event.modifierFlags.contains(.shift) {
         window?.selectPreviousKeyView(self)
       } else {
@@ -2091,6 +2091,12 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       menu.addItem(.separator())
     }
 
+    if coveringRange == nil, let onRemoveExclusion = actions.onRemoveExclusion, let seconds = rendered.seconds {
+      let entries = ExclusionUI.restorable(quoting: seconds, in: styleSnapshot.excludedRanges)
+      for entry in entries { addAction(entry.title, to: menu) { onRemoveExclusion(entry.id) } }
+      if !entries.isEmpty { menu.addItem(.separator()) }
+    }
+
     addInformation("这段现在记在「\(line.speaker)」名下", to: menu)
     menu.addItem(.separator())
     if let snapshot = documentSnapshot {
@@ -2330,7 +2336,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     var keys: Set<String> = []
     var spans: [ClosedRange<TimeInterval>] = []
     for range in style.excludedRanges { keys.formUnion(range.transcriptLineKeys ?? []) }
-    let bounds = style.excludedRanges.filter { $0.transcriptLineKeys == nil }.compactMap(\.wholeSecondBounds)
+    let bounds = style.excludedRanges.filter { $0.transcriptLineKeys == nil }.flatMap(\.wholeSecondBounds)
     for range in bounds.sorted(by: { $0.lowerBound < $1.lowerBound }) {
       if let last = spans.last, range.lowerBound <= last.upperBound {
         spans[spans.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)

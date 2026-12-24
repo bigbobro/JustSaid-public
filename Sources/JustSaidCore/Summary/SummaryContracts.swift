@@ -682,6 +682,11 @@ public struct SummaryFlowNode: Identifiable, Codable, Equatable, Sendable {
     self.group = group
     self.decision = decision
   }
+
+  package func isDecision(_ edges: [SummaryFlowEdge]) -> Bool {
+    guard group == nil else { return false }
+    return decision == true || edges.lazy.filter { $0.from == nodeID && $0.label != nil }.prefix(2).count == 2
+  }
 }
 
 /// 当前路径的上一次改口。确认时保留改口的时间，不能用确认时间覆盖它。
@@ -1192,7 +1197,7 @@ public struct SummaryDegradation: Equatable, Sendable {
       return "整理停在 \(organizerCoveredLabel) · \(organizerIssue.cause.shortText)"
     }
     let others = issues.map(\.source.displayName).joined(separator: "、")
-    return "已跟进到 \(organizerCoveredLabel) · \(others)降级"
+    return "已整理到 \(organizerCoveredLabel) · \(others)未更新"
   }
 }
 

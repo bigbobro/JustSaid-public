@@ -35,15 +35,18 @@ public enum MeetingConclusionKind: String, Codable, Equatable, Sendable {
 public struct MeetingConclusion: Identifiable, Codable, Equatable, Sendable {
   public let id: UUID
   public let kind: MeetingConclusionKind
+  public let brief: String?
   public let content: AnchoredText
 
   public init(
     id: UUID = UUID(),
     kind: MeetingConclusionKind = .consensus,
+    brief: String? = nil,
     content: AnchoredText
   ) {
     self.id = id
     self.kind = kind
+    self.brief = brief
     self.content = content
   }
 }
@@ -97,17 +100,20 @@ public enum MeetingOpenItemKind: String, Codable, Equatable, Sendable {
 public struct MeetingOpenItem: Identifiable, Codable, Equatable, Sendable {
   public let id: UUID
   public let kind: MeetingOpenItemKind
+  public let brief: String?
   public let content: AnchoredText
   public let disagreement: SummaryDisagreement?
 
   public init(
     id: UUID = UUID(),
     kind: MeetingOpenItemKind = .toVerify,
+    brief: String? = nil,
     content: AnchoredText,
     disagreement: SummaryDisagreement? = nil
   ) {
     self.id = id
     self.kind = kind
+    self.brief = brief
     self.content = content
     self.disagreement = disagreement
   }
@@ -117,7 +123,31 @@ public struct MeetingOpenItem: Identifiable, Codable, Equatable, Sendable {
 /// 不增加客户端渲染原语。
 public struct MeetingSkeleton: Codable, Equatable, Sendable {
   public let semanticTemplate: String?
-  public let blocks: [SummaryVisualization]
+  public struct Chart: Codable, Equatable, Sendable {
+    public let topic: Int?
+    public let visualization: SummaryVisualization?
+    public let fallback: [String]
+    public let relationAnchors: [TranscriptAnchor]?
+
+    package init(
+      topic: Int?, visualization: SummaryVisualization?, fallback: [String], relationAnchors: [TranscriptAnchor]? = nil
+    ) {
+      self.topic = topic
+      self.visualization = visualization
+      self.fallback = fallback
+      self.relationAnchors = relationAnchors
+    }
+  }
+
+  // 旧稿只有 blocks，保留页尾排版。新稿按原顺序保存每张图和它自己的兜底。
+  private enum CodingKeys: String, CodingKey {
+    case legacyBlocks = "blocks"
+    case semanticTemplate, charts, fallbackPoints
+  }
+
+  private let legacyBlocks: [SummaryVisualization]
+  public let charts: [Chart]?
+  public var blocks: [SummaryVisualization] { charts?.compactMap(\.visualization) ?? legacyBlocks }
   public let fallbackPoints: [AnchoredText]
 
   public init(
@@ -126,7 +156,15 @@ public struct MeetingSkeleton: Codable, Equatable, Sendable {
     fallbackPoints: [AnchoredText] = []
   ) {
     self.semanticTemplate = semanticTemplate
-    self.blocks = Array(blocks.prefix(2))
+    self.legacyBlocks = blocks
+    self.charts = nil
+    self.fallbackPoints = fallbackPoints
+  }
+
+  package init(semanticTemplate: String? = nil, charts: [Chart], fallbackPoints: [AnchoredText] = []) {
+    self.semanticTemplate = semanticTemplate
+    self.charts = charts
+    self.legacyBlocks = []
     self.fallbackPoints = fallbackPoints
   }
 }
@@ -205,6 +243,12 @@ public struct MeetingMinutesDocument: Codable, Equatable, Sendable {
   public let suggestedTitle: String?
   public let topicTrail: [String]
   public let recapLinks: MeetingRecap.Links?
+  /// 旧版中文正文只写前三条结论。即使模型没给图和短句，也要能严格核对新稿全文。
+  public let usesTopicLayout: Bool?
+
+  package var markdownConclusions: [MeetingConclusion] {
+    usesTopicLayout == true ? coreConclusions : Array(coreConclusions.prefix(3))
+  }
   public let coreConclusions: [MeetingConclusion]
   public let keyDiscussions: [AnchoredText]
   public let decisions: [MeetingDecision]
@@ -221,6 +265,7 @@ public struct MeetingMinutesDocument: Codable, Equatable, Sendable {
     suggestedTitle: String? = nil,
     topicTrail: [String] = [],
     recapLinks: MeetingRecap.Links? = nil,
+    usesTopicLayout: Bool? = nil,
     coreConclusions: [MeetingConclusion],
     keyDiscussions: [AnchoredText],
     decisions: [MeetingDecision],
@@ -234,6 +279,7 @@ public struct MeetingMinutesDocument: Codable, Equatable, Sendable {
     self.suggestedTitle = suggestedTitle
     self.topicTrail = topicTrail
     self.recapLinks = recapLinks?.excludingAmbiguousActions(actionItems)
+    self.usesTopicLayout = usesTopicLayout
     self.coreConclusions = coreConclusions
     self.keyDiscussions = keyDiscussions
     self.decisions = decisions
@@ -253,6 +299,7 @@ extension MeetingMinutesDocument {
       suggestedTitle: try fields.decodeIfPresent(String.self, forKey: .suggestedTitle),
       topicTrail: try fields.decode([String].self, forKey: .topicTrail),
       recapLinks: try? fields.decode(MeetingRecap.Links.self, forKey: .recapLinks),
+      usesTopicLayout: try fields.decodeIfPresent(Bool.self, forKey: .usesTopicLayout),
       coreConclusions: try fields.decode([MeetingConclusion].self, forKey: .coreConclusions),
       keyDiscussions: try fields.decode([AnchoredText].self, forKey: .keyDiscussions),
       decisions: try fields.decode([MeetingDecision].self, forKey: .decisions),
@@ -287,8 +334,8 @@ extension MeetingMinutesDocument {
     }
     return Self(
       version: version, suggestedTitle: suggestedTitle, topicTrail: topicTrail.map(render),
-      recapLinks: recapLinks,
-      coreConclusions: coreConclusions.map { .init(id: $0.id, kind: $0.kind, content: anchored($0.content)) },
+      recapLinks: recapLinks, usesTopicLayout: usesTopicLayout,
+      coreConclusions: coreConclusions.map { .init(id: $0.id, kind: $0.kind, brief: $0.brief.map(render), content: anchored($0.content)) },
       keyDiscussions: keyDiscussions.map(anchored),
       decisions: decisions.map { decision in
         MeetingDecision(id: decision.id, issue: render(decision.issue), options: decision.options.map {
@@ -297,10 +344,16 @@ extension MeetingMinutesDocument {
       },
       actionItems: actionItems.map { $0.renderingSpeakers(names) },
       openQuestions: openQuestions.map {
-        .init(id: $0.id, kind: $0.kind, content: anchored($0.content), disagreement: $0.disagreement.map(disagreement))
+        .init(id: $0.id, kind: $0.kind, brief: $0.brief.map(render), content: anchored($0.content), disagreement: $0.disagreement.map(disagreement))
       },
       skeleton: skeleton.map {
-        MeetingSkeleton(semanticTemplate: $0.semanticTemplate, blocks: $0.blocks.map { $0.renderingSpeakers(names) },
+        if let charts = $0.charts {
+          return MeetingSkeleton(semanticTemplate: $0.semanticTemplate, charts: charts.map {
+            .init(topic: $0.topic, visualization: $0.visualization?.renderingSpeakers(names),
+              fallback: $0.fallback.map(render), relationAnchors: $0.relationAnchors)
+          }, fallbackPoints: $0.fallbackPoints.map(anchored))
+        }
+        return MeetingSkeleton(semanticTemplate: $0.semanticTemplate, blocks: $0.blocks.map { $0.renderingSpeakers(names) },
           fallbackPoints: $0.fallbackPoints.map(anchored))
       },
       unknownProperNouns: unknownProperNouns, speakerSuggestions: speakerSuggestions)

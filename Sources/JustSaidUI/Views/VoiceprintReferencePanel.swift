@@ -69,7 +69,7 @@ struct VoiceprintReferenceSummary {
       verdict = "还没有启用的已登记声音。"
     case .noSpeech:
       lists = false
-      verdict = "清楚的语音不够，无法比对。"
+      verdict = "挑不出能用的片段，无法比对。"
     }
     if case .noSpeech = reference.status { counted = true } else { counted = lists }
     usable = reference.usable
@@ -180,7 +180,7 @@ struct VoiceprintReferencePanel: View {
           }
         }
         if summary.counted {
-          Button(showsDetails ? "收起详情" : "详情") { showsDetails.toggle() }
+          Button(showsDetails ? "收起相似度" : "查看相似度") { showsDetails.toggle() }
             .buttonStyle(.v1Quiet)
             .padding(.leading, -Tokens.V1.Space.sm)
             .runtimeAccessibilityIdentifier("voiceprint.reference.details")
@@ -202,7 +202,7 @@ struct VoiceprintReferencePanel: View {
   /// 段数与前三位一样大小、一样颜色，不把第一位突出成推荐。
   @ViewBuilder private func details(_ summary: VoiceprintReferenceSummary) -> some View {
     HStack(spacing: Tokens.V1.Space.xs) {
-      Text("可用 \(summary.usable)/\(summary.total) 段")
+      Text("听了 \(summary.total) 段，\(summary.usable) 段可用")
         .runtimeAccessibilityIdentifier("voiceprint.reference.usable")
       Spacer(minLength: Tokens.V1.Space.xs)
       if !summary.rows.isEmpty {

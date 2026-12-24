@@ -8,6 +8,7 @@ package struct MeetingFocusBatch: Sendable {
   private let initialPolicy: ExclusionPolicy
   private let contextItems: [MeetingFocus]
   private let quotes: [FocusQuote]
+  package var quoteCount: Int { quotes.count }
   private let allowed: [Set<FocusQuote>]
   /// 原话所在的转写行。声道供本地显示，说话人标签也从这里取，都不进 `FocusQuote`，编号变化不算新原话。
   private let rows: [FocusQuote: TranscriptSegment]
@@ -151,13 +152,14 @@ package struct MeetingFocusBatch: Sendable {
     let updates: [Update]
   }
 
-  private func decode(_ text: String) throws -> [MeetingFocus] {
+  private func decode(_ text: String) throws -> (items: [MeetingFocus], blocks: SummaryBlockStatistics) {
+    var statistics = SummaryBlockStatistics()
     guard let result = LLMResponseJSON.lastMatch(in: text, decode: {
       try? JSONDecoder().decode(Result.self, from: $0)
     }), result.updates.map(\.id).sorted() == Array(items.indices) else {
       throw CocoaError(.coderInvalidValue)
     }
-    return result.updates.map { update in
+    let updated = result.updates.map { update in
       var item = items[update.id]
       let allowed = allowed[update.id]
       let applier = SummaryBlockApplier(
@@ -168,12 +170,12 @@ package struct MeetingFocusBatch: Sendable {
           })
         },
         visualization: { wire, previous in
-          let normalization = SummaryVisualizationNormalizer.make(wire, previous: previous)
-          return normalization.rejectedByContract ? nil : normalization.visualization
+          SummaryVisualizationNormalizer.make(wire, previous: previous)
         })
       // 修改落在完整的块上：被闲聊追标隐藏的块没发给模型、没有编号，原样保留，撤销追标后恢复显示。
       let base = item.blocks ?? item.seededBlocks { rows[$0]?.source ?? .others }
       let applied = applier.apply(update.edits, to: base, references: references[update.id])
+      statistics.add(applied.statistics)
       let produced = Set(applied.produced.values)
       let blocks = applied.blocks.map { produced.contains($0.id) ? plainUncitedSpeakers($0) : $0 }
       // 本轮没有有效修改时保持原样，旧格式视角也不因此改写成块。
@@ -185,6 +187,7 @@ package struct MeetingFocusBatch: Sendable {
       }
       return item
     }
+    return (updated, statistics)
   }
 
   /// 写到的编号不在这一块引用的原话里，就存成普通编号，以后不套昵称。改口前的原说法有自己的依据，不动。
@@ -201,7 +204,7 @@ package struct MeetingFocusBatch: Sendable {
     return SummaryBlock(
       id: block.id, group: block.group.map { MeetingTranscriptSnapshot.renderSpeakerReferences($0, names: kept) },
       content: content, source: block.source, revision: block.revision, inferred: block.inferred,
-      annotations: block.annotations, disagreement: block.disagreement)
+      annotations: block.annotations, disagreement: block.disagreement, grounds: block.grounds)
   }
 
   private struct AdmissionFailure: Error {
@@ -267,6 +270,12 @@ package struct MeetingFocusBatch: Sendable {
     try MeetingIdentity.verify(directory: paths.directory, expected: meetingID)
     MeetingQAService.recordUsage(response, webAttached: false, client: client, store: store, paths: paths)
     try Task.checkCancellation()
-    return try decode(response.text)
+    let result = try decode(response.text)
+    var fields = DiagnosticEventFields(
+      family: "summary", role: context.role, purpose: "focus", origin: context.origin,
+      meetingHash: context.meetingHash, providerID: client.configuration.providerID, model: client.configuration.model)
+    fields.summaryBlocks = result.blocks.diagnostic()
+    diagnostics.append(event: "summary.blocks", source: "MeetingFocusBatch", fields: fields)
+    return result.items
   }
 }

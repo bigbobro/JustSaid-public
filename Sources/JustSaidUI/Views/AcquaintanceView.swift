@@ -23,6 +23,7 @@ package struct RememberVoiceToggle: View {
       if !audioAvailable || selected {
         Text(audioAvailable ? "保存前请确认对方知情。" : "录音已删除，无法记住声音。")
           .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink2)
+          .runtimeAccessibilityIdentifier("voiceprint.remember.note")
       }
     }
   }
@@ -57,7 +58,8 @@ struct AcquaintanceView: View {
   @State private var playbackID: UUID?
   @State private var save: Task<Void, Never>?
   @State private var message: String?
-  @State private var saved = false
+  /// 勾自动去掉以后，说明结果的那句留着，到重新勾上为止。
+  @State private var keepsMessage = false
   @Environment(\.voiceprintTrialBusy) private var busy
   #if DEBUG
     @Environment(\.voiceprintReferenceVerification) private var referenceVerification
@@ -79,9 +81,9 @@ struct AcquaintanceView: View {
     .task(id: taskKey) {
       stop()
       source = nil
-      if !saved { message = nil }
+      if !keepsMessage { message = nil }
       guard selected, let fingerprint = item.transcriptFingerprint else { return }
-      saved = false
+      keepsMessage = false
       message = nil
       guard !busy else { return }
       screening = true
@@ -101,7 +103,7 @@ struct AcquaintanceView: View {
         snapshot = state
         source = preview
       } catch {
-        if !Task.isCancelled { message = Self.screeningFailure(error) }
+        if !Task.isCancelled { finish(Self.screeningFailure(error)) }
       }
     }
     .onDisappear {
@@ -160,7 +162,10 @@ struct AcquaintanceView: View {
     }
     Group {
       if selected, screening { Text("正在挑选可听的片段…") }
-      if let message { Text(message).fixedSize(horizontal: false, vertical: true) }
+      if let message {
+        Text(message).fixedSize(horizontal: false, vertical: true)
+          .runtimeAccessibilityIdentifier("voiceprint.remember.message", probeLabel: message)
+      }
     }
     .font(Tokens.V1.Text.meta.font)
     .foregroundStyle(Tokens.V1.Color.ink2)
@@ -233,11 +238,16 @@ struct AcquaintanceView: View {
         let engine = try await extractor()
         _ = try await source.confirm(nickname: nickname, addingTo: id, meetings: meetings,
           store: store, engine: engine)
-        saved = true
-        selected = false
-        message = "已记住声音。"
-      } catch { if !Task.isCancelled { message = "未保存，请换一场录音。" } }
+        finish("已记住声音。")
+      } catch { if !Task.isCancelled { finish("没记住，请重新勾选再试。") } }
     }
+  }
+
+  /// 记住了或没记住，都去掉勾，只留一句结果。
+  private func finish(_ result: String) {
+    keepsMessage = true
+    message = result
+    selected = false
   }
 
   private func extractor() async throws -> VoiceprintExtractor {
@@ -357,7 +367,7 @@ extension AcquaintanceView {
     let engine: VoiceprintExtractor
     do { engine = try await extractor() } catch { throw TrialFailure.model }
     try Task.checkCancellation()
-    return (try await preview.reference(meetings: meetings, store: store, engine: engine), preview)
+    return try await preview.reference(meetings: meetings, store: store, engine: engine)
   }
 
   /// 只认当前展示的那一次查询：令牌与匹配 ID 都要相同，否则旧点击直接忽略（第 17 行）。
@@ -408,11 +418,14 @@ extension AcquaintanceView {
 
   private static func referenceFailure(_ error: Error) -> String {
     if error is TrialFailure { return "本机声音模型不可用，请到设置里下载。" }
+    if case .noLongSpeech? = error as? AcquaintanceEnrollment.Refusal {
+      return "没有一段够长的单独说话，无法比对。"
+    }
     if let failure = error as? VoiceprintStore.Error {
       switch failure {
-      case .insufficient: return "这个编号没有足够长的清楚片段，无法比对。"
       case .stale: return "内容已变化，请重试。"
       case .invalid: return "本机声音档案需要修复。"
+      case .insufficient: break
       }
     }
     if case .audioDeleted? = error as? MeetingStoreError { return "录音已删除，无法比对。" }
@@ -421,14 +434,15 @@ extension AcquaintanceView {
 
   private static func screeningFailure(_ error: Error) -> String {
     if error is TrialFailure { return "本机声音模型不可用，请到设置里下载。" }
-    if let failure = error as? VoiceprintFailure, failure == .inconsistent {
-      return "这些片段不像同一个人，请换一场。"
-    }
-    if let failure = error as? VoiceprintStore.Error, failure == .insufficient {
-      return "能用的片段不够，请换一场。"
+    if let refusal = error as? AcquaintanceEnrollment.Refusal {
+      switch refusal {
+      case .noLongSpeech: return "没记住：没有一段够长的单独说话。换一场会再试。"
+      case .unclear: return "没记住：挑不出能用的片段，可能有杂音或别人插话。换一场会再试。"
+      case .mixed: return "没记住：这个编号里可能混了几个人。换一场会再试。"
+      }
     }
     if case .audioDeleted? = error as? MeetingStoreError { return "录音已删除，无法记住声音。" }
-    return "这场录音不够清楚，请换一场。"
+    return "没记住，请稍后再试。"
   }
 }
 

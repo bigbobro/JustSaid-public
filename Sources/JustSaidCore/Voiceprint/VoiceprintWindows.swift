@@ -4,12 +4,6 @@ struct VoiceprintWindow: Equatable, Sendable {
   let number: Int
   let seconds: Range<Double>
 
-  /// 只为用户主动勾选的编号准备试听。确认和质量检查之前不写档案。
-  static func previews(for number: Int, in windows: [Self]) -> [Self] {
-    let choices = windows.filter { $0.number == number }
-    guard choices.count > 3 else { return choices }
-    return [choices[0], choices[choices.count / 2], choices[choices.count - 1]]
-  }
 }
 
 extension SpeakerTimeline {

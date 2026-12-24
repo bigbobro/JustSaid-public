@@ -125,7 +125,7 @@ extension MeetingLibraryModel {
       item.transcriptFingerprint == suspended.item.transcriptFingerprint
     else {
       clearSpeakerReview()
-      speakerNameError = "内容已更新，请重新核对发言人"
+      speakerNameError = Self.staleSpeakerNotice
       return
     }
     speakerReviewItem = speakerReviewLabel == nil ? nil : item
@@ -489,7 +489,9 @@ extension MeetingLibraryModel {
     )
   }
 
-  func document(for item: MeetingLibraryItem, tab: MeetingDetailTab) -> MeetingDocument {
+  func document(
+    for item: MeetingLibraryItem, tab: MeetingDetailTab, showsTranscriptionAction: Bool = false
+  ) -> MeetingDocument {
     let artifacts = artifacts(for: item)
     switch tab {
     case .onePage:
@@ -505,7 +507,7 @@ extension MeetingLibraryModel {
             document: $0
           )
         },
-        emptyHint: "这场会的结构会在中文版纪要生成后出现；拿不准会议骨架时会直接显示要点列表。"
+        emptyHint: "中文版纪要生成后，这里会显示图表或要点。"
       )
     case .minutes:
       let snapshot = artifactCache[item.id]?.transcript
@@ -579,7 +581,7 @@ extension MeetingLibraryModel {
             to: $0
           )
         },
-        emptyHint: transcriptEmptyHint(for: item)
+        emptyHint: transcriptEmptyHint(for: item, showsAction: showsTranscriptionAction)
       )
     case .inMeeting:
       let selectedSnapshot =
@@ -599,13 +601,12 @@ extension MeetingLibraryModel {
       }
       return MeetingDocument(
         body: parts.isEmpty ? nil : parts.joined(separator: "\n\n"),
-        emptyHint: "这场会议没有会中记录。"
+        emptyHint: item.hasMeetingQA ? "没有可复制的内容，复制不带问答。" : "这场会议没有会中记录。"
       )
     }
   }
 
-  /// 定稿锁的提示语对两版独立(design.md D3):`commitFormalMinutes` 与 `commitEnglishMinutes`
-  /// 各自检查 `finalized`,所以「为什么这一版没有」的答案也必须分版本说,不能共用一句话。
+  /// 中英文纪要落盘时各自检查定稿状态，缺少正文的原因也分版本说明。
   private func chineseMinutesEmptyHint(for item: MeetingLibraryItem) -> String {
     if item.finalized {
       return "这场会议已定稿，中文版纪要不会再被自动生成覆盖；当前目录里没有中文版正文。"
@@ -819,8 +820,7 @@ extension MeetingLibraryModel {
       return "这场会议已定稿，英文版纪要(minutes-en.md)不会再被自动生成覆盖。"
     }
     if item.englishMinutesPartialFailure != nil {
-      return "英文版纪要上次未生成，请查看上方处理建议。"
-        + (retriesEnglishInline(for: item) ? "单独重试英文版不会重新精转。" : "")
+      return retriesEnglishInline(for: item) ? "单独重试英文版不会重新精转。" : ""
     }
     return item.status == .failed
       ? failedMinutesHint(for: item)

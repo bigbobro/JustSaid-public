@@ -4,7 +4,10 @@ import SwiftUI
 /// 会中慢路话题和个人视角共用的有序块列表。一句话沿用要点行，图形沿用七种表达，
 /// 组标题用段落小标题。见设计系统 README「会中原生块」。
 struct SummaryBlocksView: View {
+  @Environment(\.figureReading) private var reading
   @Environment(\.liveReferenceNames) private var names
+  @Environment(\.savedNotes) private var savedNotes
+  @State private var columnWidth: CGFloat = 0
   let blocks: [SummaryBlock]
   let fontSize: CGFloat
   var textColor: Color = Tokens.V1.Color.content
@@ -14,7 +17,19 @@ struct SummaryBlocksView: View {
   var hiddenChart: Int? = nil
   var onSaveSourceAsNote: ((SummarySourceReference) -> Void)? = nil
   let onJumpToTranscript: (TimeInterval) -> Void
-  var onExcludeBulletAnchor: ((TimeInterval) -> Void)? = nil
+  var onExcludeBullet: ((UUID) -> Void)? = nil
+  /// 这一块存进补充记录写成什么。只有个人视角给，话题里不能存。
+  var note: ((SummaryBlock) -> SavedNote?)? = nil
+
+  private func chartSpacing(_ index: Int) -> CGFloat {
+    guard index > 0 else { return 0 }
+    let previous = blocks[index - 1]
+    if previous.visualization != nil, previous.group == blocks[index].group,
+      let reading, !reading.wrappedValue.expanded(previous.id), !reading.wrappedValue.expanded(blocks[index].id) {
+      return Tokens.V1.Space.xs - Tokens.V1.Space.sm
+    }
+    return Tokens.V1.Space.md - Tokens.V1.Space.sm
+  }
 
   var body: some View {
     let charts = Dictionary(
@@ -35,26 +50,36 @@ struct SummaryBlocksView: View {
             textColor: textColor, isSourceOpen: openSourceID == block.id,
             onToggleSource: { openSourceID = openSourceID == block.id ? nil : block.id },
             onSaveSourceAsNote: onSaveSourceAsNote, onJumpToTranscript: onJumpToTranscript,
-            onExcludeBulletAnchor: onExcludeBulletAnchor)
+            onExcludeBullet: onExcludeBullet)
             .frame(maxWidth: textMeasure, alignment: .leading)
             .runtimeAccessibilityIdentifier("summary.block.\(block.id)")
+            .readingRow(block.id, enabled: reading != nil)
+            .savableAsNote(note?(block), in: savedNotes, identifier: "focus.save.\(block.id)")
         } else if let chart = block.visualization, charts[block.id] != hiddenChart {
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-            chart.makeView(onJumpToTranscript: onJumpToTranscript)
-            if let source = block.source {
-              ChartSourceLine(
+          chart.makeView(onJumpToTranscript: onJumpToTranscript)
+            .environment(\.figureSource, block.source.map { source in
+              AnyView(ChartSourceLine(
                 id: block.id, source: source, openSourceID: $openSourceID,
-                onSaveSourceAsNote: onSaveSourceAsNote, onJumpToTranscript: onJumpToTranscript)
-            }
-          }
-          .runtimeAccessibilityIdentifier("summary.block.\(block.id)")
+                onSaveSourceAsNote: onSaveSourceAsNote, onJumpToTranscript: onJumpToTranscript))
+            })
+            .environment(\.figureSourceAction, block.source == nil ? nil : {
+              openSourceID = openSourceID == block.id ? nil : block.id
+            })
+            .liveChart(block.id, reading: reading)
+            .runtimeAccessibilityIdentifier("summary.block.\(block.id)")
+            .padding(.top, chartSpacing(index))
+            .padding(.bottom, index + 1 < blocks.count && blocks[index + 1].visualization == nil ? Tokens.V1.Space.s2xs : 0)
+            .savableAsNote(note?(block), in: savedNotes, identifier: "focus.save.\(block.id)")
         }
       }
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { columnWidth = $0 }
+    .environment(\.figureColumnWidth, max(0, columnWidth - 2 * Tokens.V1.Space.md))
   }
 }
 
-/// 图下一行的原话时码，点开同一个原话弹层。
+/// 图标题行的原话时码，点开同一个原话弹层。
 private struct ChartSourceLine: View {
   let id: UUID
   let source: SummarySourceReference

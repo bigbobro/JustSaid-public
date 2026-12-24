@@ -33,7 +33,7 @@ https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
 - **Covered when someone calls your name.** If someone says your name, a floating window alerts you and shows what the conversation is about.
 - **Promises don't get lost.** Commitments and to-dos mentioned in the meeting are captured with owner and deadline, then land in My To-dos, where you can sort them on an Eisenhower matrix.
 - **Reminds you when a call starts.** When a meeting app starts a call, a prompt appears at the top of the screen; one click starts recording. Recordings started this way capture only that meeting app's audio by default.
-- **Minutes on one page.** After the meeting, the live transcript is turned into the full transcript on your Mac, without uploading the recording; then your model writes the minutes and action items. Bring your own API key, or use your ChatGPT subscription. If you want, you can send the recording to your own cloud speech-recognition service for a second pass instead.
+- **Minutes on one page.** After the meeting, the live transcript is turned into the full transcript on your Mac, without uploading the recording; then your model writes the minutes and action items. Bring your own API key, or use your ChatGPT subscription. If you want, you can send the recording to your own cloud speech-recognition service for a second pass instead. If the job is queued, the meeting page shows how long you’ve been waiting.
 
 <table>
   <tr>
@@ -81,7 +81,7 @@ No cloud accounts or keys are bundled. Live transcription and the post-meeting t
 | Cloud transcription (optional) | Credentials for Volcengine Doubao recording-file recognition, plus your own Cloudflare R2 bucket for temporary audio transfer |
 | Fast and slow live summaries | An OpenAI-compatible chat model service (API endpoint, model name, API key), or sign in with your ChatGPT subscription |
 | Minutes | Same as above. Choose a channel, model and reasoning level for each role. |
-| Live Q&A and Focus (optional) | Both use the Q&A model. It follows the slow summary model by default and can be configured separately. |
+| Live and post-meeting Q&A, Focus (optional) | All three use the Q&A model. It defaults to the slow summary model. You can choose a different model for Q&A and Focus. |
 
 **Using your ChatGPT subscription:** in 模型与服务, click 新建渠道 (New Channel), choose ChatGPT 计划用量 (ChatGPT plan usage) as the provider, click 保存 (Save) at the bottom right, then click Continue with ChatGPT to sign in in your browser and pick a model for each role. Summaries and minutes count against your ChatGPT plan; cloud transcription still uses the recognition service above.
 
@@ -97,9 +97,9 @@ If you use cloud transcription, step-by-step guides (in Chinese) for Doubao reco
 | Voice recognition (experimental) | Your Mac | Enrollment is optional. Voice profiles and matching stay on this Mac. The enrollment reading is not saved. |
 | Echo cancellation | Your Mac | Applied live and again after the meeting; the original recording is kept |
 | Meeting files | Your Mac, `~/JustSaid/meetings` | Audio, transcripts, minutes and notes, one folder per meeting; back up or delete freely |
-| Live summaries and minutes | Your model service or ChatGPT | Transcript text is sent |
-| Live Q&A (optional) | Your Q&A model | Questions can draw on this transcript, its topics, your notes, recent exchanges and past minutes from the same project. Supported services can search the web when explicitly asked. |
-| Focus (optional) | The same Q&A model | Once you confirm, the model receives your question, transcript excerpts from this meeting and earlier findings in batches. Focus does not search the web. Catching up can incur charges even during silence. Records stay in the local meeting folder and are excluded from meeting packages exported by the app. |
+| Live summaries and minutes | Your model service or ChatGPT | The model receives transcript text. It also uses your saved notes when writing minutes. |
+| Live and post-meeting Q&A (optional) | Your Q&A model | The model receives your question and transcript text. It may also receive topics, saved notes, up to five recent exchanges and earlier minutes from the same project. Post-meeting questions skip excluded passages. Content you saved as a note may still be sent with your notes. Supported services can search the web when explicitly asked. |
+| Focus (optional) | The same Q&A model | Once you confirm, the model receives your question, transcript excerpts from this meeting and earlier findings in batches. Focus does not search the web. Catching up can incur charges even during silence. |
 | Cloud transcription (optional) | Your R2 bucket and recognition service | The recording is uploaded temporarily and JustSaid deletes the transfer copy when recognition ends. If transcription is interrupted, the copy is deleted once its read link expires, about a day later. If deletion fails, the meeting still completes, the meeting page shows a notice, and the app retries at launch, after you save storage settings and periodically while running. The R2 guide shows how to add a 3-day lifecycle rule to the bucket as a backstop |
 | API keys and ChatGPT sign-in | Your Mac's keychain | Stored separately |
 | Update checks | This repository's public update feed | No meeting content or system information is sent |
@@ -110,11 +110,13 @@ Recordings started from a meeting prompt capture only that meeting app's system 
 <summary>More features</summary>
 
 - **Name-call alerts.** Add your name or nicknames in Settings → 点名提醒 (Name alerts); alerts work only while recording. They reuse live transcription, so they lag a few seconds and can miss a name. The floating display can dock to an edge, float as a small window, or stay off; the strong alert shows the name with a 知道了 (Got it) button even when the floating display is off. The 点名 button in the left sidebar pauses or resumes alerts.
-- **Notes and highlights.** Add your own notes next to the transcript, or mark the current moment with a shortcut.
+- **Notes and highlights.** Add a note or mark the current moment with a shortcut. You can delete individual notes during or after the meeting and undo a deletion within 10 seconds.
+- **Share an answer or Focus finding.** Choose 存为补充记录 (Save as a note) on the item. It will appear in the exported meeting package and the model can use it the next time you generate minutes. Other Q&A and Focus entries stay in the meeting folder and are left out of the export.
 - **Off-the-record.** During a recording, click 闲聊 (Small talk) next to the 实时转写 (Live transcript) heading or press `⌥⌘X` to start, and again to stop. That stretch is still recorded and transcribed but left out of the minutes. You can also exclude passages later in the full transcript.
 - **Speaker naming.** Once the post-meeting transcript is ready, the app suggests who is who from the conversation (introductions, people being addressed by name), with the quote as evidence. Text suggestions change names only when you accept them.
 - **On-device voice recognition (experimental).** Download the voice model under 模型与服务 → 会中速记. Read a sentence in 声纹管理 to enroll yourself for imported recordings. You can also enroll other speakers during transcript review. Automatic names can be wrong. You can correct them, pause recognition or remove a profile.
-- **Three meeting tabs.** 这场会 (This meeting) shows the key points and minutes on one page, where you can tick off to-dos and jump back to the quote; 完整转写 (Full transcript) is for checking speakers; 会中记录 (Live record) keeps the live notes next to your own notes.
+- **Three meeting tabs.** Read minutes, check off to-dos and jump to quotes in 这场会 (This meeting). Check speakers in 完整转写 (Full transcript). Revisit live summaries, notes, Q&A and Focus findings in 会中记录 (Live record).
+- **Ask a follow-up after the meeting.** Once the full transcript is ready, click 问这一场 (Ask about this meeting) on the meeting page or press `⌘J`. Reviewing past answers is free. Each new question uses your chosen Q&A model and may incur charges.
 - **Meeting library.** Chronological, with full-text search, client and project grouping, and meeting package export.
 - **Import recordings.** Drop existing audio or video files (mp3, m4a, wav and more) anywhere in the main area of the home screen, choose on-device or cloud transcription, then generate minutes.
 - **My To-dos.** Add items by hand or confirm candidates from a meeting; filter by smart views (today, overdue, incomplete) or by client and project, and switch between a list and the four-quadrant matrix.

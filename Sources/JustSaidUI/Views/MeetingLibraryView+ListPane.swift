@@ -262,8 +262,6 @@ extension MeetingLibraryView {
         }
       }
     )
-    // 滚到底时最后一行不压在导出回执下面。
-    .contentMargins(.bottom, V1ReceiptMetrics.listBottomRoom, for: .scrollContent)
     .listStyle(.plain)
     .scrollContentBackground(.hidden)
     .environment(\.defaultMinListRowHeight, Tokens.V1.Size.libraryRow)

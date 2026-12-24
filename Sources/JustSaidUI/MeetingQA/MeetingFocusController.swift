@@ -17,7 +17,7 @@ final class MeetingFocusController: ObservableObject {
   @Published private(set) var policy = ExclusionPolicy.none
 
   var items: [MeetingFocus] {
-    guard !policy.normalizedRanges.isEmpty else { return originals }
+    guard policy.hidesContent else { return originals }
     return originals.map { $0.visible(under: policy) }
   }
 

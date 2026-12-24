@@ -254,7 +254,7 @@ public final class RecordingSession: ObservableObject {
     didSet {
       reconcileMicrophoneInput()
       guard VoiceprintMode.current.includesAcquaintances else { return }
-      LiveVoiceprintReview.recordingChanged(phase.isBusy)
+      LiveVoiceprintReview.shared.recordingChanged(phase.isBusy)
       if phase == .stopping || phase == .failed || phase == .idle {
         voiceprintSession?.finish()
         voiceprintSession = nil

@@ -23,12 +23,14 @@ public struct MeetingRecap: Equatable, Sendable {
   public struct Topic: Identifiable, Equatable, Sendable {
     public let id: Int
     public let title: String
+    public let chartIndices: [Int]
     public let items: [Item]
     public let withdrawn: [Item]
   }
 
   public let document: MeetingMinutesDocument
   public let topics: [Topic]
+  public let unassignedCharts: [Int]
   public let unassigned: [Item]
   public let items: [Item]
   public let actions: [SummaryActionItem]
@@ -56,17 +58,57 @@ public struct MeetingRecap: Equatable, Sendable {
     withdrawn = history
     actions = distinctActions.filter { !removed.contains(.action($0.id)) }
 
+    let charts = document.skeleton?.charts ?? []
+    let grouped = Dictionary(grouping: charts.indices) { charts[$0].topic }
     var assigned = Set<Item>()
     topics = titles.indices.compactMap { index in
-      guard !titles[index].isEmpty, let references = byTopic[index] else { return nil }
-      let members = Set(references)
+      guard !titles[index].isEmpty else { return nil }
+      let indices = grouped[index] ?? []
+      let members = Set(byTopic[index] ?? [])
       let active = current.filter(members.contains)
       let past = history.filter(members.contains)
-      guard !active.isEmpty || !past.isEmpty else { return nil }
+      guard !active.isEmpty || !past.isEmpty || !indices.isEmpty else { return nil }
       assigned.formUnion(active)
-      return Topic(id: index, title: titles[index], items: active, withdrawn: past)
+      return Topic(id: index, title: titles[index], chartIndices: indices, items: active, withdrawn: past)
     }
+    let placed = Set(topics.flatMap(\.chartIndices))
+    unassignedCharts = charts.indices.filter { !placed.contains($0) }
     unassigned = current.filter { !assigned.contains($0) }
+  }
+
+  /// 生成和同版核对都按原始下标取讨论，避免过滤撤回项后关联错位。
+  package var chartDiscussionLines: [String]? {
+    guard let charts = document.skeleton?.charts, !charts.isEmpty else { return nil }
+    var lines: [String] = []
+    func appendDiscussion(_ title: String?, _ indices: [Int], _ items: [MeetingRecap.Item]) {
+      let points = items.compactMap { item -> String? in
+        guard case .discussion(let index) = item else { return nil }
+        return document.keyDiscussions[index].text
+      }
+      guard !indices.isEmpty || !points.isEmpty else { return }
+      if let title { lines += ["### \(TextAssetSanitizer.sanitize(title))", ""] }
+      for index in indices {
+        let chart = charts[index]
+        if let visualization = chart.visualization {
+          lines += OnePagerMarkdownRenderer.minutesLines(visualization)
+        } else {
+          lines += chart.fallback.map { "- \(TextAssetSanitizer.sanitize($0))" }
+        }
+        lines.append("")
+      }
+      if !points.isEmpty { lines += points.map { "- \(TextAssetSanitizer.sanitize($0))" } + [""] }
+    }
+    for topic in topics {
+      appendDiscussion(topic.title, topic.chartIndices, topic.items)
+    }
+    appendDiscussion(topics.isEmpty ? nil : "其他", unassignedCharts, unassigned)
+    if lines.last == "" { lines.removeLast() }
+    return lines.map(Self.singleLine)
+  }
+
+  /// 每个 Markdown 条目只占一行，生成和同版核对时使用同一份投影。
+  package static func singleLine(_ text: String) -> String {
+    text.replacingOccurrences(of: #"\h*(?:\R\h*)+"#, with: " ", options: .regularExpression)
   }
 
   /// Only old documents without explicit links may fall back to a unique exact title.

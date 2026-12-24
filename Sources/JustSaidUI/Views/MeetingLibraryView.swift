@@ -44,6 +44,19 @@ public struct MeetingLibraryView: View {
 
   func notices(at place: LibraryNoticePlace) -> AnyView? { makeNotices?(place) }
 
+  func meetingTrail(_ trail: Binding<[MeetingTrailStop]>) -> Self {
+    var page = self
+    page.trail = trail
+    return page
+  }
+
+  /// 会后能把回答和判断存进补充记录。
+  func savesNotes(with controller: NotesController) -> Self {
+    var page = self
+    page.notesController = controller
+    return page
+  }
+
   @StateObject var model: MeetingLibraryModel
   @Binding private var retainedSelectedMeetingID: String?
   @Binding private var retainedSelectedTab: MeetingDetailTab
@@ -72,6 +85,16 @@ public struct MeetingLibraryView: View {
   @State var showsMeetingPage: Bool
   @State var focusArchive: MeetingFocusArchive?
   @State var unreadableFocusMeeting: UUID?
+  @Environment(\.llmRecoveryServices) var qaServices
+  @AppStorage(MeetingQASettings.defaultsKey) var questionsEnabled = MeetingQASettings.enabledByDefault
+  @State var questionController: MeetingQAController?
+  @State var qaRevision = 0
+  @State var archivedQA: ArchivedMeetingQA?
+  /// 眼前这场的「存为补充记录」。写入都经 `notesController`，它知道哪场正在录；没给就不出入口。
+  @State var savedNotes: SavedNotes?
+  private(set) var notesController: NotesController?
+  /// 从问答来源一场接一场点开的。放在协调者那边，去设置、词典回来整页重建也还在。
+  private(set) var trail: Binding<[MeetingTrailStop]> = .constant([])
   let onMeetingPageChange: ((URL?) -> Void)?
   @State var isTranscriptSearchPresented = false
   @State var transcriptSearchQuery = ""
@@ -92,6 +115,7 @@ public struct MeetingLibraryView: View {
   @State var librarySearchSpeakerFilter: String?
   /// 鼠标点选与删除邻近选中保留列表位置;键盘 / 回程仍同步滚动。
   @State var suppressNextSelectionScroll = false
+  @State private var positionBeforeFiltering: String?
   /// 完整转写的右栏正在看核对还是行动清单。
   @State var transcriptRail = TranscriptRailState()
   @State var processingInfoMeeting: MeetingLibraryItem?
@@ -301,6 +325,10 @@ public struct MeetingLibraryView: View {
         }
       }
       .onDisappear {
+        // 父视图可能先于昵称框离开。清掉转写缓存后，失焦保存就拿不到编辑时的指纹了。
+        if let item = model.selectedItem {
+          commitSpeakerDraft(model.speakerReviewLabel ?? transcriptRail.defaultLabel, of: item)
+        }
         model.readingMemory = nil
         returnTrailTask?.cancel()
         model.cancelViewScopedWork()
@@ -327,6 +355,10 @@ public struct MeetingLibraryView: View {
         retainedTabScrollOffsets = [:]
         closeTranscriptSearch()
         isShowingChapterDirectory = false
+      }
+      .onChange(of: model.missingSelectionID) { _, missing in
+        guard showsMeetingPage, let missing else { return }
+        leaveMeetingPage(from: missing)
       }
       .onChange(of: model.importLandings) { _, _ in
         if !showsMeetingPage { showSelectedMeetingPage() }
@@ -367,6 +399,14 @@ public struct MeetingLibraryView: View {
           closeTranscriptSearch()
         }
         isShowingChapterDirectory = false
+      }
+      .onChange(of: hasPanelFilters) { _, filtered in
+        if filtered {
+          positionBeforeFiltering = retainedListScrollPosition
+        } else if let positionBeforeFiltering {
+          retainedListScrollPosition = positionBeforeFiltering
+          self.positionBeforeFiltering = nil
+        }
       }
       .onChange(of: model.visibleOrderedMeetings.map(\.id)) { oldIDs, meetingIDs in
         guard
@@ -474,8 +514,48 @@ public struct MeetingLibraryView: View {
   }
 
   /// 从哪来，回哪去。返回按钮、⌘[ 和 Esc 都走这里。
-  func leaveMeetingPage() {
-    if returnTarget == .library { returnToMeetingLibrary() } else { onReturn?(returnTarget) }
+  func leaveMeetingPage() { leaveMeetingPage(from: model.selectedID) }
+
+  private func leaveMeetingPage(from current: String?) {
+    if let stop = previousStop(from: current) {
+      returnToPreviousMeeting(stop)
+    } else if returnTarget == .library { returnToMeetingLibrary() } else { onReturn?(returnTarget) }
+  }
+
+  /// 点了问答来源里的往期会议，在这一页换成那场，记下从哪场来、当时滚到哪。
+  func openMeetingFromSource(_ item: MeetingLibraryItem) {
+    guard let current = model.selectedItem, current.id != item.id else { return }
+    var stops = trail.wrappedValue.last?.to == current.id ? trail.wrappedValue : []
+    stops.append(
+      MeetingTrailStop(
+        from: current.id, to: item.id,
+        bodyOffset: meetingPageMemory.offset(for: .inMeetingBody(current.id))?.wrappedValue ?? 0,
+        railOffset: meetingPageMemory.offset(for: .inMeetingRail(current.id))?.wrappedValue ?? 0,
+        headerAmount: meetingPageMemory.header.value))
+    openMeetingPage(item)
+    trail.wrappedValue = stops
+  }
+
+  /// 该退回哪一场。那场已经删了就往前找；都没有就去这场会原来的来处。
+  var previousStop: MeetingTrailStop? { previousStop(from: model.selectedID) }
+
+  private func previousStop(from current: String?) -> MeetingTrailStop? {
+    let stops = trail.wrappedValue
+    guard let last = stops.last, last.to == current else { return nil }
+    return stops.last { stop in model.meetings.contains { $0.id == stop.from } }
+  }
+
+  private func returnToPreviousMeeting(_ stop: MeetingTrailStop) {
+    guard let item = model.meetings.first(where: { $0.id == stop.from }) else { return }
+    let stops = trail.wrappedValue
+    guard let index = stops.lastIndex(of: stop) else { return }
+    openMeetingPage(item)
+    model.tab = .inMeeting
+    // 选场时各处的滚动位置刚清掉，新的那页还没画，现在放进去它一出现就停在那里。
+    meetingPageMemory.offset(for: .inMeetingBody(item.id))?.wrappedValue = stop.bodyOffset
+    meetingPageMemory.offset(for: .inMeetingRail(item.id))?.wrappedValue = stop.railOffset
+    meetingPageMemory.header.resume(stop.headerAmount)
+    trail.wrappedValue = Array(stops.prefix(index))
   }
 
   func returnToMeetingLibrary() {

@@ -103,7 +103,8 @@ struct MeetingFocusReader: View {
         }
         SummaryBlocksView(
           blocks: blocks, fontSize: textScale.size(Tokens.V1.Text.body.size),
-          openSourceID: $openSourceID, onJumpToTranscript: onJump)
+          openSourceID: $openSourceID, onJumpToTranscript: onJump,
+          note: { SavedNote(focus: item, block: $0) })
       } else {
         legacy
       }

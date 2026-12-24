@@ -4,6 +4,7 @@ import SwiftUI
 public struct TodoPageView: View {
   @ObservedObject var model: TodoPageModel
   @FocusState private var searchFocused: Bool
+  @State private var showsFileLocation = false
   var meetingStore: MeetingStore
   var deletedMeetings: TodoDeletedMeetingLedger
   var onOpenLibrary: () -> Void
@@ -158,13 +159,21 @@ public struct TodoPageView: View {
   private func middleHeader(sidebarVisible: Bool, width: CGFloat) -> some View {
     HStack(spacing: Tokens.V1.Space.sm) {
       HStack(spacing: Tokens.V1.Space.xs) {
+        if let filter = model.summaryFilter {
+          Text(filter)
+            .font(Tokens.V1.Text.title.font)
+            .foregroundStyle(Tokens.V1.Color.ink)
+            .lineLimit(1)
+            .help(filter)
+          Text("·").font(Tokens.V1.Text.title.font)
+        }
         Text(model.summaryText).font(Tokens.V1.Text.title.font).foregroundStyle(Tokens.V1.Color.ink)
           .fixedSize().allowsHitTesting(false)
           .accessibilityAddTraits(.isHeader)
           .runtimeAccessibilityIdentifier("todos.heading")
-        V1CountText(model.visibleItems.count).runtimeAccessibilityIdentifier("todos.count")
+        V1CountText(model.visibleItems.count).fixedSize().runtimeAccessibilityIdentifier("todos.count")
       }
-      .layoutPriority(1)
+      .layoutPriority(model.summaryFilter == nil ? 1 : 0)
       searchField
         .frame(minWidth: Self.searchMinWidth, maxWidth: Tokens.V1.Size.searchFieldWidth)
         .frame(maxWidth: .infinity, alignment: .trailing)
@@ -335,6 +344,7 @@ public struct TodoPageView: View {
         level: .warn, systemImage: "exclamationmark.triangle", text: TodoText.readFailureBanner
       ) {
         Button("重试") {
+          showsFileLocation = false
           model.usesDisk = true
           model.reloadSynchronously()
           refreshMeetingIndex()
@@ -345,14 +355,25 @@ public struct TodoPageView: View {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         Text(TodoText.readFailureDetail)
           .font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink)
-        TextField("待办文件", text: .constant(model.store.fileURL.path), axis: .vertical)
-          .textFieldStyle(.plain).font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3).disabled(true)
-          .fixedSize(horizontal: false, vertical: true)
-          .help(model.store.fileURL.path)
-          .runtimeAccessibilityIdentifier("todos.failure.path")
+        Button {
+          showsFileLocation.toggle()
+        } label: {
+          Label(showsFileLocation ? "收起文件位置" : "查看文件位置",
+            systemImage: showsFileLocation ? "chevron.down" : "chevron.right")
+        }
+        .buttonStyle(.v1Quiet)
+        .runtimeAccessibilityIdentifier("todos.failure.location")
+        if showsFileLocation {
+          TextField("待办文件", text: .constant(model.store.fileURL.path), axis: .vertical)
+            .textFieldStyle(.plain).font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3).disabled(true)
+            .fixedSize(horizontal: false, vertical: true)
+            .help(model.store.fileURL.path)
+            .runtimeAccessibilityIdentifier("todos.failure.path")
+        }
       }
       .runtimeAccessibilityIdentifier("todos.state.failed")
+      .onDisappear { showsFileLocation = false }
     }
     .padding(.top, Tokens.V1.Space.md)
   }
@@ -488,17 +509,25 @@ public struct TodoDestinationView: View {
     if let session = coordinator.todoSourceSession {
       MeetingLibraryView(
         meetingStore: coordinator.meetingStore,
-        focus: session.directory,
+        focus: coordinator.todoOpenedMeeting ?? session.directory,
         recordingSession: recordingSession,
         postMeetingTasks: coordinator.postMeetingTasks,
         dictionaryStore: dictionaryStore,
-        transcriptJumpSeconds: session.seconds,
+        onMeetingPageChange: { directory in
+          // 还是待办那场就不记：从设置回来照旧停在出处那句。
+          guard let directory, coordinator.todoOpenedMeeting != nil || directory != session.directory else { return }
+          coordinator.todoOpenedMeeting = directory
+        },
+        transcriptJumpSeconds: coordinator.todoOpenedMeeting == nil ? session.seconds : nil,
         returnTarget: .todos,
         onReturn: { coordinator.returnFromMeeting(to: $0) },
         deletedMeetingLedger: coordinator.deletedMeetings,
         todoPage: coordinator.todoPage,
         onShowTodos: { coordinator.showTodos() }
       )
+      .savesNotes(with: coordinator.notesController)
+      .meetingTrail(
+        Binding(get: { coordinator.meetingTrail }, set: { [coordinator] in coordinator.meetingTrail = $0 }))
       .environment(coordinator.tagRename)
       .id(session.directory.path)
     } else {

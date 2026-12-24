@@ -10,6 +10,7 @@ extension MeetingReturn {
     case .dictionary: "返回词典"
     case .cockpit: "返回会中"
     case .todos: "返回我的待办"
+    case .previousMeeting: "返回上一场会"
     }
   }
 
@@ -20,23 +21,33 @@ extension MeetingReturn {
     case .dictionary: "meeting.back-to-dictionary"
     case .cockpit: "meeting.back-to-cockpit"
     case .todos: "meeting.back-to-todos"
+    case .previousMeeting: "meeting.back-to-previous"
     }
   }
 }
 
 extension MeetingLibraryView {
+  /// 点不了时说为什么。
+  private func copyHelp(_ item: MeetingLibraryItem) -> String {
+    if model.tab == .transcript { return "复制整份应用人名和排除规则的转写，不受当前搜索或只看范围限制" }
+    let document = model.document(for: item, tab: model.tab)
+    if document.body != nil { return "复制当前页全文" }
+    return model.tab == .minutes && document.emptyHint.isEmpty ? "英文版纪要未生成" : document.emptyHint
+  }
+
   /// 只留一枚箭头。原来是「‹ 会议库」文字按钮,和会名抢同一行,而图标轨上「会议库」
   /// 本来就亮着——你在哪已经说过一遍了(owner 2026-09-20「感觉跟整个 app 不自然」)。
   /// 见 docs/design-system/README.md「往里走一层」。上一层是哪一页写在提示里。
   var meetingBackButton: some View {
-    Button(action: leaveMeetingPage) {
+    let target = previousStop == nil ? returnTarget : .previousMeeting
+    return Button(action: leaveMeetingPage) {
       Image(systemName: "chevron.left")
     }
     .buttonStyle(.v1Icon)
-    .help("\(returnTarget.actionTitle) ⌘[")
-    .accessibilityLabel(returnTarget.actionTitle)
+    .help("\(target.actionTitle) ⌘[")
+    .accessibilityLabel(target.actionTitle)
     .keyboardShortcut("[", modifiers: .command)
-    .runtimeAccessibilityIdentifier(returnTarget.buttonIdentifier)
+    .runtimeAccessibilityIdentifier(target.buttonIdentifier, probeLabel: target.actionTitle)
   }
 
   /// 返回箭头放在会名左边的页边距里，和红绿灯同一中线。
@@ -84,17 +95,6 @@ extension MeetingLibraryView {
       progressNotice {
         ProgressView().controlSize(.small)
         Text(model.transcriptionStatusLabel(for: item))
-        // 尾号是查云端精转用的，已经在写纪要时用不上。
-        if model.postMeetingTasks.liveMinutesDraft(for: item.paths.directory) == nil,
-          let requestIDSuffix = model.livePostMeetingRequestIDSuffix(for: item)
-        {
-          Text("任务 …\(requestIDSuffix)")
-            .font(Tokens.V1.Text.timecode.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .textSelection(.enabled)
-            .padding(.leading, Tokens.V1.Space.md - Tokens.V1.Space.xs)
-            .runtimeAccessibilityIdentifier("library.live-request-id")
-        }
       }
     } else if item.status == .processing || item.status == .recording {
       // 盘上是处理中或录制中、协调者还没接上实时阶段(如散会后的短暂空档):主按钮不画,
@@ -239,7 +239,7 @@ extension MeetingLibraryView {
   }
 
   /// 进度条:和中性提示条同一个形状(`paper-2` 底、`radius-md`、和正文列同宽),
-  /// 只是前面是转圈或时钟而不是图标;按钮和任务号跟在字后面，不推到行尾(ui-polish B-10)。
+  /// 只是前面是转圈或时钟而不是图标;按钮跟在字后面，不推到行尾(ui-polish B-10)。
   func progressNotice<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     HStack(spacing: Tokens.V1.Space.xs) {
       content()
@@ -325,6 +325,15 @@ extension MeetingLibraryView {
     model.localOfflineNotice(for: item) == nil ? model.postMeetingFailureAdvice(for: item) : nil
   }
 
+  func hasRoomForNextStep(_ columns: MeetingDetailColumns) -> Bool {
+    let yields = columns.mode == .form || columns.mode == .processing
+    return !yields || columns.bodyWidth >= MeetingHeaderMetrics.narrowBody
+  }
+
+  func showsTranscriptionAction(_ item: MeetingLibraryItem, columns: MeetingDetailColumns) -> Bool {
+    hasRoomForNextStep(columns) && !noticeOffersTranscription(item) && nextStep(item).transcription != nil
+  }
+
   /// 下一步单独摆在「复制本版纪要」左边：分页停在顶上时点不了就不画，它来去都不挪右边那两样。
   @ViewBuilder
   private func headerNextStep(_ item: MeetingLibraryItem, columns: MeetingDetailColumns) -> some View {
@@ -333,7 +342,7 @@ extension MeetingLibraryView {
     // 选段条的「不进纪要」是主按钮，这时也降成描边。
     let isSelecting =
       model.tab == .transcript && (model.isTranscriptBatchSelecting || model.transcriptSelection != nil)
-    if !yields || columns.bodyWidth >= MeetingHeaderMetrics.narrowBody {
+    if hasRoomForNextStep(columns) {
       headerNextStep(item, style: yields || isSelecting ? .v1Outline : .v1Primary)
         .fixedSize()
         .font(Tokens.V1.Text.label.font)
@@ -422,7 +431,7 @@ extension MeetingLibraryView {
           }
         }
         .disabled(model.document(for: item, tab: model.tab).body == nil)
-        .help(model.tab == .transcript ? "复制整份应用人名和排除规则的转写，不受当前搜索或只看范围限制" : "复制当前页全文")
+        .help(copyHelp(item))
         .runtimeAccessibilityIdentifier("library.copy-transcript")
       }
       Button("复制行动清单…") { requestActionsOutput(item) }
@@ -443,7 +452,10 @@ extension MeetingLibraryView {
     .accessibilityLabel("更多会议操作")
     .runtimeAccessibilityIdentifier("library.more")
     .popover(item: $processingInfoMeeting) { meeting in
-      MeetingProcessingInfoView(item: meeting)
+      MeetingProcessingInfoView(
+        item: meeting,
+        requestIDSuffix: model.postMeetingTasks.liveMinutesDraft(for: meeting.paths.directory) == nil
+          ? model.livePostMeetingRequestIDSuffix(for: meeting) : nil)
     }
   }
 
@@ -528,22 +540,32 @@ extension MeetingLibraryView {
   func pipelineStrip(_ item: MeetingLibraryItem) -> some View {
     let pipeline = model.pipelineState(for: item)
     return HStack(spacing: Tokens.V1.Space.xs) {
-      pipelineStep(
-        label: "转写",
-        key: "transcription",
-        progress: pipeline.transcription,
-        help: model.transcriptionStatusLabel(for: item)
-      )
-      pipelineChevron
-      pipelineStep(
-        label: "纪要",
-        key: "minutes",
-        progress: pipeline.minutes,
-        help: nil
-      )
+      if let block = model.transcriptionBlock(for: item) {
+        Text(block.text)
+      } else if pipeline.cannotTranscribe && pipeline.transcription == .notStarted {
+        Text("没有录音")
+      } else if pipeline.transcription == .notStarted && pipeline.minutes == .notStarted {
+        Text("转写和纪要未开始")
+      } else {
+        pipelineStep(
+          label: "转写",
+          key: "transcription",
+          progress: pipeline.transcription,
+          help: model.transcriptionStatusLabel(for: item)
+        )
+        pipelineChevron
+        pipelineStep(
+          label: "纪要",
+          key: "minutes",
+          progress: pipeline.minutes,
+          help: nil
+        )
+      }
       // 完整性那一格 2026-12-09 去掉(capture-source-exit 票 04 第二轮):带只说精转和纪要。
     }
     .accessibilityElement(children: .contain)
+    .font(Tokens.V1.Text.meta.font)
+    .foregroundStyle(Tokens.V1.Color.ink3)
     .runtimeAccessibilityIdentifier("library.detail.pipeline")
   }
 
@@ -554,8 +576,7 @@ extension MeetingLibraryView {
       .accessibilityHidden(true)
   }
 
-  /// 一格:README「状态字形」那四个字形(勾、环、感叹号、短横),字形 `color-ink-3`、字不上色
-  /// (ui-polish B-09)。原来只靠 4 点圆点和字的颜色分「没做、完成、失败」,含义只在悬停里。
+  /// 未开始写明状态，其他阶段沿用勾、环、感叹号。
   private func pipelineStep(
     label: String,
     key: String,
@@ -563,13 +584,11 @@ extension MeetingLibraryView {
     help: String?
   ) -> some View {
     HStack(spacing: Tokens.V1.Space.s3xs) {
-      Image(systemName: pipelineGlyph(progress).systemImage)
-        .font(.system(size: Tokens.V1.Text.meta.size))
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .accessibilityHidden(true)
-      Text(label)
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
+      if progress != .notStarted {
+        Image(systemName: pipelineGlyph(progress).systemImage)
+          .accessibilityHidden(true)
+      }
+      Text(progress == .notStarted ? "\(label)未开始" : label)
     }
     .accessibilityElement(children: .combine)
     .accessibilityLabel("\(label):\(pipelineStateLabel(progress))")
@@ -591,7 +610,7 @@ extension MeetingLibraryView {
     case .completed: return "完成"
     case .inProgress: return "进行中"
     case .failed: return "失败"
-    case .notStarted: return "未做"
+    case .notStarted: return "未开始"
     }
   }
 
@@ -838,8 +857,12 @@ private struct MeetingHeaderTitle: View {
 /// 模型事实只从这场会的用量快照读取，不以当前设置补齐历史空值。
 public struct MeetingProcessingInfoView: View {
   private let item: MeetingLibraryItem
+  private let requestIDSuffix: String?
 
-  public init(item: MeetingLibraryItem) { self.item = item }
+  public init(item: MeetingLibraryItem, requestIDSuffix: String? = nil) {
+    self.item = item
+    self.requestIDSuffix = requestIDSuffix
+  }
 
   public var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
@@ -850,6 +873,9 @@ public struct MeetingProcessingInfoView: View {
         .fixedSize(horizontal: false, vertical: true)
       // 会中速记(Pro 模式 PR-10):只读本场散会时写下的记录,之后改开关、重新精转都不变。
       modelRow("会中速记", value: item.liveTranscriberDisplayName, id: "library.live-asr-model")
+      if let requestIDSuffix {
+        modelRow("云端精转", value: "火山 · 任务 …\(requestIDSuffix)", id: "library.live-request-id")
+      }
       modelRow("转写", value: item.transcriptModelDisplayName, id: "library.asr-model")
       modelRow("纪要", value: item.minutesLLMModelName, id: "library.minutes-model")
     }

@@ -307,9 +307,14 @@ public final class TodoPageModel: ObservableObject {
     }
   }
 
+  var summaryFilter: String? {
+    isSearching || isShowingRecycleBin ? nil : selectedProject ?? selectedClient
+  }
+
   public var summaryText: String {
     if isSearching { return "搜索结果" }
     if isShowingRecycleBin { return "回收箱" }
+    if summaryFilter != nil && scope == .open { return "未完成" }
     return scope.title
   }
 

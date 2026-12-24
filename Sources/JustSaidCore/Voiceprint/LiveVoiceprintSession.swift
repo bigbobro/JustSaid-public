@@ -31,13 +31,15 @@ final class LiveVoiceprintSession {
   private let meetingID: UUID
   private let store: VoiceprintStore
   private let changed: @MainActor ([Int: String]) -> Void
-  private var names: LiveVoiceprintNames?
+  private(set) var names: LiveVoiceprintNames?
   private var profiles: [UUID: String] = [:]
   private var queue: LiveVoiceprintQueue?
   private weak var stage: SpeakerDiarizationStage?
   private var watcher: Task<Void, Never>?
   private var loading: Task<Void, Never>?
   private var manual: [Int: String] = [:]
+  private var saved: [Int: UUID] = [:]
+  private var saving: Task<Void, Never>?
   private let meeting: MeetingStore
   private let paths: MeetingPaths
 
@@ -112,7 +114,8 @@ final class LiveVoiceprintSession {
     return queue
   }
 
-  private func accept(_ window: VoiceprintWindow, vector: [Float],
+  /// 队列每取到一窗就来一次。验证从这里直接喂。
+  func accept(_ window: VoiceprintWindow, vector: [Float],
     snapshot: VoiceprintSnapshot, run: LiveVoiceprintNames.Run
   ) async {
     guard let evidence = names?.record(run: run, number: window.number,
@@ -168,5 +171,17 @@ final class LiveVoiceprintSession {
     var result = names?.labels.compactMapValues { profiles[$0] } ?? [:]
     for (number, name) in manual { result[number] = name.isEmpty ? nil : name }
     changed(result)
+    save()
+  }
+
+  /// 散会、退出或崩溃以后还能接着用会中认出的名字。存不下就和以前一样，只靠散会后那次核对。
+  private func save() {
+    let current = names?.labels ?? [:]
+    guard current != saved else { return }
+    saved = current
+    saving = Task { [previous = saving, store, meeting, paths, meetingID] in
+      await previous?.value
+      try? await store.saveLiveNames(meeting: meeting, paths: paths, meetingID: meetingID, names: current)
+    }
   }
 }

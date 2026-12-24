@@ -18,6 +18,7 @@ extension MeetingLibraryView {
               document: onePager,
               isLegacyFallback: true,
               isQuickDraft: true,
+              hidesAllHistoryTopics: model.hidesAllHistoryTopics,
               topics: model.selectedHistoryTopics,
               onJumpToTranscript: model.jumpToTranscript,
               scrollOffset: meetingPageMemory.offset(for: key),
@@ -40,7 +41,8 @@ extension MeetingLibraryView {
     var contents = MeetingContents(onSelect: { focus.request = .section($0) })
     if showsQuickDraft, let onePager = model.onePager(for: item) {
       contents.entries = OnePagerSection.shown(in: onePager).map {
-        .init(id: $0.key, title: $0.rawValue, help: $0.rawValue, identifier: "meeting.contents.\($0.key)")
+        let title = $0.title(in: onePager)
+        return .init(id: $0.key, title: title, help: title, identifier: "meeting.contents.\($0.key)")
       }
     } else if !model.canOpenCheckWorkbench(for: item), let body = model.document(for: item, tab: .minutes).body {
       contents.entries = MarkdownSection.split(body).compactMap { section in
@@ -74,9 +76,10 @@ extension MeetingLibraryView {
   }
 
   /// 这一签没有自己的正文时画的独立文档。
-  func documentPane(_ selected: MeetingLibraryItem, notice: AnyView) -> some View {
+  func documentPane(_ selected: MeetingLibraryItem, notice: AnyView, columns: MeetingDetailColumns) -> some View {
     MeetingDocumentView(
-      document: model.document(for: selected, tab: model.tab),
+      document: model.document(
+        for: selected, tab: model.tab, showsTranscriptionAction: showsTranscriptionAction(selected, columns: columns)),
       scrollOffset: tabScrollBinding(for: model.tab),
       notice: notice
     )

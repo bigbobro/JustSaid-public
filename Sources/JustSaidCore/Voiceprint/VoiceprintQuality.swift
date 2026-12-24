@@ -65,6 +65,21 @@ struct VoiceprintQuality: Sendable {
   }
 }
 
+/// 会中写上的名字，散会后核对时凭什么退回。没有用真实会议量过，量完另起版本。
+/// 单独一个版本：VoiceprintQuality 的版本随档案保存，改了大家登记过的声音会全部失效。
+struct VoiceprintKeeping: Sendable {
+  static let uncalibratedV1 = VoiceprintKeeping()
+  let version = "uncalibrated-keep-v1"
+  /// 句子里有一小段和他登记的声音、和本场认出他的句子都不到这么像，就算这一句听着是别人。
+  /// 公开的真人朗读上，本人的句子低于它的：选线那批 18/4376，没用过的新人 27/4977，约千分之四到五。
+  /// 别人的：86/100，92/97。
+  let clearlyOther: Float = 0.35
+  /// 听着是别人的句子占到听过的这么多才退回。会越长越容易碰上一两句怪的，不能一句就退。
+  let otherShare = 0.05
+  /// 人声不满这么多秒就听不出是谁。
+  let minimumSoundSeconds = 0.6
+}
+
 package enum VoiceprintFailure: Error, Equatable, Sendable {
   case modelIntegrityFailed(assetID: String)
   case unavailable, tooShort, noSpeech, clipped, excessSilence, inconsistent, referenceOverlap

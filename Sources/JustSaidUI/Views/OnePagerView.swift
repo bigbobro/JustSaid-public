@@ -4,19 +4,25 @@ import SwiftUI
 
 /// 速记要点的一节。没有二级标题，进目录的是各节的标题。
 enum OnePagerSection: String, CaseIterable {
-  case conclusions = "结论带"
-  case skeleton = "会议骨架"
+  case conclusions = "关键结论"
+  case skeleton = "要点"
   case actions = "替你记"
   case openWork = "遗留的活"
 
   var key: String { "quick-\(self)" }
+
+  func title(in document: MeetingMinutesDocument) -> String {
+    self == .skeleton && document.skeleton?.blocks.isEmpty == false ? "图表" : rawValue
+  }
 
   /// 画出来的各节，按先后。
   static func shown(in document: MeetingMinutesDocument) -> [OnePagerSection] {
     allCases.filter { section in
       switch section {
       case .conclusions: !document.coreConclusions.isEmpty || !document.decisions.isEmpty
-      case .skeleton: true
+      case .skeleton:
+        document.skeleton?.blocks.isEmpty == false || document.skeleton?.fallbackPoints.isEmpty == false
+          || !document.keyDiscussions.isEmpty
       case .actions: !document.actionItems.isEmpty
       case .openWork: !document.openQuestions.isEmpty
       }
@@ -31,6 +37,7 @@ struct OnePagerView<Trailing: View>: View {
   let isLegacyFallback: Bool
   /// 退化来源是会中速记(正式纪要还没生成),不是没有骨架的旧会议(10-06)。
   let isQuickDraft: Bool
+  let hidesAllHistoryTopics: Bool
   /// 落盘留痕话题，只用于给既有 topicTrail 证明章节起点；不改写一页纸内容。
   let topics: [SummaryTopic]
   let onJumpToTranscript: (TimeInterval) -> Void
@@ -50,6 +57,7 @@ struct OnePagerView<Trailing: View>: View {
     document: MeetingMinutesDocument,
     isLegacyFallback: Bool,
     isQuickDraft: Bool = false,
+    hidesAllHistoryTopics: Bool = false,
     topics: [SummaryTopic] = [],
     onJumpToTranscript: @escaping (TimeInterval) -> Void,
     scrollOffset: Binding<CGFloat>? = nil,
@@ -60,6 +68,7 @@ struct OnePagerView<Trailing: View>: View {
     self.document = document
     self.isLegacyFallback = isLegacyFallback
     self.isQuickDraft = isQuickDraft
+    self.hidesAllHistoryTopics = hidesAllHistoryTopics
     self.topics = topics
     self.onJumpToTranscript = onJumpToTranscript
     self.scrollOffset = scrollOffset
@@ -76,7 +85,7 @@ struct OnePagerView<Trailing: View>: View {
           if isLegacyFallback {
             NoticeAfter(inset: Tokens.V1.Space.md) {
               VStack(spacing: .zero) { notice }
-              legacyNotice
+              legacyNotice(empty: sections.isEmpty)
             }
           } else {
             notice
@@ -152,16 +161,20 @@ struct OnePagerView<Trailing: View>: View {
     }
   }
 
-  private var legacyNotice: some View {
-    // 纪要生成失败时盘上只有速记:说它是「旧会议」会误导(10-06 现场截图)。
-    NoticeShell(
-      level: .info, systemImage: "list.bullet.rectangle",
-      text: isQuickDraft
-        ? "正式纪要还没生成，下面是会中速记拼出的要点。"
-        : "这场旧会议没有类型化骨架，已退化为纪要要点；原文没有被改写。"
-    ) { EmptyView() }
-    .runtimeAccessibilityIdentifier(
-      isQuickDraft ? "one-page.quick-draft-notice" : "one-page.legacy-fallback")
+  private func legacyNotice(empty: Bool) -> some View {
+    let text: String
+    if isQuickDraft && empty && hidesAllHistoryTopics {
+      text = "正式纪要还没生成。会中的要点都来自不进纪要的内容，没有显示。"
+    } else if isQuickDraft {
+      text = empty
+        ? "正式纪要还没生成，会中也没有记下要点。"
+        : "正式纪要还没生成，下面是会中速记拼出的要点。"
+    } else {
+      text = "这场旧会议没有类型化骨架，已退化为纪要要点；原文没有被改写。"
+    }
+    return NoticeShell(level: .info, systemImage: "list.bullet.rectangle", text: text) { EmptyView() }
+      .runtimeAccessibilityIdentifier(
+        isQuickDraft ? "one-page.quick-draft-notice" : "one-page.legacy-fallback", probeLabel: text)
   }
 
   private var conclusionsBand: some View {
@@ -185,7 +198,7 @@ struct OnePagerView<Trailing: View>: View {
           }
         }
         if !document.decisions.isEmpty {
-          Text("决策对账")
+          Text("取舍")
             .font(Tokens.V1.Text.micro.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
             .padding(.top, Tokens.V1.Space.xs)
@@ -243,11 +256,7 @@ struct OnePagerView<Trailing: View>: View {
       ? document.skeleton?.fallbackPoints ?? []
       : document.keyDiscussions
 
-    section(
-      .skeleton, identifier: "one-page.skeleton",
-      subtitle: document.skeleton?.semanticTemplate.flatMap { $0.isEmpty ? nil : "形态 · \($0)" },
-      subtitleIdentifier: "one-page.skeleton-template"
-    ) {
+    section(.skeleton, identifier: "one-page.skeleton") {
       if !blocks.isEmpty {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
           ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
@@ -264,10 +273,6 @@ struct OnePagerView<Trailing: View>: View {
           }
         }
         .runtimeAccessibilityIdentifier("one-page.skeleton-fallback")
-      } else {
-        Text("这场会议没有足够可靠的信息形成会议骨架。")
-          .readingText(size: textScale.size(Tokens.V1.Text.body.size))
-          .foregroundStyle(Tokens.V1.Color.ink3)
       }
     }
   }
@@ -333,7 +338,7 @@ struct OnePagerView<Trailing: View>: View {
 
   private func openWorkGroup(kind: MeetingOpenItemKind) -> some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      Text(kind == .toVerify ? "[待核] 等确认" : "⚑ 尚有分歧")
+      Text(kind == .toVerify ? "待核" : "⚑ 尚有分歧")
         .font(Tokens.V1.Text.micro.font)
         .foregroundStyle(kind == .toVerify ? Tokens.V1.Color.warn : Tokens.V1.Color.disagreement)
       ForEach(document.openQuestions.filter { $0.kind == kind }) { item in
@@ -369,21 +374,16 @@ struct OnePagerView<Trailing: View>: View {
     }
   }
 
-  /// 正文里的一节：章题加内容，不套卡，节与节之间靠留白。计数和形态是灰字，贴行宽右缘。
+  /// 正文里的一节：章题加内容，不套卡，节与节之间靠留白。计数是灰字，贴行宽右缘。
   private func section<Content: View>(
     _ section: OnePagerSection,
     identifier: String,
     count: Int? = nil,
-    subtitle: String? = nil,
-    subtitleIdentifier: String? = nil,
     @ViewBuilder content: () -> Content
   ) -> some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        RecapSectionHeader(title: section.rawValue, textStyle: Tokens.V1.Text.chapter)
-        if let subtitle {
-          sectionNote(subtitle).runtimeAccessibilityIdentifier(subtitleIdentifier ?? "")
-        }
+        RecapSectionHeader(title: section.title(in: document), textStyle: Tokens.V1.Text.chapter)
         if let count { sectionNote("\(count) 项") }
       }
       content()
@@ -759,7 +759,7 @@ private struct EvidenceText: View {
   var body: some View {
     switch mark {
     case .toVerify:
-      Text("[待核]")
+      Text("待核")
         .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.warn)
     case .corrected:

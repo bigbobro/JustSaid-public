@@ -118,6 +118,9 @@ public final class AudioInputDeviceMonitor: ObservableObject {
     let defaultID = try readDefaultInputID()
     var entries: [MicrophoneInputDevice] = []
     for id in ids {
+      // App 自己录系统声用的，不是麦克风。放在最前面：它正在拆时下面几样会读不出来，连累整张列表。
+      if deviceString(id, selector: kAudioDevicePropertyDeviceUID)?
+        .hasPrefix(SystemAudioCapture.aggregateDeviceUIDPrefix) == true { continue }
       guard let channels = inputChannelCount(deviceID: id) else {
         throw AudioCaptureError.microphoneUnavailable("无法查询输入设备声道")
       }

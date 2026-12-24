@@ -42,11 +42,13 @@ struct MeetingDocumentView: View {
         MeetingHeaderScrollContent {
           VStack(alignment: .leading, spacing: .zero) {
             notice
-            Text(document.emptyHint)
-              .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
-              .foregroundStyle(Tokens.V1.Color.ink2)
-              .fixedSize(horizontal: false, vertical: true)
-              .padding(.vertical, Tokens.V1.Space.lg)
+            if !document.emptyHint.isEmpty {
+              Text(document.emptyHint)
+                .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
+                .foregroundStyle(Tokens.V1.Color.ink2)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, Tokens.V1.Space.lg)
+            }
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           .leadingReadingColumn()
@@ -335,6 +337,8 @@ struct MarkdownLineView: View {
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, Tokens.V1.Space.s3xs)
     } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+      // 会议包每级缩进两格。手改稿的制表符也算一级，避免过长的行首空白把正文推出窗口。
+      let indent = line.prefix(while: { $0 == " " || $0 == "\t" }).reduce(0) { $0 + ($1 == "\t" ? 2 : 1) }
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Circle()
           .fill(Tokens.V1.Color.ink4)
@@ -342,6 +346,7 @@ struct MarkdownLineView: View {
           .firstLineBullet(fontSize: fontSize)
         paragraph(String(trimmed.dropFirst(2)))
       }
+      .padding(.leading, CGFloat(min((indent + 1) / 2, 4)) * Tokens.V1.Space.md)
       .padding(.vertical, Tokens.V1.Space.s2xs)
     } else {
       paragraph(trimmed).padding(.vertical, Tokens.V1.Space.s3xs)

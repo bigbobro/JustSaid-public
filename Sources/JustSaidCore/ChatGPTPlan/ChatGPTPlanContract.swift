@@ -41,8 +41,10 @@ public enum ChatGPTPlanUnavailable: LocalizedError, LLMRequestNotSentError, Equa
   case planUsageNotGranted
   /// 授权已失效(刷新被拒、会话被撤销或已在 ChatGPT 设置里断开),需要重新登录。
   case reauthorizationRequired
-  /// 暂时取不到可用凭证(钥匙串读取失败、刷新时网络或服务暂不可用);凭证保留,稍后再试。
+  /// 暂时取不到可用凭证(钥匙串读取失败、刷新时服务暂不可用);凭证保留,稍后再试。
   case credentialsUnavailable
+  /// 刷新时网络不通。和 `credentialsUnavailable` 一样保留凭证、一样重试,只是要说是网络问题。
+  case refreshNetworkFailed
   /// OAuth 客户端配置被拒,保留当前凭证,排查注册而不是反复登录。
   case clientConfigurationInvalid
   /// 调用开始后账户已退出或更换,本次不会改用另一个账户继续。
@@ -66,6 +68,8 @@ public enum ChatGPTPlanUnavailable: LocalizedError, LLMRequestNotSentError, Equa
       return "ChatGPT 授权已失效，请重新登录"
     case .credentialsUnavailable:
       return "暂时取不到 ChatGPT 授权，凭证已保留，请稍后重试。若出现钥匙串弹窗，请允许访问。"
+    case .refreshNetworkFailed:
+      return "连接中途断开，ChatGPT 登录没能刷新；凭证已保留，请检查网络后重试"
     case .clientConfigurationInvalid:
       return "ChatGPT 应用注册配置未通过验证，凭证已保留；请检查应用版本与注册配置"
     case .accountChanged:

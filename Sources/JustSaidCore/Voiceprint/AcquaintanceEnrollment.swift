@@ -5,6 +5,16 @@ extension VoiceprintExtractor {
     try VoiceprintExtractor(modelsRoot: LocalModelAssetManager.defaultModelsRoot(),
       catalog: LocalModelAssetCatalogLoader.loadFromBundle(.main).get())
   }
+
+  /// 只看文件在不在，不校验也不加载。
+  static func isInstalled() -> Bool {
+    let assets = (try? LocalModelAssetCatalogLoader.loadFromBundle(.main).get())?
+      .assets(forCapabilityID: LocalModelKnownIDs.voiceprint) ?? []
+    let root = LocalModelAssetManager.defaultModelsRoot()
+    return !assets.isEmpty && assets.flatMap(\.installedFiles).allSatisfy {
+      FileManager.default.fileExists(atPath: root.appendingPathComponent($0.path).path)
+    }
+  }
 }
 
 /// 用户勾选后冻结本次试听的来源。只允许从核对过的本机编号登记。
@@ -13,6 +23,7 @@ package struct AcquaintanceEnrollment: Sendable {
   package let meetingID: UUID
   package let fingerprint: String
   package let label: String
+  /// 挑段之前是候选，按先听哪段排好；挑段之后就是给用户听、也真拿来登记的那几段。
   package private(set) var ranges: [Range<Double>]
   package let date: Date
   let timelineURL: URL
@@ -20,6 +31,16 @@ package struct AcquaintanceEnrollment: Sendable {
   let inputDigest: String
   let generation: Int
   let audio: LocalOfflineAudio
+
+  /// 为什么记不住这个声音。
+  package enum Refusal: Error, Sendable {
+    /// 没有一段话够长。
+    case noLongSpeech
+    /// 有够长的，但不清楚，或一段里前后不像同一个人。听了几段。
+    case unclear(heard: Int)
+    /// 过了质检的几段代表不了这个编号，别处听着像另外的人。听了几段，其中几段能用。
+    case mixed(heard: Int, usable: Int)
+  }
 
   @concurrent package static func prepare(
     paths: MeetingPaths, meetingID: UUID, fingerprint: String, label: String,
@@ -44,9 +65,19 @@ package struct AcquaintanceEnrollment: Sendable {
       let number = timeline.numbers.first(where: { "发言人 \($0.number)" == label })?.number
     else { throw VoiceprintStore.Error.stale }
     let rules = VoiceprintQuality.uncalibratedV1
-    let windows = timeline.voiceprintWindows(edge: rules.edgeSeconds, length: rules.clipSeconds, from: 0)
-    let ranges = VoiceprintWindow.previews(for: number, in: windows).map(\.seconds)
-    guard !ranges.isEmpty, let audio = await LocalOfflineAudio.probe(at: paths) else { throw VoiceprintStore.Error.insufficient }
+    // 先找 6 秒的。一段都没有，才用够质检最短要求的。
+    let windows = [rules.clipSeconds, rules.minimumSeconds].lazy.map { length in
+      timeline.voiceprintWindows(edge: rules.edgeSeconds, length: length, from: 0)
+        .filter { $0.number == number }.map(\.seconds)
+    }.first { !$0.isEmpty } ?? []
+    // 排除掉的那几分钟不拿来登记。全被排除时照旧交给下面的编号状态拒绝。
+    let excluded = ExclusionPolicy(metadata: transcript.metadata).normalizedRanges
+    let open = windows.filter { window in
+      !excluded.contains { $0.lowerBound < window.upperBound && $0.upperBound >= window.lowerBound }
+    }
+    let ranges = Array(VoiceprintSampling.spread(open.isEmpty ? windows : open).prefix(VoiceprintSampling.limit))
+    guard !ranges.isEmpty else { throw Refusal.noLongSpeech }
+    guard let audio = await LocalOfflineAudio.probe(at: paths) else { throw VoiceprintFailure.unavailable }
     return Self(paths: paths, meetingID: meetingID, fingerprint: fingerprint, label: label,
       ranges: ranges, date: transcript.metadata.startedAt, timelineURL: url,
       timelineDigest: MinutesFingerprint.hex(of: data), inputDigest: prepared.fingerprint,
@@ -174,7 +205,7 @@ package let total: Int
 package var matched: UUID? = nil
 
 // 排名仅供显示。判定仍逐段走原规则，绝不拿平均值做匹配。
-static func rank(_ vectors: [[Float]], total: Int, profiles: [VoiceprintProfile]) throws -> Self {
+static func rank(_ vectors: [[Float]], usable: Int? = nil, total: Int, profiles: [VoiceprintProfile]) throws -> Self {
   guard !vectors.isEmpty else { return Self(status: .noSpeech, candidates: [], usable: 0, total: total) }
   let verdict = VoiceprintRecognition.evaluate(vectors, profiles: profiles)
   let status: Status = switch verdict {
@@ -196,7 +227,7 @@ static func rank(_ vectors: [[Float]], total: Int, profiles: [VoiceprintProfile]
     let entry = scores.first(where: { $0.profileID == matched }) {
     shown[shown.count - 1] = entry
   }
-  return Self(status: status, candidates: shown, usable: vectors.count, total: total, matched: matched)
+  return Self(status: status, candidates: shown, usable: usable ?? vectors.count, total: total, matched: matched)
 }
 }
 
@@ -207,21 +238,44 @@ package func playbackLease(meetings: MeetingStore) throws -> MeetingAudioReadLea
   return lease
 }
 
-private func samples(_ engine: VoiceprintExtractor) async throws -> [(range: Range<Double>, vector: [Float])] {
-  var result: [(Range<Double>, [Float])] = []
-  for range in ranges {
-    try Task.checkCancellation()
-    do {
-      result.append((range, try await engine.extract(file: paths.systemAudio, seconds: range)))
-    } catch let failure as VoiceprintFailure {
-      switch failure {
-      case .unavailable, .modelIntegrityFailed: throw failure
-      case .tooShort, .noSpeech, .clipped, .excessSilence, .inconsistent, .referenceOverlap: continue
-      }
+/// 录音只顺着读一遍，取出全部候选。采样位置和保存时单独取那几段完全一样。
+@concurrent private func decoded() async throws -> [[Float]] {
+  let reader = try ImportAudioReader(file: paths.systemAudio, primeMethod: .normal)
+  var result = [[Float]](repeating: [], count: ranges.count)
+  var block: [Float] = []
+  for index in ranges.indices.sorted(by: { ranges[$0].lowerBound < ranges[$1].lowerBound }) {
+    guard let start = Int(exactly: (ranges[index].lowerBound * 16_000).rounded()),
+      let end = Int(exactly: (ranges[index].upperBound * 16_000).rounded())
+    else { throw VoiceprintFailure.unavailable }
+    while true {
+      let offset = reader.sampleCount - block.count
+      let slice = (start..<end).clamped(to: offset..<reader.sampleCount)
+      result[index] += block[(slice.lowerBound - offset)..<(slice.upperBound - offset)]
+      if reader.sampleCount >= end { break }
+      try Task.checkCancellation()
+      guard let next = try reader.next() else { throw VoiceprintFailure.unavailable }
+      block = next
     }
   }
-  try Task.checkCancellation()
   return result
+}
+
+/// 从候选里挑出登记用的几段。登记和「查看声音参考」用同一套。
+private func picked(_ engine: VoiceprintExtractor) async throws
+  -> (source: Self, vectors: [[Float]], usable: Int, heard: Int)
+{
+  let samples = try await decoded()
+  var sampling = VoiceprintSampling()
+  for (range, clip) in zip(ranges, samples) {
+    try Task.checkCancellation()
+    let (vector, passed) = try await engine.audition(mono16k: clip)
+    try sampling.add(range, vector: vector, passed: passed)
+    if sampling.settled { break }
+  }
+  let choice = try sampling.choose()
+  var source = self
+  source.ranges = choice.clips.map(\.range)
+  return (source, choice.clips.map(\.vector), choice.usable, sampling.heard)
 }
 
 @concurrent package func screened(
@@ -230,20 +284,17 @@ private func samples(_ engine: VoiceprintExtractor) async throws -> [(range: Ran
   let lease = try playbackLease(meetings: meetings)
   defer { lease.release() }
   try await store.withCurrentGeneration(generation) {}
-  let valid = try await samples(engine)
-  guard !valid.isEmpty else { throw VoiceprintStore.Error.insufficient }
-  try VoiceprintQuality.uncalibratedV1.checkConsistency(valid.map(\.vector))
+  let preview = try await picked(engine).source
   try await store.withCurrentGeneration(generation) {
     try validateEnrollment(meetings: meetings, addingTo: nil)
   }
-  var preview = self
-  preview.ranges = valid.map(\.range)
   return preview
 }
 
+/// 连同真正比对过的那几段一起交回，采纳时按它们复核。
 @concurrent package func reference(
   meetings: MeetingStore, store: VoiceprintStore, engine: VoiceprintExtractor
-) async throws -> VoiceprintReference {
+) async throws -> (VoiceprintReference, Self) {
   let lease = try meetings.acquireAudioReadLease(at: paths)
   defer { lease.release() }
   let library = try await store.snapshot()
@@ -251,13 +302,22 @@ private func samples(_ engine: VoiceprintExtractor) async throws -> [(range: Ran
   let profiles = library.active.filter { timelineURL == paths.localSpeakers || !$0.isSelf }
   let state = try reviewState(meetings)
   if let reason = state.blocked ?? (profiles.isEmpty ? .noProfiles : nil) {
-    return VoiceprintReference(status: reason, candidates: [], usable: 0, total: ranges.count)
+    return (VoiceprintReference(status: reason, candidates: [], usable: 0, total: ranges.count), self)
   }
-  let valid = try await samples(engine)
-  let result = try VoiceprintReference.rank(valid.map(\.vector), total: ranges.count, profiles: profiles)
-  return try await store.withCurrentGeneration(generation) {
-    guard try reviewState(meetings).blocked == nil else { throw VoiceprintStore.Error.stale }
-    return result
+  var source = self
+  let result: VoiceprintReference
+  do {
+    let choice = try await picked(engine)
+    source = choice.source
+    result = try VoiceprintReference.rank(choice.vectors, usable: choice.usable, total: choice.heard, profiles: profiles)
+  } catch Refusal.unclear(let heard) {
+    result = VoiceprintReference(status: .noSpeech, candidates: [], usable: 0, total: heard)
+  } catch Refusal.mixed(let heard, let usable) {
+    result = VoiceprintReference(status: .conflict, candidates: [], usable: usable, total: heard)
+  }
+  return try await store.withCurrentGeneration(generation) { [source] in
+    guard try source.reviewState(meetings).blocked == nil else { throw VoiceprintStore.Error.stale }
+    return (result, source)
   }
 }
 }
@@ -363,7 +423,9 @@ package func adoptNamingSuggestion(
       let display = entry.presentation(raw.metadata, transcript: text).metadata
       let suggestions = SpeakerSuggestionsSidecar.resolvedSuggestions(paths: paths, local: entry.suggestions)
       let excluded = raw.verifiedSource == .localOffline ? raw.metadata.excludedSpeakers ?? [] : []
-      guard isCandidate(suggestions, display.speakerNames ?? [:],
+      let visible = ExclusionPolicy(excludedRanges: raw.metadata.excludedRanges ?? [])
+        .filterSuggestions(suggestions, transcript: text)
+      guard isCandidate(visible, display.speakerNames ?? [:],
         display.dismissedSpeakerSuggestions ?? [], excluded)
       else { throw MeetingStoreError.transcriptChanged }
       entry.names[label] = trimmed

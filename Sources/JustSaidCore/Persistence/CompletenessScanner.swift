@@ -613,7 +613,9 @@ public struct CompletenessScanner: Sendable {
         let h = Range(match.range(at: 1), in: text).flatMap({ Int(text[$0]) }),
         let m = Range(match.range(at: 2), in: text).flatMap({ Int(text[$0]) }),
         let s = Range(match.range(at: 3), in: text).flatMap({ Int(text[$0]) }),
-        let body = Range(match.range(at: 4), in: text).map({ String(text[$0]) })
+        let body = Range(match.range(at: 4), in: text).map({ String(text[$0]) }),
+        // 存下的回答和判断不是用户当时记的，不能说明这段空白他知情。
+        !SavedNote.isSaved(body)
       else { return }
       let total = h * 3600 + m * 60 + s
       entries.append((Double(total), "\(hms(total)) \(body)"))

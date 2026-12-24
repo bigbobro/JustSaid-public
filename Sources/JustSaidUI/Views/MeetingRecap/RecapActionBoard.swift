@@ -206,7 +206,9 @@ public struct RecapActionBoard: Equatable {
   var statText: String? {
     guard aligned, !entries.isEmpty else { return nil }
     let counts = counts
-    return "未处理 \(counts.pending) · 已加入 \(counts.added) · 已忽略 \(counts.ignored)"
+    let unavailable = entries.count - counts.pending - counts.added - counts.ignored
+    let summary = "未处理 \(counts.pending) · 已加入 \(counts.added) · 已忽略 \(counts.ignored)"
+    return unavailable == 0 ? summary : summary + " · 不能直接加入 \(unavailable)"
   }
 
   /// 没写负责人的条数。

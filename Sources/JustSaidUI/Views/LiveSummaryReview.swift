@@ -166,16 +166,17 @@ struct LiveMomentList: View {
   }
 }
 
-/// 图表由话题和原有图序定位。标题可能重复，也可能为空。
+/// 图表按话题和块身份定位，顺序只用于界面标识。
 struct LiveDiagramTarget: Hashable {
   let topic: UUID
   let index: Int
-  let chart: String
+  let chart: UUID
 }
 
 /// 当前有效的、有原话支持的进展。修订或已收敛的分歧优先于同一话题的普通补充。
 struct MeetingProgressView: View {
   let topics: [SummaryTopic]
+  var figureOrder: [UUID] = []
   let onJump: (TimeInterval) -> Void
   let showTopic: (UUID) -> Void
   let showDiagram: (LiveDiagramTarget) -> Void
@@ -230,32 +231,21 @@ struct MeetingProgressView: View {
     let topic: String
     let title: String
     let symbol: String
-
-    static func symbol(for diagram: SummaryVisualization) -> String {
-      switch diagram {
-      case .steps: return "list.number"
-      case .table: return "tablecells"
-      case .timeline: return "clock"
-      case .tree: return "list.bullet.indent"
-      case .nums: return "chart.bar"
-      case .chain: return "link"
-      case .flow(_, let nodes, _):
-        return nodes.contains { $0.group != nil } ? "square.3.layers.3d" : "arrow.triangle.branch"
-      }
-    }
   }
 
   private var diagrams: [Diagram] {
-    topics.flatMap { topic in
-      topic.visualizations.enumerated().map { index, diagram in
+    let ranks = Dictionary(figureOrder.enumerated().map { ($1, $0) }, uniquingKeysWith: min)
+    return topics.flatMap { topic in
+      topic.currentBlocks.filter { $0.visualization != nil }.enumerated().compactMap { index, block -> Diagram? in
+        guard let diagram = block.visualization else { return nil }
         let title = diagram.title.isEmpty ? "图表 \(index + 1)" : diagram.title
         return Diagram(
-          id: LiveDiagramTarget(topic: topic.id, index: index, chart: diagram.id),
+          id: LiveDiagramTarget(topic: topic.id, index: index, chart: block.id),
           topic: MeetingTranscriptSnapshot.renderSpeakerReferences(topic.title, names: names),
           title: MeetingTranscriptSnapshot.renderSpeakerReferences(title, names: names),
-          symbol: Diagram.symbol(for: diagram))
+          symbol: diagram.figureKind.symbol)
       }
-    }
+    }.sorted { ranks[$0.id.chart, default: .max] < ranks[$1.id.chart, default: .max] }
   }
 
   @ViewBuilder

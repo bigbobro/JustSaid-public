@@ -15,6 +15,8 @@ struct MeetingQATurn: Identifiable, Equatable {
   /// 提问时的会议计时(秒)。
   let askedAt: TimeInterval
   var state: State
+  var recordedAt: Date?
+  var fingerprint: String?
   var webSearch: MeetingQAWebSearch = .ordinary
 }
 
@@ -56,6 +58,8 @@ final class MeetingQAController: ObservableObject {
   /// 每一问取模型客户端的地方。验证程序换成离线桩,生产不改。
   var makeClient: ((ProviderSettingsStore) throws -> any LLMClient)?
   let focus = MeetingFocusController()
+  /// 这场会的「存为补充记录」。知道是哪一场以后才有。
+  @Published private(set) var savedNotes: SavedNotes?
   private var invalidated = false
   private var attempt: UInt64 = 0
 
@@ -67,8 +71,37 @@ final class MeetingQAController: ObservableObject {
   var diagnostics = DiagnosticEventLedger.shared
   var webFirstBodyTimeout = MeetingQAService.webFirstBodyTimeout
 
-  init(meetingDirectory: URL?) {
+  fileprivate weak var finishedRegistry: FinishedMeetingQARegistry?
+  let finishedMeetingID: UUID?
+  @Published private(set) var loaded = false
+
+  init(meetingDirectory: URL?, finishedMeetingID: UUID? = nil) {
     self.meetingDirectory = meetingDirectory
+    self.finishedMeetingID = finishedMeetingID
+  }
+
+  func restore(duration: TimeInterval, pastMeeting: (UUID) -> MeetingQAPastMeeting?) async {
+    guard !loaded, let id = finishedMeetingID, let meetingDirectory else { return }
+    let records = await Task.detached(priority: .utility) {
+      try? MeetingQALog.read(MeetingPaths(directory: meetingDirectory), meetingID: id)
+    }.value
+    guard !loaded, !invalidated, !Task.isCancelled else { return }
+    items = (records ?? []).map { record in
+      let answer = record.answer(pastMeeting: pastMeeting)
+      return .turn(MeetingQATurn(
+        id: UUID(), question: record.question, askedAt: record.afterMeeting ? duration : record.askedAt,
+        state: .answered(answer), recordedAt: record.afterMeeting ? record.recordedAt : nil,
+        fingerprint: record.fingerprint, webSearch: record.webOutcome.map { .fallback($0) } ?? .ordinary))
+    }
+    if let failed = finishedRegistry?.failures[meetingDirectory], failed.id == id {
+      items.append(contentsOf: failed.turns.map(MeetingQAThreadItem.turn))
+    }
+    loaded = true
+  }
+
+  func useSavedNotes(_ saved: SavedNotes?) {
+    guard saved?.meetingID == finishedMeetingID else { return }
+    savedNotes = saved
   }
 
   var isAnswering: Bool {
@@ -83,10 +116,19 @@ final class MeetingQAController: ObservableObject {
   }
 
   /// 能不能发新的一问。正在答、或缺渠道、模型、密钥时不能;输入框照常可打字。
-  var canAsk: Bool { !isAnswering && missingSetup == nil }
+  var canAsk: Bool { (finishedMeetingID == nil || loaded) && !isAnswering && missingSetup == nil }
 
   func requestFocus() {
     focusToken += 1
+  }
+
+  func attachNotes(_ notes: NotesController?, meetingID: UUID?) {
+    guard let notes, let meetingID, let meetingDirectory, savedNotes?.meetingID != meetingID else { return }
+    let saved = SavedNotes(
+      controller: notes, store: store, paths: MeetingPaths(directory: meetingDirectory), meetingID: meetingID)
+    notes.liveSavedNotes = saved
+    savedNotes = saved
+    Task { await saved.load() }
   }
 
   /// 重新判断缺不缺东西。换了离线桩就不查真的配置。
@@ -110,7 +152,8 @@ final class MeetingQAController: ObservableObject {
   func ask(_ question: String, snapshot: MeetingQASnapshot, settings: ProviderSettingsStore) {
     guard accepts(snapshot), !question.isEmpty, canAsk else { return }
     let turn = MeetingQATurn(
-      id: UUID(), question: question, askedAt: elapsed(snapshot), state: .answering(partial: ""))
+      id: UUID(), question: question, askedAt: elapsed(snapshot), state: .answering(partial: ""),
+      recordedAt: finishedMeetingID == nil ? nil : Date())
     items.append(.turn(turn))
     run(turn: turn, snapshot: snapshot, settings: settings)
   }
@@ -134,7 +177,7 @@ final class MeetingQAController: ObservableObject {
     items.append(.divider(UUID()))
     if let directory = meetingDirectory {
       try? MeetingQALog.append(
-        .reset(at: elapsed(snapshot)), to: MeetingPaths(directory: directory))
+        .reset(at: elapsed(snapshot)), to: MeetingPaths(directory: directory), meetingID: finishedMeetingID)
     }
   }
 
@@ -162,11 +205,18 @@ final class MeetingQAController: ObservableObject {
 
   private func run(turn: MeetingQATurn, snapshot: MeetingQASnapshot, settings: ProviderSettingsStore)
   {
-    let input = MeetingQAQuestion(
-      question: turn.question, askedAt: turn.askedAt, history: session.recentHistory,
-      segments: snapshot.segments, topics: snapshot.topics,
-      meetingPaths: (snapshot.meetingDirectory ?? meetingDirectory).map(MeetingPaths.init(directory:)),
-      allowsWebSearch: MeetingQASettings.allowsWebSearch(), speakerLabels: snapshot.speakerLabels)
+    let input: MeetingQAQuestion
+    if let finishedMeetingID, let meetingDirectory {
+      input = MeetingQAQuestion(
+        question: turn.question, finishedMeetingID: finishedMeetingID, paths: MeetingPaths(directory: meetingDirectory),
+        allowsWebSearch: MeetingQASettings.allowsWebSearch())
+    } else {
+      input = MeetingQAQuestion(
+        question: turn.question, askedAt: turn.askedAt, history: session.recentHistory,
+        segments: snapshot.segments, topics: snapshot.topics,
+        meetingPaths: (snapshot.meetingDirectory ?? meetingDirectory).map(MeetingPaths.init(directory:)),
+        allowsWebSearch: MeetingQASettings.allowsWebSearch(), speakerLabels: snapshot.speakerLabels)
+    }
     var context = settings.failureContext(feature: .meetingQA, lane: .meetingQA)
     let prepared: ProviderSettingsStore.PreparedLiveClient
     do {
@@ -236,8 +286,15 @@ final class MeetingQAController: ObservableObject {
 
   private func finish(turnID: UUID, question: String, answer: MeetingQAAnswer) {
     guard let index = position(of: turnID), case .turn(var turn) = items[index] else { return }
+    turn.fingerprint = answer.transcriptFingerprint
     turn.state = .answered(answer)
     items[index] = .turn(turn)
+    if finishedMeetingID != nil {
+      rememberFailures()
+      task = nil
+      NotificationCenter.default.post(name: .meetingAnswerRecorded, object: finishedMeetingID)
+      return
+    }
     session.record(
       MeetingQAExchange(
         question: question, answer: answer.body, hasWebCitations: !answer.webCitations.isEmpty,
@@ -257,6 +314,17 @@ final class MeetingQAController: ObservableObject {
     turn.state = .failed(
       advice: advice, message: advice?.message ?? error.localizedDescription)
     items[index] = .turn(turn)
+    rememberFailures()
+  }
+
+  // 已答完的从磁盘恢复，只把还可重试的失败留到本次运行结束。
+  private func rememberFailures() {
+    guard let finishedRegistry, let finishedMeetingID, let meetingDirectory, !invalidated else { return }
+    let failures = items.compactMap { item -> MeetingQATurn? in
+      guard case .turn(let turn) = item, case .failed = turn.state else { return nil }
+      return turn
+    }
+    finishedRegistry.failures[meetingDirectory] = failures.isEmpty ? nil : (finishedMeetingID, failures)
   }
 
   private func position(of turnID: UUID) -> Int? {
@@ -315,4 +383,37 @@ final class MeetingQAControllerRegistry {
     pendingFocus = false
     controller.requestFocus()
   }
+}
+
+/// 页面和正在进行的一问持有控制器。两者都离开后，下次从记录恢复。
+@MainActor
+final class FinishedMeetingQARegistry {
+  static let shared = FinishedMeetingQARegistry()
+  fileprivate var failures: [URL: (id: UUID, turns: [MeetingQATurn])] = [:]
+  private let sessions = NSMapTable<NSURL, MeetingQAController>.strongToWeakObjects()
+
+  func controller(paths: MeetingPaths, meetingID: UUID, store: MeetingStore) -> MeetingQAController {
+    let key = paths.directory.standardizedFileURL
+    if let existing = sessions.object(forKey: key as NSURL) {
+      if existing.finishedMeetingID == meetingID { return existing }
+      existing.cancel()
+    }
+    let controller = MeetingQAController(meetingDirectory: key, finishedMeetingID: meetingID)
+    if failures[key]?.id != meetingID { failures[key] = nil }
+    controller.finishedRegistry = self
+    controller.store = store
+    sessions.setObject(controller, forKey: key as NSURL)
+    return controller
+  }
+
+  func deleted(_ paths: MeetingPaths) {
+    let key = paths.directory.standardizedFileURL as NSURL
+    sessions.object(forKey: key)?.cancel()
+    sessions.removeObject(forKey: key)
+    failures[key as URL] = nil
+  }
+}
+
+extension Notification.Name {
+  static let meetingAnswerRecorded = Notification.Name("meetingAnswerRecorded")
 }

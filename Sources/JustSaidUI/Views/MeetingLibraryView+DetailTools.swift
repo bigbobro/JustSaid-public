@@ -43,7 +43,7 @@ extension MeetingLibraryView {
     .meetingDetailPart(.tools)
   }
 
-  /// 目录和右栏的入口只在那一栏收起或放不下时出，每个分页只有一个右栏入口。
+  /// 目录和右栏的入口只在那一栏收起或放不下时出，问答在三个分页都能打开。
   private func tabToolRow(
     _ item: MeetingLibraryItem, parts: MeetingDetailParts, columns: MeetingDetailColumns, fit: MeetingToolsFit
   ) -> some View {
@@ -60,11 +60,41 @@ extension MeetingLibraryView {
       switch model.tab {
       case .transcript where model.hasContent(for: item, tab: .transcript):
         // 「发言人」就是这一签的右栏入口；它点不了时上面换成「行动清单」。
-        transcriptTools(item, showsSpeakers: rail == nil && !(fit.dropsOpenRail && columns.railWidth > 0), fit: fit)
+        let speakers = !asking(item) && rail == nil && !(fit.dropsOpenRail && columns.railWidth > 0)
+        if questionsEnabled && fit == .words && !speakers {
+          transcriptTools(item, showsSpeakers: false, fit: .icons).labelStyle(.iconOnly)
+        } else {
+          transcriptTools(item, showsSpeakers: speakers, fit: fit)
+        }
       case .inMeeting where fit != .tightIcons: inMeetingRevisionPicker()
       default: EmptyView()
       }
+      if questionsEnabled { askButton(item, columns: columns) }
     }
+  }
+
+  private func askButton(_ item: MeetingLibraryItem, columns: MeetingDetailColumns) -> some View {
+    let action = questionAction(item, columns: columns)
+    let selected = asking(item) && columns.mode != .form
+    let help = if columns.mode == .form || isProcessingCandidates(item) {
+      "先做完右边的待办，再来问。"
+    } else {
+      item.hasAuthoritativeTranscript ? "问这一场 ⌘J" : "有了完整转写才能问。"
+    }
+    return Button {
+      if selected { questionController = nil } else { action.open() }
+    } label: {
+      Label("问这一场", systemImage: "bubble.left.and.bubble.right")
+        .foregroundStyle(.control(selected ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2))
+    }
+    .buttonStyle(.v1Quiet)
+    .background(
+      selected ? Tokens.V1.Color.accentSoft : .clear, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+    )
+    .accessibilityAddTraits(selected ? .isSelected : [])
+    .disabled(!action.enabled)
+    .help(help)
+    .runtimeAccessibilityIdentifier("meeting.qa.open", probeLabel: "问这一场")
   }
 
   private func searchesTranscript(_ item: MeetingLibraryItem) -> Bool {
@@ -82,6 +112,7 @@ extension MeetingLibraryView {
       searchesTranscript(item) && rail == nil && (isEmpty || (fit.dropsOpenRail && columns.railWidth > 0))
     let hasRevisions = model.tab == .inMeeting && model.snapshots.count > 1 && (isEmpty || fit == .tightIcons)
     if isEmpty {
+      if questionsEnabled { askButton(item, columns: columns) }
       switch columns.contentsEntry {
       case .hidden: EmptyView()
       case .expands: Button("目录") { meetingPageMemory.contentsCollapsed = false }

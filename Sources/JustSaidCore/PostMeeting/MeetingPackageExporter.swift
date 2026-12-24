@@ -347,7 +347,7 @@ public enum OnePagerMarkdownRenderer {
       return lhsRank == rhsRank ? lhs.offset < rhs.offset : lhsRank < rhsRank
     }.map(\.element)
     if !conclusions.isEmpty || !decisions.isEmpty {
-      lines.append(contentsOf: ["", "## 结论带", ""])
+      lines.append(contentsOf: ["", "## 关键结论", ""])
       for conclusion in conclusions {
         lines.append(
           "- **\(label(conclusion.kind))** \(anchored(conclusion.content))"
@@ -355,7 +355,7 @@ public enum OnePagerMarkdownRenderer {
       }
     }
     if !decisions.isEmpty {
-      lines.append(contentsOf: ["", "### 决策对账", ""])
+      lines.append(contentsOf: ["", "### 取舍", ""])
       for decision in decisions {
         lines.append("- **\(decision.issue)**\(anchorSuffix(decision.anchor))")
         for option in decision.options {
@@ -369,27 +369,30 @@ public enum OnePagerMarkdownRenderer {
       }
     }
 
-    lines.append(contentsOf: ["", "## 会议骨架", ""])
-    if let semanticTemplate = document.skeleton?.semanticTemplate,
-      !semanticTemplate.isEmpty
-    {
-      lines.append("> 形态：\(semanticTemplate)")
-      lines.append("")
-    }
     let blocks = document.skeleton?.blocks ?? []
-    if blocks.isEmpty {
+    if let charts = document.skeleton?.charts, !charts.isEmpty {
+      lines += ["", blocks.isEmpty ? "## 要点" : "## 图表", ""]
+      for chart in charts {
+        if let block = chart.visualization {
+          lines += render(block)
+        } else {
+          lines += chart.fallback.map { "- \($0)" }
+        }
+        lines.append("")
+      }
+    } else if blocks.isEmpty {
       let points =
         document.skeleton?.fallbackPoints.isEmpty == false
         ? document.skeleton?.fallbackPoints ?? []
         : document.keyDiscussions.enumerated().compactMap {
           withdrawn.contains(.discussion($0.offset)) ? nil : $0.element
         }
-      if points.isEmpty {
-        lines.append("- 没有足够可靠的信息形成会议骨架。")
-      } else {
+      if !points.isEmpty {
+        lines.append(contentsOf: ["", "## 要点", ""])
         lines.append(contentsOf: points.map { "- \(anchored($0))" })
       }
     } else {
+      lines.append(contentsOf: ["", "## 图表", ""])
       for block in blocks {
         lines.append(contentsOf: render(block))
         lines.append("")
@@ -421,8 +424,12 @@ public enum OnePagerMarkdownRenderer {
     if !questions.isEmpty {
       lines.append(contentsOf: ["", "## 遗留的活", ""])
       for item in questions {
-        let prefix = item.kind == .toVerify ? "[待核]" : "⚑"
-        lines.append("- \(prefix) \(anchored(item.content))")
+        let prefix: String
+        switch item.kind {
+        case .disagreement: prefix = "⚑ "
+        case .toVerify: prefix = item.content.evidence == .toVerify ? "" : "待核 "
+        }
+        lines.append("- \(prefix)\(anchored(item.content))")
       }
     }
 
@@ -436,15 +443,38 @@ public enum OnePagerMarkdownRenderer {
     render(visualization)
   }
 
-  private static func render(_ visualization: SummaryVisualization) -> [String] {
+  /// 正式纪要要能直接复制成文字，流程逐条写出节点和关系。
+  static func minutesLines(_ visualization: SummaryVisualization) -> [String] {
+    var lines = ["**\(TextAssetSanitizer.sanitize(visualization.title))**", ""]
+    if case .flow(_, let nodes, let edges) = visualization {
+      let titles = Dictionary(nodes.map { ($0.nodeID, $0.title) }, uniquingKeysWith: { first, _ in first })
+      for node in nodes {
+        let detail = node.detail.map { "：\($0)" } ?? ""
+        let group = node.group.map { "（\($0)）" } ?? ""
+        lines.append("- \(node.title)\(group)\(detail)" + evidenceSuffix(node.evidence))
+      }
+      for edge in edges {
+        let label = edge.relationText.isEmpty ? "" : "（\(edge.relationText)）"
+        lines.append("- \(titles[edge.from] ?? edge.from) → \(titles[edge.to] ?? edge.to)\(label)")
+      }
+    } else {
+      lines += render(visualization, source: { _ in "" }).dropFirst(2)
+    }
+    return lines.map { $0.replacingOccurrences(of: #"\s*—+\s*"#, with: "：", options: .regularExpression) }
+  }
+
+  private static func render(
+    _ visualization: SummaryVisualization, source: (TranscriptAnchor?) -> String = anchorSuffix
+  ) -> [String] {
     var lines = ["### \(visualization.title) `\(visualization.badgeLabel)`", ""]
     switch visualization {
     case .steps(_, let items):
       for (index, item) in items.enumerated() {
+        let prerequisite = item.isPrerequisite ? "（前置）" : ""
         lines.append(
-          "\(index + 1). **\(item.title)** — \(item.detail)"
+          "\(index + 1). **\(item.title)**\(prerequisite)：\(item.detail)"
             + evidenceSuffix(item.evidence)
-            + anchorSuffix(item.anchor)
+            + source(item.anchor)
         )
       }
     case .timeline(_, let items):
@@ -456,7 +486,7 @@ public enum OnePagerMarkdownRenderer {
         if let owner = item.owner { line += "｜负责人：\(owner)" }
         if let detail = item.detail { line += "｜\(detail)" }
         if let relation = item.relationToNext { line += "｜与下一节点：\(relation)" }
-        lines.append(line + evidenceSuffix(item.evidence) + anchorSuffix(item.anchor))
+        lines.append(line + evidenceSuffix(item.evidence) + source(item.anchor))
       }
     case .table(_, let table):
       lines.append("| \(table.headers.map(escapeTable).joined(separator: " | ")) |")
@@ -464,31 +494,31 @@ public enum OnePagerMarkdownRenderer {
       for row in table.rows {
         var cells = row.cells.map { escapeTable($0.plainText) }
         if let lastIndex = cells.indices.last {
-          cells[lastIndex] += evidenceSuffix(row.evidence) + anchorSuffix(row.anchor)
+          cells[lastIndex] += evidenceSuffix(row.evidence) + source(row.anchor)
         }
         lines.append("| \(cells.joined(separator: " | ")) |")
       }
     case .tree(_, let roots):
       for root in roots {
-        appendTree(root, depth: 0, to: &lines)
+        appendTree(root, depth: 0, source: source, to: &lines)
       }
     case .nums(_, let items):
       for item in items {
-        let context = item.context.map { " — \($0)" } ?? ""
+        let context = item.context.map { "：\($0)" } ?? ""
         lines.append(
           "- **\(item.value) \(item.label)**\(context)"
             + evidenceSuffix(item.evidence)
-            + anchorSuffix(item.anchor)
+            + source(item.anchor)
         )
       }
     case .chain(_, let items):
       for item in items {
-        let detail = item.detail.map { " — \($0)" } ?? ""
+        let detail = item.detail.map { "：\($0)" } ?? ""
         let relation = item.relationToNext.map { " _\($0)_" } ?? ""
         lines.append(
           "- **\(item.title)**\(detail)\(relation)"
             + evidenceSuffix(item.evidence)
-            + anchorSuffix(item.anchor)
+            + source(item.anchor)
         )
       }
     case .flow(_, let nodes, let edges):
@@ -512,7 +542,7 @@ public enum OnePagerMarkdownRenderer {
       lines.append(contentsOf: diagram)
       lines.append("")
       for node in nodes {
-        let detail = node.detail.map { " — \($0)" } ?? ""
+        let detail = node.detail.map { "：\($0)" } ?? ""
         let suffix = evidenceSuffix(node.evidence) + anchorSuffix(node.anchor)
         guard !detail.isEmpty || !suffix.isEmpty else { continue }
         lines.append("- **\(node.title)**\(detail)\(suffix)")
@@ -551,7 +581,7 @@ public enum OnePagerMarkdownRenderer {
     var body: [String] = []
     for (index, node) in nodes.enumerated() {
       let label = mermaidText([node.group, node.title].compactMap { $0 }.joined(separator: " · "))
-      let shape = node.decision == true ? "{\"\(label)\"}" : "[\"\(label)\"]"
+      let shape = node.isDecision(edges) ? "{\"\(label)\"}" : "[\"\(label)\"]"
       body.append("  n\(index + 1)\(shape)")
     }
     for edge in edges {
@@ -622,16 +652,17 @@ public enum OnePagerMarkdownRenderer {
   private static func appendTree(
     _ node: SummaryTreeNode,
     depth: Int,
+    source: (TranscriptAnchor?) -> String,
     to lines: inout [String]
   ) {
-    let detail = node.detail.map { " — \($0)" } ?? ""
+    let detail = node.detail.map { "：\($0)" } ?? ""
     lines.append(
       "\(String(repeating: "  ", count: depth))- **\(node.title)**\(detail)"
         + evidenceSuffix(node.evidence)
-        + anchorSuffix(node.anchor)
+        + source(node.anchor)
     )
     for child in node.children {
-      appendTree(child, depth: depth + 1, to: &lines)
+      appendTree(child, depth: depth + 1, source: source, to: &lines)
     }
   }
 
@@ -640,7 +671,7 @@ public enum OnePagerMarkdownRenderer {
   }
 
   private static func evidenceSuffix(_ mark: SummaryEvidenceMark?) -> String {
-    mark.map { " [\($0.text)]" } ?? ""
+    mark.map { $0 == .toVerify ? " 待核" : " [\($0.text)]" } ?? ""
   }
 
   private static func anchorSuffix(_ anchor: TranscriptAnchor?) -> String {

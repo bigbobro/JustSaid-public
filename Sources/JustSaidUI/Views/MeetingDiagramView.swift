@@ -13,78 +13,162 @@ struct MeetingDiagramView: View {
   @Environment(\.textScale) private var scale
   @Environment(\.meetingClockUsesHours) private var usesHours
   @Environment(\.diagramHistory) private var history
+  @Environment(\.isOnPanel) private var onPanel
+  @Environment(\.liveFigure) private var live
   @State private var width: CGFloat = 0
   @State private var expanded = false
 
   private var kind: SummaryWidgetKind {
     if nodes.contains(where: { $0.group != nil }) { return .architecture }
-    if nodes.contains(where: { $0.decision == true }) { return .workflow }
+    if nodes.contains(where: { $0.isDecision(edges) }) { return .workflow }
     return .flow
   }
 
-  /// sidecar 也能直接解出 flow，不能假设一定走过最新归一化器。
-  private var drawable: Bool {
-    let ids = Set(nodes.map(\.nodeID))
-    return !nodes.isEmpty && ids.count == nodes.count && nodes.count <= 8 && edges.count <= 12
-      && edges.allSatisfy { ids.contains($0.from) && ids.contains($0.to) }
-  }
-
-  private var networkFits: Bool {
-    let plan = FlowLayouter.plan(nodes: nodes, edges: edges)
-    let columns = CGFloat(plan.layers.map(\.count).max() ?? 1)
-    let usable = width - CGFloat(plan.channelCount) * FlowMetrics.channelWidth
-    return usable + V1.Space.xs >= columns * (8 * scale.size(V1.Text.strong.size) + V1.Space.xs)
-  }
-
   var body: some View {
-    SummaryWidgetContainer(title: title, kind: kind) {
+    SummaryWidgetContainer(title: title, kind: kind, review: live ? AnyView(disclosure) : nil) {
       VStack(alignment: .leading, spacing: V1.Space.sm) {
-        if drawable && kind == .flow && networkFits {
-          FlowNetworkPlot(nodes: nodes, edges: edges, onJumpToTranscript: onJumpToTranscript)
-          changes()
-          disclosure
-        } else if drawable && kind != .flow,
-          let layout = MeetingDiagramLayout(nodes: nodes, edges: edges, width: width, scale: scale)
-        {
+        if let layout = MeetingDiagramLayout(nodes: nodes, edges: edges, width: width, scale: scale) {
           diagram(layout)
-          changes()
-          disclosure
         } else if width > 0 {
-          changes(revisionsOnly: true)
-          proposalLink
-          details
+          outline
         }
+        changes
+        if !live { disclosure }
+        if expanded { details }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .onGeometryChange(for: CGFloat.self) { $0.size.width.rounded(.down) } action: { width = $0 }
     }
   }
 
+  private var outline: some View {
+    let rows = MeetingDiagramRow.rows(nodes, edges)
+    let depth = CGFloat(rows.map(\.depth).max() ?? 0)
+    let indent: CGFloat = width - depth * V1.Space.md < scale.size(12 * V1.Text.body.size) ? 10 : V1.Space.md
+    return FigureRows(items: rows, spacing: 0) { row in
+      let next = rows.indices.contains(row.id + 1) ? rows[row.id + 1] : nil
+      if kind == .architecture {
+        let first = row.group != nil
+        let last = next == nil || next?.group != nil
+        outlineItem(row)
+          .padding(.horizontal, V1.Space.sm)
+          .padding(.top, first ? V1.Space.xs : V1.Space.s2xs)
+          .padding(.bottom, last ? V1.Space.xs : V1.Space.s2xs)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background {
+            bandBackground
+              .padding(.top, first ? 0 : -V1.Radius.md)
+              .padding(.bottom, last ? 0 : -V1.Radius.md)
+              .clipped()
+          }
+          .padding(.bottom, last && next != nil ? V1.Space.xs : 0)
+      } else {
+        outlineItem(row)
+          .padding(.leading, CGFloat(row.depth) * indent)
+          .padding(.bottom, next == nil ? 0 : V1.Space.xs)
+          .overlay(alignment: .leading) {
+            ZStack(alignment: .leading) {
+              ForEach(0..<row.depth, id: \.self) { level in
+                Rectangle().fill(V1.Color.controlRule).frame(width: V1.Size.controlRuleWidth)
+                  .padding(.leading, CGFloat(level) * indent)
+                  .padding(.bottom, next != nil && (next?.depth ?? 0) <= level ? V1.Space.xs : 0)
+              }
+            }
+            .allowsHitTesting(false)
+          }
+      }
+    }
+    .readingText(V1.Text.meta, size: scale.size(V1.Text.meta.size))
+    .runtimeAccessibilityIdentifier("summary.flow.outline")
+  }
+
+  private var bandBackground: some View {
+    let shape = RoundedRectangle(cornerRadius: V1.Radius.md)
+    return shape.fill(onPanel ? V1.Color.paper2 : V1.Color.figureBand)
+      .overlay(shape.strokeBorder(V1.Color.figureRule, lineWidth: V1.Size.controlRuleWidth))
+  }
+
+  private func outlineItem(_ row: MeetingDiagramRow) -> some View {
+    VStack(alignment: .leading, spacing: V1.Space.s2xs) {
+      if let group = row.group { Text(group).foregroundStyle(V1.Color.ink3) }
+      RecapFlowLayout(spacing: kind == .architecture ? 0 : V1.Space.s2xs, lineSpacing: V1.Space.s2xs) {
+        if let i = row.incoming {
+          let edge = edges[i]
+          FigureItem(anchor: edge.anchor, jump: onJumpToTranscript) {
+            Text([edge.diagramLabel, "→", row.reference].compactMap { $0 }.joined(separator: " "))
+              .foregroundStyle(V1.Color.ink2)
+          }
+          .accessibilityLabel(spoken(edge))
+          .runtimeAccessibilityIdentifier("summary.flow.edge.\(i)")
+        }
+        if let node = row.node {
+          FigureItem(anchor: node.anchor, jump: onJumpToTranscript) {
+            FigureLabel(title: node.title, marks: node.diagramEvidence(edges))
+          }
+          .runtimeAccessibilityIdentifier("summary.flow.node.\(nodes.firstIndex(of: node) ?? 0)")
+        }
+        ForEach(row.destinations, id: \.self) { i in
+          let edge = edges[i]
+          let prefix = row.destinations.first == i ? (kind == .architecture ? " → " : "→ ") : ""
+          let separator = row.destinations.last == i ? "" : "、"
+          let suffix = edge.diagramLabel.map { "（\($0)）" } ?? ""
+          let target = nodes.first { $0.nodeID == edge.to }
+          FigureItem(anchor: edge.anchor ?? target?.anchor, jump: onJumpToTranscript) {
+            Text("\(prefix)\(name(edge.to))\(suffix)\(separator)").foregroundStyle(V1.Color.ink2)
+          }
+          .accessibilityLabel(spoken(edge))
+          .runtimeAccessibilityIdentifier("summary.flow.edge.\(i)")
+        }
+      }
+      if let detail = row.node?.detail { Text(detail).foregroundStyle(V1.Color.ink2) }
+    }
+  }
+
+  private func spoken(_ edge: SummaryFlowEdge) -> String {
+    [name(edge.from), edge.diagramLabel, "到" + name(edge.to)].compactMap { $0 }.joined(separator: "，")
+  }
+
+  private func shape(_ node: SummaryFlowNode) -> FigureNodeShape {
+    if kind == .architecture { return .box }
+    if !edges.contains(where: { $0.from == node.nodeID }) { return .terminal }
+    return node.isDecision(edges) ? .decision : .box
+  }
+
   private func diagram(_ layout: MeetingDiagramLayout) -> some View {
     ZStack(alignment: .topLeading) {
       ForEach(layout.bands.indices, id: \.self) { i in
         let band = layout.bands[i]
-        RoundedRectangle(cornerRadius: V1.Radius.lg)
-          .fill(V1.Color.paper2)
+        bandBackground
           .frame(width: band.frame.width, height: band.frame.height)
           .overlay(alignment: .topLeading) {
             Text(band.title)
               .readingText(V1.Text.meta, size: scale.size(V1.Text.meta.size))
               .foregroundStyle(V1.Color.ink2)
-              .padding(V1.Space.sm)
+              .padding(.horizontal, V1.Space.sm).padding(.vertical, V1.Space.xs)
           }
           .position(x: band.frame.midX, y: band.frame.midY)
       }
       Canvas { context, _ in
-        for route in layout.routes { draw(route, in: context) }
+        if let point = layout.entry.first {
+          let d = V1.Space.xs
+          context.fill(Path(ellipseIn: CGRect(x: point.x - d / 2, y: point.y - d / 2, width: d, height: d)),
+            with: .color(FigureLine.color))
+          draw([layout.entry], dashed: false, in: context)
+        }
+        for route in layout.routes { draw(route.strokes, dashed: route.dashed, in: context) }
       }
       .allowsHitTesting(false)
-      .accessibilityHidden(true)
+      .accessibilityChildren {
+        ForEach(edges.indices, id: \.self) { i in
+          if edges[i].diagramLabel == nil { Text(spoken(edges[i])) }
+        }
+      }
       ForEach(nodes.indices, id: \.self) { i in
         let node = nodes[i]
         if let box = layout.boxes[node.nodeID] {
-          source(node.title, anchor: node.anchor) {
-            nodeLabel(node, box: box, highlighted: layout.highlighted.contains(node.nodeID))
+          FigureItem(anchor: node.anchor, jump: onJumpToTranscript) {
+            FigureNode(title: node.title, detail: node.detail, marks: node.diagramEvidence(edges), shape: shape(node))
+              .frame(width: box.width, height: box.height)
           }
           .runtimeAccessibilityIdentifier("summary.flow.node.\(i)")
           .position(x: box.midX, y: box.midY)
@@ -92,16 +176,17 @@ struct MeetingDiagramView: View {
       }
       ForEach(edges.indices, id: \.self) { i in
         let edge = edges[i]
-        if let label = edge.label, let box = layout.labels[i] {
-          source(label, anchor: edge.anchor) {
+        if let label = edge.diagramLabel, let box = layout.labels[i] {
+          FigureItem(anchor: edge.anchor, jump: onJumpToTranscript) {
             Text(label)
               .readingText(V1.Text.meta, size: scale.size(V1.Text.meta.size))
               .fixedSize()
-              .foregroundStyle(layout.routes[i].accented ? V1.Color.accent : V1.Color.ink2)
+              .foregroundStyle(V1.Color.ink2)
               .frame(width: box.width, height: box.height)
               .contentShape(Rectangle())
           }
           .runtimeAccessibilityIdentifier("summary.flow.edge.\(i)")
+          .accessibilityLabel(spoken(edge))
           .position(x: box.midX, y: box.midY)
         }
       }
@@ -111,30 +196,27 @@ struct MeetingDiagramView: View {
     .accessibilityIdentifier("summary.flow.diagram")
   }
 
-  private func nodeLabel(_ node: SummaryFlowNode, box: CGRect, highlighted: Bool) -> some View {
-    let shape = DiagramNodeShape(decision: node.decision == true)
-    return Text(node.title)
-      .readingText(V1.Text.strong, size: scale.size(V1.Text.strong.size))
-      .fixedSize()
-      .foregroundStyle(highlighted ? V1.Color.accent : V1.Color.ink)
-      .frame(width: box.width, height: box.height)
-      .background(highlighted ? V1.Color.accentSoft : V1.Color.raised, in: shape)
-      .overlay {
-        shape.stroke(highlighted ? V1.Color.accent : V1.Color.recapTopicReadRule,
-          lineWidth: V1.Size.controlRuleWidth)
-      }
-      .contentShape(shape)
-  }
-
-  private func draw(_ route: MeetingDiagramLayout.Route, in context: GraphicsContext) {
-    let points = route.points
-    guard let end = points.last, let previous = points.dropLast().last(where: { $0 != end }) else { return }
-    let color = route.accented ? V1.Color.accent : V1.Color.controlRule
+  private func draw(_ strokes: [[CGPoint]], dashed: Bool, in context: GraphicsContext) {
+    guard let points = strokes.last, let end = points.last, let previous = points.dropLast().last else { return }
+    let color = FigureLine.color
     var path = Path()
-    path.addLines(points)
+    for stroke in strokes {
+      guard let first = stroke.first, let last = stroke.last else { continue }
+      path.move(to: first)
+      for i in stroke.indices.dropFirst().dropLast() {
+        let a = stroke[i - 1], b = stroke[i], c = stroke[i + 1]
+        let radius = min(V1.Radius.sm, hypot(a.x - b.x, a.y - b.y) / 2, hypot(c.x - b.x, c.y - b.y) / 2)
+        if radius > 0 {
+          path.addArc(tangent1End: b, tangent2End: c, radius: radius)
+        } else {
+          path.addLine(to: b)
+        }
+      }
+      path.addLine(to: last)
+    }
     context.stroke(path, with: .color(color), style: StrokeStyle(
-      lineWidth: V1.Size.controlRuleWidth, lineCap: .round, lineJoin: .round,
-      dash: route.dashed ? [V1.Space.s2xs, V1.Space.s2xs] : []))
+      lineWidth: FigureLine.width, lineCap: .round, lineJoin: .round,
+      dash: dashed ? [V1.Space.s2xs, V1.Space.s2xs] : []))
     let angle = atan2(end.y - previous.y, end.x - previous.x)
     let d = V1.Space.s2xs
     var arrow = Path()
@@ -147,46 +229,19 @@ struct MeetingDiagramView: View {
     context.fill(arrow, with: .color(color))
   }
 
-  @ViewBuilder
-  private func source<Label: View>(
-    _ label: String, anchor: TranscriptAnchor?, @ViewBuilder content: () -> Label
-  ) -> some View {
-    if let anchor, let seconds = anchor.seconds, let onJumpToTranscript {
-      let stamp = MeetingClock.label(anchor, usesHours: usesHours)
-      Button { onJumpToTranscript(seconds) } label: { content() }
-        .buttonStyle(.plain)
-        .help("查看 \(stamp) 的原话")
-        .accessibilityLabel("\(label)，查看 \(stamp) 的原话")
-    } else {
-      content()
-    }
-  }
-
   private var disclosure: some View {
-    VStack(alignment: .leading, spacing: V1.Space.sm) {
-      let layout = width < V1.Size.meetingRecapTextMinWidth
-        ? AnyLayout(VStackLayout(alignment: .leading, spacing: V1.Space.s2xs))
-        : AnyLayout(HStackLayout(spacing: V1.Space.xs))
-      layout {
-        Button {
-          expanded.toggle()
-        } label: {
-          HStack(spacing: V1.Space.s2xs) {
-            Image(systemName: expanded ? "chevron.down" : "chevron.right")
-              .font(V1.Text.micro.font)
-            Text(kind == .architecture ? "逐条核对组件和关系" : "逐条核对流程")
-              .font(V1.Text.meta.font)
-          }
-          .foregroundStyle(V1.Color.ink2)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityValue(expanded ? "已展开" : "已收起")
-        .runtimeAccessibilityIdentifier("summary.flow.disclosure")
-        proposalLink
+    Button { expanded.toggle() } label: {
+      HStack(spacing: V1.Space.s2xs) {
+        Image(systemName: expanded ? "chevron.down" : "chevron.right").font(V1.Text.micro.font)
+        Text("逐条核对").font(V1.Text.meta.font)
       }
-      if expanded { details }
+      .foregroundStyle(V1.Color.ink2)
+      .contentShape(Rectangle())
     }
+    .buttonStyle(.plain)
+    .accessibilityLabel("逐条核对")
+    .accessibilityValue(expanded ? "已展开" : "已收起")
+    .runtimeAccessibilityIdentifier("summary.flow.disclosure")
   }
 
   @ViewBuilder
@@ -226,46 +281,30 @@ struct MeetingDiagramView: View {
       .fixedSize()
   }
 
-  private func changes(revisionsOnly: Bool = false) -> some View {
+  private var changes: some View {
     ForEach(edges.indices, id: \.self) { i in
       let edge = edges[i]
-      if edge.revision != nil || (!revisionsOnly && edge.status != nil) {
-        VStack(alignment: .leading, spacing: V1.Space.s2xs) {
-          // 同一句话可能同时提到两条汇入路径，终点和时刻都不足以指明哪一条获确认。
-          if edges.indices.contains(where: { $0 != i && edges[$0].to == edge.to }) {
-            markedRelation(edge)
-          } else {
-            HStack(alignment: .firstTextBaseline, spacing: V1.Space.xs) {
-              status(edge)
-              Text(name(edge.to)).foregroundStyle(V1.Color.content)
-              stamp(edge.anchor)
+      if let change = edge.revision {
+        RecapFlowLayout(spacing: 0, lineSpacing: V1.Space.s2xs) {
+          HStack(spacing: V1.Space.s2xs) {
+            Text(name(edge.to))
+            HStack(spacing: 0) {
+              stamp(edge.anchor ?? change.revisedAt)
+                .runtimeAccessibilityIdentifier("summary.flow.current.\(i)")
+              Text("，")
             }
           }
-          if let change = edge.revision {
-            let previous = HStack(alignment: .firstTextBaseline, spacing: V1.Space.xs) {
-              Text("原为\(change.previousTarget)")
-              stamp(change.previousAnchor)
-                .runtimeAccessibilityIdentifier("summary.flow.previous.\(i)")
-            }
-            let revised = HStack(spacing: V1.Space.xs) {
-              Text("更正")
-              stamp(change.revisedAt)
-            }
-            Group {
-              if change.revisedAt.seconds == edge.anchor?.seconds {
-                previous
-              } else {
-                ViewThatFits(in: .horizontal) {
-                  HStack(spacing: V1.Space.sm) { previous; revised }.fixedSize()
-                  VStack(alignment: .leading, spacing: V1.Space.s2xs) { previous; revised }
-                }
-              }
-            }
-            .foregroundStyle(V1.Color.ink3)
+          HStack(spacing: V1.Space.s2xs) {
+            Text("原为\(change.previousTarget)")
+            stamp(change.previousAnchor)
+              .runtimeAccessibilityIdentifier("summary.flow.previous.\(i)")
+          }
+          if edges.firstIndex(where: { $0.revision != nil }) == i {
+            proposalLink.padding(.leading, V1.Space.xs)
           }
         }
         .readingText(V1.Text.meta, size: scale.size(V1.Text.meta.size))
-        .fixedSize(horizontal: false, vertical: true)
+        .foregroundStyle(V1.Color.ink3)
       }
     }
   }
@@ -310,11 +349,11 @@ struct MeetingDiagramView: View {
         let node = nodes[i]
         HStack(alignment: .firstTextBaseline, spacing: V1.Space.xs) {
           if let group = node.group { Text(group).foregroundStyle(V1.Color.ink3) }
-          if node.decision == true { Text("判断").foregroundStyle(V1.Color.ink3) }
+          if node.isDecision(edges) { Text("判断").foregroundStyle(V1.Color.ink3) }
           Text(node.title)
           if node.evidence == .toVerify { Text("待核").foregroundStyle(V1.Color.warn) }
           if node.evidence == .confirmed { Text("已确认").foregroundStyle(V1.Color.ink3) }
-          if node.evidence == .corrected { Text("已修正").foregroundStyle(V1.Color.ink3) }
+          if node.diagramEvidence(edges).contains(.corrected) { Text("已修正").foregroundStyle(V1.Color.ink3) }
           Spacer(minLength: 0)
           stamp(node.anchor)
         }
@@ -325,6 +364,9 @@ struct MeetingDiagramView: View {
         let edge = edges[i]
         if edge.status != nil || edge.revision != nil {
           markedRelation(edge)
+          if let change = edge.revision, change.revisedAt.seconds != edge.anchor?.seconds {
+            HStack { Text("更正"); stamp(change.revisedAt) }
+          }
         } else {
           HStack(alignment: .firstTextBaseline, spacing: V1.Space.xs) {
             relation(edge)
@@ -338,17 +380,5 @@ struct MeetingDiagramView: View {
     .foregroundStyle(V1.Color.content)
     .fixedSize(horizontal: false, vertical: true)
     .runtimeAccessibilityIdentifier("summary.flow.details")
-  }
-}
-
-private struct DiagramNodeShape: Shape {
-  let decision: Bool
-  func path(in rect: CGRect) -> Path {
-    if !decision { return RoundedRectangle(cornerRadius: Tokens.V1.Radius.md).path(in: rect) }
-    var shape = Path()
-    shape.addLines([CGPoint(x: rect.midX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.midY),
-      CGPoint(x: rect.midX, y: rect.maxY), CGPoint(x: rect.minX, y: rect.midY)])
-    shape.closeSubpath()
-    return shape
   }
 }

@@ -26,6 +26,10 @@ extension Tokens {
       static let recapTag = SwiftUI.Color(light: 0xe6e7eb, dark: 0x39393e)
       /// 读过的议题序号描边在深色下单独提亮。
       static let recapTopicReadRule = SwiftUI.Color(light: 0xdedfe3, dark: 0x83848a)
+      static let figureFrom = SwiftUI.Color(light: 0xf0f9f6, dark: 0x1f2a29)
+      static let figureTo = SwiftUI.Color(light: 0xeef5fc, dark: 0x20262f)
+      static let figureBand = SwiftUI.Color(lightRGBA: 0xffff_ffb3, darkRGBA: 0xffff_ff0a)
+      static let figureRule = SwiftUI.Color(light: 0xd5e2e6, dark: 0x38474a)
       static let raised = SwiftUI.Color(light: 0xffffff, dark: 0x2d2d31)
       static let rail = SwiftUI.Color(light: 0xffffff, dark: 0x151518)
       /// 图标轨底色，收起和展开都用。轨和内容之间不画线，靠它分开。
@@ -378,6 +382,7 @@ extension Tokens {
     enum Motion {
       /// `dur-receipt`: transient undo receipt; replaced by the next action.
       static let receipt: TimeInterval = 5
+      static let noteUndo: TimeInterval = 10
       static let fast: Double = 0.12
       static let base: Double = 0.2
       static let slow: Double = 0.36

@@ -632,13 +632,17 @@ public final class SystemAudioCapture: SystemAudioCapturing, @unchecked Sendable
     return format
   }
 
+  /// 录系统声要临时建一个聚合设备，带着输入声道，系统会把它也当成输入设备列出来。
+  /// 可选麦克风按这个前缀跳过它。
+  static let aggregateDeviceUIDPrefix = "com.justsaid.tap."
+
   private func createAggregateDevice(
     tapDescription: CATapDescription,
     outputDeviceUID: String
   ) throws {
     let description: [String: Any] = [
       kAudioAggregateDeviceNameKey: "JustSaid-\(UUID().uuidString)",
-      kAudioAggregateDeviceUIDKey: "com.justsaid.tap.\(UUID().uuidString)",
+      kAudioAggregateDeviceUIDKey: Self.aggregateDeviceUIDPrefix + UUID().uuidString,
       kAudioAggregateDeviceMainSubDeviceKey: outputDeviceUID,
       kAudioAggregateDeviceIsPrivateKey: true,
       kAudioAggregateDeviceIsStackedKey: false,

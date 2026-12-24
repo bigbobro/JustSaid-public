@@ -53,7 +53,7 @@ package struct MeetingFocus: Codable, Equatable, Identifiable, Sendable {
   /// 闲聊范围可在添加视角后更改。旧判断连同整条依据一起隐藏，避免断章取义。
   package mutating func exclude(_ policy: ExclusionPolicy) {
     func excluded(_ entry: FocusEntry) -> Bool {
-      entry.quotes.contains { policy.isExcluded(time: $0.time) }
+      entry.quotes.contains { policy.isExcluded(quoted: $0.time) }
     }
     revisions.removeAll(where: excluded)
     events.removeAll(where: excluded)

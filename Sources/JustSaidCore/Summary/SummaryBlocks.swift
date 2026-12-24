@@ -20,11 +20,14 @@ public struct SummaryBlock: Identifiable, Codable, Equatable, Sendable {
   /// 慢路一句话沿用要点的重点、待核、收敛和分歧。
   public let annotations: [SummaryAnnotation]
   public let disagreement: SummaryDisagreement?
+  /// 图里各处内容分别靠哪几句原话。nil 表示都靠 `source` 的全部。
+  package let grounds: [SummaryChartGround]?
 
   public init(
     id: UUID = UUID(), group: String? = nil, content: Content,
     source: SummarySourceReference?, revision: SummaryRevisionTrace? = nil, inferred: Bool = false,
-    annotations: [SummaryAnnotation] = [], disagreement: SummaryDisagreement? = nil
+    annotations: [SummaryAnnotation] = [], disagreement: SummaryDisagreement? = nil,
+    grounds: [SummaryChartGround]? = nil
   ) {
     self.id = id
     self.group = group
@@ -34,10 +37,11 @@ public struct SummaryBlock: Identifiable, Codable, Equatable, Sendable {
     self.inferred = inferred
     self.annotations = annotations
     self.disagreement = disagreement
+    self.grounds = grounds
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, group, content, source, revision, inferred, annotations, disagreement
+    case id, group, content, source, revision, inferred, annotations, disagreement, grounds
   }
 
   public init(from decoder: Decoder) throws {
@@ -50,6 +54,8 @@ public struct SummaryBlock: Identifiable, Codable, Equatable, Sendable {
     inferred = try container.decodeIfPresent(Bool.self, forKey: .inferred) ?? false
     annotations = try container.decodeIfPresent([SummaryAnnotation].self, forKey: .annotations) ?? []
     disagreement = try container.decodeIfPresent(SummaryDisagreement.self, forKey: .disagreement)
+    // 坏了就当没记，按「都靠全部原话」处理，不丢这一块。
+    grounds = try? container.decodeIfPresent([SummaryChartGround].self, forKey: .grounds)
   }
 
   /// 旧读者、会后链路和导出只认要点。
@@ -63,7 +69,8 @@ public struct SummaryBlock: Identifiable, Codable, Equatable, Sendable {
   package func marked(annotations: [SummaryAnnotation]?, disagreement: SummaryDisagreement?) -> Self {
     SummaryBlock(
       id: id, group: group, content: content, source: source, revision: revision, inferred: inferred,
-      annotations: annotations ?? self.annotations, disagreement: disagreement ?? self.disagreement)
+      annotations: annotations ?? self.annotations, disagreement: disagreement ?? self.disagreement,
+      grounds: grounds)
   }
 
   public var visualization: SummaryVisualization? {
@@ -73,7 +80,7 @@ public struct SummaryBlock: Identifiable, Codable, Equatable, Sendable {
 
   /// 闲聊追标命中任一原话时整块隐藏，避免断章取义。
   public func cites(excludedBy policy: ExclusionPolicy) -> Bool {
-    source?.lines.contains { policy.isExcluded(time: $0.timestamp) } ?? false
+    source?.lines.contains { policy.isExcluded(quoted: $0.timestamp) } ?? false
   }
 
   package var latestSourceTime: TimeInterval? { source?.lines.map(\.timestamp).max() }
@@ -104,6 +111,20 @@ extension SummarySourceReference {
     quoted(segments.map { SummaryQuotedLine(source: $0.source, timestamp: $0.t0, text: $0.text) })
   }
 
+  static func relation(anchors: [TranscriptAnchor], in segments: [TranscriptSegment]) -> SummarySourceReference? {
+    let starts = Set(anchors.compactMap(\.seconds))
+    guard !starts.isEmpty else { return nil }
+    return lines(segments.filter { starts.contains($0.t0.rounded(.down)) })
+  }
+
+  /// 并进别的原话，同一句只留一次，按时间排。
+  fileprivate func adding(_ others: [SummaryQuotedLine]) -> SummarySourceReference {
+    var all = lines
+    for line in others where !all.contains(where: { SummaryChartGrounds.same($0, line) }) { all.append(line) }
+    guard all.count > lines.count else { return self }
+    return .quoted(all.sorted { $0.timestamp < $1.timestamp }) ?? self
+  }
+
   package static func quoted(_ lines: [SummaryQuotedLine]) -> SummarySourceReference? {
     guard !lines.isEmpty else { return nil }
     let sources = Set(lines.map(\.source))
@@ -130,9 +151,11 @@ struct SummaryBlockWire: Decodable {
   let after: String?
   let inferred: Bool
   let refs: [Int]
+  /// 由这几块合并而来。收下这一块以后才撤下它们，原话一起带过来。
+  let merges: [String]
   let visualization: SummaryVisualizationWire?
 
-  private enum CodingKeys: String, CodingKey { case id, type, text, group, after, inferred, refs }
+  private enum CodingKeys: String, CodingKey { case id, type, text, group, after, inferred, refs, merges }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -148,9 +171,10 @@ struct SummaryBlockWire: Decodable {
     after = scalar(.after)
     inferred = (try? container.decode(Bool.self, forKey: .inferred)) ?? false
     refs = (try? container.decode([Int].self, forKey: .refs)) ?? []
+    merges = (try? container.decode([SummaryBlockEdits.Scalar].self, forKey: .merges))?.compactMap(\.value) ?? []
     visualization =
       SummaryBlockEdits.visualizationTypes.contains(type)
-      ? try SummaryVisualizationWire(from: decoder) : nil
+      ? try? SummaryVisualizationWire(from: decoder) : nil
   }
 
   init(
@@ -165,6 +189,7 @@ struct SummaryBlockWire: Decodable {
     after = nil
     inferred = false
     self.refs = refs
+    merges = []
     self.visualization = visualization
   }
 }
@@ -199,7 +224,7 @@ struct SummaryBlockEdits {
     init(from decoder: Decoder) { value = try? SummaryBlockWire(from: decoder) }
   }
 
-  private struct Scalar: Decodable {
+  fileprivate struct Scalar: Decodable {
     let value: String?
     init(from decoder: Decoder) {
       guard let container = try? decoder.singleValueContainer() else {
@@ -222,6 +247,13 @@ struct SummaryBlockEdits {
 }
 
 struct SummaryBlockStatistics: Equatable {
+  /// 模型写了几句话、几张图、收下几张图。图被丢的原因只用固定词，不带内容。
+  var texts = 0
+  var charts = 0
+  var chartsApplied = 0
+  var chartRejections: [String: Int] = [:]
+  /// 并进别的块、因此撤下的块。
+  var merged = 0
   var applied = 0
   var rejected = 0
   var unknownIDs = 0
@@ -230,11 +262,24 @@ struct SummaryBlockStatistics: Equatable {
   var downgradedChanges = 0
 
   mutating func add(_ other: Self) {
+    texts += other.texts
+    charts += other.charts
+    chartsApplied += other.chartsApplied
+    chartRejections.merge(other.chartRejections, uniquingKeysWith: +)
+    merged += other.merged
     applied += other.applied
     rejected += other.rejected
     unknownIDs += other.unknownIDs
     retracted += other.retracted
     downgradedChanges += other.downgradedChanges
+  }
+
+  /// 只有计数和固定词，没有话题、文字或原话。
+  func diagnostic(droppedTopics: Int = 0) -> DiagnosticSummaryBlocks {
+    DiagnosticSummaryBlocks(
+      texts: texts, charts: charts, chartsApplied: chartsApplied,
+      chartRejections: chartRejections.isEmpty ? nil : chartRejections, merged: merged, rejected: rejected,
+      droppedTopics: droppedTopics)
   }
 }
 
@@ -242,17 +287,20 @@ struct SummaryBlockStatistics: Equatable {
 struct SummaryBlockApplier {
   /// 返回 nil 表示有编号不在本轮可引用范围内。
   let source: ([Int]) -> SummarySourceReference?
-  /// 第二个参数是被修订块的上一版图形。返回 nil 表示拒收。
-  let visualization: (SummaryVisualizationWire, SummaryVisualization?) -> SummaryVisualization?
+  /// 第二个参数是被修订块的上一版图形。没有图形表示拒收，原因在诊断里。
+  let visualization: (SummaryVisualizationWire, SummaryVisualization?) -> VizNormalization
+  let relationSegments: [TranscriptSegment]
   var acceptsText: (String) -> Bool = { _ in true }
 
   init(
     source: @escaping ([Int]) -> SummarySourceReference?,
-    visualization: @escaping (SummaryVisualizationWire, SummaryVisualization?) -> SummaryVisualization?,
+    visualization: @escaping (SummaryVisualizationWire, SummaryVisualization?) -> VizNormalization,
+    relationSegments: [TranscriptSegment] = [],
     acceptsText: @escaping (String) -> Bool = { _ in true }
   ) {
     self.source = source
     self.visualization = visualization
+    self.relationSegments = relationSegments
     self.acceptsText = acceptsText
   }
 
@@ -270,6 +318,7 @@ struct SummaryBlockApplier {
     var stats = SummaryBlockStatistics()
     var produced: [Int: UUID] = [:]
     var previous: UUID?
+    var absorbed = Set<UUID>()
     /// nil 表示没写编号；写了但本轮没有这一块时整块丢弃，不当成新增。
     func target(_ raw: String?) -> Int?? {
       guard raw != nil else { return .some(nil) }
@@ -282,16 +331,36 @@ struct SummaryBlockApplier {
       return index
     }
     for (offset, item) in edits.items.enumerated() {
-      guard let item, let resolved = target(item.id),
-        let block = make(item, target: resolved.map { blocks[$0] }, stats: &stats)
-      else {
+      let isChart = item.map { SummaryBlockEdits.visualizationTypes.contains($0.type) } ?? false
+      if isChart { stats.charts += 1 } else { stats.texts += 1 }
+      var reason = "blockID"
+      guard let item, let resolved = target(item.id) else {
+        if isChart { stats.chartRejections[reason, default: 0] += 1 }
         stats.rejected += 1
         continue
       }
+      let old = resolved.map { blocks[$0] }
+      // 推断不接收会上说过的话，有分歧的一句话并进图里会丢掉各方说法，都原样留着。
+      let merging = item.inferred ? [] : item.merges.compactMap { raw -> SummaryBlock? in
+        guard let id = SummaryBlockEdits.normalizedID(raw).flatMap({ references[$0] }), id != old?.id else { return nil }
+        return blocks.first { $0.id == id && !$0.inferred && $0.disagreement == nil }
+      }
+      guard let block = make(item, target: old, merging: merging, reason: &reason, stats: &stats) else {
+        if isChart { stats.chartRejections[reason, default: 0] += 1 }
+        stats.rejected += 1
+        continue
+      }
+      if block.visualization != nil { stats.chartsApplied += 1 }
+      // 合并出来的新块放在原来那几块的位置。
+      let gap = old == nil ? blocks.firstIndex { block in merging.contains { $0.id == block.id } } : nil
+      let count = blocks.count
+      blocks.removeAll { block in merging.contains { $0.id == block.id } }
+      stats.merged += count - blocks.count
+      absorbed.formUnion(merging.map(\.id))
       let position = blocks.firstIndex { $0.id == block.id }
       if let position { blocks.remove(at: position) }
       // 修订原位不动；新块接在本轮上一个新块之后，没有就放到最后。`after` 明确指定时以它为准。
-      var index = position ?? previous.flatMap { id in blocks.firstIndex { $0.id == id } }.map { $0 + 1 }
+      var index = position ?? gap ?? previous.flatMap { id in blocks.firstIndex { $0.id == id } }.map { $0 + 1 }
         ?? blocks.endIndex
       var placed = position == nil
       if let after = item.after?.trimmingCharacters(in: .whitespaces).lowercased() {
@@ -311,7 +380,9 @@ struct SummaryBlockApplier {
       stats.applied += 1
     }
     for raw in edits.retract {
-      guard let id = SummaryBlockEdits.normalizedID(raw).flatMap({ references[$0] }),
+      let target = SummaryBlockEdits.normalizedID(raw).flatMap { references[$0] }
+      if let target, absorbed.contains(target) { continue }
+      guard let id = target,
         let index = blocks.firstIndex(where: { $0.id == id })
       else {
         stats.unknownIDs += 1
@@ -324,10 +395,12 @@ struct SummaryBlockApplier {
   }
 
   private func make(
-    _ item: SummaryBlockWire, target: SummaryBlock?, stats: inout SummaryBlockStatistics
+    _ item: SummaryBlockWire, target: SummaryBlock?, merging: [SummaryBlock], reason: inout String,
+    stats: inout SummaryBlockStatistics
   ) -> SummaryBlock? {
     var seen = Set<Int>()
     let refs = item.refs.filter { seen.insert($0).inserted }
+    reason = "refs"
     guard !refs.isEmpty, let source = source(refs) else { return nil }
     let group: String? = {
       guard item.groupGiven else { return target?.group }
@@ -335,7 +408,7 @@ struct SummaryBlockApplier {
       guard let cleaned, !cleaned.isEmpty, cleaned.count <= 16 else { return nil }
       return cleaned
     }()
-    let content: SummaryBlock.Content
+    var content: SummaryBlock.Content
     var revision: SummaryRevisionTrace?
     switch item.type {
     case "text", "point", "change":
@@ -361,36 +434,69 @@ struct SummaryBlockApplier {
       }
     default:
       // 推断只支持一句话。自称推断的图既不能当原话整理进会后链路，也没有推断的画法，整块丢弃。
-      guard !item.inferred, let wire = item.visualization, let built = visualization(wire, target?.visualization)
-      else { return nil }
+      reason = item.inferred ? "inferred" : "decode"
+      guard !item.inferred, let wire = item.visualization else { return nil }
+      let normalization = visualization(wire, target?.visualization)
+      reason = normalization.rejection ?? "unknown"
+      guard normalization.rejection == nil, let built = normalization.visualization else { return nil }
       content = .visualization(built)
     }
+    var cited = source.adding(merging.flatMap { $0.source?.lines ?? [] })
+    var grounds: [SummaryChartGround]?
+    if case .visualization(let chart) = content {
+      let carried = SummaryChartGrounds.carry(chart, incoming: cited.lines, previous: target)
+      cited = .quoted(carried.lines) ?? cited
+      if let relation = chart.singleRelation {
+        // refs 可能只列了最后一句，节点和边单独引用的原话也要参与闲聊排除。
+        if let support = SummarySourceReference.relation(anchors: relation.anchors, in: relationSegments) {
+          cited = cited.adding(support.lines)
+        }
+        content = .text(.plain(relation.text))
+      } else {
+        grounds = carried.grounds
+      }
+    }
     return SummaryBlock(
-      id: target?.id ?? UUID(), group: group, content: content, source: source,
+      id: target?.id ?? UUID(), group: group, content: content, source: cited,
       revision: revision, inferred: item.inferred,
-      annotations: target?.annotations ?? [], disagreement: target?.disagreement)
+      annotations: target?.annotations ?? [], disagreement: target?.disagreement, grounds: grounds)
   }
 }
 
 // MARK: - 回传给模型的上一版
 
 enum SummaryBlockPrompt {
+  static let chartRules = """
+    下面几种内容画成图形块，不写成几条文字：
+    - 两个以上方案或对象按同样几项比较：table。
+    - 同一组三个以上的数字：nums，一个数字一项。
+    - 三步以上有先后的做法：steps；三个以上有明确日期或时刻的安排：timeline。
+    - 按条件走不同去向，或一件事在几个人、几个部门、几个系统之间转：flow。
+    - 一环扣一环的原因：chain；层级或归属：tree。
+    拿不准用哪种时，按 flow、timeline、table、steps、nums、chain、tree 的顺序取第一个合适的。同一件事只画一张。
+    闲聊、单一事实、没有结论的争执、只凑得出一两项的，写文字。图里每一项都要有人说过，没说到的格子留空，不补猜。
+    """
+
   /// 慢路和视角共用的块写法。编号含义由各自的提示词说明。
   static let grammar = """
     块按数组顺序从上到下显示，每块是一个对象：
     {"type":"text","text":"一句话","refs":[编号]}
     {"type":"change","id":"b3","text":"现在的说法","refs":[编号]}：会上有人改口或更正，id 是被改的那一块，refs 含改口的原话。
-    图形块的 type 是 steps|table|timeline|tree|nums|chain|flow 之一，字段同 viz 的写法，另加 refs。
+    图形块的 type 是 steps|table|timeline|tree|nums|chain|flow 之一，字段见下，另加 refs。
     可选字段："id":"b3" 修订既有块，整块替换、原位不动；省略 id 是新块。
     "group":"短组名" 同组的块挨着放，显示组标题；修订时省略沿用原组。
     "after":"b2" 或 "after":"top" 放到某块之后或最前；省略时新块接在本轮上一块之后。
+    "merges":["b2","b5"] 这一块由同一话题里的这几块合并而来：应用撤下它们，原话一起带过来，不用再写 retract。
     "inferred":true 这句是你自己的计算、比较或判断，不是会上有人说的话。
-    撤下不再成立或已合并的块：在同一层写 "retract":["b4"]。
+    撤下不再成立的块：在同一层写 "retract":["b4"]。
     每块都用 refs 指向直接依据的原话编号，只用本轮给出的编号。
     有人改口时用 change 修订原来那一块，不要另起一块让旧说法留着；应用会自动保留原说法。
     其他已经不成立的块也要修订或撤下，不能让旧值继续当作现状。
     只有你自己的推算和判断写 inferred，推断不能写成 change。数字计算要核对。
-    内容少时一句话就够，不要为凑结构拆块。七种图形只在内容确实适合时用，表格适合比较方案。
+    一两句话能说清的单件事写一句话。
+    \(chartRules)
+    这些内容常常分几轮说完。每轮先把上一版的块和本轮原话合起来看：凑齐了就画，用 merges 把讲同一件事的几条文字并进来。
+    图里有的不再另写文字，图里放不下的结论、分歧和待定仍写文字。已有图的内容变了，带 id 修订那张图。
     没有需要修改的内容时不输出块。
     """
 
@@ -399,8 +505,8 @@ enum SummaryBlockPrompt {
     图形块字段：steps 用 items[{title,detail,isPrerequisite}]；table 用 headers 与 rows（二维文字数组）；
     timeline 用 items[{timeLabel,title,detail}]；tree 用 roots[{title,detail,children}]；
     nums 用 items[{value,label,context}]，value 逐字保留数字原文；chain 用 items[{title,detail,relationToNext}]；
-    flow 用 nodes[{id,title,group}] 与 edges[{from,to,label}]。每张图都写一个说明内容的 title。
-    每种至少两项，不够就写成一句话。
+    flow 用 nodes[{id,title}] 与 edges[{from,to,label}]，条件写在 label。每张图都写一个说明内容的 title。
+    steps 每项的 title 和 detail 都要写。每种至少两项，不够就写成一句话。
     """
 
   struct Entry: Encodable {
@@ -440,13 +546,17 @@ enum SummaryBlockPrompt {
     let title: String
     let group: String?
     let decision: Bool?
+    let anchor: String?
   }
 
+  /// 关系图整张核对原话时刻。改一条边也要重发其余部分，模型得看到原来的时刻才照抄得回来。
   struct FlowEdge: Encodable {
     let from: String
     let to: String
     let label: String?
     let status: SummaryFlowStatus?
+    let anchor: String?
+    let feedback: Bool?
   }
 
   /// 完整内容。修订表格和数字必须先看到当前值。
@@ -506,8 +616,12 @@ enum SummaryBlockPrompt {
     case .chain(_, let items):
       entry.items = items.map { Item(title: $0.title, detail: $0.detail, relationToNext: $0.relationToNext) }
     case .flow(_, let nodes, let edges):
-      entry.nodes = nodes.map { FlowNode(id: $0.nodeID, title: $0.title, group: $0.group, decision: $0.decision) }
-      entry.edges = edges.map { FlowEdge(from: $0.from, to: $0.to, label: $0.label, status: $0.status) }
+      entry.nodes = nodes.map { FlowNode(id: $0.nodeID, title: $0.title, group: $0.group, decision: $0.decision, anchor: $0.anchor?.timecode) }
+      entry.edges = edges.map {
+        FlowEdge(
+          from: $0.from, to: $0.to, label: $0.label, status: $0.status, anchor: $0.anchor?.timecode,
+          feedback: $0.feedbackMarked ? true : nil)
+      }
     }
   }
 }

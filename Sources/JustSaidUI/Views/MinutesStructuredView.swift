@@ -15,14 +15,13 @@ struct MinutesStructuredView: View {
     minutesMarkdown: String,
     onJumpToTranscript: ((TimeInterval) -> Void)? = nil
   ) {
-    let document = Self.currentSections(document)
     guard
       let chapterMarkdown = Self.chapterMarkdown(in: minutesMarkdown),
       Self.hasEquivalentFiveSections(document: document, markdown: minutesMarkdown)
     else {
       return nil
     }
-    self.document = document
+    self.document = Self.currentSections(document)
     self.titleMarkdownLine = Self.titleMarkdownLine(in: minutesMarkdown)
     self.preambleMarkdownLines = Self.preambleMarkdownLines(in: minutesMarkdown)
     self.chapterMarkdown = chapterMarkdown
@@ -43,7 +42,7 @@ struct MinutesStructuredView: View {
         }
 
         MinutesSectionView(section: .coreConclusions) {
-          let conclusions = Array(document.coreConclusions.prefix(3))
+          let conclusions = document.markdownConclusions
           if conclusions.isEmpty {
             MinutesTextRow(text: MinutesSection.coreConclusions.emptyText)
           } else {
@@ -135,7 +134,7 @@ struct MinutesStructuredView: View {
   /// 复用这里的判定,不许在别处抄一份五节全等逻辑。
   static func canRender(document: MeetingMinutesDocument, minutesMarkdown: String) -> Bool {
     chapterMarkdown(in: minutesMarkdown) != nil
-      && hasEquivalentFiveSections(document: currentSections(document), markdown: minutesMarkdown)
+      && hasEquivalentFiveSections(document: document, markdown: minutesMarkdown)
   }
 
   /// 去掉同版关联里明确撤回的条目，与生成时写 minutes.md 的过滤同一口径
@@ -149,7 +148,7 @@ struct MinutesStructuredView: View {
     }
     return MeetingMinutesDocument(
       version: document.version, suggestedTitle: document.suggestedTitle,
-      topicTrail: document.topicTrail,
+      topicTrail: document.topicTrail, usesTopicLayout: document.usesTopicLayout,
       coreConclusions: current(document.coreConclusions, MeetingRecap.Item.conclusion),
       keyDiscussions: current(document.keyDiscussions, MeetingRecap.Item.discussion),
       decisions: current(document.decisions, MeetingRecap.Item.decision),
@@ -205,15 +204,22 @@ struct MinutesStructuredView: View {
     document: MeetingMinutesDocument,
     markdown: String
   ) -> Bool {
-    guard let projected = projectedSections(in: markdown) else { return false }
-    return projected == expectedSections(from: document)
+    let chartLines = MeetingRecap(document: document).chartDiscussionLines
+    guard let projected = projectedSections(in: markdown, hasCharts: chartLines != nil) else { return false }
+    var expected = expectedSections(from: currentSections(document))
+    if let chartLines {
+      expected[1] = chartLines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+    }
+    return projected == expected
   }
 
   private static func expectedSections(
     from document: MeetingMinutesDocument
   ) -> [[String]] {
-    let conclusions = document.coreConclusions.prefix(3).map(\.content.text)
-    let discussions = document.keyDiscussions.map(\.text)
+    let conclusions = document.markdownConclusions.map(\.content.text)
+    let discussions = document.keyDiscussions.map {
+      document.usesTopicLayout == true ? MeetingRecap.singleLine($0.text) : $0.text
+    }
     var decisions: [String] = []
     for (index, decision) in document.decisions.enumerated() {
       decisions += [
@@ -239,7 +245,7 @@ struct MinutesStructuredView: View {
     ]
   }
 
-  private static func projectedSections(in markdown: String) -> [[String]]? {
+  private static func projectedSections(in markdown: String, hasCharts: Bool) -> [[String]]? {
     var result = Array(repeating: [String](), count: sectionHeadings.count)
     var seenHeadings: [String] = []
     var currentSection: Int?
@@ -260,6 +266,10 @@ struct MinutesStructuredView: View {
           continue
         }
         return nil
+      }
+      if currentSection == 1, hasCharts {
+        result[currentSection].append(line)
+        continue
       }
       if currentSection == 2, line.hasPrefix("### ") {
         result[currentSection].append(

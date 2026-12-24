@@ -276,8 +276,12 @@ extension MeetingLibraryModel {
   // MARK: 纪要一步的置灰(M26)与云端升级失败(M27)
 
   /// M26:旧稿 + 云端任务未完时「生成纪要」的置灰原因。本轮新稿已发布后不挡。
+  /// 导入的本机稿写好以后，认名和起标题还要一会儿，断网时能有半分钟；也说在等什么。
   func minutesBlockedReason(for item: MeetingLibraryItem) -> String? {
-    item.hasUnfinishedCloudTranscription && item.hasAuthoritativeTranscript
+    if postMeetingTasks.isNamingAfterPublication(directory: item.paths.directory) {
+      return "正在认发言人，好了就能生成纪要。"
+    }
+    return item.hasUnfinishedCloudTranscription && item.hasAuthoritativeTranscript
       ? "云端精转还没完成，完成后再生成纪要。" : nil
   }
 

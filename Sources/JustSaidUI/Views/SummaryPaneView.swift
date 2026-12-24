@@ -25,8 +25,8 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
   let onSaveSourceAsNote: (SummarySourceReference) -> Void
   let onJumpToTranscript: (TimeInterval) -> Void
   /// 排除入口透传(08-14):整理区 bullet/话题块右键;nil = 不出菜单。
-  var onExcludeBulletAnchor: ((TimeInterval) -> Void)? = nil
-  var onExcludeTopicRange: ((ClosedRange<TimeInterval>) -> Void)? = nil
+  var onExcludeBullet: ((UUID) -> Void)? = nil
+  var onExcludeTopic: ((SummaryTopic) -> Void)? = nil
   /// G4(08-15):会话是否活跃(启动中/录制/停止)。false(idle/completed/failed)时
   /// 整理区空态换「未在录制」语义;true 时保留录制态「正在听…」空态原样。
   /// 默认 true = 既有调用点(验证夹具)行为不变。
@@ -67,7 +67,11 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
       onMarkChatFrom: onMarkChatFrom,
       onRemoveExclusion: onRemoveExclusion,
       onSplitsChange: onSplitsChange,
-      transcriptActions: transcriptActions, receipt: receipt,
+      transcriptActions: transcriptActions,
+      receipt: AnyView(
+        NoteDeletionReceipt(
+          deletion: notesController.deletion, enabled: notesController.availability == .accepting,
+          fallback: receipt)),
       organizerHeader: {
         NoticeStack {
           notices
@@ -127,11 +131,12 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
       moments: feed.liveMoments,
       organizedThrough: feed.organizedThrough,
       isSessionLive: isSessionLive, isPaused: isPaused,
+      isShown: meetingQA?.isShown ?? true, meetingID: meetingQA?.meetingID,
       scrollRequest: $scrollRequest,
       onSaveSourceAsNote: onSaveSourceAsNote,
       onJumpToTranscript: onJumpToTranscript,
-      onExcludeBulletAnchor: onExcludeBulletAnchor,
-      onExcludeTopicRange: onExcludeTopicRange
+      onExcludeBullet: onExcludeBullet,
+      onExcludeTopic: onExcludeTopic
     )
     .environment(\.notesEntryAvailability, notesController.availability)
     .environment(\.notesEntryOwner, notesController.owner)
@@ -190,7 +195,7 @@ struct SummaryDegradedBanner: View {
           if let advice = issue.recoveryAdvice {
             LLMRecoveryNotice(
               advice: advice,
-              recovering: issue.retryState.displayText,
+              recovering: issue.retryState.displayText ?? (degradation.canRetry ? advice.selfRetryMessage : nil),
               affectedArea: "\(issue.source.displayName)未更新",
               retry: degradation.canRetry ? onRetry : nil)
           }

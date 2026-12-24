@@ -42,15 +42,17 @@ extension MeetingLibraryModel {
   /// 优先,否则回落 minutes.json——结算在 `MeetingArtifacts.speakerNamingSuggestions`,
   /// 老会议行为不变。规则结算委托给下面的纯函数,本方法只负责取数。
   func namingSuggestionRows(for item: MeetingLibraryItem) -> [SpeakerNamingSuggestionRow] {
-    let suggestions = artifacts(for: item).speakerNamingSuggestions
-    guard !suggestions.isEmpty else { return [] }
-    let metadata = artifactCache[item.id]?.transcript.metadata
+    let candidates = artifacts(for: item).speakerNamingSuggestions
+    guard !candidates.isEmpty, let snapshot = artifactCache[item.id]?.transcript else { return [] }
+    let metadata = snapshot.metadata
+    let suggestions = ExclusionPolicy(excludedRanges: metadata.excludedRanges ?? [])
+      .filterSuggestions(candidates, transcript: snapshot.transcript ?? "")
     return Self.namingSuggestionRows(
       suggestions: suggestions,
-      speakerNames: metadata?.speakerNames ?? [:],
-      dismissedSuggestions: metadata?.dismissedSpeakerSuggestions ?? [],
+      speakerNames: metadata.speakerNames ?? [:],
+      dismissedSuggestions: metadata.dismissedSpeakerSuggestions ?? [],
       rosterForms: rosterForms(neededFor: suggestions),
-      excludedSpeakers: item.transcriptSource == .localOffline ? metadata?.excludedSpeakers ?? [] : []
+      excludedSpeakers: item.transcriptSource == .localOffline ? metadata.excludedSpeakers ?? [] : []
     )
   }
 

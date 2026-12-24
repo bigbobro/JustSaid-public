@@ -41,7 +41,7 @@ extension MeetingLibraryView {
           ? AnyView(
             followsTranscriptRail(
               transcriptBody(item, isLoadingArtifacts: isLoading, notice: notice), item: item, columns: columns))
-          : AnyView(documentPane(item, notice: notice))
+          : AnyView(documentPane(item, notice: notice, columns: columns))
       })
   }
 
@@ -84,8 +84,9 @@ extension MeetingLibraryView {
     let excludedRangeCount = item.excludedRanges.count
     let excludedSpeakerCount = item.excludedSpeakers.count
     let hasExclusions = !dismissed && (excludedRangeCount > 0 || excludedSpeakerCount > 0)
+    let summaryQuery = isTranscriptSearchPresented ? "" : normalizedQuery
     let hasFilterCombination =
-      !normalizedQuery.isEmpty
+      !summaryQuery.isEmpty
       || !model.speakerFilters.isEmpty
       || hasExclusions
     if isTranscriptSearchPresented || hasFilterCombination
@@ -131,7 +132,7 @@ extension MeetingLibraryView {
         }
         if hasFilterCombination {
           TranscriptFilterSummary(
-            query: normalizedQuery, count: filteredCount, speakers: model.speakerFilters,
+            query: summaryQuery, count: filteredCount, speakers: model.speakerFilters,
             exclusion: hasExclusions ? exclusionStateLabel(
               rangeCount: excludedRangeCount, speakerCount: excludedSpeakerCount
             ) : nil,

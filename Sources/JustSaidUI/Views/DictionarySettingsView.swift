@@ -43,7 +43,7 @@ public struct DictionaryPageView: View {
       onHarvestCountChange: onHarvestCountChange,
       onOpenRecent: onOpenRecent
     )
-    .onExitCommand { onDone?() }
+    .exitsPage { onDone?() }
     // 页名由图标轨的选中项表达，画面上不写，只留给读屏。
     .accessibilityElement(children: .contain)
     .accessibilityLabel("词典")
@@ -56,6 +56,7 @@ public struct DictionarySettingsView: View {
   private let onHarvestCountChange: ((Int) -> Void)?
   private let onOpenRecent: ((URL, TimeInterval?) -> Void)?
   @FocusState private var editorFocus: EditorFocus?
+  @FocusState private var searchFocused: Bool
 
   enum EditorFocus: Hashable {
     case newWord
@@ -214,7 +215,7 @@ public struct DictionarySettingsView: View {
     } message: { action in
       Text(
         action.accepting
-          ? "将这 \(action.candidateCount) 个候选作为新主体加入词典。"
+          ? "将这 \(action.candidateCount) 个候选作为新词条加入词典。"
           : "将这 \(action.candidateCount) 个候选加入忽略表，可在「已忽略」里恢复。词典和会议内容保持不变。")
     }
   }
@@ -341,10 +342,17 @@ public struct DictionarySettingsView: View {
       .runtimeAccessibilityIdentifier("settings.dictionary.selection-header")
     } else {
       HStack(spacing: Tokens.V1.Space.xs) {
-        V1TextField(
-          placeholder: "搜索，或直接输入新词",
-          text: searchQuery, identifier: "settings.dictionary.search"
+        Image(systemName: "magnifyingglass").accessibilityHidden(true)
+        TextField(
+          "搜索，或直接输入新词", text: searchQuery,
+          prompt: Text("搜索，或直接输入新词").foregroundColor(Tokens.V1.Color.ink3)
         )
+        .textFieldStyle(.plain)
+        .font(V1FormSize.regular.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .focused($searchFocused)
+        .runtimeAccessibilityIdentifier("settings.dictionary.search")
+        .runtimeAccessibilityIdentifier("settings.dictionary.search.control.input")
         .onSubmit { model.addFromSearch() }
         .help(
           "回车把没有匹配的词直接加进词典。\n"
@@ -352,8 +360,6 @@ public struct DictionarySettingsView: View {
             + "这些叫法都会发给识别引擎，纪要一律用本名署名。"
         )
         .accessibilityLabel("搜索词条，没有匹配时回车直接添加；可用「本名=称呼」登记别名")
-        .frame(
-          minWidth: Tokens.V1.Size.dictionarySearchMinWidth, maxWidth: Tokens.V1.Size.searchFieldWidth)
         if !model.query.isEmpty {
           Button {
             model.query = ""
@@ -366,8 +372,16 @@ public struct DictionarySettingsView: View {
             IconHoverButtonStyle(base: Tokens.V1.Color.ink4, hover: Tokens.V1.Color.ink2)
           )
           .accessibilityLabel("清空搜索")
+          .runtimeAccessibilityIdentifier("settings.dictionary.search.clear")
         }
       }
+      .modifier(WorkspaceSearchField(focused: searchFocused))
+      .frame(minWidth: Tokens.V1.Size.dictionarySearchMinWidth)
+      .contentShape(Rectangle())
+      .onTapGesture { searchFocused = true }
+      // 窗口未激活时，第一下点图标或内边距也要把焦点交给输入框。
+      .allowsWindowActivationEvents()
+      .opacity(model.canEdit ? 1 : Tokens.V1.Feedback.disabledOpacity)
     }
   }
 
@@ -467,14 +481,6 @@ public struct DictionarySettingsView: View {
               "settings.dictionary.harvest.count.\(model.actionableHarvestCount)")
         }
         Spacer(minLength: Tokens.V1.Space.xs)
-        // 组头的「全部忽略」只作用于组头数着的「值得处理」,确认框的数字和组头一致;
-        // 「只出现过一场」展开后折叠头右端有它自己的一颗(ui-polish D-20)。
-        if !model.harvest.actionable.isEmpty {
-          ignoreAllButton(model.harvest.actionable, identifier: "settings.dictionary.harvest.ignore-all")
-            .buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm))
-            .fixedSize()
-            .disabled(!model.canEdit)
-        }
       }
       .padding(.horizontal, Tokens.V1.Space.md)
       .frame(height: Tokens.V1.Size.barHeight)
@@ -503,8 +509,14 @@ public struct DictionarySettingsView: View {
                   .padding(.horizontal, Tokens.V1.Space.md)
                   .runtimeAccessibilityIdentifier("settings.dictionary.harvest.actionable-empty")
               } else {
-                harvestTierTitle("值得处理")
-                  .runtimeAccessibilityIdentifier("settings.dictionary.harvest.tier.actionable")
+                HStack(spacing: Tokens.V1.Space.xs) {
+                  harvestTierTitle("值得处理")
+                    .runtimeAccessibilityIdentifier("settings.dictionary.harvest.tier.actionable")
+                  ignoreAllButton(model.harvest.actionable, identifier: "settings.dictionary.harvest.ignore-all")
+                    .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+                    .fixedSize()
+                    .padding(.trailing, Tokens.V1.Space.s2xs)
+                }
                 ForEach(model.harvest.actionable) { item in harvestRow(item) }
               }
               // 折叠标题和每一行都是 LazyVStack 的直接子项。包进 VStack 后，
@@ -555,12 +567,12 @@ public struct DictionarySettingsView: View {
       Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.controlRuleWidth)
     }
     .runtimeAccessibilityIdentifier("settings.dictionary.harvest.region")
-    .help("纪要生成时发现的未入库专名；由你决定并入、立为新主体或忽略。")
+    .help("纪要生成时发现的未入库专名；由你决定并入、设为新词条或忽略。")
   }
 
-  /// 「全部忽略」只作用于它所在那一段看得见的候选:组头那颗管值得处理,折叠头那颗管只出现过一场。
+  /// 两颗「忽略本组」各自传入本组的候选。
   private func ignoreAllButton(_ items: [HarvestBoxItem], identifier: String) -> some View {
-    Button("全部忽略") {
+    Button("忽略本组") {
       bulkAction = BulkAction(
         accepting: false,
         words: items.flatMap(\.forms),
@@ -787,19 +799,19 @@ public struct DictionarySettingsView: View {
       .disabled(model.mergeTargets.isEmpty)
       .help(
         model.mergeTargets.isEmpty
-          ? "词典还没有可并入的主体条目"
-          : "把「\(adopted)」追加为某个现有主体的称呼"
+          ? "词典还没有可并入的词条"
+          : "把「\(adopted)」追加为现有词条的称呼"
       )
       .accessibilityLabel("把「\(adopted)」并入现有条目当称呼")
       .runtimeAccessibilityIdentifier("settings.dictionary.harvest.merge.\(item.text)")
       Button {
         model.harvestAddNewSubject(adopted)
       } label: {
-        Text("新主体").foregroundStyle(.control(Tokens.V1.Color.accent))
+        Text("设为新词条").foregroundStyle(.control(Tokens.V1.Color.accent))
       }
       .fixedSize()
-      .help("把「\(adopted)」作为新主体加进词典")
-      .accessibilityLabel("把「\(adopted)」立为新主体")
+      .help("把「\(adopted)」作为新词条加进词典")
+      .accessibilityLabel("把「\(adopted)」设为新词条")
       .runtimeAccessibilityIdentifier("settings.dictionary.harvest.new.\(item.text)")
       Button("忽略") {
         model.harvestIgnore(item.forms)
@@ -1401,7 +1413,7 @@ final class DictionaryPaneModel: ObservableObject {
     }
   }
 
-  /// 把候选词面立为新主体(纯词行),插在最前与手动加词一致。
+  /// 把候选词面设为新词条(纯词行),插在最前与手动加词一致。
   func harvestAddNewSubject(_ word: String) {
     guard existingWord(matching: word) == nil else {
       reloadHarvest()

@@ -410,7 +410,7 @@ public enum SummaryMarkdownRenderer {
     var lines = ["## 章节视图", ""]
     for topic in topics {
       let summary = TextAssetSanitizer.sanitize(
-        topic.bullets.first?.text.plainText ?? "无摘要"
+        topic.bullets.first?.text.plainText ?? topic.visualizations.first.map(outline) ?? "无摘要"
       )
       lines.append(
         "- **\(TextAssetSanitizer.sanitize(topic.timeRangeLabel)) · "
@@ -418,6 +418,53 @@ public enum SummaryMarkdownRenderer {
       )
     }
     return lines.joined(separator: "\n") + "\n"
+  }
+
+  /// 一张图写成一行，给只列要点的地方用：速记稿、纪要末尾的章节、问答的话题定位。
+  /// 不直接放 `visualizationLines` 的表格：「速记要点」和单行的章节会跳过或排坏表格行。
+  package static func outline(_ visualization: SummaryVisualization) -> String {
+    func join(_ head: String, _ rest: [String?], _ separator: String = "，") -> String {
+      let tail = rest.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: separator)
+      return tail.isEmpty ? head : head.isEmpty ? tail : "\(head)：\(tail)"
+    }
+    let title: String
+    let entries: [String]
+    switch visualization {
+    case .steps(let name, let items):
+      title = name
+      entries = items.enumerated().map { "\($0 + 1). " + join($1.title, [$1.detail]) }
+    case .table(let name, let table):
+      title = name
+      entries = table.rows.map { row in
+        let cells = row.cells.map(\.plainText)
+        return join(cells.first ?? "", zip(table.headers, cells).dropFirst().map { $1.isEmpty ? nil : "\($0) \($1)" })
+      }
+    case .timeline(let name, let items):
+      title = name
+      entries = items.map { join("\($0.interval ?? $0.timeLabel) \($0.title)", [$0.owner, $0.detail, $0.relationToNext]) }
+    case .tree(let name, let roots):
+      title = name
+      func walk(_ node: SummaryTreeNode) -> String {
+        let children = node.children.map(walk).joined(separator: "、")
+        return join(node.title, [node.detail]) + (children.isEmpty ? "" : "（\(children)）")
+      }
+      entries = roots.map(walk)
+    case .nums(let name, let items):
+      title = name
+      entries = items.map { join("\($0.label) \($0.value)", [$0.context]) }
+    case .chain(let name, let items):
+      title = name
+      entries = [items.map { join($0.title, [$0.detail, $0.relationToNext]) }.joined(separator: " → ")]
+    case .flow(let name, let nodes, let edges):
+      title = name
+      let titles = Dictionary(nodes.map { ($0.nodeID, $0.title) }, uniquingKeysWith: { first, _ in first })
+      entries = edges.isEmpty
+        ? nodes.map { join($0.title, [$0.group]) }
+        : edges.map { edge in
+          "\(titles[edge.from] ?? edge.from) → \(titles[edge.to] ?? edge.to)" + (edge.label.map { "（\($0)）" } ?? "")
+        }
+    }
+    return TextAssetSanitizer.sanitize(join(title, entries, "；"))
   }
 
   /// 验证入口:让断言能直接量「加深字段是否流到这个出口」。

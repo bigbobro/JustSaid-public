@@ -445,8 +445,7 @@ public struct RecordingPausedBanner: View {
   }
 }
 
-/// 醒来提问的主窗提示条(设计系统「电脑睡眠暂停」):保留「结束会议」(ui-polish Q2,原叫「结束记录」)。
-/// 驾驶舱从顶栏继续，首页与会议库从提示条继续。10:42 是暂停那一刻的钟点,按显示时区。
+/// 会中从顶栏选择继续或结束，首页和会议库在提示条上直接操作。
 public struct SleepPauseBanner: View {
   let sleptAt: Date
   let onEnd: () -> Void
@@ -459,15 +458,15 @@ public struct SleepPauseBanner: View {
   }
 
   static func text(sleptAt: Date) -> String {
-    "电脑睡眠，录音已在 \(ChineseDateText.time(sleptAt)) 暂停。会开完了就结束会议。"
+    "电脑睡眠，录音已在 \(ChineseDateText.time(sleptAt)) 暂停。"
   }
 
   public var body: some View {
     NoticeShell(level: .warn, systemImage: "moon.fill", text: Self.text(sleptAt: sleptAt)) {
-      Button("结束会议", action: onEnd)
-        .buttonStyle(.v1Outline)
-        .runtimeAccessibilityIdentifier("cockpit.sleep-paused.end")
       if let onContinue {
+        Button("结束记录", action: onEnd)
+          .buttonStyle(.v1Outline)
+          .runtimeAccessibilityIdentifier("cockpit.sleep-paused.end")
         Button("继续记录", action: onContinue)
           .buttonStyle(.v1Quiet)
           .runtimeAccessibilityIdentifier("cockpit.sleep-paused.continue")

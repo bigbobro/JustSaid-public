@@ -58,7 +58,7 @@ public struct MeetingArtifacts: Sendable {
   /// 权威转写(会后精转产物);精转未完成时为空。
   public let transcript: String?
   /// 人工笔记(会中在右栏敲下的内容)。
-  public let notes: String?
+  public package(set) var notes: String?
   /// 会中总结留痕,按版本从早到晚。
   public let summarySnapshots: [MeetingSummarySnapshot]
   /// 纪要版本历史,按版本从早到晚;无 `minutes-history/` 时为空(老会议)。
@@ -142,6 +142,10 @@ public struct MeetingArtifacts: Sendable {
     nonEmptyContents(of: paths.transcript, fileManager: fileManager) != nil
   }
 
+  package static func notes(at paths: MeetingPaths) -> String? {
+    nonEmptyContents(of: paths.notes, fileManager: .default)
+  }
+
   private static func nonEmptyContents(
     of url: URL,
     fileManager: FileManager
@@ -156,7 +160,7 @@ public struct MeetingArtifacts: Sendable {
     return text
   }
 
-  private static func readSnapshots(
+  static func readSnapshots(
     in directory: URL,
     fileManager: FileManager
   ) -> [MeetingSummarySnapshot] {

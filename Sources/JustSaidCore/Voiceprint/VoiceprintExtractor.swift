@@ -51,6 +51,31 @@ package actor VoiceprintExtractor {
     return try models.embedding(speech)
   }
 
+  /// 登记前听一段。没过质检也给出整段的声音，只用来看这一段是不是同一个人，不能拿来登记。
+  /// 人声不满最低要求时没有声音可比。
+  func audition(mono16k samples: [Float]) throws -> (vector: [Float]?, passed: Bool) {
+    do { return (try extract(mono16k: samples), true) }
+    catch let failure as VoiceprintFailure {
+      switch failure {
+      case .unavailable, .modelIntegrityFailed: throw failure
+      case .tooShort, .noSpeech, .clipped, .excessSilence, .inconsistent, .referenceOverlap: break
+      }
+      let speech = try models.voicedSamples(samples)
+      guard Double(speech.count) >= quality.minimumSpeechSeconds * 16_000 else { return (nil, false) }
+      return (try models.embedding(speech), false)
+    }
+  }
+
+  /// 过不了质检的一句听着什么样，每 1.5 秒左右一份。只用来看是不是明显换了人，不能拿来认人或登记。
+  func sounds(mono16k samples: [Float]) throws -> [[Float]] {
+    let speech = try models.voicedSamples(samples)
+    guard Double(speech.count) >= VoiceprintKeeping.uncalibratedV1.minimumSoundSeconds * 16_000 else { return [] }
+    let count = max(1, Int(Double(speech.count) / (quality.minimumSpeechSeconds * 16_000)))
+    return try (0..<count).map { index in
+      try models.embedding(Array(speech[(index * speech.count / count)..<((index + 1) * speech.count / count)]))
+    }
+  }
+
   private func checkedSpeech(
     _ samples: [Float], reference other: [Float]?, multipleSpeakers: Bool
   ) throws -> [Float] {

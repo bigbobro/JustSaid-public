@@ -578,8 +578,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
           notesController.addSourceQuote($0, speakerLabels: recordingSession.liveSpeakerLabels)
         },
         onJumpToTranscript: showTranscript,
-        onExcludeBulletAnchor: canWriteExclusions ? { excludeBulletAnchor($0) } : nil,
-        onExcludeTopicRange: canWriteExclusions ? { excludeTopicRange($0) } : nil,
+        onExcludeBullet: canWriteExclusions ? { excludeBullet($0) } : nil,
+        onExcludeTopic: canWriteExclusions ? { excludeTopic($0) } : nil,
         // G4:空态两态切换;「开始记录」复用既有 startMeeting 入口,不新造开始路径。
         isSessionLive: isSessionLive,
         isPaused: recordingSession.sleepPause != nil,
@@ -593,6 +593,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         meetingQA: MeetingQAHost(
           settings: providerSettings,
           meetingDirectory: recordingSession.currentMeetingDirectory,
+          meetingID: recordingSession.currentMeetingID, notesController: notesController,
           meetingElapsed: { [weak session = recordingSession] in
             guard let session, session.startedAt != nil else { return nil }
             return session.meetingElapsed(at: Date())
@@ -715,6 +716,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     .listHeader { libraryToolbar() }
     .emptyActions { libraryToolbar(isEmptyLibrary: true) }
     .notices { libraryNotices($0) }
+    .savesNotes(with: notesController)
+    .meetingTrail($appCoordinator.meetingTrail)
     .environment(appCoordinator.meetingPageMemory)
     .environment(appCoordinator.tagRename)
     .environment(\.voiceprintTrialBusy, recordingSession.phase.isBusy || modelAssetManager.isBusy)

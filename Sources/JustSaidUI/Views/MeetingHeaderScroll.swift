@@ -79,6 +79,9 @@ final class MeetingHeaderScroll {
     position = 0
   }
 
+  /// 退回上一场会：页头收成离开时的样子，同一行才停在同一个高度。
+  func resume(_ amount: CGFloat) { set(amount) }
+
   func measured(limit newLimit: CGFloat) {
     let newLimit = max(0, newLimit)
     guard abs(newLimit - limit) > 0.25 else { return }

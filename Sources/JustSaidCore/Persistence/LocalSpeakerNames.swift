@@ -21,6 +21,9 @@ package struct LocalSpeakerNames: Codable, Sendable {
     }
   }
 
+  /// 自动署名的来源：会中写上的。散会后核对时默认留着。
+  static let duringMeeting = "during-meeting"
+
   // Empty values suppress legacy names and future automatic assignments.
   package var names: [String: String] = [:]
   package var corrections: [String: Correction] = [:]
@@ -193,7 +196,7 @@ extension MeetingPaths {
 
 // One file per meeting ID. Fingerprints select the exact published transcript.
 private struct LocalNamingLibrary: Codable {
-  // 与稿件指纹分开。这里只保存手填和拒绝，不保存会中推断。
+  // 与稿件指纹分开。保存会中的手填、拒绝，和自动写上的名字（只有档案编号）。
   static let liveKey = "live-pending-v1"
   var version = 1
   var meetings: [String: [String: LocalSpeakerNames]] = [:]
@@ -230,6 +233,12 @@ private struct LocalNamingLibrary: Codable {
       entry.rejectedLabels[label, default: []].formUnion(ids)
       if let hit = entry.automaticLabels[label], ids.contains(hit.profileID) { entry.automaticLabels[label] = nil }
     }
+    // 会中写上的名字跟着到这份稿子，核对之前就看得到。人工的和已经核对过的优先。
+    for (label, assignment) in pending.automaticLabels
+    where entry.automaticLabels[label] == nil && entry.names[label] == nil && entry.selfBindings[label] == nil
+      && entry.rejectedLabels[label]?.contains(assignment.profileID) != true {
+      entry.automaticLabels[label] = assignment
+    }
     meetings[id]?[fingerprint] = entry
     return true
   }
@@ -242,12 +251,14 @@ private struct LocalNamingLibrary: Codable {
     return meetings[id]?[fingerprint] ?? LocalSpeakerNames()
   }
 
-  func save(_ url: URL) throws -> Data {
+  func save(_ url: URL) throws -> Data { try Self.save(self, url) }
+
+  static func save(_ value: some Encodable, _ url: URL) throws -> Data {
     let directory = url.deletingLastPathComponent()
     let manager = FileManager.default
     let temp = directory.appendingPathComponent(UUID().uuidString)
     defer { try? manager.removeItem(at: temp) }
-    let bytes = try JSONEncoder().encode(self)
+    let bytes = try JSONEncoder().encode(value)
     try bytes.write(to: temp, options: .withoutOverwriting)
     try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.path)
     guard rename(temp.path, url.path) == 0 else { throw POSIXError(.EIO) }
@@ -279,6 +290,28 @@ extension MeetingStore {
     }
   }
 
+  /// 散会后还欠的声音核对，按会议编号记。昵称和声纹档案都只在本机，所以它也只在本机：
+  /// 写进会同步的 meeting.json，几小时后再改会和另一台的手改撞成冲突副本。
+  /// 不用 json 扩展名，清除档案绑定时会把这个目录里的 json 都当署名库读。读坏了当没有，丢的只是这次补核。
+  package func voiceprintReviews() -> [String: VoiceprintReviewDebt] {
+    guard let data = try? Data(contentsOf: Self.voiceprintReviewsFile) else { return [:] }
+    return (try? JSONDecoder().decode([String: VoiceprintReviewDebt].self, from: data)) ?? [:]
+  }
+
+  func editVoiceprintReviews(_ edit: (inout [String: VoiceprintReviewDebt]) throws -> Void) throws {
+    let url = Self.voiceprintReviewsFile
+    try withNamingWriteLock(url.deletingLastPathComponent()) {
+      let before = voiceprintReviews()
+      var after = before
+      try edit(&after)
+      if after != before { _ = try LocalNamingLibrary.save(after, url) }
+    }
+  }
+
+  private static var voiceprintReviewsFile: URL {
+    MeetingPaths.namesDirectory.appendingPathComponent("pending-voiceprint-reviews")
+  }
+
   func saveLiveCorrection(at paths: MeetingPaths, meetingID: UUID, label: String,
     nickname: String?, rejected: UUID?
   ) throws {
@@ -307,6 +340,25 @@ extension MeetingStore {
           }
         }
         library.meetings[meetingID.uuidString, default: [:]][key] = entry
+        _ = try library.save(url)
+      }
+    }
+  }
+
+  /// 只在还没有转写时写，发布以后由散会后那次核对接手。
+  func saveLiveNames(at paths: MeetingPaths, meetingID: UUID, labels: [String: LocalSpeakerNames.Automatic]) throws {
+    try synchronized {
+      let raw = try readTranscriptSnapshot(at: paths)
+      guard raw.metadata.id == meetingID, raw.metadata.importedRecording != true, raw.verifiedSource == .noTranscript
+      else { throw MeetingStoreError.transcriptChanged }
+      let url = MeetingPaths.localNamesFile(meetingID: meetingID)
+      try withNamingWriteLock(url.deletingLastPathComponent()) {
+        var library = try LocalNamingLibrary.read(url)
+        var entry = library.meetings[meetingID.uuidString]?[LocalNamingLibrary.liveKey] ?? LocalSpeakerNames()
+        entry.automaticLabels = labels.filter {
+          entry.names[$0.key] == nil && entry.rejectedLabels[$0.key]?.contains($0.value.profileID) != true
+        }
+        library.meetings[meetingID.uuidString, default: [:]][LocalNamingLibrary.liveKey] = entry
         _ = try library.save(url)
       }
     }

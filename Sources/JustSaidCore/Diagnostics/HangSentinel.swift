@@ -7,7 +7,9 @@ import os
 /// 自动留下我方证据,不再依赖系统 cpu_resource.diag 的零星采样。恢复后追加恢复行。
 ///
 /// 纪律:
-/// - stall 期间不重复投递 ping,不往饿死的主队列灌积压;
+/// - stall 期间不重复投递 ping,不往饿死的主线程灌积压;
+/// - 量的是主线程的运行循环还转不转,不是主队列:「检查更新…」这类弹窗从主队列里开模态循环,
+///   人没点之前主队列不往下走,界面却是活的,不算卡死;
 /// - 事故文件在判定当刻落盘(force-quit 也要留得下证据);
 /// - `note(_:)` 热路径只写内存环形缓冲,零磁盘 I/O;
 /// - 落盘失败不重试不崩,降级为统一日志——挂了能从日志看出死在哪一步。
@@ -22,7 +24,7 @@ public final class HangSentinel: @unchecked Sendable {
 
   private static let crumbCapacity = 64
 
-  private let pingQueue: DispatchQueue
+  private let ping: (@escaping @Sendable () -> Void) -> Void
   private let interval: TimeInterval
   private let threshold: TimeInterval
   private let directory: URL
@@ -38,17 +40,22 @@ public final class HangSentinel: @unchecked Sendable {
   private var started = false
   private var stopped = false
 
-  /// 默认参数即生产配置;验证场景注入短周期与可阻塞队列做真实闭环。
+  /// 默认参数即生产配置(`pingQueue` 为 nil 时探主运行循环,弹窗、菜单、拖动这些模式里都转);
+  /// 验证场景注入短周期与可阻塞队列做真实闭环。
   public init(
     directory: URL = FileManager.default.homeDirectoryForCurrentUser
       .appendingPathComponent("JustSaid", isDirectory: true)
       .appendingPathComponent("diagnostics", isDirectory: true),
-    pingQueue: DispatchQueue = .main,
+    pingQueue: DispatchQueue? = nil,
     interval: TimeInterval = 1.0,
     threshold: TimeInterval = 5.0
   ) {
     self.directory = directory
-    self.pingQueue = pingQueue
+    ping = { answer in
+      if let pingQueue { return pingQueue.async(execute: answer) }
+      CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue, answer)
+      CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
     self.interval = interval
     self.threshold = threshold
   }
@@ -114,7 +121,7 @@ public final class HangSentinel: @unchecked Sendable {
     lock.unlock()
 
     if shouldPing {
-      pingQueue.async { [weak self] in
+      ping { [weak self] in
         guard let self else { return }
         self.lock.lock()
         self.lastPong = Self.uptimeNow()
