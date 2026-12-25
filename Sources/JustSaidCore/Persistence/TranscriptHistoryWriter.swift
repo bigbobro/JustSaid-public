@@ -18,7 +18,10 @@ struct TranscriptHistoryWriter {
     let transcriptFingerprint: String?
   }
 
-  func archive(transcript: Data?, metadata: Data, suggestions: Data?) throws {
+  /// 返回这次归档的目录名。`replaces` 为假时换之前什么都没有，只留 meeting.json 供恢复，不写 receipt：
+  /// 没有换掉过转写，不能挡住以后纪要里的认名建议。
+  @discardableResult
+  func archive(transcript: Data?, metadata: Data, suggestions: Data?, replaces: Bool = true) throws -> String {
     try requireDirectory(paths.directory)
     if fileManager.fileExists(atPath: paths.transcriptHistory.path) {
       try requireDirectory(paths.transcriptHistory)
@@ -43,32 +46,55 @@ struct TranscriptHistoryWriter {
       try transcript.write(
         to: revision.appendingPathComponent("transcript.md"), options: .withoutOverwriting)
     }
+    guard replaces else { return revision.lastPathComponent }
     let receipt = Receipt(
       version: 1, archivedAt: Date(), transcriptFingerprint: transcript.map(MinutesFingerprint.hex))
     try StructuredArtifactCodec.encode(receipt).write(
       to: revision.appendingPathComponent("receipt.json"), options: .withoutOverwriting)
+    return revision.lastPathComponent
+  }
+
+  /// 某次归档里 meeting.json 的原字节。
+  func archivedMetadata(_ name: String) throws -> Data? {
+    try readRegularIfPresent(
+      paths.transcriptHistory.appendingPathComponent(name).appendingPathComponent("meeting.json"))
   }
 
   /// 完整归档且当前正文已不同，才阻止无版本凭据的旧 minutes 建议。
   /// 准备归档后失败/回滚仍是旧正文，不会仅因目录存在改变旧会议行为。
   static func hasReplacedTranscript(
-    at paths: MeetingPaths, transcriptData: Data, requirePreviousTranscript: Bool = false
+    at paths: MeetingPaths, transcriptFingerprint current: String, requirePreviousTranscript: Bool = false
   ) -> Bool {
+    return Self(paths: paths, fileManager: .default).revisions().contains {
+      (!requirePreviousTranscript || $0.receipt.transcriptFingerprint != nil)
+        && $0.receipt.transcriptFingerprint != current
+    }
+  }
+
+  /// 最近一次换稿时，旧稿里排除了几个人。最近那份备份就是现在这份正文（换稿失败、已经退回）时不算。
+  static func speakersExcludedBeforeReplacement(at paths: MeetingPaths, current: String) -> Int {
+    struct Archived: Decodable { let excludedSpeakers: [String]? }
     let writer = Self(paths: paths, fileManager: .default)
-    guard (try? writer.requireDirectory(paths.transcriptHistory)) != nil,
-      let entries = try? writer.fileManager.contentsOfDirectory(
+    guard let latest = writer.revisions().max(by: { $0.receipt.archivedAt < $1.receipt.archivedAt }),
+      latest.receipt.transcriptFingerprint != current,
+      let data = try? writer.readRegularIfPresent(latest.directory.appendingPathComponent("meeting.json")),
+      let archived = try? JSONDecoder().decode(Archived.self, from: data)
+    else { return 0 }
+    return archived.excludedSpeakers?.count ?? 0
+  }
+
+  /// 存完整的备份，没有先后顺序。
+  private func revisions() -> [(directory: URL, receipt: Receipt)] {
+    guard (try? requireDirectory(paths.transcriptHistory)) != nil,
+      let entries = try? fileManager.contentsOfDirectory(
         at: paths.transcriptHistory, includingPropertiesForKeys: nil)
-    else { return false }
-    let current = MinutesFingerprint.hex(of: transcriptData)
-    return entries.contains { entry in
-      guard UUID(uuidString: entry.lastPathComponent) != nil,
-        (try? writer.requireDirectory(entry)) != nil,
-        let data = try? writer.readRegularIfPresent(entry.appendingPathComponent("receipt.json")),
-        let receipt = try? StructuredArtifactCodec.decode(Receipt.self, from: data),
-        receipt.version == 1,
-        !requirePreviousTranscript || receipt.transcriptFingerprint != nil
-      else { return false }
-      return receipt.transcriptFingerprint != current
+    else { return [] }
+    return entries.compactMap { entry in
+      guard UUID(uuidString: entry.lastPathComponent) != nil, (try? requireDirectory(entry)) != nil,
+        let data = try? readRegularIfPresent(entry.appendingPathComponent("receipt.json")),
+        let receipt = try? StructuredArtifactCodec.decode(Receipt.self, from: data), receipt.version == 1
+      else { return nil }
+      return (entry, receipt)
     }
   }
 

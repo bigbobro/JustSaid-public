@@ -4,31 +4,87 @@ extension VoiceprintStore {
   package static let assignmentsChanged = Notification.Name("JustSaid.voiceprintAssignmentsChanged")
 
   package func forget(_ id: UUID?, meeting: MeetingStore, source: StaticString = #fileID, line: UInt = #line) throws {
-    try forget(id, source: source, line: line) { try meeting.removeProfileBindings(id == nil ? nil : $0) }
+    let target = try id.flatMap { id in try snapshot(source: source, line: line).profiles.first { $0.id == id } }
+    let previous = target?.previousIDs ?? []
+    let isMe = id == nil || target?.isSelf == true
+    try forget(id, source: source, line: line) {
+      try meeting.removeProfileBindings(id == nil ? nil : $0.union(previous))
+      if isMe { try MeetingStore.withdrawSelfQuestions() }
+    }
   }
 
-  /// 先判定再持锁。写入时只做身份、手工状态、文字线索和拒绝的复核，不在锁内跑模型。
-  package func commit(
-    _ evidence: [VoiceprintRecognition.Evidence], snapshot: VoiceprintSnapshot,
-    meeting: MeetingStore, paths: MeetingPaths, meetingID: UUID, fingerprint: String,
-    imported: Bool, inputs: VoiceprintRecognition.ImportInputs? = nil, roster: Set<String> = [],
+  /// 记下要问「是你吗」的编号，nil 是没有要问的。只记编号；写「我」要等用户答了「是我」。
+  package func ask(
+    _ label: String?, snapshot: VoiceprintSnapshot, meeting: MeetingStore, paths: MeetingPaths, meetingID: UUID,
+    fingerprint: String, inputs: VoiceprintRecognition.ImportInputs, roster: Set<String> = [],
     source: StaticString = #fileID, line: UInt = #line
   ) throws {
     try Task.checkCancellation()
-    let profiles = snapshot.active.filter { imported || !$0.isSelf }
+    guard let me = snapshot.active.first(where: \.isSelf) else { return }
+    guard try self.snapshot(source: source, line: line).generation == snapshot.generation else { throw Error.stale }
+    let myNames = Set([me.nickname, TranscriptSpeakerNaming.selfSpeakerLabel] + ((try? self.roster.load())?.me.allNames ?? []))
+    try meeting.synchronized {
+      guard inputs.matches(paths) else { throw Error.stale }
+      let raw = try meeting.readTranscriptSnapshot(at: paths)
+      guard raw.metadata.id == meetingID, raw.transcriptFingerprint == fingerprint,
+        raw.verifiedSource == .localOffline, let text = raw.transcript
+      else { throw Error.stale }
+      let before = try meeting.readLocalNames(at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint)
+      guard label != nil || before.selfQuestion != nil else { return }
+      let keys = TranscriptSpeakerNaming.rows(in: text).compactMap { row -> String? in
+        if case .speech(let line) = row, line.originalSpeaker == label { return line.overrideKey }
+        return nil
+      }
+      try meeting.editLocalNames(at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint) { entry in
+        entry.selfQuestion = nil
+        guard let label, !keys.isEmpty, entry.canAskIfMe(label, metadata: raw.metadata),
+          // 以前自动写上的「我」还在，已经有答案了。
+          !(Array(entry.automaticLabels.values) + entry.automaticLines.values).contains(where: { $0.profileID == me.id }),
+          // 刚认成熟人的，不再问是不是你。
+          entry.automaticLabels[label] == nil, keys.allSatisfy({ entry.automaticLines[$0] == nil })
+        else { return }
+        let candidates = SpeakerSuggestionsSidecar.resolvedSuggestions(paths: paths, local: entry.suggestions)
+        let suggestions = ExclusionPolicy(metadata: raw.metadata).filterSuggestions(candidates, transcript: text)
+        guard !suggestions.contains(where: {
+          $0.label == label && !myNames.contains($0.name) && $0.isStrong(in: suggestions, roster: roster)
+        }) else { return }
+        entry.selfQuestion = label
+      }
+    }
+    NotificationCenter.default.post(name: Self.assignmentsChanged, object: meetingID)
+  }
+
+  /// 先判定再持锁。写入时只做身份、手工状态、文字线索和拒绝的复核，不在锁内跑模型。
+  /// `inputs` 是本机稿发布时的输入；会中速记稿没有。
+  package func commit(
+    _ evidence: [VoiceprintRecognition.Evidence], snapshot: VoiceprintSnapshot,
+    meeting: MeetingStore, paths: MeetingPaths, meetingID: UUID, fingerprint: String,
+    inputs: VoiceprintRecognition.ImportInputs? = nil, roster: Set<String> = [],
+    source: StaticString = #fileID, line: UInt = #line
+  ) throws {
+    try Task.checkCancellation()
+    let list = try? self.roster.load()
+    let aliases = snapshot.profileAliases
+    func currentID(_ id: UUID) -> UUID { aliases[id] ?? id }
+    func rejected(_ ids: Set<UUID>?, _ id: UUID) -> Bool {
+      guard let ids else { return false }
+      return ids.contains { currentID($0) == currentID(id) }
+    }
+    let profiles = snapshot.named(by: list).active.filter { inputs != nil || !$0.isSelf }
     guard !profiles.isEmpty, !evidence.isEmpty else { return }
     let byID = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
     // 手动暂停和样本不足都保留同稿署名，待删除的档案不再保留。
-    let paused = Set(snapshot.profiles.filter { !$0.enabled && !$0.deletionPending }.map(\.id))
+    // 本人不再自动写，以前写上的「我」也这样留着。他仍参与比较，只用来挡住把他认成熟人。
+    let settled = Set(snapshot.profiles.filter { ($0.isSelf || !$0.enabled) && !$0.deletionPending }.map(\.id))
     let decision = VoiceprintRecognition.decide(evidence, profiles: profiles)
     guard try self.snapshot(source: source, line: line).generation == snapshot.generation else { throw Error.stale }
     try meeting.synchronized {
       // LocalOfflineRoute 在同一把锁下发布正文和两份旁路。跨 actor 等待后不能沿用队列的检查。
-      if imported, inputs?.matches(paths) != true { throw Error.stale }
+      if let inputs, !inputs.matches(paths) { throw Error.stale }
       let raw = try meeting.readTranscriptSnapshot(at: paths)
       guard raw.metadata.id == meetingID, raw.transcriptFingerprint == fingerprint,
-        raw.verifiedSource == (imported ? .localOffline : .liveTranscript),
-        (raw.metadata.importedRecording == true) == imported, let text = raw.transcript
+        raw.verifiedSource == (inputs != nil ? .localOffline : .liveTranscript),
+        inputs != nil || raw.metadata.importedRecording != true, let text = raw.transcript
       else { throw Error.stale }
       let policy = ExclusionPolicy(metadata: raw.metadata)
       let visible = Set(policy.filterTranscriptWithLineIndices(text).originalLineIndices.compactMap { $0 })
@@ -50,45 +106,46 @@ extension VoiceprintStore {
         var labels: [String: LocalSpeakerNames.Automatic] = [:]
         var lines: [String: LocalSpeakerNames.Automatic] = [:]
         for (label, rowKeys) in rows {
-          guard entry.names[label] == nil, entry.selfBindings[label] == nil,
+          guard entry.names[label] == nil, !entry.isMe(label),
             raw.metadata.speakerNames?[label] == nil, !policy.isExcluded(speakerLabel: label)
           else { continue }
-          // 暂停不改变同稿已有署名。手工状态和拒绝始终优先，已忘记的 ID 不在 paused 中。
-          if let prior = entry.automaticLabels[label], paused.contains(prior.profileID),
-            entry.rejectedLabels[label]?.contains(prior.profileID) != true {
+          // 暂停不改变同稿已有署名。手工状态和拒绝始终优先，已忘记的 ID 不在 settled 中。
+          if let prior = entry.automaticLabels[label], settled.contains(currentID(prior.profileID)),
+            !rejected(entry.rejectedLabels[label], prior.profileID) {
             labels[label] = prior
             continue
           }
           // 会中写着的名字默认留着，有相反的证据才退回。
           var kept: LocalSpeakerNames.Automatic?
           if decision.labels[label] == nil, let prior = entry.automaticLabels[label], prior.source == LocalSpeakerNames.duringMeeting,
-            let profile = byID[prior.profileID],
+            let profile = byID[currentID(prior.profileID)],
             !VoiceprintRecognition.contradicts(evidence.filter { $0.label == label }, profile: profile, profiles: profiles) {
             kept = prior
           }
-          let whole = decision.labels[label] ?? kept?.profileID
+          let whole = decision.labels[label] ?? kept.map { currentID($0.profileID) }
           let available = rowKeys.filter { key in
             !excluded.contains(key) && entry.corrections[key] == nil
               && raw.metadata.speakerOverrides?[key] == nil
           }
-          var hasPausedLine = false
+          var hasSettledLine = false
           for key in available {
-            if let prior = entry.automaticLines[key], paused.contains(prior.profileID),
-              entry.rejectedLabels[label]?.contains(prior.profileID) != true,
-              entry.rejectedLines[key]?.contains(prior.profileID) != true {
+            if let prior = entry.automaticLines[key], settled.contains(currentID(prior.profileID)),
+              !rejected(entry.rejectedLabels[label], prior.profileID),
+              !rejected(entry.rejectedLines[key], prior.profileID) {
               lines[key] = prior
-              hasPausedLine = true
+              hasSettledLine = true
               continue
             }
             guard coverage.contains(key), let id = whole ?? decision.lines[key], let profile = byID[id],
-              entry.rejectedLabels[label]?.contains(id) != true,
-              entry.rejectedLines[key]?.contains(id) != true,
+              !profile.isSelf,
+              !rejected(entry.rejectedLabels[label], id),
+              !rejected(entry.rejectedLines[key], id),
               !strong.contains(where: { $0.label == label && $0.name != profile.nickname })
             else { continue }
-            lines[key] = kept ?? .init(profileID: id, source: imported ? TranscriptSource.localOffline : TranscriptSource.liveTranscript,
+            lines[key] = kept ?? .init(profileID: id, source: inputs != nil ? TranscriptSource.localOffline : TranscriptSource.liveTranscript,
               generation: snapshot.generation, modelVersion: profile.modelVersion)
           }
-          if !hasPausedLine, whole != nil, rowKeys.allSatisfy({ lines[$0] != nil }) {
+          if !hasSettledLine, whole != nil, rowKeys.allSatisfy({ lines[$0] != nil }) {
             labels[label] = lines[rowKeys[0]]
             for key in rowKeys { lines[key] = nil }
           }
@@ -108,7 +165,7 @@ extension MeetingStore {
     line: String?, profileID: UUID
   ) throws {
     try editLocalNames(at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint) { entry in
-      guard entry.names[label] == nil, entry.selfBindings[label] == nil
+      guard entry.names[label] == nil, !entry.isMe(label)
       else { throw MeetingStoreError.transcriptChanged }
       if let line {
         guard entry.corrections[line] == nil, entry.automaticLines[line]?.profileID == profileID
@@ -119,6 +176,7 @@ extension MeetingStore {
         guard entry.automaticLabels[label]?.profileID == profileID else { throw MeetingStoreError.transcriptChanged }
         entry.rejectedLabels[label, default: []].insert(profileID)
         entry.automaticLabels[label] = nil
+        if MeetingPaths.profileName(profileID) == TranscriptSpeakerNaming.selfSpeakerLabel { entry.markNotSelf(label, lines: []) }
       }
     }
   }
@@ -166,7 +224,7 @@ package struct RecognizedSpeaker: Sendable, Identifiable {
 extension LocalSpeakerNames {
   func recognizedSpeakers(transcript: String, display: MeetingMetadata) -> [String: [RecognizedSpeaker]] {
     var result: [String: [RecognizedSpeaker]] = [:]
-    for (label, assignment) in automaticLabels where names[label] == nil && selfBindings[label] == nil {
+    for (label, assignment) in automaticLabels where names[label] == nil && !isMe(label) {
       guard let name = display.speakerNames?[label] else { continue }
       result[label] = [.init(label: label, line: nil, profileID: assignment.profileID, name: name)]
     }
@@ -175,7 +233,7 @@ extension LocalSpeakerNames {
       let label = row.originalSpeaker
       let key = row.overrideKey
       guard let assignment = automaticLines[key], corrections[key] == nil, names[label] == nil,
-        selfBindings[label] == nil, let name = display.speakerOverrides?[key], name != label
+        !isMe(label), let name = display.speakerOverrides?[key], name != label
       else { continue }
       result[label, default: []].append(.init(label: label, line: key, profileID: assignment.profileID, name: name))
     }

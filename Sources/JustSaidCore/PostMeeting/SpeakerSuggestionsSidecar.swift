@@ -71,7 +71,8 @@ public struct SpeakerSuggestionsSidecar: Codable, Equatable, Sendable {
       return sidecar.suggestions
     }
     if let transcriptData = try? Data(contentsOf: paths.transcript),
-      TranscriptHistoryWriter.hasReplacedTranscript(at: paths, transcriptData: transcriptData)
+      TranscriptHistoryWriter.hasReplacedTranscript(
+        at: paths, transcriptFingerprint: MinutesFingerprint.hex(of: transcriptData))
     {
       return []
     }

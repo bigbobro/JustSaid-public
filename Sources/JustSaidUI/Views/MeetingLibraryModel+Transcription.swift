@@ -10,13 +10,22 @@ public struct PostMeetingTranscriptionSettings: Equatable, Sendable {
   public var checkingStorageCredentials = false
   /// 本机转写要的模型(Qwen 0.6B 与 VAD)已装好;没装好或还在下载时导入表单的「本机」置灰(导入 prd A1)。
   public var localModelsReady: Bool
+  var recordedPro: LocalOfflineInputs.RecordedPro = .off
+  var speakersEnabled = false
+  var speakersReady = false
 
   @MainActor
-  package init(settings: ProviderSettingsStore, localModelsReady: Bool) {
+  package init(settings: ProviderSettingsStore, assets: LocalModelAssetManager? = nil, localModelsReady: Bool) {
     self.init(
       mode: settings.postMeetingTranscriptionMode, cloud: settings.cloudTranscriptionReadiness,
       cleanupStorageAvailable: settings.cleanupStorageAvailable, localModelsReady: localModelsReady)
     checkingStorageCredentials = settings.checkingStorageCredentials
+    speakersEnabled = settings.speakerDiarizationEnabled
+    if let assets {
+      let plan = LocalOfflinePlan(assets: assets, proEnabled: settings.liveProModeEnabled, speakersEnabled: speakersEnabled)
+      if settings.liveProModeEnabled { recordedPro = plan.pro == nil ? .missing : .ready }
+      speakersReady = plan.speakers != nil
+    }
   }
 
   public init(
@@ -154,26 +163,30 @@ extension MeetingLibraryModel {
   /// I15 下面那句原因:本机转写失败时写进的原因(中文，见 `LocalOfflineTranscription.Failure`)。
   func localOfflineFailureDetail(for item: MeetingLibraryItem) -> String? {
     guard localOfflineNotice(for: item) == "本机转写没有完成。",
-      let reason = postMeetingFailureReason(for: item), LocalOfflineFailureText.isUserFacing(reason)
+      let reason = postMeetingFailureReason(for: item)
     else { return nil }
-    return reason
+    if item.isImportedRecording { return LocalOfflineFailureText.isUserFacing(reason) ? reason : nil }
+    return LocalOfflineFailureText.recorded(reason, replacing: item.hasAuthoritativeTranscript)
   }
 
   /// 本机转写没跑完时会议页那一行(I14、I15、A2、A3);nil = 没有要说的。
   func localOfflineNotice(for item: MeetingLibraryItem) -> String? {
-    guard item.isImportedRecording, localOfflineProgress(for: item) == nil, !saysMixedMeetings(item)
+    guard localOfflineProgress(for: item) == nil, !saysMixedMeetings(item)
     else { return nil }
+    if !item.isImportedRecording, case .unavailable(reason: .inputsChanged) = postMeetingStage(for: item),
+      postMeetingTasks.snapshot(for: item.paths.directory)?.localOffline != nil
+    { return LocalOfflineFailureText.changed(replacing: item.hasAuthoritativeTranscript) }
     if item.localOfflineNeedsManualRetry { return "上次没转写完。" }
     if item.lastRunWasLocalOffline, case .failed = postMeetingStage(for: item) {
       // 重跑失败而原本机稿还在:转写仍算完成，不接失败原因(A3)。
-      return item.hasAuthoritativeTranscript ? "重新转写没有完成，原转写仍可用。" : "本机转写没有完成。"
+      return item.isImportedRecording && item.hasAuthoritativeTranscript ? "重新转写没有完成，原转写仍可用。" : "本机转写没有完成。"
     }
     // A2:读落盘的结算，重启后仍在;下次发布或换稿时 Core 清掉。只在上次运行是本机、
     // 且此刻没有别的任务时说:转云端后运行中、失败(显示云端自己的原因)、成功都不说。
     if item.localOfflineNoWords, item.lastRunWasLocalOffline, !postMeetingStage(for: item).isRunning,
       !postMeetingTasks.isRunning(directory: item.paths.directory)
     {
-      return "没有识别到说话内容。"
+      return !item.isImportedRecording && item.hasAuthoritativeTranscript ? "没有识别到说话内容，原转写没有变。" : "没有识别到说话内容。"
     }
     return nil
   }
@@ -202,7 +215,13 @@ extension MeetingLibraryModel {
   }
 
   private func localOfflineInputs(for item: MeetingLibraryItem) -> LocalOfflineInputs? {
-    guard item.isImportedRecording else { return nil }
+    if !item.isImportedRecording {
+      guard item.status != .recording, item.status != .processing, item.pendingRecovery == nil,
+        !saysMixedMeetings(item) else { return nil }
+      var local = LocalOfflineInputs(audio: .readable, inProgress: localOfflineProgress(for: item) != nil)
+      local.recordedPro = transcriptionSettings.recordedPro
+      return local
+    }
     let audio: LocalOfflineInputs.Audio =
       switch localOfflineAudio[item.id] {
       case nil: isLocalOfflineCandidate(item) ? .checking : .unreadable
@@ -233,10 +252,67 @@ extension MeetingLibraryModel {
   /// 点击:要计费确认的先开确认框,其余直接交协调者。
   func request(_ option: TranscriptionActionOption, for item: MeetingLibraryItem) {
     guard canStart(option, for: item) else { return }
-    if option.needsBillingConfirmation {
+    if option.action.isLocalOffline && !item.isImportedRecording {
+      showLocalConfirmation(for: item)
+    } else if option.needsBillingConfirmation {
       pendingTranscriptionConfirmation = PendingTranscriptionConfirmation(item: item, action: option.action)
     } else {
       perform(option.action, for: item)
+    }
+  }
+
+  private func showLocalConfirmation(for item: MeetingLibraryItem) {
+    guard !loadingLocalPrompt, localPrompt == nil else { return }
+    loadingLocalPrompt = true
+    Task {
+      defer { loadingLocalPrompt = false }
+      do {
+        let confirmation = try await meetingStore.localOfflineConfirmation(at: item.paths)
+        guard confirmation.meetingID == item.meetingID,
+          [.noTranscript, .liveTranscript, .localOffline].contains(confirmation.source) else {
+          throw PostMeetingStartRejection.existingTranscript
+        }
+        localPrompt = LocalTranscriptionPrompt(
+          confirmation: confirmation, paths: item.paths, hasMinutes: item.hasFormalMinutes,
+          speakersEnabled: transcriptionSettings.speakersEnabled, speakersReady: transcriptionSettings.speakersReady)
+      } catch {
+        localPromptError = "这场会刚有变化，请重新确认。"
+        reload()
+      }
+    }
+  }
+
+  func startRecorded(_ choice: MicrophoneSpeakers) {
+    guard let prompt = localPrompt, !loadingLocalPrompt else { return }
+    switch postMeetingTasks.startLocalOffline(at: prompt.paths, recording: prompt.confirmation, microphone: choice) {
+    case .started:
+      localPrompt = nil
+    case .rejected(.incompleteRecording):
+      localPrompt = nil
+      localPromptError = "录音不完整，可能还没同步完。"
+    case .rejected(.meetingChanged), .rejected(.unreadableAudio), .rejected(.unreliableSystemAudio):
+      loadingLocalPrompt = true
+      Task {
+        defer { loadingLocalPrompt = false }
+        let fresh = try? await meetingStore.localOfflineConfirmation(at: prompt.paths)
+        guard localPrompt?.id == prompt.id else { return }
+        if let fresh, fresh.meetingID == prompt.confirmation.meetingID, fresh.confirmed != prompt.confirmation.confirmed,
+          [.noTranscript, .liveTranscript, .localOffline].contains(fresh.source)
+        {
+          var replacement = prompt
+          replacement.confirmation = fresh
+          replacement.updated = true
+          localPrompt = replacement
+        } else {
+          localPrompt = nil
+          localPromptError = "这场会刚有变化，请重新确认。"
+          reload()
+        }
+      }
+    default:
+      localPrompt = nil
+      localPromptError = "这场会刚有变化，请重新确认。"
+      reload()
     }
   }
 
@@ -333,6 +409,14 @@ extension MeetingLibraryModel {
     return changed ? "排除范围改过，这份纪要没跟着变。" : nil
   }
 
+  /// 眼前这份纪要写好以后，当「我」的句子变了。排除也会让它变，先问上面那个。
+  func minutesSelfNotice(for item: MeetingLibraryItem, onePager: Bool) -> String? {
+    guard minutesRevisionID == nil, let detail = artifactCache[item.id] else { return nil }
+    let changed = detail.selfChanged(
+      since: onePager ? \.onePager : minutesVariant == .english ? \.english : \.displayedChinese)
+    return changed ? "你改过哪些话是自己说的，这份纪要没跟着变。" : nil
+  }
+
   // MARK: 确认框文字(M7、M28;来源是云端的现有确认框补一句)
 
   func confirmationTitle(_ confirmation: PendingTranscriptionConfirmation) -> String {
@@ -387,6 +471,7 @@ extension MeetingLibraryModel {
 struct TranscriptionConfirmationDialog: ViewModifier {
   @ObservedObject var model: MeetingLibraryModel
   let detailed: Bool
+  @Environment(\.openStorageSettings) private var openSettings
 
   func body(content: Content) -> some View {
     content.confirmationDialog(
@@ -406,6 +491,16 @@ struct TranscriptionConfirmationDialog: ViewModifier {
     } message: { pending in
       Text(model.confirmationMessage(pending.action, detailed: detailed))
     }
+    .sheet(isPresented: Binding(get: { model.localPrompt != nil }, set: { if !$0 { model.localPrompt = nil } })) {
+      if let prompt = model.localPrompt {
+        LocalTranscriptionSheet(
+          prompt: prompt, onCancel: { model.localPrompt = nil }, onStart: model.startRecorded,
+          onSettings: { model.localPrompt = nil; openSettings?() })
+      }
+    }
+    .alert(model.localPromptError ?? "", isPresented: Binding(
+      get: { model.localPromptError != nil }, set: { if !$0 { model.localPromptError = nil } }
+    )) { Button("好", role: .cancel) {} }
   }
 }
 
@@ -433,7 +528,7 @@ struct MinutesConfirmationDialog: ViewModifier {
         }
         .disabled(!model.canGenerateMinutes(for: item))
       }
-      if model.namingReminder(for: item) != nil {
+      if model.namingReminder(for: item) != nil || model.selfReminder(for: item) != nil {
         Button("去认名") {
           model.pendingMinutesGeneration = nil
           onGoNaming(item)
@@ -444,7 +539,9 @@ struct MinutesConfirmationDialog: ViewModifier {
       // 系统确认框的说明只取文字，要点的东西必须是上面的正式按钮。
       Text(
         "一种语言一次模型调用。只按盘上的转写生成，不重新精转、不按录音时长计费。"
-          + (model.namingReminder(for: item).map { "\n\n" + $0 } ?? ""))
+          + [model.namingReminder(for: item), model.selfReminder(for: item), model.exclusionReminder(for: item)]
+          .compactMap { $0 }
+          .map { "\n\n" + $0 }.joined())
     }
   }
 }
@@ -454,6 +551,17 @@ extension MeetingLibraryModel {
   func namingReminder(for item: MeetingLibraryItem) -> String? {
     let pending = namingSuggestionRows(for: item).pendingPrefillCount
     return pending > 0 ? "有 \(pending) 条认名建议没处理。先认名，纪要更准。" : nil
+  }
+
+  /// 几个人用一个麦克风的会，还没标出自己时的提醒。
+  func selfReminder(for item: MeetingLibraryItem) -> String? {
+    artifactCache[item.id]?.needsSelfMarked == true ? "还没标出哪个是你，行动清单里会分不清哪些是你的。去认名时，在自己那一栏点「这是我」。" : nil
+  }
+
+  /// 换稿清掉了排除，新稿还没出过纪要时的提醒。
+  func exclusionReminder(for item: MeetingLibraryItem) -> String? {
+    let count = artifactCache[item.id]?.speakersToExcludeAgain ?? 0
+    return count > 0 ? "重新转写后，之前排除的 \(count) 个人需要重新排除。" : nil
   }
 }
 

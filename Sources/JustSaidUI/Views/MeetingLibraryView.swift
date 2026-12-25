@@ -109,6 +109,7 @@ public struct MeetingLibraryView: View {
   @Environment(\.exportDirectoryChooser) var exportDirectoryChooser
   /// 客户、项目的改名和合并。独立展示会议库时没有，左栏就没有这两项菜单。
   @Environment(MeetingTagRenameSession.self) var tagRename: MeetingTagRenameSession?
+  @Environment(MeetingTagInbox.self) private var tagInbox: MeetingTagInbox?
   /// 全库搜索:点开「还有 N 条」的会议组(呈现态,换 query 即收)。
   @State var expandedSearchGroups: Set<String> = []
   /// 全库搜索结果的说话人 chip 过滤(R4,纯呈现;换 query 即清)。
@@ -214,7 +215,7 @@ public struct MeetingLibraryView: View {
   }
 
   public var body: some View {
-    meetingActionDialogs(tagRenameDialogs(libraryBody))
+    meetingActionDialogs(tagFills(tagRenameDialogs(libraryBody)))
       .onReceive(NotificationCenter.default.publisher(for: .voiceprintDisplayChanged)) { _ in
         if let id = model.selectedID { model.invalidateTranscriptPresentation(forMeetingID: id) }
         model.reload()
@@ -236,6 +237,11 @@ public struct MeetingLibraryView: View {
     } else {
       content
     }
+  }
+
+  @ViewBuilder
+  private func tagFills<Content: View>(_ content: Content) -> some View {
+    if let tagInbox { content.onReceive(tagInbox.fills) { model.apply($0) } } else { content }
   }
 
   // 修饰链按原顺序拆成几段，各段分别类型检查：托管 macOS runner 的工具链对整条约 30 个

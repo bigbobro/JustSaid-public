@@ -11,11 +11,14 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
     public let value: Value
     public let title: String
     let systemImage: String?
+    /// 跟在字后面的角标数，0 时不画。
+    let badge: Int
 
-    public init(_ value: Value, _ title: String, systemImage: String? = nil) {
+    public init(_ value: Value, _ title: String, systemImage: String? = nil, badge: Int = 0) {
       self.value = value
       self.title = title
       self.systemImage = systemImage
+      self.badge = badge
     }
   }
 
@@ -141,6 +144,11 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
       HStack(spacing: Tokens.V1.Space.s2xs) {
         Image(systemName: symbol)
         if !iconOnly { Text(option.title) }
+      }
+    } else if option.badge > 0 {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        Text(option.title)
+        V1CountBadge(count: option.badge)
       }
     } else {
       Text(option.title)

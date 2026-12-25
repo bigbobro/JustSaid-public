@@ -156,6 +156,7 @@ public enum MeetingQAService {
         entry.afterMeeting = true
         entry.transcriptFingerprint = context.fingerprint
         entry.exclusionFingerprint = context.exclusionFingerprint
+        entry.selfLinesFingerprint = context.selfLinesFingerprint
       }
       do { try MeetingQALog.append(entry, to: paths, meetingID: expectedID) }
       catch { logWriteFailure(error is NotesIdentityError ? "verifyMeeting" : "appendTurn") }

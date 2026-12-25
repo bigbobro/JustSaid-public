@@ -302,6 +302,8 @@ struct MeetingCandidateEditorRail: View {
       assigneeSuggestions: model.assigneeSuggestions(including: line.ownerText),
       clients: model.tagDirectory.clients,
       projects: model.tagDirectory.projects(for: line.draft.client),
+      clientAliases: model.tagDirectory.clientAliases,
+      projectAliases: model.tagDirectory.projectAliases(for: line.draft.client),
       onSelectClient: { model.selectCleanClient($0, lineID: line.id) },
       onSelectProject: { model.selectCleanProject($0, lineID: line.id) },
       referenceTime: { model.candidateContext?.startedAt ?? model.now },

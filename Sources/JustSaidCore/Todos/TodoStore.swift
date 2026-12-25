@@ -290,6 +290,11 @@ public final class TodoStore: @unchecked Sendable {
       .appendingPathComponent("state.json")
   }
 
+  /// 给命令用：只读一次。遇到旧格式不迁移，不写盘，也不影响这个库的写入状态。文件不在时是空表。
+  package func peek() throws -> TodoState {
+    do { return try decode(Data(contentsOf: fileURL)) } catch CocoaError.fileReadNoSuchFile { return .empty }
+  }
+
   public func load() throws -> TodoSnapshot {
     try synchronized {
       // 只有显式重新读取成功后，才允许失败态恢复写入。
@@ -538,6 +543,7 @@ public final class TodoStore: @unchecked Sendable {
         }
         state.todos[index].title = cleaned.title
         state.todos[index].note = cleaned.note
+        if state.todos[index].assignee != cleaned.assignee { state.todos[index].assigneeChangedAt = now }
         state.todos[index].assignee = cleaned.assignee
         state.todos[index].due = cleaned.due
         state.todos[index].priority = cleaned.priority

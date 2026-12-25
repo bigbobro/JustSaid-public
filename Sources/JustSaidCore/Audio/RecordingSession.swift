@@ -410,9 +410,11 @@ public final class RecordingSession: ObservableObject {
 
   package func canRejectVoiceprint(_ number: Int) -> Bool { voiceprintSession?.canReject(number) == true }
 
-  package func correctLiveVoiceprint(number: Int, nickname: String?) async throws {
+  package func liveVoiceprintPerson(_ number: Int) -> UUID? { voiceprintSession?.person(number) }
+
+  package func correctLiveVoiceprint(number: Int, nickname: String?, person: UUID? = nil) async throws {
     guard let voiceprintSession else { throw VoiceprintStore.Error.stale }
-    try await voiceprintSession.correct(number: number, nickname: nickname)
+    try await voiceprintSession.correct(number: number, nickname: nickname, person: person)
   }
 
   private var speakerStage: SpeakerDiarizationStage?

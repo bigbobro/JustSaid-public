@@ -764,7 +764,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   public internal(set) var localOfflineNoWords: Bool? = nil
   public var localOfflineNeedsManualRetry: Bool {
     localOfflinePending == nil && (localOfflineInterruptions ?? 0) >= 2
-      && (transcriptSource == nil || transcriptSource?.kind == TranscriptSource.localOffline)
+      && (transcriptSource == nil || transcriptSource?.kind == TranscriptSource.localOffline || transcriptSource?.kind == TranscriptSource.liveTranscript)
   }
   /// 导入源真实容器/格式(火山 `audio.format` 透传用)。nil = 按 m4a 处理(本机录制)。
   public var importedAudioFormat: String?

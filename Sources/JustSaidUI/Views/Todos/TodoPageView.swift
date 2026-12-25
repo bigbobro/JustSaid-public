@@ -529,6 +529,7 @@ public struct TodoDestinationView: View {
       .meetingTrail(
         Binding(get: { coordinator.meetingTrail }, set: { [coordinator] in coordinator.meetingTrail = $0 }))
       .environment(coordinator.tagRename)
+      .environment(coordinator.tagInbox)
       .id(session.directory.path)
     } else {
       TodoPageView(

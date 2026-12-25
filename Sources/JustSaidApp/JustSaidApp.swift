@@ -49,6 +49,10 @@ struct JustSaidApp: App {
     // 只登记回调,不碰 Metal;设备在 Pro 第一次加载模型时才初始化。
     TranscribeRuntimeLog.install()
     _ = Self.sentinelBootstrap
+    // 名册：把声纹档案和点名提醒里的名字补进来。跟进程同寿，主窗关了也照做。
+    Task.detached(priority: .utility) {
+      await VoiceprintStore.shared.keepRosterCurrent { NameAlertPreferencesStore.load(from: .standard).aliases }
+    }
     // 会中转写每次启动都从展开开始（Shaobo 2026-12-22 定）；手动收起只在本次运行里记住。
     // 2026-08-19 改成从收起开始，是因为那时转写是盖住整理区和右栏的抽屉；现在它占自己的位置，不盖东西。
     // 复位放在 App 启动这一层而不是视图里：验证夹具直接写这个 key 来驱动展开、收起两态，不经过这里。
@@ -57,6 +61,9 @@ struct JustSaidApp: App {
     let providerSettings = ProviderSettingsStore(registry: registry)
     let meetingStore = MeetingStore()
     let transport = URLSessionHTTPTransport()
+    let conflicts = SyncConflictCopies()
+    dictionaryStore = DictionaryStore(conflicts: conflicts)
+    let outboundNames = OutboundNames(dictionary: dictionaryStore, roster: .shared)
     // ChatGPT 计划用量账户的唯一所有者:独立钥匙串项,登录走系统默认浏览器。
     providerSettings.chatGPTPlan = ChatGPTPlanService(
       store: KeychainChatGPTCredentialStore(),
@@ -70,7 +77,8 @@ struct JustSaidApp: App {
     let postMeetingPipelineResolver: LiveSummaryFeed.PostMeetingPipelineResolver = {
       try await providerSettings.makeCloudTranscriptionPipeline(
         transport: transport,
-        meetingStore: meetingStore
+        meetingStore: meetingStore,
+        outboundNames: outboundNames
       )
     }
     // 会后长任务的唯一所有者。**必须是同一个实例**同时交给会中总结与应用协调者:
@@ -81,7 +89,8 @@ struct JustSaidApp: App {
       minutesPipelineResolver: {
         try await providerSettings.makeMinutesOnlyPipeline(
           transport: transport,
-          meetingStore: meetingStore
+          meetingStore: meetingStore,
+          outboundNames: outboundNames
         )
       },
       liveNamingClientResolver: {
@@ -89,6 +98,7 @@ struct JustSaidApp: App {
       },
       providerVersion: providerSettings.postMeetingVersion,
       postMeetingMode: { providerSettings.postMeetingTranscriptionMode },
+      outboundNames: outboundNames,
       failureContextResolver: {
         providerSettings.failureContext(feature: .minutes, lane: .minutes)
       },
@@ -131,11 +141,10 @@ struct JustSaidApp: App {
           providerSettings.failureContext(feature: .liveSummary, lane: lane)
         },
         meetingStore: meetingStore,
+        outboundNames: outboundNames,
         postMeetingTasks: postMeetingTasks
       )
     )
-    let conflicts = SyncConflictCopies()
-    dictionaryStore = DictionaryStore(conflicts: conflicts)
     let appCoordinator = AppCoordinator(
       meetingStore: meetingStore,
       postMeetingPipelineResolver: postMeetingPipelineResolver,
@@ -188,6 +197,8 @@ struct JustSaidApp: App {
           summaryFeed: summaryFeed,
           providerSettings: providerSettings
         )
+        // 补客户、项目的请求：只在真实 App 里收。
+        appCoordinator.installTagRequests()
         // 会议检测提醒：只在真实 App 里安装（验证宿主不装，不读真实 Core Audio）。
         appCoordinator.installMeetingDetection(
           recordingSession: recordingSession,

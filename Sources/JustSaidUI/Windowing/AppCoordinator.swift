@@ -173,6 +173,58 @@ public final class AppCoordinator: ObservableObject {
   public let todoPage: TodoPageModel
   /// 会议库里给客户、项目改名和合并的这一次。
   let tagRename: MeetingTagRenameSession
+  /// 名册「人」页：停在哪页、开着谁。验证在挂上主窗之前整份换掉，不碰 `.shared`。
+  lazy var rosterPage: RosterPageModel = {
+    let page = RosterPageModel(
+      dependencies: VoiceprintTrialDependencies(store: .shared, meetings: meetingStore), alerts: nameAlertPreferences,
+      todos: todoPage, meetings: meetingStore, defaults: nameAlertDefaults)
+    connect(page)
+    return page
+  }()
+  private let nameAlertDefaults: UserDefaults
+
+  func connect(_ page: RosterPageModel) {
+    page.showPage = { [weak self] in self?.showDictionary() }
+    page.showSettings = { [weak self] in self?.showSettings(section: $0) }
+    page.meetingTitle = { [weak self] id in self?.libraryItemsCache.first { $0.meetingID == id }?.title }
+    page.showMeetings = { [weak self] in self?.openLibrary(filteredBy: $0) }
+    page.tagRename = tagRename
+    reloadRosterNames()
+  }
+
+  private var rosterReload: Task<Void, Never>?
+  private var rosterChanges: AnyCancellable?
+
+  /// 首页、会议页、待办选客户和项目时，名册里记着的也在里面。读不出就当没有。
+  private func reloadRosterNames() {
+    rosterReload?.cancel()
+    rosterReload = Task { [weak self] in
+      guard let list = self?.rosterPage.dependencies.store.roster else { return }
+      let roster = await Task.detached(priority: .utility) { (try? list.load()) ?? Roster() }.value
+      if !Task.isCancelled { self?.todoPage.tagDirectory.replaceRoster(roster) }
+    }
+  }
+
+  /// 名册里「在会议库里看」：只筛这一个，别的条件清掉。
+  private func openLibrary(filteredBy tag: MeetingTag) {
+    // 左栏按盘上写着的字筛，首尾空白也算。
+    func written(_ value: (MeetingLibraryItem) -> String?, _ name: String) -> Set<String> {
+      let found = Set(libraryItemsCache.compactMap(value).filter { MeetingTag.clean($0) == name })
+      return found.isEmpty ? [name] : found
+    }
+    var filter = LibraryFilterSelection()
+    switch tag {
+    case .client(let name): filter.clients = written(\.client, name)
+    case .project(let name, let client):
+      filter.projects = written(\.project, name)
+      filter.clients = client.map { written(\.client, $0) } ?? [MeetingTagRenameText.untagged]
+    }
+    (libraryFilterSelection, libraryQueueFilter, libraryGlobalSearchQuery) = (filter, .all, "")
+    openLibrary()
+  }
+
+  /// 外面递来的补客户、项目请求。只有 App 层经 `installTagRequests` 打开。
+  let tagInbox: MeetingTagInbox
   /// 非空时待办页让出来源会议,模式仍是 `.todos`。
   @Published public var todoSourceSession: TodoSourceSession? {
     didSet {
@@ -287,12 +339,14 @@ public final class AppCoordinator: ObservableObject {
     deletedMeetingLedger: TodoDeletedMeetingLedger? = nil
   ) {
     self.meetingStore = meetingStore
+    self.nameAlertDefaults = nameAlertDefaults
     self.todoStore = todoStore
     deletedMeetings =
       deletedMeetingLedger
       ?? TodoDeletedMeetingLedger(fileURL: TodoDeletedMeetingLedger.defaultFileURL())
     todoPage = TodoPageModel(store: todoStore, preferences: nameAlertDefaults)
     tagRename = MeetingTagRenameSession(store: meetingStore, todoPage: todoPage)
+    tagInbox = MeetingTagInbox(store: meetingStore)
     nameAlertPreferences = NameAlertPreferencesStore(defaults: nameAlertDefaults)
     meetingDetectionPreferences = MeetingDetectionPreferencesStore(defaults: nameAlertDefaults)
     // 首次运行会把本机时区固定下来;之后每次启动比一次,变了由使用者决定换不换。
@@ -309,6 +363,18 @@ public final class AppCoordinator: ObservableObject {
       guard let self else { return }
       libraryItemsCache = swap.apply(to: libraryItemsCache)
       libraryFilterSelection.follow(swap, in: libraryItemsCache)
+    }
+    tagRename.onSettled = { [weak self] in await self?.rosterPage.follow($0) }
+    tagRename.roster = { [weak self] in self?.rosterPage.dependencies.store.roster }
+    // 名单在后台写，通知也从那里发来。
+    rosterChanges = NotificationCenter.default.publisher(for: RosterStore.didChange)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in self?.reloadRosterNames() }
+    reloadRosterNames()
+    tagInbox.onFill = { [weak self] fill in
+      guard let self else { return }
+      libraryItemsCache = fill.apply(to: libraryItemsCache)
+      todoPage.apply(fill)
     }
     let store = meetingStore
     startupBackfill = Task.detached(priority: .utility) {
@@ -398,6 +464,11 @@ public final class AppCoordinator: ObservableObject {
     )
     meetingDetection = controller
     meetingPresence?.bindMeetingDetection(controller)
+  }
+
+  /// 开始收「补客户、项目」的请求（App 启动时一次；重复调用空操作）。
+  public func installTagRequests() {
+    tagInbox.start(directory: MeetingTagMailbox.defaultDirectory()) { WorkspaceRunningAppLookup.hasOtherJustSaid }
   }
 
   /// 只在开录成功后调用。失败路径不写，用户刚选的语言留在偏好里。

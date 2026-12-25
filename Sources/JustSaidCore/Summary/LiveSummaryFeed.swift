@@ -284,7 +284,7 @@ public final class LiveSummaryFeed: SummaryFeed {
   private let clientResolver: LaneClientResolver
   private let cadence: SummaryCadenceConfiguration
   private let meetingStore: MeetingStore
-  private let dictionaryStore: DictionaryStore
+  private let outboundNames: OutboundNames
   /// 会后任务的唯一所有者(app 生命周期)。本类只观察它的快照,不再自己持有 Task
   /// 或散会输入——那两样都随窗口级对象的世代卫一起把终态丢掉过。
   private let postMeetingTasks: PostMeetingTaskCoordinator
@@ -346,7 +346,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     failureContextResolver: (() -> LLMFailureContext)? = nil,
     cadence: SummaryCadenceConfiguration = SummaryCadenceConfiguration(),
     meetingStore: MeetingStore = MeetingStore(),
-    dictionaryStore: DictionaryStore = DictionaryStore(),
+    outboundNames: OutboundNames,
     postMeetingTasks: PostMeetingTaskCoordinator
   ) {
     self.init(
@@ -354,7 +354,7 @@ public final class LiveSummaryFeed: SummaryFeed {
       laneFailureContextResolver: failureContextResolver.map { resolve in { _ in resolve() } },
       cadence: cadence,
       meetingStore: meetingStore,
-      dictionaryStore: dictionaryStore,
+      outboundNames: outboundNames,
       postMeetingTasks: postMeetingTasks
     )
   }
@@ -364,14 +364,14 @@ public final class LiveSummaryFeed: SummaryFeed {
     laneFailureContextResolver: ((LLMLane) -> LLMFailureContext)? = nil,
     cadence: SummaryCadenceConfiguration = SummaryCadenceConfiguration(),
     meetingStore: MeetingStore = MeetingStore(),
-    dictionaryStore: DictionaryStore = DictionaryStore(),
+    outboundNames: OutboundNames,
     postMeetingTasks: PostMeetingTaskCoordinator
   ) {
     self.clientResolver = laneClientResolver
     self.failureContextResolver = laneFailureContextResolver
     self.cadence = cadence
     self.meetingStore = meetingStore
-    self.dictionaryStore = dictionaryStore
+    self.outboundNames = outboundNames
     self.postMeetingTasks = postMeetingTasks
     postMeetingObservation = self.postMeetingTasks.changes.sink { [weak self] event in
       self?.handlePostMeetingTaskEvent(event)
@@ -1998,10 +1998,10 @@ public final class LiveSummaryFeed: SummaryFeed {
     syncPostMeetingState(identity: identity)
   }
 
-  /// 词典与会后纪要同一来源(`~/JustSaid/词典.txt`)。每轮现读:会议中途新加的专名
+  /// 词典与会后纪要同一来源(`OutboundNames`)。每轮现读:会议中途新加的专名
   /// 下一轮就能生效,文件只有几百字节。(纠错机制已按用户拍板移除,词典即人物名册+术语表。)
   private func dictionaryEntries() -> [DictionaryEntry] {
-    (try? dictionaryStore.loadEntries()) ?? []
+    (try? outboundNames.entries()) ?? []
   }
 
   /// 用量的 lane 取自调用开始时的配置快照,运行中改设置不会重标本次调用。
@@ -2750,7 +2750,7 @@ extension LiveSummaryFeed {
   }
 
   /// 与会后纪要同一句式(`PostMeetingPipeline.chineseGlossaryClause`)，
-  /// 名册也来自同一个 `~/JustSaid/词典.txt`。非空时自带换行，直接拼进提示词。
+  /// 名册也来自 `OutboundNames`。非空时自带换行，直接拼进提示词。
   fileprivate static func promptContext(dictionaryEntries: [DictionaryEntry]) -> String {
     guard
       let clause = PostMeetingPipeline.chineseGlossaryClause(entries: dictionaryEntries)

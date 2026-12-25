@@ -3001,13 +3001,13 @@ public final class ProviderSettingsStore: ObservableObject {
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
-    dictionaryStore: DictionaryStore = DictionaryStore()
+    outboundNames: OutboundNames
   ) async throws -> PostMeetingPipeline {
     PostMeetingPipeline(
       minutesClient: try await postMeetingClient(.minutes, transport: transport),
       meetingStore: meetingStore,
       configuration: configuration,
-      dictionaryStore: dictionaryStore
+      outboundNames: outboundNames
     )
   }
 
@@ -3015,14 +3015,14 @@ public final class ProviderSettingsStore: ObservableObject {
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
-    dictionaryStore: DictionaryStore = DictionaryStore()
+    outboundNames: OutboundNames
   ) async throws -> PostMeetingPipeline {
     let minutesVersion = postMeetingVersion(.minutesLLM)
     return try await makeCloudTranscriptionPipeline(
       transport: transport,
       meetingStore: meetingStore,
       configuration: configuration,
-      dictionaryStore: dictionaryStore
+      outboundNames: outboundNames
     ).resolvingMinutesWith { [self] in
       guard minutesVersion == postMeetingVersion(.minutesLLM) else { throw PostMeetingSettingsChanged() }
       return try await postMeetingClient(.minutes, transport: transport)
@@ -3034,7 +3034,7 @@ public final class ProviderSettingsStore: ObservableObject {
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
-    dictionaryStore: DictionaryStore = DictionaryStore()
+    outboundNames: OutboundNames
   ) async throws -> PostMeetingPipeline {
     let version = postMeetingVersion(.batchASR)
     let namingVersion = postMeetingVersion(.liveSummaryLLM)
@@ -3060,7 +3060,7 @@ public final class ProviderSettingsStore: ObservableObject {
       }
       let transcriber = VolcengineBatchTranscriptionProvider(
         configuration: .init(authentication: authentication, resourceID: requirements.resourceID),
-        transport: cloudTransport, dictionaryStore: dictionaryStore)
+        transport: cloudTransport, outboundNames: outboundNames)
       return (provider, transcriber)
     }.result
     try Task.checkCancellation()
@@ -3072,16 +3072,16 @@ public final class ProviderSettingsStore: ObservableObject {
     guard version == postMeetingVersion(.batchASR) else { throw PostMeetingSettingsChanged() }
     return PostMeetingPipeline(
       storage: storage, batchTranscriber: batch, namingClient: naming,
-      meetingStore: meetingStore, configuration: configuration, dictionaryStore: dictionaryStore)
+      meetingStore: meetingStore, configuration: configuration, outboundNames: outboundNames)
   }
 
   public func makeConfiguredBatchTranscriptionProvider(
     transport: any HTTPTransport = URLSessionHTTPTransport(),
-    dictionaryStore: DictionaryStore = DictionaryStore()
+    outboundNames: OutboundNames
   ) throws -> any BatchTranscriptionProvider {
     let version = try roleVersion(.batchASR, probe: false)
     return try makeVolcengineBatchTranscriptionProvider(
-      transport: checkedTransport(transport, version: version), dictionaryStore: dictionaryStore)
+      transport: checkedTransport(transport, version: version), outboundNames: outboundNames)
   }
 
   /// 会后精转角色的「测试连接」(2026-12-08):与正式精转同一渠道、资源与鉴权解析,
@@ -3097,13 +3097,14 @@ public final class ProviderSettingsStore: ObservableObject {
     }
     try await VolcengineBatchTranscriptionProvider(
       configuration: .init(authentication: authentication, resourceID: requirements.resourceID),
-      transport: checkedTransport(healthCheckTransport, version: version), dictionaryStore: DictionaryStore()
+      transport: checkedTransport(healthCheckTransport, version: version),
+      outboundNames: OutboundNames(dictionary: DictionaryStore(), roster: .shared)
     ).verifyCredentials()
   }
 
   private func makeVolcengineBatchTranscriptionProvider(
     transport: any HTTPTransport,
-    dictionaryStore: DictionaryStore
+    outboundNames: OutboundNames
   ) throws -> VolcengineBatchTranscriptionProvider {
     let requirements = try makeVolcengineBatchRequirements()
     return VolcengineBatchTranscriptionProvider(
@@ -3112,7 +3113,7 @@ public final class ProviderSettingsStore: ObservableObject {
         resourceID: requirements.resourceID
       ),
       transport: transport,
-      dictionaryStore: dictionaryStore
+      outboundNames: outboundNames
     )
   }
 
@@ -3277,7 +3278,7 @@ public final class ProviderSettingsStore: ObservableObject {
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
-    dictionaryStore: DictionaryStore = DictionaryStore()
+    outboundNames: OutboundNames
   ) throws -> PostMeetingPipeline {
     PostMeetingPipeline(
       storage: storage,
@@ -3291,7 +3292,7 @@ public final class ProviderSettingsStore: ObservableObject {
       namingClient: try? makeSpeakerNamingLLMClient(transport: transport),
       meetingStore: meetingStore,
       configuration: configuration,
-      dictionaryStore: dictionaryStore
+      outboundNames: outboundNames
     )
   }
 

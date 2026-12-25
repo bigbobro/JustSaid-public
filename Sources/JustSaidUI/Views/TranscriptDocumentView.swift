@@ -34,6 +34,8 @@ public struct TranscriptDocumentView: View {
   var sleepPauses: [SleepPause] = []
   /// 缺口发生处的分隔行(capture-source-exit 票 04 第二轮),和暂停接缝同样插入、同样排版。
   var captureGapNotes: [TranscriptGapNote] = []
+  private var rosterChoices: [RosterCandidate] = []
+  private var onChoosePerson: (TranscriptSpeechLine, Roster.Person) -> Void = { _, _ in }
   var onExcludeLine: ((TranscriptSpeechLine) -> Void)? = nil
   var onRemoveExclusion: ((UUID) -> Void)? = nil
   var onSetSpeakerExcluded: ((String, Bool) -> Void)? = nil
@@ -127,6 +129,16 @@ public struct TranscriptDocumentView: View {
     self.notice = notice
   }
 
+  /// 名册里的人，排在单句改人的菜单后面。
+  func offering(
+    _ people: [RosterCandidate], onChoose: @escaping (TranscriptSpeechLine, Roster.Person) -> Void
+  ) -> Self {
+    var copy = self
+    copy.rosterChoices = people
+    copy.onChoosePerson = onChoose
+    return copy
+  }
+
   public var body: some View {
     // 分隔行在筛选之前插入:筛选或搜索时只留发言行,分隔行和 plain 行一样隐藏。
     // 缺口行在暂停接缝之后插:缺口正好从暂停处开始时,先说暂停了多久,再说这里起没录到。
@@ -177,6 +189,8 @@ public struct TranscriptDocumentView: View {
           onDragTimestamp: dragTimestamp,
           onOverride: onOverride,
           onRequestNewName: onRequestNewName,
+          rosterChoices: rosterChoices,
+          onChoosePerson: onChoosePerson,
           onExcludeLine: onExcludeLine,
           // 批量标记与选段条同一个入口:选中多段后右键标记闲聊,
           // 结算的是整个选区,不是光标底下那一段(issue #25)。

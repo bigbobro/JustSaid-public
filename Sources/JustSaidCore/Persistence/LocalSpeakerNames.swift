@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Synchronization
 
 /// Never encode a presentation snapshot back into a meeting or pass it to a provider.
@@ -25,17 +26,22 @@ package struct LocalSpeakerNames: Codable, Sendable {
   static let duringMeeting = "during-meeting"
 
   // Empty values suppress legacy names and future automatic assignments.
-  package var names: [String: String] = [:]
-  package var corrections: [String: Correction] = [:]
+  package private(set) var names: [String: String] = [:]
+  package private(set) var corrections: [String: Correction] = [:]
   package var dismissed: [String] = []
   var suggestions: SpeakerSuggestionsSidecar?
-  package var selfBindings: [String: UUID] = [:]
+  // 以前采纳声音建议时，本人连着档案编号存在这里。算用户标的，下次改到时转过去；键留着，旧版 App 没有它读不了文件。
+  private var selfBindings: [String: UUID] = [:]
   package var automaticLabels: [String: Automatic] = [:]
   package var automaticLines: [String: Automatic] = [:]
 
   // Optional backing keeps files written before voice recognition readable.
   private var labelRejections: [String: Set<UUID>]?
   private var lineRejections: [String: Set<UUID>]?
+  private var markedSelf: Set<String>?
+  private var markedNotSelf: Set<String>?
+  /// 声音像你、还没问出结果的编号。只记编号，没有分数。要不要问出来看 `canAskIfMe`。
+  package internal(set) var selfQuestion: String?
   package var rejectedLabels: [String: Set<UUID>] {
     get { labelRejections ?? [:] }
     set { labelRejections = newValue.isEmpty ? nil : newValue }
@@ -45,9 +51,134 @@ package struct LocalSpeakerNames: Codable, Sendable {
     set { lineRejections = newValue.isEmpty ? nil : newValue }
   }
 
+  // 从名册选的。字照旧写进 `names` 和 `corrections`，旧版读得到；这里只记是哪个人，改名时跟着变。
+  private var labelPeople: [String: UUID]?
+  private var linePeople: [String: UUID]?
+  package private(set) var pickedLabels: [String: UUID] {
+    get { labelPeople ?? [:] }
+    set { labelPeople = newValue.isEmpty ? nil : newValue }
+  }
+  package private(set) var pickedLines: [String: UUID] {
+    get { linePeople ?? [:] }
+    set { linePeople = newValue.isEmpty ? nil : newValue }
+  }
+
+  /// 昵称只从这里改。没有 `person` 就是手打的，原来跟着谁一并断开。
+  package mutating func setName(_ name: String?, for label: String, person: UUID? = nil) {
+    names[label] = name
+    pickedLabels[label] = name?.isEmpty == false ? person : nil
+  }
+
+  /// 单句更正只从这里改。只有写成字的才能跟着人。
+  package mutating func setCorrection(_ correction: Correction?, for line: String, person: UUID? = nil) {
+    corrections[line] = correction
+    if case .text = correction { pickedLines[line] = person } else { pickedLines[line] = nil }
+  }
+
+  /// 选过他的都改成手打的 `name`。
+  fileprivate mutating func keepPicked(of id: UUID, as name: String) -> Bool {
+    let labels = pickedLabels.filter { $0.value == id }.keys, lines = pickedLines.filter { $0.value == id }.keys
+    for label in labels { setName(name, for: label) }
+    for line in lines { setCorrection(.text(name), for: line) }
+    return !labels.isEmpty || !lines.isEmpty
+  }
+
+  /// 用户点过「这是我」的编号。和登记过的声音无关，忘记声音时留着。
+  package private(set) var selfLabels: Set<String> {
+    get { (markedSelf ?? []).union(selfBindings.keys) }
+    set {
+      selfBindings = [:]
+      markedSelf = newValue.isEmpty ? nil : newValue
+    }
+  }
+  /// 用户点过「不是我」的编号，不再问，也不再自动写「我」。
+  package private(set) var notSelfLabels: Set<String> {
+    get { markedNotSelf ?? [] }
+    set { markedNotSelf = newValue.isEmpty ? nil : newValue }
+  }
+
+  mutating func markSelf(_ label: String) {
+    selfLabels.insert(label)
+    notSelfLabels.remove(label)
+    setName(nil, for: label)
+    if selfQuestion == label { selfQuestion = nil }
+  }
+
+  mutating func unmarkSelf(_ label: String) {
+    if isMe(label) { selfLabels.remove(label) }
+  }
+
+  /// `lines` 是这个编号的各句。自动写上的名字一起撤掉，不然改回编号后又冒出来。
+  mutating func markNotSelf(_ label: String, lines: [String]) {
+    unmarkSelf(label)
+    notSelfLabels.insert(label)
+    if selfQuestion == label { selfQuestion = nil }
+    automaticLabels[label] = nil
+    for line in lines { automaticLines[line] = nil }
+  }
+
+  package func isMe(_ label: String) -> Bool {
+    markedSelf?.contains(label) == true || selfBindings[label] != nil
+  }
+
+  /// 现在还能不能问「是你吗」。标过「我」、说过不是、给它填过昵称或整个排除的，都不问。
+  func canAskIfMe(_ label: String, metadata: MeetingMetadata) -> Bool {
+    selfLabels.isEmpty && !notSelfLabels.contains(label) && names[label] == nil
+      && metadata.speakerNames?[label] == nil && !ExclusionPolicy(metadata: metadata).isExcluded(speakerLabel: label)
+  }
+
+  /// 这句是不是「我」，只在这里判断。只有两种来源：标过的编号，和在单句菜单里选了「我」的句子。
+  /// 手填的「我」字只是昵称，自动写上的「我」只管显示，都不算。稿子里本来就写着「我」的不用判断。
+  func isMe(_ line: TranscriptSpeechLine, correction: Correction?) -> Bool {
+    switch correction {
+    case .label(let target): target == TranscriptSpeakerNaming.selfSpeakerLabel || isMe(target)
+    case .text, .profile: false
+    case .cleared, nil: isMe(line.originalSpeaker)
+    }
+  }
+
+  /// 这句的更正。以前写在 `meeting.json` 里的，和稿子里某个标签一样才算选了那个人。
+  private func correction(
+    for line: TranscriptSpeechLine, legacy: [String: String], labels: Set<String>
+  ) -> Correction? {
+    if let correction = corrections[line.overrideKey] { return correction }
+    return legacy[line.overrideKey].map { labels.contains($0) ? .label($0) : .text($0) }
+  }
+
+  /// 发给模型时说话人写「我」的句子，和它们在库里的依据。
+  func linesOfMe(in transcript: String, legacy: [String: String]) -> (mine: Set<String>, recorded: Set<String>) {
+    guard !selfLabels.isEmpty || !corrections.isEmpty || !legacy.isEmpty else { return ([], []) }
+    let lines = TranscriptSpeakerNaming.rows(in: transcript).compactMap { row -> TranscriptSpeechLine? in
+      if case .speech(let line) = row { return line }
+      return nil
+    }
+    let labels = Set(lines.map(\.originalSpeaker))
+    var mine: Set<String> = [], recorded: Set<String> = []
+    for line in lines {
+      let correction = correction(for: line, legacy: legacy, labels: labels)
+      if isMe(line, correction: correction) { mine.insert(line.overrideKey) }
+      if recordsMe(line, correction: correction) { recorded.insert(line.overrideKey) }
+    }
+    return (mine, recorded)
+  }
+
+  /// 出站前另核一遍，故意不经过 `isMe`：直接在库里找用户标的编号，或选了「我」的单句。
+  /// 说过「不是我」的编号不算，两边都记着就是库坏了。
+  /// 不独立的一段：这句的更正和 `isMe` 一样来自 `correction(for:legacy:labels:)`。旧的单句更正要是在那里被错认成
+  /// 选中的标签，两边会一起错，这一遍拦不住。
+  private func recordsMe(_ line: TranscriptSpeechLine, correction: Correction?) -> Bool {
+    let speaker: String
+    switch correction {
+    case .text, .profile: return false
+    case .label(let target): speaker = target
+    case .cleared, nil: speaker = line.originalSpeaker
+    }
+    return speaker == TranscriptSpeakerNaming.selfSpeakerLabel
+      || (selfLabels.contains(speaker) && !notSelfLabels.contains(speaker))
+  }
+
   private var allProfileIDs: Set<UUID> {
-    var result = Set(selfBindings.values)
-    result.formUnion(automaticLabels.values.map(\.profileID))
+    var result = Set(automaticLabels.values.map(\.profileID))
     result.formUnion(automaticLines.values.map(\.profileID))
     for case .profile(let id) in corrections.values { result.insert(id) }
     for ids in rejectedLabels.values { result.formUnion(ids) }
@@ -55,25 +186,33 @@ package struct LocalSpeakerNames: Codable, Sendable {
     return result
   }
 
+  /// 名字会跟着这个人变。「不是某某」的记录不算。
+  func follows(_ id: UUID) -> Bool {
+    automaticLabels.values.contains { $0.profileID == id } || automaticLines.values.contains { $0.profileID == id }
+      || corrections.values.contains(.profile(id)) || pickedLabels.values.contains(id) || pickedLines.values.contains(id)
+  }
+
   fileprivate mutating func forget(_ selection: Set<UUID>?) -> Bool {
+    // 旧的本人绑定先转成用户标的，再忘记：「我」是用户认的，不跟着声音走。
+    let converted = !selfBindings.isEmpty
+    if converted { selfLabels = selfLabels }
     // 档案库损坏时无法枚举 ID，明确全清以署名库自身记录为准。
     let ids = selection ?? allProfileIDs
     let before = self
-    selfBindings = selfBindings.filter { !ids.contains($0.value) }
     automaticLabels = automaticLabels.filter { !ids.contains($0.value.profileID) }
     automaticLines = automaticLines.filter { !ids.contains($0.value.profileID) }
     for (key, correction) in corrections {
-      if case .profile(let id) = correction, ids.contains(id) { corrections[key] = .cleared }
+      if case .profile(let id) = correction, ids.contains(id) { setCorrection(.cleared, for: key) }
     }
     rejectedLabels = rejectedLabels.mapValues { $0.subtracting(ids) }.filter { !$0.value.isEmpty }
     rejectedLines = rejectedLines.mapValues { $0.subtracting(ids) }.filter { !$0.value.isEmpty }
-    return before.selfBindings != selfBindings || before.automaticLabels != automaticLabels
+    return converted || before.automaticLabels != automaticLabels
       || before.automaticLines != automaticLines || before.corrections != corrections
       || before.rejectedLabels != rejectedLabels || before.rejectedLines != rejectedLines
   }
 
   private enum Identity: Equatable {
-    case label(String), profile(UUID), unknown
+    case me, label(String), profile(UUID), unknown
   }
 
   func presentation(_ metadata: MeetingMetadata, transcript: String,
@@ -88,12 +227,16 @@ package struct LocalSpeakerNames: Codable, Sendable {
     for (label, assignment) in automaticLabels {
       if let value = profileName(assignment.profileID) { display[label] = value }
     }
-    for (label, _) in selfBindings { display[label] = TranscriptSpeakerNaming.selfSpeakerLabel }
-    for (label, value) in names { display[label] = value.isEmpty ? nil : value }
+    // 从名册选的用他现在的名字，查不到就用存着的字。
+    for (label, value) in names {
+      display[label] = value.isEmpty ? nil : pickedLabels[label].flatMap(profileName) ?? value
+    }
+    for label in selfLabels { display[label] = TranscriptSpeakerNaming.selfSpeakerLabel }
     result.speakerNames = display.isEmpty ? nil : display
     let legacy = metadata.speakerOverrides ?? [:]
     guard !legacy.isEmpty || !corrections.isEmpty || !automaticLines.isEmpty else { return (result, display) }
     var identities = [String: Identity]()
+    var pickedNames = [UUID: String]()
     func record(_ identity: Identity, for label: String) {
       if let prior = identities[label], prior != identity { identities[label] = .unknown }
       else { identities[label] = identity }
@@ -106,26 +249,35 @@ package struct LocalSpeakerNames: Codable, Sendable {
     for case .speech(let line) in rows {
       let key = line.overrideKey
       let label = line.originalSpeaker
-      var correction = corrections[key]
-      if correction == nil, let old = legacy[key] {
-        correction = labels.contains(old) ? .label(old) : .text(old)
-      }
+      let correction = correction(for: line, legacy: legacy, labels: labels)
+      let isMe = isMe(line, correction: correction)
       let identity: Identity
       switch correction {
+      case .label where isMe:
+        overrides[key] = TranscriptSpeakerNaming.selfSpeakerLabel
+        identity = .me
       case .label(let target):
         overrides[key] = display[target] ?? target
         identity = .label(target)
         // A reference may already use the selected number. Never follow a second correction.
         record(identity, for: target)
       case .text(let text):
-        overrides[key] = text
-        identity = .unknown
+        if let id = pickedLines[key] {
+          let name = profileName(id) ?? text
+          overrides[key] = name
+          pickedNames[id] = name
+          identity = .profile(id)
+        } else {
+          overrides[key] = text
+          identity = .unknown
+        }
       case .profile(let id):
         overrides[key] = profileName(id) ?? label
         identity = .profile(id)
       case .cleared, nil:
-        if names[label] == nil, selfBindings[label] == nil,
-          let assignment = automaticLines[key] ?? automaticLabels[label] {
+        if isMe {
+          identity = .me
+        } else if names[label] == nil, let assignment = automaticLines[key] ?? automaticLabels[label] {
           if automaticLines[key] != nil { overrides[key] = profileName(assignment.profileID) ?? label }
           identity = .profile(assignment.profileID)
         } else { identity = .label(label) }
@@ -136,8 +288,9 @@ package struct LocalSpeakerNames: Codable, Sendable {
     result.speakerOverrides = overrides.isEmpty ? nil : overrides
     let references: [String: String] = identities.compactMapValues {
       switch $0 {
+      case .me: return TranscriptSpeakerNaming.selfSpeakerLabel
       case .label(let label): return display[label]
-      case .profile(let id): return profileName(id)
+      case .profile(let id): return pickedNames[id] ?? profileName(id)
       case .unknown: return nil
       }
     }
@@ -150,18 +303,29 @@ extension MeetingPaths {
   // The ordinary app never interprets verification environment variables.
   private struct Binding: Sendable {
     var directory: @Sendable () -> URL
+    var transcription: @Sendable () -> URL
+    var roster: @Sendable () -> URL
     var didWrite: (@Sendable (UUID, String, String) -> Void)?
   }
 
   private static let binding = Mutex(Binding(directory: {
     URL.applicationSupportDirectory.appendingPathComponent("JustSaid/LocalNames")
+  }, transcription: {
+    URL.applicationSupportDirectory.appendingPathComponent("JustSaid/LocalTranscription")
+  }, roster: {
+    URL.applicationSupportDirectory.appendingPathComponent("JustSaid/Roster/roster.json")
   }))
 
+  /// 本机转写的账本和暂存、名册一起隔离，放在这个目录里面。
   package static func isolateLocalNames(
     directory: @escaping @Sendable () -> URL,
     didWrite: (@Sendable (UUID, String, String) -> Void)? = nil
   ) {
-    binding.withLock { $0 = Binding(directory: directory, didWrite: didWrite) }
+    binding.withLock {
+      $0 = Binding(
+        directory: directory, transcription: { directory().appendingPathComponent("LocalTranscription") },
+        roster: { directory().appendingPathComponent("Roster/roster.json") }, didWrite: didWrite)
+    }
   }
 
   private static let resolver = Mutex<@Sendable (UUID) -> String?>({ _ in nil })
@@ -170,9 +334,13 @@ extension MeetingPaths {
     resolver.withLock { $0 = resolve }
   }
 
-  fileprivate static var profileName: @Sendable (UUID) -> String? { resolver.withLock { $0 } }
+  static var profileName: @Sendable (UUID) -> String? { resolver.withLock { $0 } }
 
   fileprivate static var namesDirectory: URL { binding.withLock { $0.directory }() }
+
+  static var localTranscriptionDirectory: URL { binding.withLock { $0.transcription }() }
+
+  static var rosterFile: URL { binding.withLock { $0.roster }() }
 
   package static func localNamesFile(meetingID: UUID) -> URL {
     let key = MinutesFingerprint.hex(of: Data(meetingID.uuidString.utf8))
@@ -225,8 +393,8 @@ private struct LocalNamingLibrary: Codable {
   mutating func takeLiveCorrections(id: String, fingerprint: String) -> Bool {
     guard let pending = meetings[id]?.removeValue(forKey: LocalNamingLibrary.liveKey) else { return false }
     var entry = meetings[id]?[fingerprint] ?? LocalSpeakerNames()
-    for (label, name) in pending.names where entry.names[label] == nil && entry.selfBindings[label] == nil {
-      entry.names[label] = name
+    for (label, name) in pending.names where entry.names[label] == nil && !entry.isMe(label) {
+      entry.setName(name, for: label, person: pending.pickedLabels[label])
       entry.automaticLabels[label] = nil
     }
     for (label, ids) in pending.rejectedLabels {
@@ -235,7 +403,7 @@ private struct LocalNamingLibrary: Codable {
     }
     // 会中写上的名字跟着到这份稿子，核对之前就看得到。人工的和已经核对过的优先。
     for (label, assignment) in pending.automaticLabels
-    where entry.automaticLabels[label] == nil && entry.names[label] == nil && entry.selfBindings[label] == nil
+    where entry.automaticLabels[label] == nil && entry.names[label] == nil && !entry.isMe(label)
       && entry.rejectedLabels[label]?.contains(assignment.profileID) != true {
       entry.automaticLabels[label] = assignment
     }
@@ -253,23 +421,14 @@ private struct LocalNamingLibrary: Codable {
 
   func save(_ url: URL) throws -> Data { try Self.save(self, url) }
 
-  static func save(_ value: some Encodable, _ url: URL) throws -> Data {
-    let directory = url.deletingLastPathComponent()
-    let manager = FileManager.default
-    let temp = directory.appendingPathComponent(UUID().uuidString)
-    defer { try? manager.removeItem(at: temp) }
-    let bytes = try JSONEncoder().encode(value)
-    try bytes.write(to: temp, options: .withoutOverwriting)
-    try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.path)
-    guard rename(temp.path, url.path) == 0 else { throw POSIXError(.EIO) }
-    return bytes
-  }
+  static func save(_ value: some Encodable, _ url: URL) throws -> Data { try LocalStateFile.save(value, url) }
 }
 
-extension MeetingStore {
+/// 只在本机的小文件：跨进程的写锁，先写临时文件再改名，只给本人读写。
+enum LocalStateFile {
   // A root lock alone cannot serialize two stores after a move. Lock the stable
   // directory across read/modify/rename, including other processes using the same library.
-  private func withNamingWriteLock<T>(_ directory: URL, _ body: () throws -> T) throws -> T {
+  static func withWriteLock<T>(_ directory: URL, _ body: () throws -> T) throws -> T {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
       attributes: [.posixPermissions: 0o700])
     let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
@@ -278,6 +437,26 @@ extension MeetingStore {
     guard flock(fd, LOCK_EX) == 0 else { throw LocalNamingLibrary.Failure.unavailable }
     defer { flock(fd, LOCK_UN) }
     return try body()
+  }
+
+  /// `check` 拿到写好的临时文件，抛错就不换文件。
+  static func save(_ value: some Encodable, _ url: URL, check: (URL) throws -> Void = { _ in }) throws -> Data {
+    let directory = url.deletingLastPathComponent()
+    let manager = FileManager.default
+    let temp = directory.appendingPathComponent(UUID().uuidString)
+    defer { try? manager.removeItem(at: temp) }
+    let bytes = try JSONEncoder().encode(value)
+    try bytes.write(to: temp, options: .withoutOverwriting)
+    try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.path)
+    try check(temp)
+    guard rename(temp.path, url.path) == 0 else { throw POSIXError(.EIO) }
+    return bytes
+  }
+}
+
+extension MeetingStore {
+  private func withNamingWriteLock<T>(_ directory: URL, _ body: () throws -> T) throws -> T {
+    try LocalStateFile.withWriteLock(directory, body)
   }
 
   func removeLocalNames(for id: UUID) throws {
@@ -313,7 +492,7 @@ extension MeetingStore {
   }
 
   func saveLiveCorrection(at paths: MeetingPaths, meetingID: UUID, label: String,
-    nickname: String?, rejected: UUID?
+    nickname: String?, person: UUID? = nil, rejected: UUID?
   ) throws {
     try synchronized {
       let raw = try readTranscriptSnapshot(at: paths)
@@ -326,7 +505,7 @@ extension MeetingStore {
         var library = try LocalNamingLibrary.read(url)
         var entry = library.meetings[meetingID.uuidString]?[key] ?? LocalSpeakerNames()
         if let nickname {
-          entry.names[label] = nickname
+          entry.setName(nickname, for: label, person: person)
           entry.automaticLabels[label] = nil
         }
         if let rejected {
@@ -346,7 +525,8 @@ extension MeetingStore {
   }
 
   /// 只在还没有转写时写，发布以后由散会后那次核对接手。
-  func saveLiveNames(at paths: MeetingPaths, meetingID: UUID, labels: [String: LocalSpeakerNames.Automatic]) throws {
+  func saveLiveNames(at paths: MeetingPaths, meetingID: UUID, labels: [String: LocalSpeakerNames.Automatic],
+    roster: Roster? = nil) throws {
     try synchronized {
       let raw = try readTranscriptSnapshot(at: paths)
       guard raw.metadata.id == meetingID, raw.metadata.importedRecording != true, raw.verifiedSource == .noTranscript
@@ -356,7 +536,9 @@ extension MeetingStore {
         var library = try LocalNamingLibrary.read(url)
         var entry = library.meetings[meetingID.uuidString]?[LocalNamingLibrary.liveKey] ?? LocalSpeakerNames()
         entry.automaticLabels = labels.filter {
-          entry.names[$0.key] == nil && entry.rejectedLabels[$0.key]?.contains($0.value.profileID) != true
+          let rejected = entry.rejectedLabels[$0.key] ?? []
+          let id = $0.value.profileID
+          return entry.names[$0.key] == nil && !(roster?.rejects(rejected, candidate: id) ?? rejected.contains(id))
         }
         library.meetings[meetingID.uuidString, default: [:]][LocalNamingLibrary.liveKey] = entry
         _ = try library.save(url)
@@ -377,6 +559,11 @@ extension MeetingStore {
     }
   }
 
+  func manualEdits(in snapshot: MeetingTranscriptSnapshot) throws -> LocalSpeakerNames {
+    var library = try LocalNamingLibrary.read(MeetingPaths.localNamesFile(meetingID: snapshot.metadata.id))
+    return library.entry(for: snapshot, fingerprint: snapshot.transcriptFingerprint ?? LocalNamingLibrary.liveKey)
+  }
+
   package func readLocalNames(at paths: MeetingPaths, expectedMeetingID: UUID,
     expectedFingerprint: String
   ) throws -> LocalSpeakerNames {
@@ -384,8 +571,7 @@ extension MeetingStore {
       let snapshot = try readTranscriptSnapshot(at: paths)
       guard snapshot.metadata.id == expectedMeetingID, snapshot.transcriptFingerprint == expectedFingerprint
       else { throw MeetingStoreError.transcriptChanged }
-      var library = try LocalNamingLibrary.read(MeetingPaths.localNamesFile(meetingID: expectedMeetingID))
-      return library.entry(for: snapshot, fingerprint: expectedFingerprint)
+      return try manualEdits(in: snapshot)
     }
   }
 
@@ -397,21 +583,64 @@ extension MeetingStore {
 
   package func removeProfileBindings(_ ids: Set<UUID>?) throws {
     guard ids?.isEmpty != true else { return }
+    try Self.editEveryLocalName { $0.forget(ids) }
+  }
+
+  /// 删人的第一步：选过他的编号和单句改成手打的 `name`，断开和他的联系。跑几遍结果一样。
+  package func keepPickedNames(of id: UUID, as name: String) throws {
+    try Self.editEveryLocalName { $0.keepPicked(of: id, as: name) }
+  }
+
+  /// 忘记或重录本人的声音以后，没回答的都撤掉。看着的那场会跟着重读。
+  static func withdrawSelfQuestions() throws {
+    let changed = try editEveryLocalName(skippingUnreadable: true) {
+      defer { $0.selfQuestion = nil }
+      return $0.selfQuestion != nil
+    }
+    for id in changed { NotificationCenter.default.post(name: VoiceprintStore.assignmentsChanged, object: id) }
+  }
+
+  /// 每场会、每份稿子的昵称都过一遍，`edit` 说改了的才存。返回改过的会议。
+  @discardableResult
+  private static func editEveryLocalName(
+    skippingUnreadable: Bool = false, _ edit: (inout LocalSpeakerNames) -> Bool
+  ) throws -> [UUID] {
     let directory = MeetingPaths.namesDirectory
-    try withNamingWriteLock(directory) {
+    var meetings: [UUID] = []
+    try LocalStateFile.withWriteLock(directory) {
       for file in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         where file.pathExtension == "json" {
-        var library = try LocalNamingLibrary.read(file)
+        var library: LocalNamingLibrary
+        do {
+          library = try LocalNamingLibrary.read(file)
+        } catch {
+          guard skippingUnreadable else { throw error }
+          Logger(subsystem: "com.justsaid.app", category: "VoiceprintStore")
+            .warning("withdrawSelfQuestions skipped unreadable names file")
+          continue
+        }
         var changed = false
         for (key, versions) in library.meetings {
-          for (fingerprint, var entry) in versions where entry.forget(ids) {
+          for (fingerprint, var entry) in versions where edit(&entry) {
             library.meetings[key]?[fingerprint] = entry
             changed = true
           }
         }
-        if changed { _ = try library.save(file) }
+        guard changed else { continue }
+        _ = try library.save(file)
+        meetings += library.meetings.keys.compactMap(UUID.init)
       }
     }
+    return meetings
+  }
+
+  /// 每场会在本机昵称库里的各份记录。只读。
+  func localNamesEntries() throws -> [[LocalSpeakerNames]] {
+    let directory = MeetingPaths.namesDirectory
+    guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+    return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+      .filter { $0.pathExtension == "json" }
+      .flatMap { try LocalNamingLibrary.read($0).meetings.values.map { Array($0.values) } }
   }
 
   func updateLocalNames(at paths: MeetingPaths, expected: String?, meetingID: UUID? = nil,
@@ -443,10 +672,17 @@ extension MeetingStore {
       var library = try? LocalNamingLibrary.read(MeetingPaths.localNamesFile(meetingID: snapshot.metadata.id))
       let entry = library?.entry(for: snapshot, fingerprint: fingerprint) ?? LocalSpeakerNames()
       let presentation = entry.presentation(snapshot.metadata, transcript: snapshot.transcript ?? "")
+      let legacy = snapshot.metadata.speakerOverrides ?? [:]
+      let me = entry.linesOfMe(in: snapshot.transcript ?? "", legacy: legacy)
       snapshot.modelLabelsByLine = TranscriptSpeakerNaming.modelOverrideLabels(
-        in: snapshot.transcript ?? "", overrides: snapshot.metadata.speakerOverrides ?? [:],
-        corrections: entry.corrections)
+        in: snapshot.transcript ?? "", overrides: legacy, corrections: entry.corrections, mine: me.mine)
+      snapshot.recordedLinesOfMe = me.recorded
       snapshot.referenceNames = presentation.references
+      snapshot.selfLabels = entry.selfLabels
+      snapshot.selfQuestion = entry.selfQuestion.flatMap {
+        entry.canAskIfMe($0, metadata: snapshot.metadata) ? $0 : nil
+      }
+      snapshot.pickedLabels = entry.pickedLabels
       snapshot.recognizedSpeakers = entry.recognizedSpeakers(
         transcript: snapshot.transcript ?? "", display: presentation.metadata)
       snapshot.metadata = presentation.metadata

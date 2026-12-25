@@ -3,8 +3,8 @@ import os
 
 /// 出站署名的结构检查(local-voiceprint-naming 票 01 规则 S7,Shaobo e2962)。
 ///
-/// 自动请求在组装时只把会内编号写进说话人字段,署名(全局改名、单段更正里的称呼、以后的本人绑定、
-/// 自动署名、档案、候选、声纹)一律不读进请求。正文(转写原文、笔记、名册、提问、问答历史、话题、
+/// 自动请求在组装时只把会内编号写进说话人字段,署名(全局改名、单段更正里的称呼、自动署名、档案、候选、
+/// 声纹)一律不读进请求。唯一的例外:纪要和会后问答里,用户标成「我」的句子写「我」。正文(转写原文、笔记、名册、提问、问答历史、话题、
 /// 文字认名建议、往期纪要)照发,不扫描、不因同名拦截或改写。
 ///
 /// 这里只核对结构:请求里每个发言段的说话人字段,必须等于该段按来源算出的应发编号(原始标签,旧单段更正
@@ -150,6 +150,17 @@ public enum OutboundSpeakerCheck {
       guard let index, case .speech(let line) = rows[index] else { return nil }
       return labelsByLine[line.overrideKey] ?? line.originalSpeaker
     }
+  }
+
+  /// 纪要和会后问答用。上面那个拿的是同一份标签，标签算错了比不出来，所以写成「我」的每一句另要在昵称库里
+  /// 找得到依据。找不到的按原编号算应发，`verify` 比出不同就拒发。
+  package static func expectedSpeakers(
+    _ snapshot: MeetingTranscriptSnapshot, exclusion: ExclusionPolicy
+  ) -> [String] {
+    let labels = snapshot.modelLabelsByLine.filter { line, label in
+      label != TranscriptSpeakerNaming.selfSpeakerLabel || snapshot.recordedLinesOfMe.contains(line)
+    }
+    return expectedSpeakers(transcript: snapshot.transcript ?? "", exclusion: exclusion, labelsByLine: labels)
   }
 
   /// 从原段和定稿编号独立生成预期值，不信任已拼接的说话人字段。

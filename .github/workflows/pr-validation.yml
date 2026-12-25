@@ -65,7 +65,16 @@ jobs:
         shell: bash
         env:
           JUSTSAID_REPOSITORY_ID: ${{ github.repository_id }}
+          JUSTSAID_EVENT_NAME: ${{ github.event_name }}
+          JUSTSAID_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          JUSTSAID_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bash Scripts/ci/pr-hygiene.sh core-gate-retry
+
+      - name: Check the Swift tool wrapper cleans up only after itself
+        shell: bash
+        env:
+          JUSTSAID_REPOSITORY_ID: ${{ github.repository_id }}
+        run: bash Scripts/ci/pr-hygiene.sh swift-tool
 
       - name: Reconcile core gate targets, assertion floors and timing scenario ids
         shell: bash

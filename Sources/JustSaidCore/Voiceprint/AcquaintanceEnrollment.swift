@@ -23,12 +23,15 @@ package struct AcquaintanceEnrollment: Sendable {
   package let meetingID: UUID
   package let fingerprint: String
   package let label: String
+  /// 这个编号来自哪一路。试听、挑段和登记都到这一路取声音。
+  let track: AudioSource
+  package var file: URL { paths.audio(of: track) }
+  private var reference: URL? { ForwardAudio.reference(for: track, in: paths.audio) }
   /// 挑段之前是候选，按先听哪段排好；挑段之后就是给用户听、也真拿来登记的那几段。
   package private(set) var ranges: [Range<Double>]
   package let date: Date
   let timelineURL: URL
-  let timelineDigest: String
-  let inputDigest: String
+  let inputs: LocalTranscriptInputs.Fingerprint
   let generation: Int
   let audio: LocalOfflineAudio
 
@@ -36,6 +39,8 @@ package struct AcquaintanceEnrollment: Sendable {
   package enum Refusal: Error, Sendable {
     /// 没有一段话够长。
     case noLongSpeech
+    /// 每一段都和电脑里的声音重叠。
+    case referenceOverlap
     /// 有够长的，但不清楚，或一段里前后不像同一个人。听了几段。
     case unclear(heard: Int)
     /// 过了质检的几段代表不了这个编号，别处听着像另外的人。听了几段，其中几段能用。
@@ -54,14 +59,12 @@ package struct AcquaintanceEnrollment: Sendable {
       transcript.verifiedSource == .liveTranscript || transcript.verifiedSource == .localOffline
     else { throw VoiceprintStore.Error.stale }
     let live = transcript.verifiedSource == .liveTranscript
-    guard (transcript.metadata.importedRecording == true) == !live else { throw VoiceprintStore.Error.stale }
-    let url = live ? paths.liveSpeakers : paths.localSpeakers
-    let data = try Data(contentsOf: url)
-    let prepared = try LiveTranscriptRoute.prepare(
-      Data(contentsOf: live ? paths.liveTranscript : paths.localTranscript), speakers: data)
-    let timeline = try JSONDecoder().decode(SpeakerTimeline.self, from: data)
+    guard !live || transcript.metadata.importedRecording != true else { throw VoiceprintStore.Error.stale }
+    let inputs = try LocalTranscriptInputs.load(paths, metadata: transcript.metadata)
+    let prepared = try LiveTranscriptRoute.prepare(inputs)
     guard prepared.speakerFallback == nil, prepared.publication.content == transcript.transcript,
-      prepared.publication.segments.contains(where: { $0.source == .others && $0.speaker == label }),
+      let track = prepared.publication.segments.first(where: { $0.speaker == label })?.source,
+      let timeline = prepared.speakers?.timeline(of: track),
       let number = timeline.numbers.first(where: { "发言人 \($0.number)" == label })?.number
     else { throw VoiceprintStore.Error.stale }
     let rules = VoiceprintQuality.uncalibratedV1
@@ -77,37 +80,37 @@ package struct AcquaintanceEnrollment: Sendable {
     }
     let ranges = Array(VoiceprintSampling.spread(open.isEmpty ? windows : open).prefix(VoiceprintSampling.limit))
     guard !ranges.isEmpty else { throw Refusal.noLongSpeech }
-    guard let audio = await LocalOfflineAudio.probe(at: paths) else { throw VoiceprintFailure.unavailable }
-    return Self(paths: paths, meetingID: meetingID, fingerprint: fingerprint, label: label,
-      ranges: ranges, date: transcript.metadata.startedAt, timelineURL: url,
-      timelineDigest: MinutesFingerprint.hex(of: data), inputDigest: prepared.fingerprint,
-      generation: snapshot.generation,
-      audio: audio)
+    guard let audio = await LocalOfflineAudio.probe(at: paths, source: track) else { throw VoiceprintFailure.unavailable }
+    return Self(paths: paths, meetingID: meetingID, fingerprint: fingerprint, label: label, track: track,
+      ranges: ranges, date: transcript.metadata.startedAt,
+      timelineURL: live ? paths.liveSpeakers : paths.localSpeakers, inputs: inputs.fingerprint,
+      generation: snapshot.generation, audio: audio)
   }
 
   /// 试听可选，用户确认是同一人后才调用。nil 明确表示新建，绝不按昵称自动追加。
   @concurrent package func confirm(
-    nickname: String, addingTo id: UUID?, meetings: MeetingStore,
+    nickname: String, addingTo id: UUID?, person: UUID? = nil, meetings: MeetingStore,
     store: VoiceprintStore, engine: VoiceprintExtractor
   ) async throws -> UUID {
     let lease = try meetings.acquireAudioReadLease(at: paths)
     defer { lease.release() }
-    try await store.withCurrentGeneration(generation) {
-      try validateEnrollment(meetings: meetings, addingTo: id)
-    }
+    let current = try await store.snapshot()
+    guard current.generation == generation else { throw VoiceprintStore.Error.stale }
+    try validateEnrollment(meetings: meetings, addingTo: id ?? person, in: current)
     let meeting = try await VoiceprintEnrollment.confirmedMeeting(meetingID: meetingID,
-      date: date, track: .system, ranges: ranges, file: paths.systemAudio, engine: engine)
-    return try await store.saveAcquaintance(meeting, nickname: nickname, addingTo: id,
+      date: date, track: track == .me ? .microphone : .system, ranges: ranges, file: file,
+      reference: reference, engine: engine)
+    return try await store.saveAcquaintance(meeting, nickname: nickname, addingTo: id, person: person,
       source: self, meetings: meetings)
   }
 }
 
 extension VoiceprintStore {
   func saveAcquaintance(
-    _ meeting: VoiceprintMeeting, nickname: String, addingTo id: UUID?,
+    _ meeting: VoiceprintMeeting, nickname: String, addingTo id: UUID?, person: UUID? = nil,
     source: AcquaintanceEnrollment, meetings: MeetingStore
   ) throws -> UUID {
-    let current = try snapshot()
+    let current = try namedSnapshot()
     guard current.generation == source.generation else { throw Error.stale }
     if let id {
       guard let target = current.profiles.first(where: { $0.id == id }),
@@ -117,8 +120,8 @@ extension VoiceprintStore {
         target.meetings.map(\.vector) + [meeting.vector])
     }
     return try meetings.synchronized {
-      try source.validateEnrollment(meetings: meetings, addingTo: id)
-      return try register([meeting], nickname: nickname, isSelf: false, replacing: id,
+      try source.validateEnrollment(meetings: meetings, addingTo: id ?? person, in: current)
+      return try register([meeting], nickname: nickname, isSelf: false, replacing: id, person: person,
         append: id != nil, generation: source.generation)
     }
   }
@@ -126,10 +129,13 @@ extension VoiceprintStore {
 
 extension AcquaintanceEnrollment {
   // 试听、提取、提交核对同一版输入。正文相同也不代表时间戳和分人文件相同。
-  fileprivate func validateEnrollment(meetings: MeetingStore, addingTo id: UUID?) throws {
+  fileprivate func validateEnrollment(meetings: MeetingStore, addingTo id: UUID? = nil, in snapshot: VoiceprintSnapshot? = nil) throws {
     let state = try reviewState(meetings)
-    guard !state.excluded, !state.boundToSelf, id.map({ !state.rejected.contains($0) }) ?? true
-    else { throw VoiceprintStore.Error.stale }
+    guard !state.excluded, !state.boundToSelf else { throw VoiceprintStore.Error.stale }
+    if let id {
+      let previous = snapshot?.profiles.first { $0.id == id }?.previousIDs ?? []
+      guard !state.rejected.contains(id), state.rejected.isDisjoint(with: previous) else { throw VoiceprintStore.Error.stale }
+    }
   }
 
   fileprivate struct ReviewState {
@@ -155,10 +161,9 @@ extension AcquaintanceEnrollment {
       let live = timelineURL == paths.liveSpeakers
       guard raw.metadata.id == meetingID, raw.transcriptFingerprint == fingerprint,
         raw.verifiedSource == (live ? .liveTranscript : .localOffline),
-        (raw.metadata.importedRecording == true) == !live, let text = raw.transcript,
+        !live || raw.metadata.importedRecording != true, let text = raw.transcript,
         audio.matches(paths),
-        try MinutesFingerprint.hex(of: Data(contentsOf: timelineURL)) == timelineDigest,
-        try MinutesFingerprint.hex(of: Data(contentsOf: live ? paths.liveTranscript : paths.localTranscript)) == inputDigest
+        try LocalTranscriptInputs.load(paths, metadata: raw.metadata).fingerprint == inputs
       else { throw VoiceprintStore.Error.stale }
       let names = try locked ?? meetings.readLocalNames(at: paths, expectedMeetingID: meetingID,
         expectedFingerprint: fingerprint)
@@ -178,7 +183,7 @@ extension AcquaintanceEnrollment {
       policy.normalizedRanges.contains { $0.lowerBound < range.upperBound && $0.upperBound >= range.lowerBound }
     }
     var state = ReviewState(excluded: overlapsExclusion || policy.isExcluded(speakerLabel: label),
-      boundToSelf: names.selfBindings[label] != nil,
+      boundToSelf: names.isMe(label),
       manual: names.names[label] != nil || raw.metadata.speakerNames?[label] != nil,
       rejected: names.rejectedLabels[label] ?? [])
     var found = false
@@ -234,28 +239,21 @@ static func rank(_ vectors: [[Float]], usable: Int? = nil, total: Int, profiles:
 extension AcquaintanceEnrollment {
 package func playbackLease(meetings: MeetingStore) throws -> MeetingAudioReadLease {
   let lease = try meetings.acquireAudioReadLease(at: paths)
-  try validateEnrollment(meetings: meetings, addingTo: nil)
+  try validateEnrollment(meetings: meetings)
   return lease
 }
 
 /// 录音只顺着读一遍，取出全部候选。采样位置和保存时单独取那几段完全一样。
-@concurrent private func decoded() async throws -> [[Float]] {
-  let reader = try ImportAudioReader(file: paths.systemAudio, primeMethod: .normal)
+@concurrent private func decoded(_ file: URL, padded: Bool = false) async throws -> [[Float]] {
+  var audio = ForwardAudio(file: file)
   var result = [[Float]](repeating: [], count: ranges.count)
-  var block: [Float] = []
   for index in ranges.indices.sorted(by: { ranges[$0].lowerBound < ranges[$1].lowerBound }) {
     guard let start = Int(exactly: (ranges[index].lowerBound * 16_000).rounded()),
       let end = Int(exactly: (ranges[index].upperBound * 16_000).rounded())
     else { throw VoiceprintFailure.unavailable }
-    while true {
-      let offset = reader.sampleCount - block.count
-      let slice = (start..<end).clamped(to: offset..<reader.sampleCount)
-      result[index] += block[(slice.lowerBound - offset)..<(slice.upperBound - offset)]
-      if reader.sampleCount >= end { break }
-      try Task.checkCancellation()
-      guard let next = try reader.next() else { throw VoiceprintFailure.unavailable }
-      block = next
-    }
+    guard let samples = try audio.read(start..<end, padded: padded), samples.count == end - start
+    else { throw VoiceprintFailure.unavailable }
+    result[index] = samples
   }
   return result
 }
@@ -264,14 +262,22 @@ package func playbackLease(meetings: MeetingStore) throws -> MeetingAudioReadLea
 private func picked(_ engine: VoiceprintExtractor) async throws
   -> (source: Self, vectors: [[Float]], usable: Int, heard: Int)
 {
-  let samples = try await decoded()
+  let samples = try await decoded(file)
+  let others = if let reference { try await decoded(reference, padded: true) } else { [[Float]]?.none }
   var sampling = VoiceprintSampling()
-  for (range, clip) in zip(ranges, samples) {
+  var overlaps = 0
+  for index in ranges.indices {
     try Task.checkCancellation()
-    let (vector, passed) = try await engine.audition(mono16k: clip)
-    try sampling.add(range, vector: vector, passed: passed)
+    do {
+      let (vector, passed) = try await engine.audition(mono16k: samples[index], reference: others?[index])
+      try sampling.add(ranges[index], vector: vector, passed: passed)
+    } catch VoiceprintFailure.referenceOverlap {
+      overlaps += 1
+      try sampling.add(ranges[index], vector: nil, passed: false)
+    }
     if sampling.settled { break }
   }
+  if overlaps > 0 && overlaps == sampling.heard { throw Refusal.referenceOverlap }
   let choice = try sampling.choose()
   var source = self
   source.ranges = choice.clips.map(\.range)
@@ -286,7 +292,7 @@ private func picked(_ engine: VoiceprintExtractor) async throws
   try await store.withCurrentGeneration(generation) {}
   let preview = try await picked(engine).source
   try await store.withCurrentGeneration(generation) {
-    try validateEnrollment(meetings: meetings, addingTo: nil)
+    try validateEnrollment(meetings: meetings)
   }
   return preview
 }
@@ -299,7 +305,8 @@ private func picked(_ engine: VoiceprintExtractor) async throws
   defer { lease.release() }
   let library = try await store.snapshot()
   guard library.generation == generation else { throw VoiceprintStore.Error.stale }
-  let profiles = library.active.filter { timelineURL == paths.localSpeakers || !$0.isSelf }
+  // 只比熟人。像不像你由「是你吗」单独问，两处一起说会打架。
+  let profiles = library.acquaintances
   let state = try reviewState(meetings)
   if let reason = state.blocked ?? (profiles.isEmpty ? .noProfiles : nil) {
     return (VoiceprintReference(status: reason, candidates: [], usable: 0, total: ranges.count), self)
@@ -329,7 +336,7 @@ package func adoptReference(
   _ profileID: UUID, generation: Int,
   write: @Sendable (VoiceprintProfile) throws -> MeetingMetadata
 ) throws -> MeetingMetadata {
-  let current = try snapshot()
+  let current = try namedSnapshot()
   guard current.generation == generation,
     let profile = current.active.first(where: { $0.id == profileID })
   else { throw Error.stale }
@@ -338,18 +345,13 @@ package func adoptReference(
 }
 
 extension LocalSpeakerNames {
-/// 采纳写成明确命名：熟人写档案真实昵称，与手填同一处；本人只在导入稿写本人绑定。
+/// 采纳写成明确命名：等于从名册选了他，以后改名跟着变。声音参考不比本人，本人的不能从这里写。
 /// 昵称就是「我」的旧熟人不能写，免得被读成本人。
-fileprivate mutating func adopt(_ profile: VoiceprintProfile, label: String, imported: Bool) throws {
-  if profile.isSelf {
-    guard imported else { throw VoiceprintStore.Error.stale }
-    selfBindings[label] = profile.id
-  } else {
-    let nickname = profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !nickname.isEmpty, nickname != TranscriptSpeakerNaming.selfSpeakerLabel
-    else { throw VoiceprintStore.Error.invalid }
-    names[label] = nickname
-  }
+fileprivate mutating func adopt(_ profile: VoiceprintProfile, label: String) throws {
+  let nickname = profile.nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !profile.isSelf, !nickname.isEmpty, nickname != TranscriptSpeakerNaming.selfSpeakerLabel
+  else { throw VoiceprintStore.Error.invalid }
+  setName(nickname, for: label, person: profile.id)
 }
 }
 
@@ -364,7 +366,7 @@ package func adopt(_ profileID: UUID, generation: Int, meetings: MeetingStore,
       return try meetings.updateLocalNames(at: paths, expected: fingerprint, meetingID: meetingID) { entry in
         guard try reviewState(meetings, names: entry).blocked == nil
         else { throw VoiceprintStore.Error.stale }
-        try entry.adopt(profile, label: label, imported: timelineURL == paths.localSpeakers)
+        try entry.adopt(profile, label: label)
       }
     }
   }
@@ -379,16 +381,16 @@ package func adoptVoiceprintProfile(
 ) throws -> MeetingMetadata {
   try synchronized {
     let raw = try readTranscriptSnapshot(at: paths)
-    let imported = raw.metadata.importedRecording == true
+    let local = raw.verifiedSource == .localOffline
     guard raw.metadata.id == meetingID, raw.transcriptFingerprint == fingerprint,
-      raw.verifiedSource == (imported ? .localOffline : .liveTranscript),
+      local || (raw.verifiedSource == .liveTranscript && raw.metadata.importedRecording != true),
       let text = raw.transcript
     else { throw VoiceprintStore.Error.stale }
     return try updateLocalNames(at: paths, expected: fingerprint, meetingID: meetingID) { entry in
       guard AcquaintanceEnrollment.labelState(raw: raw, text: text, names: entry, label: label,
         windows: []).blocked == nil
       else { throw VoiceprintStore.Error.stale }
-      try entry.adopt(profile, label: label, imported: imported)
+      try entry.adopt(profile, label: label)
     }
   }
 }
@@ -416,7 +418,7 @@ package func adoptNamingSuggestion(
     guard !keys.isEmpty, keys.allSatisfy({ legacy[$0] == nil })
     else { throw MeetingStoreError.transcriptChanged }
     return try updateLocalNames(at: paths, expected: fingerprint, meetingID: meetingID) { entry in
-      guard entry.names[label] == nil, entry.selfBindings[label] == nil,
+      guard entry.names[label] == nil, !entry.isMe(label),
         keys.allSatisfy({ entry.corrections[$0] == nil })
       else { throw MeetingStoreError.transcriptChanged }
       // 与界面取数同源：本机库的建议优先，其余照旧回落；只读文件，不再取别的锁。
@@ -428,7 +430,7 @@ package func adoptNamingSuggestion(
       guard isCandidate(visible, display.speakerNames ?? [:],
         display.dismissedSpeakerSuggestions ?? [], excluded)
       else { throw MeetingStoreError.transcriptChanged }
-      entry.names[label] = trimmed
+      entry.setName(trimmed, for: label)
     }
   }
 }

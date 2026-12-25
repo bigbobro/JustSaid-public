@@ -83,19 +83,25 @@ extension SummaryEvidenceMark {
 struct FigureLabel: View {
   let title: String
   let marks: [SummaryEvidenceMark]
+  /// 只用来指路的小号序号。
+  var number: Int?
   @Environment(\.textScale) private var scale
 
   init(title: String, evidence: SummaryEvidenceMark?) {
     self.init(title: title, marks: [evidence].compactMap { $0 })
   }
 
-  init(title: String, marks: [SummaryEvidenceMark]) {
+  init(title: String, marks: [SummaryEvidenceMark], number: Int? = nil) {
     self.title = title
     self.marks = marks
+    self.number = number
   }
 
   var body: some View {
-    marks.reduce(Text(title)) { text, mark in
+    let index = Text(number.map { "\($0)  " } ?? "")
+      .font(.system(size: scale.size(V1.Text.meta.size)))
+      .foregroundColor(V1.Color.ink3)
+    marks.reduce(Text("\(index)\(Text(title))")) { text, mark in
       let status = mark.figureText(scale: scale, trailing: true)
       return Text("\(text)\(status)")
     }
@@ -110,16 +116,19 @@ struct FigureNode: View {
   let detail: String?
   let marks: [SummaryEvidenceMark]
   let shape: FigureNodeShape
+  let number: Int?
 
   init(title: String, detail: String?, evidence: SummaryEvidenceMark? = nil, shape: FigureNodeShape = .box) {
     self.init(title: title, detail: detail, marks: [evidence].compactMap { $0 }, shape: shape)
   }
 
-  init(title: String, detail: String?, marks: [SummaryEvidenceMark], shape: FigureNodeShape) {
+  init(title: String, detail: String?, marks: [SummaryEvidenceMark], shape: FigureNodeShape,
+    number: Int? = nil) {
     self.title = title
     self.detail = detail
     self.marks = marks
     self.shape = shape
+    self.number = number
   }
   @Environment(\.textScale) private var scale
 
@@ -129,7 +138,7 @@ struct FigureNode: View {
 
   var body: some View {
     VStack(spacing: V1.Space.s3xs) {
-      FigureLabel(title: title, marks: marks)
+      FigureLabel(title: title, marks: marks, number: number)
       if let detail, !detail.isEmpty {
         Text(detail)
           .readingText(V1.Text.meta, size: scale.size(V1.Text.meta.size))
@@ -192,6 +201,7 @@ private struct FigureHeights: PreferenceKey {
 struct FigureRows<Item: Identifiable, Row: View>: View {
   let items: [Item]
   let spacing: CGFloat
+  var unit = "项"
   var count: (Item) -> Int = { _ in 1 }
   @ViewBuilder let row: (Item) -> Row
   @Environment(\.liveFigure) private var live
@@ -243,7 +253,7 @@ struct FigureRows<Item: Identifiable, Row: View>: View {
           else { localExpansion.toggle() }
         } label: {
           HStack(spacing: V1.Space.s2xs) {
-            Text(expanded ? "收起" : "还有 \(remaining) 项")
+            Text(expanded ? "收起" : "还有 \(remaining) \(unit)")
             Image(systemName: expanded ? "chevron.up" : "chevron.down")
           }
           .font(V1.Text.meta.font)

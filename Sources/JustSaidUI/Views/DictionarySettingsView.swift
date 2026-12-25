@@ -1,10 +1,11 @@
 import AppKit
+import Combine
 import JustSaidCore
 import SwiftUI
 
-/// 独立词典页及其双区内容。
+/// 名册的「术语」页：词典和新词候选两区。
 ///
-/// 一份全局词表、一处维护、两处生效(精转热词直传 + 纪要提示词专名锚定),读写都走
+/// 一份全局词表、一处维护、几处生效(云端精转和导入录音的本机转写当热词 + 纪要提示词专名锚定),读写都走
 /// `DictionaryStore`,落地就是明文 `~/JustSaid/词典.txt`——用户直接改那个文件也算数,
 /// 所以本页每次出现都重读磁盘。
 ///
@@ -12,73 +13,46 @@ import SwiftUI
 /// - **点空白即失焦提交**(原先编辑框永远占着焦点,"存没存"无从判断);Esc 取消;
 /// - **保存回执**:刚保存的词卡片闪一下青色(与转写跳转定位的闪烁同一语言);
 /// - **双击词条进入编辑**;悬停按钮加大加距、带悬浮提示,删除悬停变警示色;
-/// - **搜索框回车即添加**(没有匹配时)——找词与加词是同一个动作;第一行右端提供「新增词条」。
-/// 图标轨上的独立词典页，保留词典与收割箱的双区内容。
-public struct DictionaryPageView: View {
-  private let store: DictionaryStore
-  private let meetingStore: MeetingStore
-  private let harvestIgnoreStore: HarvestIgnoreStore
-  private let onHarvestCountChange: ((Int) -> Void)?
-  private let onOpenRecent: ((URL, TimeInterval?) -> Void)?
-  private let onDone: (() -> Void)?
-
-  public init(
-    store: DictionaryStore, meetingStore: MeetingStore,
-    harvestIgnoreStore: HarvestIgnoreStore,
-    onHarvestCountChange: ((Int) -> Void)? = nil,
-    onOpenRecent: ((URL, TimeInterval?) -> Void)? = nil,
-    onDone: (() -> Void)? = nil
-  ) {
-    self.store = store
-    self.meetingStore = meetingStore
-    self.harvestIgnoreStore = harvestIgnoreStore
-    self.onHarvestCountChange = onHarvestCountChange
-    self.onOpenRecent = onOpenRecent
-    self.onDone = onDone
-  }
-
-  public var body: some View {
-    DictionarySettingsView(
-      store: store, meetingStore: meetingStore, harvestIgnoreStore: harvestIgnoreStore,
-      onHarvestCountChange: onHarvestCountChange,
-      onOpenRecent: onOpenRecent
-    )
-    .exitsPage { onDone?() }
-    // 页名由图标轨的选中项表达，画面上不写，只留给读屏。
-    .accessibilityElement(children: .contain)
-    .accessibilityLabel("词典")
-    .runtimeAccessibilityIdentifier("dictionary.page")
-  }
-}
-
+/// - **搜索框回车即添加**(没有匹配时)——找词与加词是同一个动作;第一行右端提供「新增术语」。
 public struct DictionarySettingsView: View {
-  @StateObject private var model: DictionaryPaneModel
+  @Environment(\.termRosterStore) private var rosterStore
+  @Environment(RosterPageModel.self) private var rosterPage: RosterPageModel?
+  private let makeModel: @MainActor (RosterStore, TodoStore?) -> DictionaryPaneModel
+  private let leading: AnyView?
   private let onHarvestCountChange: ((Int) -> Void)?
   private let onOpenRecent: ((URL, TimeInterval?) -> Void)?
-  @FocusState private var editorFocus: EditorFocus?
-  @FocusState private var searchFocused: Bool
-
-  enum EditorFocus: Hashable {
-    case newWord
-    case edit(String)
-  }
 
   public init(
     store: DictionaryStore = DictionaryStore(),
     meetingStore: MeetingStore = MeetingStore(),
     harvestIgnoreStore: HarvestIgnoreStore = HarvestIgnoreStore(),
+    leading: AnyView? = nil,
     onHarvestCountChange: ((Int) -> Void)? = nil,
     onOpenRecent: ((URL, TimeInterval?) -> Void)? = nil
   ) {
+    self.leading = leading
     self.onHarvestCountChange = onHarvestCountChange
     self.onOpenRecent = onOpenRecent
-    _model = StateObject(
-      wrappedValue: DictionaryPaneModel(
-        store: store,
-        meetingStore: meetingStore,
-        harvestIgnoreStore: harvestIgnoreStore
-      )
+    makeModel = { roster, todos in
+      DictionaryPaneModel(
+        store: store, meetingStore: meetingStore, harvestIgnoreStore: harvestIgnoreStore,
+        rosterStore: roster, todoStore: todos)
+    }
+  }
+
+  init(model: DictionaryPaneModel, leading: AnyView? = nil) {
+    self.leading = leading
+    onHarvestCountChange = nil
+    onOpenRecent = nil
+    makeModel = { _, _ in model }
+  }
+
+  public var body: some View {
+    DictionaryPane(
+      model: makeModel(rosterStore, rosterPage?.todos.store), leading: leading, onHarvestCountChange: onHarvestCountChange,
+      onOpenRecent: onOpenRecent
     )
+    .id(ObjectIdentifier(rosterStore))
   }
 
   /// 收割箱「并入现有条目当称呼」的行改写(08-17 #4):把候选词面追加到既有行的
@@ -105,8 +79,45 @@ public struct DictionarySettingsView: View {
       $0.localizedCaseInsensitiveContains(keyword)
     }
   }
+}
 
-  @State private var bulkAction: BulkAction?
+private struct TermRosterStoreKey: EnvironmentKey {
+  static let defaultValue = RosterStore.shared
+}
+
+extension EnvironmentValues {
+  var termRosterStore: RosterStore {
+    get { self[TermRosterStoreKey.self] }
+    set { self[TermRosterStoreKey.self] = newValue }
+  }
+}
+
+/// 环境里的名单和注入的词典一起交给 StateObject，首帧就从正确的目录读。
+private struct DictionaryPane: View {
+  @StateObject private var model: DictionaryPaneModel
+  let leading: AnyView?
+  let onHarvestCountChange: ((Int) -> Void)?
+  let onOpenRecent: ((URL, TimeInterval?) -> Void)?
+  @FocusState private var editorFocus: EditorFocus?
+  @FocusState private var searchFocused: Bool
+  @AppStorage("justsaid.roster.sortHintDismissed") private var hintDismissed = false
+
+  init(
+    model: @autoclosure @escaping @MainActor () -> DictionaryPaneModel,
+    leading: AnyView?, onHarvestCountChange: ((Int) -> Void)?, onOpenRecent: ((URL, TimeInterval?) -> Void)?
+  ) {
+    _model = StateObject(wrappedValue: model())
+    self.leading = leading
+    self.onHarvestCountChange = onHarvestCountChange
+    self.onOpenRecent = onOpenRecent
+  }
+
+  enum EditorFocus: Hashable {
+    case newWord
+    case edit(String)
+  }
+
+  @State private var pendingIgnore: PendingIgnore?
   @State private var selectedWords: Set<String> = []
   @State private var deletionWords: [String]?
 
@@ -141,14 +152,30 @@ public struct DictionarySettingsView: View {
     selectableHarvestItems.filter { selectedHarvestWords.contains($0.id) }
   }
 
-  private struct BulkAction: Identifiable {
-    let accepting: Bool
+  private struct PendingIgnore {
     let words: [String]
     let candidateCount: Int
-    var id: Bool { accepting }
   }
 
-  public var body: some View {
+  var body: some View {
+    Group {
+      if let draft = model.sortDraft {
+        TermSortPage(model: model, draft: draft)
+      } else {
+        columns
+      }
+    }
+    .surfaceBackground(Tokens.V1.Color.paper)
+    .tint(Tokens.V1.Color.accent)
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      if model.sortDraft == nil, !model.isLoading, model.editingWord == nil, !model.isAddingWord {
+        model.reload()
+      }
+    }
+    .onChange(of: model.actionableHarvestCount) { _, count in onHarvestCountChange?(count) }
+  }
+
+  private var columns: some View {
     GeometryReader { geometry in
       let wordsWidth = geometry.size.width * Tokens.V1.Size.dictionaryWordsShare
       let wide = geometry.size.width - wordsWidth >= Tokens.V1.Size.sideWidth
@@ -157,15 +184,16 @@ public struct DictionarySettingsView: View {
         : AnyLayout(VStackLayout(alignment: .leading, spacing: .zero))
       layout {
         // 在两区边界截断泛型，避免 release 类型替换递归。
-        AnyView(wordsSection.frame(width: wide ? wordsWidth : nil))
+        AnyView(wordsSection(isNarrow: (wide ? wordsWidth : geometry.size.width) < RosterFirstRow.fullWidth)
+          .frame(width: wide ? wordsWidth : nil))
         AnyView(harvestSection)
       }
+      .coordinateSpace(name: "dictionary.columns")
+      .environment(\.dictionaryHeight, geometry.size.height)
       .runtimeAccessibilityIdentifier("settings.dictionary.regions")
     }
-    .surfaceBackground(Tokens.V1.Color.paper)
-    .tint(Tokens.V1.Color.accent)
     .runtimeAccessibilityIdentifier(
-      bulkAction == nil
+      pendingIgnore == nil
         ? "settings.dictionary.harvest.confirmation.closed"
         : "settings.dictionary.harvest.confirmation.pending"
     )
@@ -176,7 +204,6 @@ public struct DictionarySettingsView: View {
       deletionWords == nil
         ? "settings.dictionary.deletion.closed" : "settings.dictionary.deletion.pending"
     )
-    .onChange(of: model.actionableHarvestCount) { _, count in onHarvestCountChange?(count) }
     .onChange(of: model.visibleWords) { _, words in
       selectedWords.formIntersection(words)
     }
@@ -197,32 +224,24 @@ public struct DictionarySettingsView: View {
       selectedHarvestWords.formIntersection(words)
     }
     .confirmationDialog(
-      bulkAction?.accepting == true ? "采纳所选候选？" : "忽略全部候选？",
-      isPresented: Binding(get: { bulkAction != nil }, set: { if !$0 { bulkAction = nil } }),
-      titleVisibility: .visible, presenting: bulkAction
+      "忽略全部候选？",
+      isPresented: Binding(get: { pendingIgnore != nil }, set: { if !$0 { pendingIgnore = nil } }),
+      titleVisibility: .visible, presenting: pendingIgnore
     ) { action in
-      Button(
-        action.accepting ? "采纳所选 \(action.candidateCount) 个" : "全部忽略 \(action.candidateCount) 个"
-      ) {
-        if action.accepting {
-          model.harvestAcceptAll(action.words)
-        } else {
-          model.harvestIgnoreAll(action.words)
-        }
-        bulkAction = nil
+      Button("全部忽略 \(action.candidateCount) 个") {
+        model.harvestIgnoreAll(action.words)
+        pendingIgnore = nil
       }
-      Button("取消", role: .cancel) { bulkAction = nil }
+      Button("取消", role: .cancel) { pendingIgnore = nil }
     } message: { action in
-      Text(
-        action.accepting
-          ? "将这 \(action.candidateCount) 个候选作为新词条加入词典。"
-          : "将这 \(action.candidateCount) 个候选加入忽略表，可在「已忽略」里恢复。词典和会议内容保持不变。")
+      Text("将这 \(action.candidateCount) 个候选加入忽略表，可在「已忽略」里恢复。词典和会议内容保持不变。")
     }
   }
 
   @ViewBuilder
   private var dictionaryNotices: some View {
-    if model.writeErrorMessage != nil || model.readErrorMessage != nil {
+    if model.writeErrorMessage != nil || model.readErrorMessage != nil
+      || (!hintDismissed && !model.words.isEmpty) || !model.returned.isEmpty {
       VStack(spacing: Tokens.V1.Space.xs) { dictionaryNoticeRows }
         .padding(.horizontal, Tokens.V1.Size.pagePad)
         .padding(.vertical, Tokens.V1.Space.s2xs)
@@ -240,11 +259,69 @@ public struct DictionarySettingsView: View {
       }
     }
     if let message = model.readErrorMessage {
-      DegradedBanner(
-        text: message,
-        retryAction: model.isLoading ? nil : { model.reload() },
-        retryIdentifier: "settings.dictionary.error-retry",
-        trailingNote: model.isLoading ? "重试中…" : nil)
+      if let failure = model.rosterFailure, failure == .unreadable || failure == .newerVersion {
+        NoticeShell(level: .warn, systemImage: "exclamationmark.triangle.fill", text: message) {
+          if failure == .unreadable {
+            Button("在 Finder 中显示") {
+              NSWorkspace.shared.activateFileViewerSelecting([model.outbound.roster.location])
+            }.buttonStyle(.v1Quiet)
+          }
+        }
+      } else {
+        DegradedBanner(
+          text: message,
+          retryAction: model.isLoading ? nil : { model.reload() },
+          retryIdentifier: "settings.dictionary.error-retry",
+          trailingNote: model.isLoading ? "重试中…" : nil)
+      }
+    } else {
+      if !model.returned.isEmpty {
+        Group {
+          if model.returned.count <= 2 {
+            returnedNotices
+          } else {
+            ScrollView { returnedNotices }
+              .frame(maxHeight: Tokens.V1.Size.barHeight * 2)
+          }
+        }
+        .disabled(!model.canEdit)
+      }
+      if !hintDismissed && !model.words.isEmpty {
+        NoticeShell(
+          level: .hint, systemImage: "info.circle",
+          text: "原来的词典都在这里。人名和公司名可以分到「人」和「客户」。",
+          onClose: { hintDismissed = true }
+        ) {
+          Button("逐条分 ›") { model.beginSorting() }
+            .buttonStyle(.v1Quiet)
+            .foregroundStyle(Tokens.V1.Color.accent)
+            .disabled(!model.canEdit || model.isAddingWord || model.editingWord != nil)
+            .runtimeAccessibilityIdentifier("settings.dictionary.sort")
+        }
+      }
+    }
+  }
+
+  private var returnedNotices: some View {
+    VStack(spacing: Tokens.V1.Space.xs) {
+      ForEach(model.returned, id: \.self) { line in
+        let name = DictionaryEntry.parse(line)?.canonical ?? line
+        NoticeShell(
+          level: .hint, systemImage: "info.circle",
+          text: "「\(name)」删掉过，又从另一台电脑同步回来了。"
+        ) {
+          HStack(spacing: Tokens.V1.Space.xs) {
+            Button("再删一次") { model.resolve(line, keep: false) }
+              .buttonStyle(.v1DestructiveText)
+              .runtimeAccessibilityIdentifier("settings.dictionary.returned.delete.\(line)")
+            Button("留着") { model.resolve(line, keep: true) }
+              .buttonStyle(.v1Quiet)
+              .runtimeAccessibilityIdentifier("settings.dictionary.returned.keep.\(line)")
+          }
+          .fixedSize()
+          .alignmentGuide(.noticeText) { _ in Tokens.V1.Space.sm }
+        }
+      }
     }
   }
 
@@ -263,21 +340,25 @@ public struct DictionarySettingsView: View {
 
   // MARK: - 常驻词典主区
 
-  private var wordsSection: some View {
+  private func wordsSection(isNarrow: Bool) -> some View {
     VStack(alignment: .leading, spacing: .zero) {
       WorkspaceFirstRow {
         // 空白也想要宽度，搜索框要先拿到自己的宽，放不下时才缩它。
         // 禁用只落在控件上：整行禁用的话，读取中和读取失败时空白拖不动窗口。
-        searchTools.disabled(!model.canEdit).layoutPriority(1)
+        if let leading { leading }
+        searchTools(isNarrow: isNarrow).disabled(!model.canEdit).layoutPriority(1)
       } trailing: {
-        Button("新增词条") {
+        Button {
           model.beginAdding()
           focusNextTurn { editorFocus = .newWord }
+        } label: {
+          if isNarrow { Image(systemName: "plus") } else { Text("新增术语") }
         }
         .buttonStyle(.v1Primary)
         .fixedSize()
         .disabled(!model.canEdit)
-        .accessibilityLabel("新增一个词条")
+        .help("新增术语")
+        .accessibilityLabel("新增术语")
         .runtimeAccessibilityIdentifier("settings.dictionary.add")
       }
       VStack(alignment: .leading, spacing: .zero) {
@@ -292,7 +373,7 @@ public struct DictionarySettingsView: View {
         // 提示条不跟着禁用：读取失败时要点得到「重试」。
         dictionaryNotices
         HStack(spacing: Tokens.V1.Space.xs) {
-          Text("常用词").font(Tokens.V1.Text.title.font).foregroundStyle(Tokens.V1.Color.ink)
+          Text("术语").font(Tokens.V1.Text.title.font).foregroundStyle(Tokens.V1.Color.ink)
           // 空的时候下面那句已经说了。
           if !model.words.isEmpty {
             V1CountText("\(model.words.count) 个词")
@@ -312,12 +393,22 @@ public struct DictionarySettingsView: View {
       .onTapGesture { editorFocus = nil }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .receiptCorner {
+      if let receipt = model.receipt {
+        V1Receipt(message: receipt.text) {
+          Button("撤销") { model.undo() }
+            .disabled(!model.canEdit)
+            .runtimeAccessibilityIdentifier("settings.dictionary.undo")
+        }
+        .runtimeAccessibilityIdentifier("settings.dictionary.receipt", probeLabel: receipt.text)
+      }
+    }
     .runtimeAccessibilityIdentifier("settings.dictionary.words.region")
   }
 
-  /// 选择态只替换搜索的位置，「新增词条」和下面的列表都不动。
+  /// 选择态只替换搜索的位置，「新增术语」和下面的列表都不动。
   @ViewBuilder
-  private var searchTools: some View {
+  private func searchTools(isNarrow: Bool) -> some View {
     if !selectedVisibleWords.isEmpty {
       HStack(spacing: Tokens.V1.Space.xs) {
         harvestCheckbox(
@@ -344,8 +435,8 @@ public struct DictionarySettingsView: View {
       HStack(spacing: Tokens.V1.Space.xs) {
         Image(systemName: "magnifyingglass").accessibilityHidden(true)
         TextField(
-          "搜索，或直接输入新词", text: searchQuery,
-          prompt: Text("搜索，或直接输入新词").foregroundColor(Tokens.V1.Color.ink3)
+          "搜索，或输入新词", text: searchQuery,
+          prompt: Text(isNarrow ? "搜索" : "搜索，或输入新词").foregroundColor(Tokens.V1.Color.ink3)
         )
         .textFieldStyle(.plain)
         .font(V1FormSize.regular.font)
@@ -376,7 +467,7 @@ public struct DictionarySettingsView: View {
         }
       }
       .modifier(WorkspaceSearchField(focused: searchFocused))
-      .frame(minWidth: Tokens.V1.Size.dictionarySearchMinWidth)
+      .frame(minWidth: isNarrow ? RosterFirstRow.narrowSearchWidth : Tokens.V1.Size.dictionarySearchMinWidth)
       .contentShape(Rectangle())
       .onTapGesture { searchFocused = true }
       // 窗口未激活时，第一下点图标或内边距也要把焦点交给输入框。
@@ -447,6 +538,7 @@ public struct DictionarySettingsView: View {
                   model.beginEditing(word)
                   focusNextTurn { editorFocus = .edit(word) }
                 },
+                onMove: { model.beginSorting(line: word, kind: $0) },
                 onArmDelete: { model.armDeletion(word) },
                 onConfirmDelete: { model.confirmRemove(word) },
                 onDisarmDelete: { model.disarmDeletion() }
@@ -455,7 +547,7 @@ public struct DictionarySettingsView: View {
           }
         }
         .padding(.horizontal, Tokens.V1.Size.pagePad)
-        .padding(.bottom, Tokens.V1.Space.md)
+        .padding(.bottom, V1ReceiptMetrics.listBottomRoom)
       }
     }
   }
@@ -567,14 +659,13 @@ public struct DictionarySettingsView: View {
       Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.controlRuleWidth)
     }
     .runtimeAccessibilityIdentifier("settings.dictionary.harvest.region")
-    .help("纪要生成时发现的未入库专名；由你决定并入、设为新词条或忽略。")
+    .help("纪要生成时发现的新词，可以收下、并入已有名字或忽略。")
   }
 
   /// 两颗「忽略本组」各自传入本组的候选。
   private func ignoreAllButton(_ items: [HarvestBoxItem], identifier: String) -> some View {
     Button("忽略本组") {
-      bulkAction = BulkAction(
-        accepting: false,
+      pendingIgnore = PendingIgnore(
         words: items.flatMap(\.forms),
         candidateCount: items.count
       )
@@ -599,24 +690,27 @@ public struct DictionarySettingsView: View {
       .runtimeAccessibilityIdentifier("settings.dictionary.harvest.select-all")
       Spacer(minLength: .zero)
       if !selectedCandidates.isEmpty {
-        Button {
-          bulkAction = BulkAction(
-            accepting: true,
-            words: selectedCandidates.map(adoptedForm),
-            candidateCount: selectedCandidates.count
-          )
+        Menu {
+          ForEach(TermKind.allCases, id: \.self) { kind in
+            Button(kind.rawValue) {
+              model.harvestAcceptAll(selectedCandidates.map(adoptedForm), as: kind)
+            }
+          }
         } label: {
-          Text("采纳所选 \(selectedCandidates.count) 个")
-            .runtimeAccessibilityIdentifier(
-              "settings.dictionary.harvest.selection-count.\(selectedCandidates.count)")
+          HStack(spacing: Tokens.V1.Space.xs) {
+            Text("收下所选 \(selectedCandidates.count) 个")
+            Image(systemName: "chevron.down").font(Tokens.V1.Text.micro.font)
+          }
         }
+        .menuStyle(.button)
+        .runtimeAccessibilityIdentifier("settings.dictionary.harvest.selection-count.\(selectedCandidates.count)")
         .accessibilityValue("\(selectedCandidates.count)")
         .buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm))
         .runtimeAccessibilityIdentifier("settings.dictionary.harvest.accept-selected")
       }
     }
     .padding(.horizontal, Tokens.V1.Space.md)
-    // 高度固定，勾选后出「采纳所选」时下面的候选不动。
+    // 高度固定，勾选后出「收下所选」时下面的候选不动。
     .frame(height: Tokens.V1.Size.chipsRowHeight)
   }
 
@@ -688,8 +782,6 @@ public struct DictionarySettingsView: View {
             )
         }
         harvestActions(item, adopted: adopted)
-          // 按钮自带 12 内距，字的左缘和上面的证据对齐。
-          .padding(.leading, -Tokens.V1.Space.sm)
       }
     }
     .modifier(DictionaryHarvestRowFrame())
@@ -782,47 +874,7 @@ public struct DictionarySettingsView: View {
   }
 
   private func harvestActions(_ item: HarvestBoxItem, adopted: String) -> some View {
-    HStack(spacing: .zero) {
-      Menu {
-        ForEach(model.mergeTargets, id: \.self) { canonical in
-          Button("并入「\(canonical)」当称呼") {
-            model.harvestMerge(adopted, into: canonical)
-          }
-        }
-      } label: {
-        Text("并入词条").foregroundStyle(.control(Tokens.V1.Color.accent))
-      }
-      .menuStyle(.button)
-      .menuIndicator(.hidden)
-      .fixedSize()
-      .layoutPriority(1)
-      .disabled(model.mergeTargets.isEmpty)
-      .help(
-        model.mergeTargets.isEmpty
-          ? "词典还没有可并入的词条"
-          : "把「\(adopted)」追加为现有词条的称呼"
-      )
-      .accessibilityLabel("把「\(adopted)」并入现有条目当称呼")
-      .runtimeAccessibilityIdentifier("settings.dictionary.harvest.merge.\(item.text)")
-      Button {
-        model.harvestAddNewSubject(adopted)
-      } label: {
-        Text("设为新词条").foregroundStyle(.control(Tokens.V1.Color.accent))
-      }
-      .fixedSize()
-      .help("把「\(adopted)」作为新词条加进词典")
-      .accessibilityLabel("把「\(adopted)」设为新词条")
-      .runtimeAccessibilityIdentifier("settings.dictionary.harvest.new.\(item.text)")
-      Button("忽略") {
-        model.harvestIgnore(item.forms)
-      }
-      .fixedSize()
-      .help("从新词候选移除「\(adopted)」的全部写法，可在已忽略里恢复")
-      .accessibilityLabel("忽略「\(adopted)」")
-      .runtimeAccessibilityIdentifier("settings.dictionary.harvest.ignore.\(item.text)")
-    }
-    // 没有框，眼睛先落在词上；能往下走的两个是墨青，「忽略」是灰的。
-    .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+    TermHarvestActions(model: model, item: item, adopted: adopted)
   }
 
   private func ignoredHarvestRow(_ item: HarvestBoxItem) -> some View {
@@ -914,6 +966,7 @@ private struct DictionaryWordCard: View {
   let isRecentlySaved: Bool
   let isArmedForDeletion: Bool
   let onEdit: () -> Void
+  let onMove: (TermKind) -> Void
   let onArmDelete: () -> Void
   let onConfirmDelete: () -> Void
   let onDisarmDelete: () -> Void
@@ -923,7 +976,7 @@ private struct DictionaryWordCard: View {
   @State private var isHoveringDelete = false
   @FocusState private var focusedControl: RowControl?
 
-  private enum RowControl { case edit, delete, select }
+  private enum RowControl { case edit, delete, select, move }
 
   /// 平时的透明度。正好为 0（或 0.001）时 Tab 会跳过这几颗按钮，键盘走不到，也就露不出来。
   private static let concealed = 0.01
@@ -957,6 +1010,16 @@ private struct DictionaryWordCard: View {
       // 用 opacity 而不是 if:悬停按钮始终在布局树里,鼠标移入不会把卡片撑变形。
       // 间距 8、字号 12(2026-07-30 用户实测:原 spacing 2 / 10.5 号太挤,分不清也易误触)。
       HStack(spacing: Tokens.V1.Space.xs) {
+        Menu("移到") {
+          ForEach(TermKind.allCases.filter { $0 != .term }, id: \.self) { kind in
+            Button(kind.rawValue) { onMove(kind) }
+              .runtimeAccessibilityIdentifier("settings.dictionary.move.\(word).\(kind.rawValue)")
+          }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .focused($focusedControl, equals: .move)
+        .runtimeAccessibilityIdentifier("settings.dictionary.move.\(word)")
         Button(action: onEdit) {
           Image(systemName: "pencil")
             .foregroundStyle(isHoveringEdit ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3)
@@ -1034,8 +1097,8 @@ private struct DictionaryWordCard: View {
 private struct DictionaryWordEditorCard: View {
   let initialText: String
   let placeholder: String
-  let focusValue: DictionarySettingsView.EditorFocus
-  let focus: FocusState<DictionarySettingsView.EditorFocus?>.Binding
+  let focusValue: DictionaryPane.EditorFocus
+  let focus: FocusState<DictionaryPane.EditorFocus?>.Binding
   let onCommit: (String) -> Void
   let onCancel: () -> Void
 
@@ -1046,8 +1109,8 @@ private struct DictionaryWordEditorCard: View {
   init(
     initialText: String,
     placeholder: String,
-    focusValue: DictionarySettingsView.EditorFocus,
-    focus: FocusState<DictionarySettingsView.EditorFocus?>.Binding,
+    focusValue: DictionaryPane.EditorFocus,
+    focus: FocusState<DictionaryPane.EditorFocus?>.Binding,
     onCommit: @escaping (String) -> Void,
     onCancel: @escaping () -> Void
   ) {
@@ -1109,6 +1172,17 @@ private struct DictionaryWordEditorCard: View {
 /// 界面直接显示回读结果,才不会出现「界面上有两个示例产品、文件里只有一个」。
 @MainActor
 final class DictionaryPaneModel: ObservableObject {
+  let outbound: OutboundNames
+  private let todoStore: TodoStore?
+  @Published private(set) var owners: [TermOwner] = []
+  private var rosterObserver: AnyCancellable?
+  private var writing = false
+  private var receiptTimer: Task<Void, Never>?
+  @Published private(set) var roster = Roster()
+  @Published private(set) var returned: [String] = []
+  @Published private(set) var rosterFailure: RosterStore.Failure?
+  @Published private(set) var receipt: (value: TermReceipt, text: String)?
+  @Published var sortDraft: TermSortDraft?
   @Published private(set) var words: [String] = []
   @Published private(set) var isLoading = false
   private var reloadTask: Task<Void, Never>?
@@ -1141,19 +1215,30 @@ final class DictionaryPaneModel: ObservableObject {
   init(
     store: DictionaryStore,
     meetingStore: MeetingStore = MeetingStore(),
-    harvestIgnoreStore: HarvestIgnoreStore = HarvestIgnoreStore()
+    harvestIgnoreStore: HarvestIgnoreStore = HarvestIgnoreStore(),
+    rosterStore: RosterStore = .shared, todoStore: TodoStore? = nil
   ) {
+    self.todoStore = todoStore
+    outbound = OutboundNames(dictionary: store, roster: rosterStore)
     self.store = store
     self.meetingStore = meetingStore
     self.harvestIgnoreStore = harvestIgnoreStore
+    // 名册其他页改名、加叫法时，常驻的候选角标也要跟着变。
+    rosterObserver = NotificationCenter.default.publisher(for: RosterStore.didChange)
+      .sink { @Sendable [weak self] _ in
+        Task { @MainActor in
+          guard let self, self.sortDraft == nil, !self.writing else { return }
+          self.reload()
+        }
+      }
     // 首帧只安排读取；会议枚举与纪要解码不占主线程。
     reload()
   }
 
-  var fileURL: URL { store.fileURL }
+  private var fileURL: URL { store.dictionaryFileURL }
 
   var fileLabel: String {
-    let path = store.fileURL.path
+    let path = fileURL.path
     let home = FileManager.default.homeDirectoryForCurrentUser.path
     return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
   }
@@ -1168,29 +1253,61 @@ final class DictionaryPaneModel: ObservableObject {
   }
 
   func reload(flashing saved: String? = nil) {
+    guard !writing else { return }
     reloadTask?.cancel()
     isLoading = true
+    let outbound = outbound
     let previousWords = words
     let store = store
     let meetingStore = meetingStore
+    let todoStore = todoStore
     let ignoreStore = harvestIgnoreStore
     reloadTask = Task { [weak self] in
       let snapshot = await Task.detached(priority: .userInitiated) {
         var loadedWords = previousWords
         var readFailure: String?
+        var failure: RosterStore.Failure?
+        var list = Roster()
+        var returnedLines: [String] = []
         // 启动、切页、进词典页都经过这里。没有冲突副本时只列一次目录。
         store.mergeConflictCopies()
         ignoreStore.mergeConflictCopies()
         do {
-          loadedWords = try store.load()
+          (list, loadedWords, returnedLines) = try outbound.snapshot()
+        } catch let error as RosterStore.Failure {
+          failure = error
+          readFailure = "名册读不出来：\(RosterPageModel.reason(error))。"
         } catch CocoaError.fileReadInapplicableStringEncoding, CocoaError.fileReadCorruptFile {
           readFailure = "词典文件无法读取，请另存为 UTF-8 文本后重试。"
         } catch {
           readFailure = "读取词典文件失败：\(FailureReason.text(of: error, what: "读词典", other: "无法读取词典文件"))"
         }
-        let roster = DictionaryEntry.parseAll(loadedWords).flatMap(\.allSpokenForms)
+        var known = (loadedWords + returnedLines).compactMap(DictionaryEntry.parse).flatMap(\.allSpokenForms)
+        // 和客户、项目页一样，会议和待办上用过的也在名单里。复用聚合候选要读的会议。
+        let meetings = meetingStore.listMeetings()
+        var owners = list.owners
+        var seen = Set(owners)
+        func include(_ client: String?, _ project: String?) {
+          let client = MeetingTag.clean(client)
+          if let client, seen.insert(.tag(.client(client))).inserted {
+            owners.append(.tag(.client(client)))
+          }
+          if let project = MeetingTag.clean(project) {
+            let owner = TermOwner.tag(.project(project, client: client))
+            if seen.insert(owner).inserted { owners.append(owner) }
+          }
+        }
+        for record in meetings { include(record.metadata.client, record.metadata.project) }
+        if let todoStore, let todos = try? todoStore.load().state.todos {
+          for todo in todos where todo.removedAt == nil { include(todo.client, todo.project) }
+        }
+        for owner in owners {
+          guard let details = list.details(owner) else { continue }
+          if !details.name.isEmpty { known.append(details.name) }
+          known += details.aliases
+        }
         let ignored = (try? ignoreStore.load()) ?? []
-        let sources = meetingStore.listMeetings().flatMap { record -> [HarvestSourceCandidate] in
+        let sources = meetings.flatMap { record -> [HarvestSourceCandidate] in
           guard let data = try? Data(contentsOf: record.paths.minutesStructured),
             let document = try? StructuredArtifactCodec.decode(
               MeetingMinutesDocument.self, from: data),
@@ -1214,7 +1331,8 @@ final class DictionaryPaneModel: ObservableObject {
         return (
           loadedWords, readFailure,
           HarvestAggregator.aggregate(
-            sources: sources, rosterForms: roster, ignored: ignored)
+            sources: sources, rosterForms: known, ignored: ignored),
+          list, returnedLines, failure, owners
         )
       }.value
       // A superseded read must never replace a newer edit/reload.
@@ -1222,7 +1340,18 @@ final class DictionaryPaneModel: ObservableObject {
       words = snapshot.0
       readErrorMessage = snapshot.1
       harvest = snapshot.2
+      roster = snapshot.3
+      returned = snapshot.4
+      rosterFailure = snapshot.5
+      owners = snapshot.6
       isLoading = false
+      if receipt != nil, receiptTimer == nil {
+        receiptTimer = Task { [weak self] in
+          try? await Task.sleep(for: .seconds(10))
+          guard !Task.isCancelled else { return }
+          self?.receipt = nil
+        }
+      }
       if writeErrorMessage == nil, let saved, words.contains(saved) { flash(saved) }
     }
   }
@@ -1328,7 +1457,7 @@ final class DictionaryPaneModel: ObservableObject {
     Self.existingWord(matching: candidate, in: words)
   }
 
-  private static func existingWord(matching candidate: String, in words: [String]) -> String? {
+  nonisolated private static func existingWord(matching candidate: String, in words: [String]) -> String? {
     let candidateCanonical = DictionaryEntry.parse(candidate)?.canonical ?? candidate
     return words.first { line in
       let canonical = DictionaryEntry.parse(line)?.canonical ?? line
@@ -1343,18 +1472,110 @@ final class DictionaryPaneModel: ObservableObject {
   }
 
   /// `change` 只描述这一次的增删改，套用在盘上当前的词典上。页面里的 `words` 可能是同步换进新词之前的旧表。
-  private func persist(flashing saved: String?, _ change: ([String]) -> [String]) {
-    // 失焦提交和已打开的确认框不依赖页面按钮的禁用状态。
-    guard canEdit else { return }
-    do {
-      try store.update(change)
-      writeErrorMessage = nil
-    } catch {
-      writeErrorMessage = "写入词典文件失败：\(FailureReason.text(of: error, what: "写词典", other: "无法写入词典文件"))"
+  private func persist(flashing saved: String?, _ change: @escaping @Sendable ([String]) -> [String]) {
+    write(flashing: saved, dictionaryOnly: true) { names in
+      try names.editTerms(adding: saved.map { [$0] } ?? [], change)
+      return nil
     }
-    // 成功要回读(拿到去重后的真身),失败更要回读(把界面拉回文件的真实状态)。
-    // 读成功不得清写失败:否则横幅一闪即灭,用户以为存上了。
-    reload(flashing: saved)
+  }
+
+  /// 写入期间挡住第二次点击和自己触发的名单通知，写完统一回读。
+  private func write(
+    flashing saved: String? = nil, dictionaryOnly: Bool = false,
+    operation: @escaping @Sendable (OutboundNames) throws -> (TermReceipt, String)?
+  ) {
+    guard canEdit else { return }
+    writing = true
+    isLoading = true
+    let outbound = outbound
+    Task {
+      do {
+        let result = try await Task.detached(priority: .userInitiated) { try operation(outbound) }.value
+        writeErrorMessage = nil
+        sortDraft = nil
+        receiptTimer?.cancel()
+        receiptTimer = nil
+        receipt = nil
+        if let (value, text) = result {
+          if !value.skipped.isEmpty {
+            let names = value.skipped.map { "「\(DictionaryEntry.parse($0)?.canonical ?? $0)」" }.joined()
+            writeErrorMessage = "\(names)已被同步更改或有同名词条，没移走。"
+          }
+          if !text.isEmpty {
+            receipt = (value, text)
+          }
+        }
+      } catch let error as RosterMergeConsent.Changed {
+        writeErrorMessage = error.localizedDescription
+      } catch {
+        if dictionaryOnly && !(error is RosterStore.Failure) {
+          writeErrorMessage = "写入词典文件失败：\(FailureReason.text(of: error, what: "写词典", other: "无法写入词典文件"))"
+        } else {
+          writeErrorMessage = "没存上：\(RosterPageModel.reason(error))"
+        }
+      }
+      writing = false
+      reload(flashing: saved)
+    }
+  }
+
+  func undo() {
+    guard let value = receipt?.value else { return }
+    write { names in
+      try names.undo(value)
+      return nil
+    }
+  }
+
+  func resolve(_ line: String, keep: Bool) {
+    write { names in
+      try names.resolve(line, keep: keep)
+      return nil
+    }
+  }
+
+  func beginSorting(line: String? = nil, kind: TermKind = .term) {
+    guard canEdit, !words.isEmpty, editingWord == nil, !isAddingWord else { return }
+    disarmDeletion()
+    writeErrorMessage = nil
+    sortDraft = TermSortDraft(lines: words, roster: roster, owners: owners, focus: line)
+    if let line { choose(kind, for: line) }
+  }
+
+  func choose(_ kind: TermKind, for line: String) {
+    sortDraft?.choose(kind, for: line)
+  }
+
+  func discardSort() {
+    sortDraft = nil
+    reload()
+  }
+
+  func submitMoves() {
+    guard canEdit, let draft = sortDraft, draft.canSubmit else { return }
+    let moves = draft.lines.compactMap { draft.moves[$0] }
+    if let next = moves.first(where: { $0.decision == nil && $0.needsConfirmation(in: draft.roster) }) {
+      sortDraft?.confirming = next
+      return
+    }
+    let expected = draft.roster
+    write { names in
+      let value = try names.move(moves, expected: expected)
+      let moved = moves.count - value.skipped.count
+      return (value, moved > 0 ? "已移走 \(moved) 个" : "")
+    }
+  }
+
+  func decide(_ decision: TermDecision?) {
+    guard let move = sortDraft?.confirming else { return }
+    sortDraft?.confirming = nil
+    guard let decision else {
+      choose(.term, for: move.line)
+      return
+    }
+    sortDraft?.moves[move.line]?.decision = decision
+    // 系统确认框收起后再呈现下一条，避免本次关闭把下一条一起关掉。
+    DispatchQueue.main.async { [weak self] in self?.submitMoves() }
   }
 
   private func flash(_ word: String) {
@@ -1369,18 +1590,22 @@ final class DictionaryPaneModel: ObservableObject {
 
   // MARK: - 收割箱(08-17 #4)
 
-  /// 「并入…」菜单可选的主体清单(词表现有条目的主体名,保序)。
-  var mergeTargets: [String] {
-    words.compactMap { DictionaryEntry.parse($0)?.canonical }
-  }
-
   /// 刷新依然读取外部编辑，但在后台完成。
   func reloadHarvest() { reload() }
 
-  func harvestAcceptAll(_ candidates: [String]) {
-    let additions = candidates.filter { existingWord(matching: $0) == nil }
-    guard !additions.isEmpty else { return }
-    addWords(additions, flashing: nil)
+  func harvestAcceptAll(
+    _ candidates: [String], as kind: TermKind = .term, into owner: TermOwner? = nil, term: String? = nil
+  ) {
+    guard !candidates.isEmpty else { return }
+    let expected = roster
+    let target = owner.flatMap { roster.details($0)?.name } ?? term.flatMap { DictionaryEntry.parse($0)?.canonical }
+    let summary = candidates.count == 1 ? candidates[0] : "\(candidates.count) 个"
+    let text = target.map { "已并入「\($0)」：\(summary)" } ?? "已收成\(kind.rawValue)：\(summary)"
+    let flash = kind == .term && candidates.count == 1 && term == nil ? candidates.first : nil
+    write(flashing: flash, dictionaryOnly: kind == .term) { names in
+      let value = try names.accept(candidates, as: kind, into: owner, term: term, expected: expected)
+      return (value, text)
+    }
   }
 
   func harvestIgnoreAll(_ candidates: [String]) {
@@ -1394,32 +1619,9 @@ final class DictionaryPaneModel: ObservableObject {
     reloadHarvest()
   }
 
-  /// 把候选词面追加为某现有主体的称呼:走 DictionaryStore 既有行语法保存通道。
   func harvestMerge(_ word: String, into canonical: String) {
-    func index(in lines: [String]) -> Int? {
-      lines.firstIndex { DictionaryEntry.parse($0)?.canonical == canonical }
-    }
-    guard let shown = index(in: words) else { return }
-    guard let merged = DictionarySettingsView.mergedLine(words[shown], adding: word) else {
-      // 词面已是该条目的词面:不写盘,收割箱刷新后它自然退箱。
-      reloadHarvest()
-      return
-    }
-    persist(flashing: merged) { lines in
-      guard let index = index(in: lines) else { return [merged] + lines }
-      var lines = lines
-      lines[index] = DictionarySettingsView.mergedLine(lines[index], adding: word) ?? lines[index]
-      return lines
-    }
-  }
-
-  /// 把候选词面设为新词条(纯词行),插在最前与手动加词一致。
-  func harvestAddNewSubject(_ word: String) {
-    guard existingWord(matching: word) == nil else {
-      reloadHarvest()
-      return
-    }
-    addWords([word], flashing: word)
+    guard let line = words.first(where: { DictionaryEntry.parse($0)?.canonical == canonical }) else { return }
+    harvestAcceptAll([word], term: line)
   }
 
   /// 忽略:进忽略表,不碰词典,也不回写任何会议的 minutes.json。

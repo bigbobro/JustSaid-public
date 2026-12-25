@@ -1,7 +1,7 @@
 import JustSaidCore
 import SwiftUI
 
-/// 本机试用的本人朗读：可选麦克风、先测试看电平，再录一句。
+/// 登记自己的声音，在名册「我」的详情里就地展开：可选麦克风、先测试看电平，再录一句。
 /// 只在点「测试麦克风」或「开始录音」时开麦；同一时刻最多一个采集，换下一个前等上一个关完。
 struct VoiceprintTrialEnrollmentView: View {
   private enum Phase { case idle, ready, testing, preparing, recording, saving }
@@ -51,49 +51,51 @@ struct VoiceprintTrialEnrollmentView: View {
   private static let minimumSeconds = 3.0
   private static let silentDeviceTimeout = Duration.seconds(5)
 
-  /// 声纹管理把本人档案、模型是否就绪和本人的「⋯」菜单交进来。单独挂载时按未登记显示。
-  var selfProfile: VoiceprintProfile?
+  /// 名册详情交进来：登记过没有、模型是否就绪、旁边还能做的（暂停、忘记）。单独挂载时按未登记显示。
+  var isEnrolled = false
   var modelReady = true
-  var menu: AnyView?
-  /// 正在录或正在登记，告诉外面的弹层：这时收起会丢掉这段录音。
+  var actions: AnyView?
+  /// 正在录或正在登记，告诉外面：这时换人或收起会丢掉这段录音。
   var isReading: Binding<Bool> = .constant(false)
 
   var body: some View {
-    SettingsSheetRow(isFirst: true) {
-      selfStatus
-    } actions: {
-      selfActions
-    } below: {
-      if phase != .idle {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          // 隐私与试用风险在开麦前看得到，不靠悬停；重录时说明会替换。
-          Text(
-            (replacing ? "成功后替换原来的声音。" : "")
-              + "只在本机识别，不保存录音，不上传。识别可能出错。"
-          )
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      if phase == .idle {
+        if isRecording {
+          Text("会议录音中，不能登记。").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+            .runtimeAccessibilityIdentifier("voiceprint.recording")
+        }
+        HStack(spacing: Tokens.V1.Space.xs) {
+          Button(isEnrolled ? "重新登记" : "登记声音", action: open)
+            .buttonStyle(.v1Outline)
+            .fixedSize()
+            .disabled(isRecording || manager.isBusy || !modelReady)
+            .runtimeAccessibilityIdentifier("voiceprint.open")
+          if let actions { actions }
+        }
+      } else {
+        // 隐私与试用风险在开麦前看得到，不靠悬停；重录时说明会替换。
+        Text((replacing ? "成功后替换原来的声音。" : "") + "只在本机识别，不保存录音，不上传。识别可能出错。")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
-          inputRow
-          if phase == .testing || phase == .recording {
-            MicLevelBar(level: level, width: nil)
-            Text(meterCaption).font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink2)
-              .runtimeAccessibilityIdentifier("voiceprint.meter")
-          }
-          if phase != .saving {
-            Text(phase == .testing
-              ? "试音不会登记。"
-              : "计时开始就读这一句，约 4 秒。读完点「完成」。")
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink2)
-              .fixedSize(horizontal: false, vertical: true)
-            Text(Self.prompt).font(Tokens.V1.Text.body.font)
-              .foregroundStyle(Tokens.V1.Color.ink)
-              .fixedSize(horizontal: false, vertical: true)
-          }
-          actions
+        inputRow
+        if phase == .testing || phase == .recording {
+          MicLevelBar(level: level, width: nil)
+          Text(meterCaption).font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink2)
+            .runtimeAccessibilityIdentifier("voiceprint.meter")
         }
+        if phase != .saving {
+          Text(phase == .testing ? "试音不会登记。" : "计时开始就读这一句，约 4 秒。读完点「完成」。")
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink2)
+            .fixedSize(horizontal: false, vertical: true)
+          Text(Self.prompt).font(Tokens.V1.Text.body.font)
+            .foregroundStyle(Tokens.V1.Color.ink)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        readingActions
       }
       if let notice {
         Text(notice).font(Tokens.V1.Text.meta.font)
@@ -122,39 +124,6 @@ struct VoiceprintTrialEnrollmentView: View {
       // 模型下载、修复或删除时停掉试音；正式录音前的模型准备也会置忙，不在此打断。
       if busy, phase == .testing { back("本机模型正在处理，试音已停止。") }
     }
-  }
-
-  // MARK: - 本人一行
-
-  /// 一行说清本人登记了没有；来源与时间在「⋯」里。
-  private var selfStatus: some View {
-    let state = selfProfile.flatMap(VoiceprintProfileText.state)
-    return HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-      Text(selfProfile == nil ? "未登记" : (state?.text ?? "已登记"))
-        .font(Tokens.V1.Text.label.font)
-        .foregroundStyle(
-          state?.warn == true
-            ? Tokens.V1.Color.warn
-            : (selfProfile?.manuallyPaused == true ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink))
-      if isRecording {
-        Text(ProModeSwitchState.recordingDetail)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .runtimeAccessibilityIdentifier("voiceprint.recording")
-      }
-    }
-  }
-
-  @ViewBuilder private var selfActions: some View {
-    if phase == .idle {
-      Button(selfProfile == nil ? "记住我的声音" : "重新登记", action: open)
-        .buttonStyle(.v1Outline)
-        .fixedSize()
-        .disabled(isRecording || manager.isBusy || !modelReady)
-        .help(modelReady ? "" : "先在「本机模型」里下载声纹模型")
-        .runtimeAccessibilityIdentifier("voiceprint.open")
-    }
-    if let menu { menu }
   }
 
   // MARK: - 麦克风
@@ -272,7 +241,7 @@ struct VoiceprintTrialEnrollmentView: View {
     return seconds < Self.minimumSeconds ? "已录 \(text) 秒，至少 3 秒" : "已录 \(text) 秒"
   }
 
-  @ViewBuilder private var actions: some View {
+  @ViewBuilder private var readingActions: some View {
     HStack {
       switch phase {
       case .ready, .testing:
@@ -307,6 +276,8 @@ struct VoiceprintTrialEnrollmentView: View {
         try Task.checkCancellation()
         replacing = state.profiles.contains(where: \.isSelf)
         phase = .ready
+      } catch is RosterStore.RecoveryRequired {
+        if !Task.isCancelled { reset(RosterStore.RecoveryRequired().localizedDescription) }
       } catch {
         if !Task.isCancelled { reset("本机声纹档案需要修复。") }
       }

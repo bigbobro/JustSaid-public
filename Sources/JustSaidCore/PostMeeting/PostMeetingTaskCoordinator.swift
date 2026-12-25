@@ -156,7 +156,7 @@ public final class PostMeetingTaskCoordinator {
   private let liveNamingClientResolver: (@MainActor () async -> (any LLMClient)?)?
   private let providerVersion: (ProviderRole) -> Int
   private let postMeetingMode: () -> PostMeetingTranscriptionMode
-  private let liveTranscriptDictionary: DictionaryStore
+  private let outboundNames: OutboundNames
   package var beforeLiveTranscriptDecode: (@Sendable () -> Void)?
   package var liveTranscriptDiagnostics: DiagnosticEventLedger = .shared
   private let failureContextResolver: (() -> LLMFailureContext)?
@@ -218,7 +218,7 @@ public final class PostMeetingTaskCoordinator {
     providerVersion: @escaping (ProviderRole) -> Int = { _ in 0 },
     // The app passes the saved setting. Other hosts keep the cloud stop path unless they opt in.
     postMeetingMode: @escaping () -> PostMeetingTranscriptionMode = { .cloudBatch },
-    liveTranscriptDictionary: DictionaryStore = DictionaryStore(),
+    outboundNames: OutboundNames,
     failureContextResolver: (() -> LLMFailureContext)? = nil,
     remoteCleanupStorageResolver: StorageResolver? = nil,
     remoteAudioSignedURLLifetime: TimeInterval? = PostMeetingPipelineConfiguration()
@@ -233,7 +233,7 @@ public final class PostMeetingTaskCoordinator {
     self.liveNamingClientResolver = liveNamingClientResolver
     self.providerVersion = providerVersion
     self.postMeetingMode = postMeetingMode
-    self.liveTranscriptDictionary = liveTranscriptDictionary
+    self.outboundNames = outboundNames
     self.failureContextResolver = failureContextResolver
     self.remoteCleanupStorageResolver = remoteCleanupStorageResolver
     self.remoteAudioSignedURLLifetime = remoteAudioSignedURLLifetime
@@ -536,12 +536,15 @@ public final class PostMeetingTaskCoordinator {
       let naming = namingIsCurrent() ? await self.liveNamingClientResolver?() : nil
       var pipeline = PostMeetingPipeline(
         liveNamingClient: naming, meetingStore: self.meetingStore,
-        dictionaryStore: self.liveTranscriptDictionary, onProgress: { channel.yield($0) })
+        outboundNames: self.outboundNames, onProgress: { channel.yield($0) })
       pipeline.namingIsCurrent = namingIsCurrent
-      return try await pipeline.runLiveTranscript(
+      let notice = try await pipeline.runLiveTranscript(
         at: paths, input: input, expecting: expected, beforeDecode: self.beforeLiveTranscriptDecode,
         diagnosticLedger: self.liveTranscriptDiagnostics
       ).notice
+      // 稿子已经换上，上一次本机转写的结果不再说。没成时留着，会议页还要说明原因。
+      try? LocalTranscriptionLedger().forgetResult(for: snapshot.metadata.id)
+      return notice
     }
     return runID.map(PostMeetingStart.started) ?? .busy
   }
@@ -576,11 +579,19 @@ public final class PostMeetingTaskCoordinator {
   /// 轨道探测交给导入或会议详情的后台读取；准入本身不挂起。
   @discardableResult
   public func startLocalOffline(at paths: MeetingPaths, audio: LocalOfflineAudio?) -> PostMeetingStart {
-    admitLocalOffline(at: paths, audio: audio, recovering: nil)
+    admitLocalOffline(at: paths, input: .imported(audio), recovering: nil)
+  }
+
+  /// 自己录的会，两路一起重转。`microphone` 是用户对「麦克风里有谁」的回答。确认时的录音和标注随任务一起核对。
+  @discardableResult
+  package func startLocalOffline(
+    at paths: MeetingPaths, recording: LocalOfflineConfirmation, microphone: MicrophoneSpeakers
+  ) -> PostMeetingStart {
+    admitLocalOffline(at: paths, input: .recorded(recording.recording, microphone), recovering: nil, confirmed: recording.confirmed)
   }
 
   private func admitLocalOffline(
-    at paths: MeetingPaths, audio: LocalOfflineAudio?, recovering pending: LocalOfflinePending?
+    at paths: MeetingPaths, input: LocalOfflineRoute.Input, recovering queued: LocalTranscriptionTask?, confirmed: String? = nil
   ) -> PostMeetingStart {
     let identity = Self.identity(for: paths.directory)
     guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil else { return .busy }
@@ -590,23 +601,36 @@ public final class PostMeetingTaskCoordinator {
     do {
       request = try meetingStore.synchronized {
         let snapshot = try meetingStore.readTranscriptSnapshot(at: paths)
-        guard snapshot.metadata.localOfflinePending == pending else {
-          throw PostMeetingStartRejection.processing
+        let ledger = LocalTranscriptionLedger()
+        let contents = (try? ledger.load()) ?? .init()
+        let key = snapshot.metadata.id.uuidString
+        if let queued {
+          guard contents.tasks[key] == queued else { throw PostMeetingStartRejection.processing }
+        } else if let existing = contents.tasks[key] {
+          // 正文早已换上、只欠旁路的那条可以直接重来，别的都要等它了结。
+          guard case .publishing(let publishing) = existing.phase, snapshot.verifiedSource == .localOffline,
+            snapshot.transcriptFingerprint == publishing.transcript
+          else { throw PostMeetingStartRejection.processing }
         }
-        if let reason = LocalOfflineRoute.rejection(snapshot, at: paths, audio: audio) { throw reason }
-        guard let audio else { throw PostMeetingStartRejection.unreadableAudio }
-        let marker = pending ?? LocalOfflinePending(
-          id: UUID(), order: Int64(clock().timeIntervalSince1970 * 1_000_000),
-          running: false, previousFingerprint: snapshot.transcriptFingerprint)
-        guard marker.previousFingerprint == snapshot.transcriptFingerprint else {
+        if let reason = LocalOfflineRoute.rejection(snapshot, at: paths, input: input) { throw reason }
+        if let answer = input.microphone {
+          guard let plan = offline.plan?(), plan.pro != nil else { throw PostMeetingStartRejection.missingLiveEngine }
+          if answer == .several, plan.speakers == nil { throw PostMeetingStartRejection.unsupportedLiveEngine }
+          guard try input.matchesConfirmation(queued?.confirmed ?? confirmed, snapshot: snapshot, store: meetingStore)
+          else { throw PostMeetingStartRejection.meetingChanged }
+        }
+        // 连着没跑完已经停下的，手动再来一次不清零：再断一次就不自动重跑。
+        let gaveUp = contents.results[key]?.outcome == .gaveUp || snapshot.metadata.localOfflineNeedsManualRetry
+        let task = queued ?? LocalTranscriptionTask(
+          id: UUID(), meetingID: snapshot.metadata.id, order: Int64(clock().timeIntervalSince1970 * 1_000_000),
+          microphone: input.microphone, replacing: snapshot.transcriptFingerprint, confirmed: confirmed, interruptions: gaveUp ? 1 : 0)
+        guard task.replacing == snapshot.transcriptFingerprint else {
           throw PostMeetingStartRejection.existingTranscript
         }
         let lease = try meetingStore.acquireAudioReadLease(at: paths)
-        if pending == nil {
-          try meetingStore.mutateMetadata(at: paths) { $0.localOfflinePending = marker }
-        }
+        if queued == nil { try ledger.put(task) }
         return LocalOfflineRoute.Request(
-          paths: paths, audio: audio, initial: snapshot.metadata, pending: marker, lease: lease)
+          paths: paths, input: input, initial: snapshot.metadata, task: task, ledger: ledger, lease: lease)
       }
     } catch let rejection as PostMeetingStartRejection {
       return .rejected(rejection)
@@ -622,7 +646,7 @@ public final class PostMeetingTaskCoordinator {
     ) { channel in
       var local = PostMeetingPipeline(
         liveNamingClient: nil, meetingStore: self.meetingStore,
-        dictionaryStore: self.liveTranscriptDictionary, onProgress: { channel.yield($0) })
+        outboundNames: self.outboundNames, onProgress: { channel.yield($0) })
       let result = try await self.offline.run(
         job, store: self.meetingStore, pipeline: local, channel: channel,
         ledger: self.liveTranscriptDiagnostics, beforeDecode: self.beforeLiveTranscriptDecode)
@@ -647,68 +671,77 @@ public final class PostMeetingTaskCoordinator {
     return runID.map(PostMeetingStart.started) ?? .busy
   }
 
-  /// 先异步读库并回收失去标记的暂存，逐场跳过已接手的任务。
+  /// 启动时接着上次的本机转写。先接手旧版写在 meeting.json 里的标记，再按账本逐场处理，跳过已接手的任务。
+  /// 会议库里找不到的那场(盘没接上、还没同步过来)留着不动。
   @discardableResult
   public func resumePendingLocalOffline() -> Task<Void, Never> {
     let store = meetingStore
+    let diagnostics = liveTranscriptDiagnostics
     return Task {
       guard offline.plan != nil, offline.beginRecovery() else { return }
       defer { offline.endRecovery() }
+      let ledger = LocalTranscriptionLedger()
       let pending = await Task.detached(priority: .utility) {
-        store.listMeetings().filter { record in
-          guard record.metadata.importedRecording == true,
-            store.fileOfAnotherMeeting(at: record.paths) == nil else { return false }
+        do {
+          if try ledger.setAsideUnreadable() { LocalOfflineRoute.log("ledger", "unreadable", to: diagnostics) }
+        } catch { LocalOfflineRoute.log("ledger", "failed", to: diagnostics) }
+        let records = store.listMeetings().filter { store.fileOfAnotherMeeting(at: $0.paths) == nil }
+        for record in records where record.metadata.importedRecording == true {
+          if let marker = record.metadata.localOfflinePending {
+            do { try LocalOfflineRoute.adopt(marker, of: record, store: store, ledger: ledger) }
+            catch { LocalOfflineRoute.log("startup", "failed", to: diagnostics) }
+          }
           LocalOfflineRoute.cleanOrphanStages(record, store: store)
-          return record.metadata.localOfflinePending != nil
-        }.sorted {
-          ($0.metadata.localOfflinePending?.order ?? 0) < ($1.metadata.localOfflinePending?.order ?? 0)
+        }
+        do {
+          try ledger.removeOrphanStaging()
+          let byID = Dictionary(grouping: records, by: \.metadata.id)
+          return try ledger.load().tasks.values.sorted { $0.order < $1.order }.compactMap { task in
+            byID[task.meetingID].map { (task: task, places: $0.map(\.paths)) }
+          }
+        } catch {
+          LocalOfflineRoute.log("ledger", "failed", to: diagnostics)
+          return []
         }
       }.value
-      for record in pending {
-        let paths = record.paths
-        let identity = Self.identity(for: paths.directory)
-        guard tasks[identity] == nil, let marker = record.metadata.localOfflinePending else { continue }
+      for (task, places) in pending {
+        guard !places.contains(where: { tasks[Self.identity(for: $0.directory)] != nil }) else { continue }
         do {
-          if try await LocalOfflineRoute.recoverPublication(record, marker: marker, store: store) {
-            changes.send(.artifactsChanged(identity: identity))
+          // 同一场会有两份文件夹时，分不清上次转的是哪一份。
+          guard let paths = places.first, places.count == 1 else {
+            try ledger.settle(task, .init(outcome: .failed))
             continue
           }
-          let updated = try store.mutateMetadata(at: paths) { metadata in
-            guard metadata.id == record.metadata.id, metadata.localOfflinePending == marker else {
-              throw PostMeetingStartRejection.meetingChanged
-            }
-            let stage = LocalOfflineRoute.staging(paths, marker)
-            if FileManager.default.fileExists(atPath: stage.directory.path) {
-              try FileManager.default.removeItem(at: stage.directory)
-            }
-            if marker.running {
-              if metadata.status == .processing {
-                metadata.status = marker.previousFingerprint == nil ? .interrupted : .completed
-              }
-              metadata.localOfflinePending?.running = false
-              metadata.localOfflineInterruptions = min(metadata.localOfflineInterruptions ?? 0, 1) + 1
-              if metadata.localOfflineInterruptions == 2 { metadata.localOfflinePending = nil }
-            }
-          }
-          if let queued = updated.localOfflinePending {
-            let audio = await LocalOfflineAudio.probe(at: paths)
-            let result = admitLocalOffline(at: paths, audio: audio, recovering: queued)
-            if case .rejected = result {
-              try store.mutateMetadata(at: paths) {
-                guard $0.id == updated.id, $0.localOfflinePending == queued else {
-                  throw PostMeetingStartRejection.meetingChanged
-                }
-                $0.localOfflinePending = nil
-              }
-            }
-          }
-          changes.send(.artifactsChanged(identity: identity))
+          try await resumeLocalOffline(task, at: paths, ledger: ledger)
+          changes.send(.artifactsChanged(identity: Self.identity(for: paths.directory)))
         } catch {
-          liveTranscriptDiagnostics.append(
-            event: "import.localTranscription", severity: .notice, source: "PostMeetingTaskCoordinator",
-            fields: .init(family: "audio", operation: "localTranscription", stage: "startup", outcome: "failed"))
+          LocalOfflineRoute.log("startup", "failed", to: diagnostics)
         }
       }
+    }
+  }
+
+  private func resumeLocalOffline(
+    _ task: LocalTranscriptionTask, at paths: MeetingPaths, ledger: LocalTranscriptionLedger
+  ) async throws {
+    var queued: LocalTranscriptionTask? = task
+    switch task.phase {
+    case .queued: break
+    case .running: queued = try ledger.requeueInterrupted(task)
+    case .publishing(let publishing):
+      switch try await LocalOfflineRoute.recover(task, publishing, at: paths, store: meetingStore, ledger: ledger) {
+      case .finished: return
+      case .interrupted: queued = try ledger.requeueInterrupted(task)
+      case .stopped: return try ledger.settle(task, .init(outcome: .failed))
+      }
+    }
+    guard let queued else { return }
+    let input = await LocalOfflineRoute.Input.probe(at: paths, microphone: queued.microphone)
+    if case .rejected = admitLocalOffline(at: paths, input: input, recovering: queued) {
+      let result = queued.microphone.map { _ in
+        LocalTranscriptionResult(outcome: .failed, reason: LocalOfflineTranscription.Failure.changed.localizedDescription)
+      }
+      try ledger.settle(queued, result)
     }
   }
 
@@ -1273,7 +1306,7 @@ public final class PostMeetingTaskCoordinator {
     let paths = directory.map { MeetingPaths(directory: $0) }
     let owner = paths.flatMap { try? PipelineOwner(meetingStore.read(from: $0)) }
     let namingIsCurrent = namingValidation()
-    return launchRun(
+    let runID = launchRun(
       identity: identity, directory: directory, kind: kind,
       broadcastsRecovery: broadcastsRecovery, cloudRerunAdmission: cloudRerunAdmission,
       onFailureWriteDisk: onFailureWriteDisk
@@ -1303,7 +1336,11 @@ public final class PostMeetingTaskCoordinator {
       var pipeline = try result.get().reportingProgress { channel.yield($0) }
       pipeline.namingIsCurrent = namingIsCurrent
       return try await body(pipeline)
-    } != nil
+    }
+    if runID != nil, kind == .fullPostMeeting || kind == .recovery, let owner {
+      try? LocalTranscriptionLedger().forgetResult(for: owner.run.meetingID)
+    }
+    return runID != nil
   }
 
   private func launchRun(
@@ -1490,7 +1527,9 @@ public final class PostMeetingTaskCoordinator {
   ) {
     guard snapshots[identity]?.runID == runID else { return }
     let kind = snapshots[identity]?.kind ?? .fullPostMeeting
-    snapshots[identity] = PostMeetingTaskSnapshot(kind: kind, stage: stage, runID: runID)
+    // 另一台刚换过稿时，磁盘上的来源已经变了。用本轮快照识别需要重新确认的本机任务。
+    let interruptedLocal = stage == .unavailable(reason: .inputsChanged) ? snapshots[identity]?.localOffline : nil
+    snapshots[identity] = PostMeetingTaskSnapshot(kind: kind, stage: stage, runID: runID, localOffline: interruptedLocal)
     if clearsDraft {
       liveMinutes[identity] = nil
     }

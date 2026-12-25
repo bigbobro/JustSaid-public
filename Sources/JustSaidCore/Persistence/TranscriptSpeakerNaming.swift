@@ -77,10 +77,13 @@ public enum TranscriptSpeakerNaming {
   /// 有编号的速记稿里，「其他人」是没能归属的散句。云端稿与旧稿仍允许整体命名。
   package static func nameableLabels(_ labels: [String], source: VerifiedTranscriptSource) -> [String] {
     guard source.isLocal,
-      labels.contains(where: { $0.wholeMatch(of: /发言人 [1-9][0-9]*/) != nil })
+      labels.contains(where: isNumbered)
     else { return labels }
     return labels.filter { $0 != "其他人" }
   }
+
+  /// 「发言人 N」。
+  package static func isNumbered(_ label: String) -> Bool { label.wholeMatch(of: /发言人 [1-9][0-9]*/) != nil }
 
   /// 不带任何自由文字的会内编号:「我」「其他人」「发言人 N」。「其他人（…）」括号里是服务商给的文字,不算。
   public static func isBareSpeakerLabel(_ value: String) -> Bool {
@@ -102,14 +105,15 @@ public enum TranscriptSpeakerNaming {
     in transcript: String,
     overrides: [String: String]
   ) -> [String: String] {
-    modelOverrideLabels(in: transcript, overrides: overrides, corrections: [:])
+    modelOverrideLabels(in: transcript, overrides: overrides, corrections: [:], mine: [])
   }
 
+  /// `mine` 是属于「我」的句子（`LocalSpeakerNames.linesOfMe`），直接写「我」，不占匿名编号。
   static func modelOverrideLabels(
     in transcript: String, overrides: [String: String],
-    corrections: [String: LocalSpeakerNames.Correction]
+    corrections: [String: LocalSpeakerNames.Correction], mine: Set<String>
   ) -> [String: String] {
-    guard !overrides.isEmpty || !corrections.isEmpty else { return [:] }
+    guard !overrides.isEmpty || !corrections.isEmpty || !mine.isEmpty else { return [:] }
     let lines = rows(in: transcript).compactMap { row -> TranscriptSpeechLine? in
       if case .speech(let line) = row { return line }
       return nil
@@ -127,6 +131,10 @@ public enum TranscriptSpeakerNaming {
     }
     var result: [String: String] = [:]
     for line in lines {
+      if mine.contains(line.overrideKey) {
+        result[line.overrideKey] = selfSpeakerLabel
+        continue
+      }
       let value: String
       switch corrections[line.overrideKey] {
       case .cleared: continue

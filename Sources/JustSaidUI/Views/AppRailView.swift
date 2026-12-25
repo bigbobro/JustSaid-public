@@ -2,7 +2,7 @@ import AppKit
 import JustSaidCore
 import SwiftUI
 
-/// 图标轨词典角标。只表示「值得处理」的条数，0 时不画。
+/// 图标轨「名册」的角标：新词候选。只表示「值得处理」的条数，0 时不画。
 public struct DictionaryHarvestBadge: View {
   public let count: Int
 
@@ -10,11 +10,7 @@ public struct DictionaryHarvestBadge: View {
 
   public var body: some View {
     if count > 0 {
-      Text(count.formatted())
-        .font(Tokens.V1.Text.micro.font)
-        .foregroundStyle(Tokens.V1.Color.accentInk)
-        .padding(.horizontal, Tokens.V1.Space.s2xs)
-        .background(Tokens.V1.Color.accent, in: Capsule())
+      V1CountBadge(count: count)
         .allowsHitTesting(false)
         .runtimeAccessibilityIdentifier("app.rail.dictionary.badge.\(count)")
     }
@@ -134,14 +130,14 @@ public struct AppRailView<SessionControls: View>: View {
       cell(layout.expanded ? "收起侧栏" : "展开侧栏", symbol: "sidebar.left", selected: false, action: layout.toggle)
         .runtimeAccessibilityIdentifier("app.rail.toggle")
       navigation(
-        "词典", symbol: "book", selected: coordinator.workspaceMode == .dictionary,
+        "名册", symbol: "rectangle.stack.person.crop", selected: coordinator.workspaceMode == .dictionary,
         action: onDictionary
       )
       .overlay(alignment: layout.expanded ? .trailing : .topTrailing) {
         DictionaryHarvestBadge(count: harvestCount)
           .padding(.trailing, layout.expanded ? Tokens.V1.Space.sm : 0)
       }
-      .accessibilityLabel("词典，新词候选 \(harvestCount) 个")
+      .accessibilityLabel("名册，新词候选 \(harvestCount) 个")
       .runtimeAccessibilityIdentifier("app.rail.dictionary")
       navigation(
         "设置", symbol: "gearshape", selected: coordinator.workspaceMode == .settings,

@@ -17,6 +17,7 @@ struct LiveVoiceprintNames {
   private(set) var abandoned = false
   private let minimumClearSeconds: Double
   private var enabled: Set<UUID>
+  private var aliases: [UUID: UUID] = [:]
   private var evidence: [Int: [Evidence]] = [:]
   private(set) var labels: [Int: UUID] = [:]
   private var retired: Set<Int> = []
@@ -43,7 +44,7 @@ struct LiveVoiceprintNames {
   /// 证据不足时不提交。冲突传 nil，迟到的匹配也不能复活已撤回的编号。
   mutating func resolve(run: Run, number: Int, match: UUID?) {
     guard self.run == run, let segments = evidence[number] else { return }
-    guard let match, enabled.contains(match), labels[number] == nil || labels[number] == match else {
+    guard let match, enabled.contains(match), labels[number].map({ (aliases[$0] ?? $0) == match }) ?? true else {
       correct(number: number)
       return
     }
@@ -54,7 +55,7 @@ struct LiveVoiceprintNames {
       return sum + max(quality.minimumSpeechSeconds, duration * (1 - quality.maximumSilenceFraction))
     }
     guard minimumClearSeconds > 0, clear >= minimumClearSeconds else { return }
-    labels[number] = match
+    if labels[number] == nil { labels[number] = match }
   }
 
   /// 手填（含清空）、排除、拒绝和冲突都终止本场整号联动。手工值由署名层持有。
@@ -85,11 +86,12 @@ struct LiveVoiceprintNames {
     labels.removeAll()
   }
 
-  mutating func update(generation: Int, enabled: Set<UUID>) {
+  mutating func update(generation: Int, enabled: Set<UUID>, aliases: [UUID: UUID] = [:]) {
     guard generation > run.generation else { return }
     run = Run(meetingID: run.meetingID, generation: generation)
     self.enabled = enabled
-    for (number, id) in labels where !enabled.contains(id) {
+    self.aliases = aliases
+    for (number, id) in labels where !enabled.contains(aliases[id] ?? id) {
       correct(number: number)
     }
   }

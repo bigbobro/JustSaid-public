@@ -20,6 +20,8 @@ public struct TranscribeStatus: Equatable, Sendable, CustomStringConvertible {
 
   public var description: String { "\(code):\(name)" }
 
+  var isOK: Bool { code == Int32(truncatingIfNeeded: TRANSCRIBE_OK.rawValue) }
+
   /// `requestAbort()` 打断的 run(ABORTED)。按约定归在 `.inputRejected` 里,调用方用它区分取消。
   public var isAborted: Bool {
     code == Int32(truncatingIfNeeded: TRANSCRIBE_ERR_ABORTED.rawValue)
@@ -82,6 +84,11 @@ public struct TranscribeGPUDeviceInfo: Codable, Equatable, Sendable {
 /// `transcribe_run`(transcribe.h 线程约定),所以 `run` 只由持有者串行调用;跨线程只调
 /// `requestAbort()`,它只写加锁的取消标志。其余属性在 init 后不再改。
 public final class TranscribeGPUSession: @unchecked Sendable {
+  /// 热词最多占多少词元。库自己的上限是整个 65,536 词元的窗口，超了从末尾丢词；但在那之前，
+  /// KV 缓存一过建会话时分好的 2,048 就成倍扩，扩不出来是 ERR_OOM，整场退回 0.6B。
+  /// 15 秒一段的声音、对话框架和出字余量合计约 463，1,500 正好留在 2,048 里。
+  static let maximumHotwordTokens = 1_500
+
   /// 会话的 CPU 线程数请求:0 = 库自选。实际线程数 API 不读回,见 `TranscribeRuntimeDiagnostics`。
   public static let requestedThreads: Int32 = 0
 
@@ -191,9 +198,26 @@ public final class TranscribeGPUSession: @unchecked Sendable {
     transcribe_model_free(model)
   }
 
-  /// 解一段 16 kHz 单声道 PCM。OK、OUTPUT_TRUNCATED、OUTPUT_REPETITION 算有结果;
+  /// 模型收得下的热词：不支持就一个不给，否则按顺序取，合计不超过 `maximumHotwordTokens`。
+  /// 放不下的词跳过，后面放得下的照取。含 `<|` 的词也跳过，控制标记会让库整段拒收。
+  public func acceptedHotwords(_ hotwords: [String]) -> [String] {
+    guard transcribe_model_supports(model, TRANSCRIBE_FEATURE_VOCABULARY) else { return [] }
+    var room = Self.maximumHotwordTokens
+    return hotwords.filter { word in
+      guard !word.contains("<|") else { return false }
+      // 库用空格连起来。缓冲给 0 时返回负的词元数。
+      let count = transcribe_tokenize(model, " " + word, nil, 0)
+      guard count != Int32.min, Int(count.magnitude) <= room else { return false }
+      room -= Int(count.magnitude)
+      return true
+    }
+  }
+
+  /// 解一段 16 kHz 单声道 PCM。`hotwords` 要先过 `acceptedHotwords`。OK、OUTPUT_TRUNCATED、OUTPUT_REPETITION 算有结果;
   /// ERR_BACKEND / ERR_OOM 抛 `.backend`;其他非 OK 抛 `.inputRejected`。
-  public func run(samples: [Float], language: MeetingLanguage) throws -> TranscribeGPURunResult {
+  public func run(
+    samples: [Float], language: MeetingLanguage, hotwords: [String] = []
+  ) throws -> TranscribeGPURunResult {
     guard !abortFlag.isRequested else {
       throw TranscribeGPUError.inputRejected(TranscribeStatus(TRANSCRIBE_ERR_ABORTED))
     }
@@ -205,8 +229,12 @@ public final class TranscribeGPUSession: @unchecked Sendable {
     let languageCode = TranscribeGPUSession.languageCode(for: language)
     let status: transcribe_status = withOptionalCString(languageCode) { code in
       params.language = code
-      return samples.withUnsafeBufferPointer { buffer in
-        transcribe_run(session, buffer.baseAddress, Int32(buffer.count), &params)
+      return withCStrings(hotwords) { words in
+        params.vocabulary = words.baseAddress
+        params.n_vocabulary = Int32(words.count)
+        return samples.withUnsafeBufferPointer { buffer in
+          transcribe_run(session, buffer.baseAddress, Int32(buffer.count), &params)
+        }
       }
     }
     if status == TRANSCRIBE_OK || status == TRANSCRIBE_ERR_OUTPUT_TRUNCATED
@@ -282,4 +310,15 @@ private func withOptionalCString<Result>(
 ) rethrows -> Result {
   guard let value else { return try body(nil) }
   return try value.withCString { try body($0) }
+}
+
+/// 指针只在 `body` 里有效。空数组给的是空指针。
+private func withCStrings<Result>(
+  _ values: [String],
+  _ body: (UnsafeBufferPointer<UnsafePointer<CChar>?>) throws -> Result
+) rethrows -> Result {
+  guard !values.isEmpty else { return try body(UnsafeBufferPointer(start: nil, count: 0)) }
+  let copies = values.map { strdup($0) }
+  defer { copies.forEach { free($0) } }
+  return try copies.map { UnsafePointer($0) }.withUnsafeBufferPointer(body)
 }

@@ -189,7 +189,10 @@ extension MeetingLibraryView {
         transcriptRail.visit = new
         // 「去认名」可能先到，已经定了看核对。
         if transcriptRail.content == nil { transcriptRail.content = transcriptRailContent(item) }
-        transcriptRail.defaultLabel = transcriptPeople(item).roster.first(where: \.isUnnamed)?.label
+        // 有要问「是你吗」的先给他看，不然埋在名单里没人点开。
+        let roster = transcriptPeople(item).roster
+        transcriptRail.defaultLabel =
+          (roster.first { model.asksIfMe($0.label, of: item) } ?? roster.first(where: \.isUnnamed))?.label
       } leave: {
         leaveTranscriptRail()
       })
@@ -329,6 +332,9 @@ extension MeetingLibraryView {
           SpeakerReviewLayout(
             person: "\(item.id):\(item.transcriptFingerprint ?? ""):\(entry.label)",
             shown: entry.label, count: people.roster.count, request: model.speakerReviewFocusRequest,
+            asked: people.roster.firstIndex { model.asksIfMe($0.label, of: item) }.map {
+              .init(label: people.roster[$0].label, row: $0)
+            },
             lines: item.hasAudio && !model.isTranscriptBatchSelecting
               ? SpeakerPlaybackLines(lines: people.lines[entry.label] ?? [], permissions: people.permissions) : nil
           ) {
@@ -378,7 +384,7 @@ extension MeetingLibraryView {
     guard let label, let draft = model.speakerReviewDrafts[label], model.selectedID == item.id,
       model.tab == .transcript, model.canEditTranscript(for: item), model.namingAvailable(for: item)
     else { return }
-    model.setSpeakerName(draft, for: label, of: item)
+    model.fillSpeakerName(draft, for: label, of: item)
   }
 
   private func selectSpeaker(_ label: String, of item: MeetingLibraryItem) {
@@ -393,6 +399,7 @@ extension MeetingLibraryView {
   ) -> some View {
     let excluded = item.excludedSpeakers.contains(entry.label)
     let contextRevision = model.transcriptContextRevision
+    let asksIfMe = model.asksIfMe(entry.label, of: item)
     let isRecognized = model.recognizedSpeakers(entry.label, for: item).contains { $0.line == nil }
     let name = isRecognized ? "自动识别为" + entry.name : entry.name
     return HStack(spacing: Tokens.V1.Space.xs) {
@@ -403,10 +410,11 @@ extension MeetingLibraryView {
           Text(entry.isUnnamed ? entry.label : name)
             .foregroundStyle(Tokens.V1.Color.ink)
             .truncationMode(.tail)
-          Text(entry.isUnnamed ? "填昵称" : entry.label)
+          Text(asksIfMe ? "是你吗？" : entry.isUnnamed ? "填昵称" : entry.label)
             .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(entry.isUnnamed ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
             .fixedSize()
+            .runtimeAccessibilityIdentifier("transcript.naming.tag.\(entry.label)", probeLabel: asksIfMe ? "asks-if-me" : nil)
           Spacer(minLength: .zero)
           if excluded {
             Text("不进纪要")
@@ -420,7 +428,7 @@ extension MeetingLibraryView {
       }
       .buttonStyle(V1SecondaryPanelRowStyle(selected: selected, drawsSurface: false))
       .help(entry.isUnnamed ? "选择此人，查看发言并核对昵称" : "\(name)  \(entry.label)")
-      .accessibilityLabel("核对「\(entry.label)」的发言" + (entry.isUnnamed ? "" : "，\(name)"))
+      .accessibilityLabel("核对「\(entry.label)」的发言" + (asksIfMe ? "，是你吗？" : entry.isUnnamed ? "" : "，\(name)"))
       .accessibilityAddTraits(selected ? .isSelected : [])
       .runtimeAccessibilityIdentifier(
         "transcript.naming.target.\(entry.label)", probeLabel: selected ? "selected" : nil)
@@ -456,6 +464,7 @@ extension MeetingLibraryView {
     _ entry: MeetingLibraryModel.SpeakerRosterEntry, item: MeetingLibraryItem
   ) -> some View {
     let contextRevision = model.transcriptContextRevision
+    let marksSelf = model.canMarkSelf(entry.label, of: item)
     return VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Text("当前核对：\(entry.label)")
@@ -467,11 +476,26 @@ extension MeetingLibraryView {
           Text(hint.text)
             .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
+            .layoutPriority(1)
             .help(hint.help)
             .runtimeAccessibilityIdentifier(hint.probeIdentifier)
         }
+        // 自动写成「我」的和声音像你的，在昵称框下面那一行问，这里不再问。
+        if marksSelf, !model.isAutomaticSelf(entry.label, of: item), !model.asksIfMe(entry.label, of: item) {
+          let isMe = model.isMarkedSelf(entry.label, of: item)
+          Spacer(minLength: .zero)
+          Button(isMe ? "不是我" : "这是我") {
+            setSpeakerIsMe(!isMe, entry, item: item, revision: contextRevision)
+          }
+          .buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm))
+          .fixedSize()
+          .disabled(!canMarkSelf(entry, item: item))
+          .runtimeAccessibilityIdentifier("transcript.naming.is-me", probeLabel: isMe ? "selected" : nil)
+        }
       }
       .lineLimit(1)
+      // 有没有按钮都一样高，换人时昵称框不挪位置。
+      .frame(minHeight: marksSelf ? Tokens.V1.Size.controlSm : nil)
       SpeakerNameField(
         label: entry.label, name: entry.name,
         focusRequest: model.speakerReviewLabel == entry.label ? model.speakerReviewFocusRequest : nil,
@@ -486,15 +510,49 @@ extension MeetingLibraryView {
           if toggled { model.objectWillChange.send() }
         },
         onExit: focusMeetingPage,
+        roster: RosterPeople.shared.roster, offersMe: marksSelf, origin: nameOrigin(entry, item: item),
+        onChoose: { choice in
+          guard model.isCurrentTranscriptUIContext(for: item, revision: contextRevision),
+            model.canEditTranscript(for: item)
+          else { return }
+          model.setSpeaker(choice, for: entry.label, of: item)
+        },
+        onAddToRoster: { name in
+          guard model.isCurrentTranscriptUIContext(for: item, revision: contextRevision),
+            model.canEditTranscript(for: item)
+          else { return }
+          Task { await model.addToRoster(name, for: entry.label, of: item) }
+        },
         onCommit: { value in
           guard model.isCurrentTranscriptUIContext(for: item, revision: contextRevision),
             model.canEditTranscript(for: item)
           else { return false }
-          model.setSpeakerName(value, for: entry.label, of: item)
+          model.fillSpeakerName(value, for: entry.label, of: item)
           return model.speakerNameError == nil
         }
       )
     }
+  }
+
+  private func nameOrigin(
+    _ entry: MeetingLibraryModel.SpeakerRosterEntry, item: MeetingLibraryItem
+  ) -> SpeakerNameField.Origin {
+    if model.pickedPerson(entry.label, of: item) != nil { return .picked }
+    let isRecognized = model.recognizedSpeakers(entry.label, for: item).contains { $0.line == nil }
+    return entry.isUnnamed || isRecognized || model.isMarkedSelf(entry.label, of: item) ? .other : .typed
+  }
+
+  private func setSpeakerIsMe(
+    _ isMe: Bool, _ entry: MeetingLibraryModel.SpeakerRosterEntry, item: MeetingLibraryItem, revision: Int
+  ) {
+    guard model.isCurrentTranscriptUIContext(for: item, revision: revision) else { return }
+    model.setSpeakerIsMe(isMe, for: entry.label, of: item)
+  }
+
+  /// 昵称框里有没存的字时不能点，免得悄悄盖掉。
+  private func canMarkSelf(_ entry: MeetingLibraryModel.SpeakerRosterEntry, item: MeetingLibraryItem) -> Bool {
+    model.speakerReviewDrafts[entry.label] == nil && model.canEditTranscript(for: item)
+      && model.namingAvailable(for: item)
   }
 
   /// 自动识别、文字建议和声音参考紧挨着昵称框，选一个采纳或直接手填。
@@ -509,16 +567,31 @@ extension MeetingLibraryView {
       case .conflict(let label, _): return label == entry.label
       }
     }
+    if model.asksIfMe(entry.label, of: item) {
+      VoiceprintCorrectionRow(askingIfMe: entry.label) {
+        setSpeakerIsMe(true, entry, item: item, revision: contextRevision)
+      } reject: {
+        setSpeakerIsMe(false, entry, item: item, revision: contextRevision)
+      }
+      .disabled(!canMarkSelf(entry, item: item))
+    }
     ForEach(model.recognizedSpeakers(entry.label, for: item)) { match in
-      VoiceprintCorrectionRow(name: match.name, line: match.line) {
+      let asksIfMe = match.line == nil && model.isAutomaticSelf(entry.label, of: item)
+      VoiceprintCorrectionRow(
+        name: match.name, line: match.line,
+        confirm: asksIfMe ? { setSpeakerIsMe(true, entry, item: item, revision: contextRevision) } : nil
+      ) {
         guard model.isCurrentTranscriptUIContext(for: item, revision: contextRevision) else { return }
         model.rejectVoiceprint(match, for: item)
       }
-      .disabled(!model.canEditTranscript(for: item) || !model.namingAvailable(for: item))
+      .disabled(
+        asksIfMe ? !canMarkSelf(entry, item: item)
+          : !model.canEditTranscript(for: item) || !model.namingAvailable(for: item))
     }
     if showsAcquaintance(entry, item: item) {
       AcquaintanceView(
-        item: item, label: entry.label, nickname: entry.name, meetings: model.meetingStore,
+        item: item, label: entry.label, nickname: model.pickedPerson(entry.label, of: item)?.name ?? entry.name,
+        person: model.pickedPerson(entry.label, of: item)?.id, meetings: model.meetingStore,
         textSuggestions: AnyView(
           namingBanner(suggestions, entry: entry, item: item, revision: contextRevision, grouped: true)),
         textNames: Set(
@@ -709,12 +782,19 @@ private struct SpeakerRosterMore: View {
   }
 }
 
+/// 名单里要问「是你吗」的那一行。
+private struct AskedRow: Equatable {
+  let label: String
+  let row: Int
+}
+
 /// 名单。放不下时按整行收，下面留一条箭头，翻到底箭头消失。
 private struct SpeakerRosterList<Rows: View>: View {
   let count: Int
   let limit: CGFloat
   let shown: String?
   let request: UUID?
+  var asked: AskedRow?
   @ViewBuilder let rows: () -> Rows
   @State private var position = ScrollPosition()
   @State private var offset: CGFloat = 0
@@ -736,6 +816,10 @@ private struct SpeakerRosterList<Rows: View>: View {
         .onScrollGeometryChange(for: CGFloat.self, of: \.contentOffset.y) { offset = $1 }
         .onChange(of: shown, initial: true) { _, label in
           if let label { proxy.scrollTo(label) }
+        }
+        // 放在选中的人后面：比对晚到会重建名单，也要露出要问的那一行。选中的是谁，下面昵称框上写着。
+        .onChange(of: asked, initial: true) { _, asked in
+          if let asked { proxy.scrollTo(asked.label) }
         }
         .onChange(of: request) { _, _ in
           if let shown { proxy.scrollTo(shown) }
@@ -766,6 +850,7 @@ private struct SpeakerReviewLayout<Rows: View, Name: View, Controls: View>: View
   let count: Int
   /// 用户点了人才有；默认选中没有。
   let request: UUID?
+  let asked: AskedRow?
   let lines: SpeakerPlaybackLines?
   @ViewBuilder let rows: () -> Rows
   @ViewBuilder let name: () -> Name
@@ -798,12 +883,14 @@ private struct SpeakerReviewLayout<Rows: View, Name: View, Controls: View>: View
       let splits = !isShort && lines != nil && rest - controlsHeight >= Self.minLinesHeight
       VStack(alignment: .leading, spacing: .zero) {
         if !isShort {
-          SpeakerRosterList(count: count, limit: limit, shown: shown, request: request, rows: rows)
+          SpeakerRosterList(count: count, limit: limit, shown: shown, request: request, asked: asked, rows: rows)
             .overlay(alignment: .bottom) { rule }
         }
         name().id(person)
           .onGeometryChange(for: CGFloat.self, of: \.size.height) { nameHeight = $0 }
           .overlay(alignment: .bottom) { if isShort { rule } }
+          // 昵称框下面的名单盖在后面几块上面。
+          .zIndex(1)
         ScrollViewReader { proxy in
           ScrollView {
             VStack(alignment: .leading, spacing: .zero) {
@@ -836,11 +923,17 @@ private struct SpeakerReviewLayout<Rows: View, Name: View, Controls: View>: View
         // 晚一拍再滚：和换人同一拍滚，新昵称框拿不到焦点。
         Task { @MainActor in
           withAnimation(isPick && !reduceMotion ? .easeOut(duration: Tokens.V1.Motion.base) : nil) {
-            position.scrollTo(y: new.isShort && new.request != nil ? controlsTop : 0)
+            position.scrollTo(y: !new.isShort ? 0 : new.request != nil ? controlsTop : askedTop(room))
           }
         }
       }
     }
+  }
+
+  /// 矮窗打开时，要问的那一行露在最下面；本来就看得到时不滚。
+  private func askedTop(_ room: CGFloat) -> CGFloat {
+    guard let asked else { return 0 }
+    return max(CGFloat(asked.row + 1) - SpeakerRosterMetrics.rows(in: room), 0) * SpeakerRosterMetrics.row
   }
 
   private var controlsTop: CGFloat { SpeakerRosterMetrics.full(count) }

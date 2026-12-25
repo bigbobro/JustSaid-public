@@ -7,7 +7,7 @@ extension MeetingReturn {
     switch self {
     case .home: "返回首页"
     case .library: "返回会议库"
-    case .dictionary: "返回词典"
+    case .dictionary: "返回名册"
     case .cockpit: "返回会中"
     case .todos: "返回我的待办"
     case .previousMeeting: "返回上一场会"
@@ -508,7 +508,7 @@ extension MeetingLibraryView {
     if cleaningRemoteAudio, option.action.isCloud {
       return "\(option.action.primaryTitle)（正在清理云端临时录音）"
     }
-    guard let block = option.block else { return option.action.menuTitle }
+    guard let block = option.block else { return option.menuTitle }
     return "\(option.action.primaryTitle)（\(block.text)）"
   }
 

@@ -3,17 +3,19 @@ import JustSaidCore
 import SwiftUI
 import os
 
-/// 一趟改名写好以后，界面内存里跟着换的东西。撤销时 `from`、`to` 对调。
+/// 一趟改名写好以后，界面内存里跟着换的东西。撤销时 `from`、`to` 对调；nil 是没填。
 struct MeetingTagSwap {
-  let from: MeetingTag
-  let to: MeetingTag
+  let tag: MeetingTag
+  let from: String?
+  let to: String?
   /// 刚写好的会，按 `MeetingLibraryItem.id` 找；目录可能已经换成另一场，还要核对编号。
-  let meetings: [String: (id: UUID, value: String)]
+  let meetings: [String: (id: UUID, value: String?)]
   let todos: Set<UUID>
-  /// 没存的草稿里写着旧名也换。撤销合并时不换：分不清哪份草稿原来写的就是它。
+  /// 没存的草稿里写着旧名也换。撤销合并和去掉时不换：分不清哪份草稿原来写的就是它，或本来就空着。
   let movesDrafts: Bool
 
   init(_ batch: MeetingTagBatch, after earlier: MeetingTagBatch) {
+    tag = batch.tag
     from = batch.from
     to = batch.to
     meetings = Dictionary(
@@ -21,36 +23,42 @@ struct MeetingTagSwap {
         ($0.directory.standardizedFileURL.path, (id: $0.id, value: batch.value(for: $0.original)))
       }, uniquingKeysWith: { first, _ in first })
     todos = Set(batch.changedTodos.dropFirst(earlier.changedTodos.count).map(\.id))
-    movesDrafts = !(batch.isUndoing && batch.mergesIntoExisting)
+    movesDrafts = !(batch.isUndoing && (batch.mergesIntoExisting || batch.newName == nil))
+  }
+
+  /// 还写着要换掉的那个。
+  func matches(client: String?, project: String?) -> Bool {
+    MeetingTag.clean(tag.value(client: client, project: project)) == from
+      && (tag.isClient || MeetingTag.clean(client) == tag.owner)
   }
 
   func apply(to items: [MeetingLibraryItem]) -> [MeetingLibraryItem] {
     items.map { item in
       guard let written = meetings[item.id], written.id == item.meetingID else { return item }
       var item = item
-      if case .client = from { item.client = written.value } else { item.project = written.value }
+      if tag.isClient { item.client = written.value } else { item.project = written.value }
       return item
     }
   }
 
   @discardableResult
   func apply(client: inout String, project: inout String) -> Bool {
-    guard from.matches(client: client, project: project) else { return false }
-    if case .client = from { client = to.name } else { project = to.name }
+    guard matches(client: client, project: project) else { return false }
+    if tag.isClient { client = to ?? "" } else { project = to ?? "" }
     return true
   }
 }
 
 extension LibraryFilterSelection {
-  /// 正筛着旧名就接着筛新名；旧名还有会写着（没改完，或别的客户有同名项目）就两个都留。
+  /// 正筛着旧名就接着筛新名，去掉的就不再筛它；旧名还有会写着（没改完，或别的客户有同名项目）就两个都留。
   mutating func follow(_ swap: MeetingTagSwap, in items: [MeetingLibraryItem]) {
     func moved(_ selected: Set<String>, used: Set<String>) -> Set<String> {
-      let old = selected.filter { MeetingTag.clean($0) == swap.from.name }
-      let new = used.filter { MeetingTag.clean($0) == swap.to.name }
-      guard !old.isEmpty, !new.isEmpty else { return selected }
+      let old = selected.filter { MeetingTag.clean($0) == swap.from }
+      let new = used.filter { MeetingTag.clean($0) == swap.to }
+      guard !old.isEmpty, !new.isEmpty || swap.to == nil else { return selected }
       return selected.union(new).subtracting(old.subtracting(used))
     }
-    if case .client = swap.from {
+    if swap.tag.isClient {
       clients = moved(clients, used: Set(items.compactMap(\.client)))
     } else {
       projects = moved(projects, used: Set(items.compactMap(\.project)))
@@ -58,7 +66,7 @@ extension LibraryFilterSelection {
   }
 }
 
-/// 会议库里给客户、项目改名和合并。会议库视图常被重建，这一次由 `AppCoordinator` 持有：
+/// 会议库和名册里给客户、项目改名、合并，名册里还能去掉。会议库视图常被重建，这一次由 `AppCoordinator` 持有：
 /// 还剩哪些没改、能不能撤销，切走再回来都还在；退出 App 就没了，剩下的再改一次即可。
 @MainActor @Observable
 final class MeetingTagRenameSession {
@@ -74,8 +82,26 @@ final class MeetingTagRenameSession {
     let survey: MeetingTagSurvey
   }
 
+  /// 等确认的删除。没有会议和待办用着的也走这里，同样能撤销。
+  struct Removal: Identifiable {
+    let id = UUID()
+    let batch: MeetingTagBatch
+    let survey: MeetingTagSurvey
+  }
+
+  /// 两条可能是同一个：先选留下哪个名字。
+  struct Pairing: Identifiable {
+    let id = UUID()
+    let first: MeetingTag
+    let second: MeetingTag
+    let survey: MeetingTagSurvey
+  }
+
   var form: Form?
   var merge: Merge?
+  var pairing: Pairing?
+  var spellingMerge: Pairing?
+  var removal: Removal?
   /// 正在扫描或正在写。同时只做一件。
   private(set) var isBusy = false
   private(set) var isWriting = false
@@ -86,25 +112,44 @@ final class MeetingTagRenameSession {
   /// 会议库和首页当下挂着的列表跟着换。
   @ObservationIgnored let swaps = PassthroughSubject<MeetingTagSwap, Never>()
   @ObservationIgnored var onSwap: (MeetingTagSwap) -> Void = { _ in }
+  /// 一趟写完，名册那一半也写完，不管改没改全。
+  @ObservationIgnored var onSettled: (MeetingTagBatch) async -> Void = { _ in }
   /// 改名框收起以后再出合并确认：两个框不能叠着弹。
   @ObservationIgnored private var mergeAfterForm: Merge?
   /// 全部改回以后没有要做的了，那条提示过几秒自己收。
   @ObservationIgnored private var autoDismiss: Task<Void, Never>?
-  @ObservationIgnored private let renamer: MeetingTagRenamer
+  @ObservationIgnored private let store: MeetingStore
   @ObservationIgnored private let todoPage: TodoPageModel
+  /// 名册在哪。改名、合并、去掉时它也跟着变。
+  @ObservationIgnored var dictionary: DictionaryStore?
+  @ObservationIgnored var roster: () -> RosterStore? = { nil }
   private static let logger = Logger(subsystem: "com.justsaid.app", category: "library-actions")
 
   init(store: MeetingStore, todoPage: TodoPageModel) {
-    renamer = MeetingTagRenamer(store: store, todos: todoPage.store)
+    self.store = store
     self.todoPage = todoPage
   }
+
+  private var renamer: MeetingTagRenamer { MeetingTagRenamer(store: store, todos: todoPage.store, roster: roster(), dictionary: dictionary) }
 
   func beginRename(_ tag: MeetingTag) {
     survey { self.form = Form(tag: tag, survey: $0) }
   }
 
   func beginMerge(_ tag: MeetingTag, into name: String) {
-    survey { self.merge = Merge(batch: $0.batch(renaming: tag, to: name), survey: $0) }
+    survey { self.present(Merge(batch: $0.batch(renaming: tag, to: name), survey: $0)) }
+  }
+
+  func beginPairing(_ first: MeetingTag, with second: MeetingTag) {
+    survey {
+      let pair = Pairing(first: first, second: second, survey: $0)
+      if $0.batch(renaming: second, to: first.name).additionalNames.isEmpty { self.pairing = pair }
+      else { self.spellingMerge = pair }
+    }
+  }
+
+  func beginRemoval(_ tag: MeetingTag) {
+    survey { self.removal = Removal(batch: $0.batch(removing: tag), survey: $0) }
   }
 
   func submit(_ name: String, for form: Form) {
@@ -119,11 +164,26 @@ final class MeetingTagRenameSession {
   }
 
   func formDismissed() {
-    merge = mergeAfterForm
+    if let mergeAfterForm { present(mergeAfterForm) }
     mergeAfterForm = nil
   }
 
+  private func present(_ request: Merge) {
+    if !request.batch.additionalNames.isEmpty, let name = request.batch.newName {
+      let source = request.batch.tag
+      spellingMerge = Pairing(first: source.renamed(to: name), second: source, survey: request.survey)
+    } else {
+      merge = request
+    }
+  }
+
   func confirm(_ merge: Merge) { write(merge.batch) }
+  func confirm(_ removal: Removal) { write(removal.batch) }
+  func confirm(_ pairing: Pairing, keeping kept: MeetingTag, sendMerged: Bool? = nil) {
+    var batch = pairing.survey.batch(renaming: kept == pairing.first ? pairing.second : pairing.first, to: kept.name)
+    batch.sendMerged = sendMerged
+    write(batch)
+  }
 
   func resume() {
     if let batch, !batch.isFinished { write(batch) }
@@ -179,7 +239,7 @@ final class MeetingTagRenameSession {
       if batch.storageUnavailable, batch.changedMeetings.isEmpty, var original = undoingPartial {
         original.failure = batch.failure
         (self.batch, isBusy, isWriting) = (original, false, false)
-        return
+        return await onSettled(original)
       }
       if !batch.storageUnavailable, !batch.pendingTodos.isEmpty {
         do { try todoPage.replaceTags(&batch) } catch { batch.failure = batch.failure ?? error }
@@ -191,6 +251,13 @@ final class MeetingTagRenameSession {
         onSwap(swap)
         swaps.send(swap)
       }
+      if batch.pendingRoster {
+        batch = await Task.detached(priority: .userInitiated) { [batch] in
+          var batch = batch
+          renamer.writeRoster(&batch)
+          return batch
+        }.value
+      }
       (self.batch, isBusy, isWriting) = (batch, false, false)
       if batch.isUndoing, batch.isFinished, batch.skippedMeetings + batch.skippedTodos == 0 {
         autoDismiss = Task { [weak self] in
@@ -199,8 +266,9 @@ final class MeetingTagRenameSession {
         }
       }
       Self.logger.info(
-        "改归类 undo=\(batch.isUndoing) 会议=\(batch.changedMeetings.count) 待办=\(batch.changedTodos.count) 剩会议=\(batch.pendingMeetings.count) 剩待办=\(batch.pendingTodos.count)"
+        "改归类 undo=\(batch.isUndoing) 会议=\(batch.changedMeetings.count) 待办=\(batch.changedTodos.count) 剩会议=\(batch.pendingMeetings.count) 剩待办=\(batch.pendingTodos.count) 剩名册=\(batch.pendingRoster)"
       )
+      await onSettled(batch)
     }
   }
 }
@@ -211,7 +279,7 @@ enum MeetingTagRenameText {
   static let untagged = "未标注"
   static let untaggedClient = "未标注客户"
   static func writing(_ batch: MeetingTagBatch) -> String {
-    batch.isUndoing ? "正在改回…" : batch.mergesIntoExisting ? "正在合并…" : "正在改名…"
+    batch.isUndoing ? "正在改回…" : batch.newName == nil ? "正在删除…" : batch.mergesIntoExisting ? "正在合并…" : "正在改名…"
   }
 
   static let reserved = "「未标注」表示没有填，不能当名字用。"
@@ -229,35 +297,83 @@ enum MeetingTagRenameText {
   }
 
   static func formNote(_ form: MeetingTagRenameSession.Form) -> String {
-    lines("会改 \(usage(form.survey.usage(of: form.tag)))。已写好的纪要不变。", unreadable(form.survey))
+    lines(
+      form.survey.isInUse(form.tag) ? "会改 \(usage(form.survey.usage(of: form.tag)))。已写好的纪要不变。" : "没有会议和待办用它。",
+      unreadable(form.survey))
   }
 
   static func mergeTitle(_ batch: MeetingTagBatch) -> String {
-    switch batch.tag {
-    case .client(let name): "把客户「\(name)」合并到「\(batch.newName)」？"
-    case .project(let name, let client?): "把「\(client)」的项目「\(name)」合并到「\(batch.newName)」？"
-    case .project(let name, nil): "把未标注客户的项目「\(name)」合并到「\(batch.newName)」？"
+    let target = batch.newName ?? ""
+    return switch batch.tag {
+    case .client(let name): "把客户「\(name)」合并到「\(target)」？"
+    case .project(let name, let client?): "把「\(client)」的项目「\(name)」合并到「\(target)」？"
+    case .project(let name, nil): "把未标注客户的项目「\(name)」合并到「\(target)」？"
     }
   }
 
   static func mergeNote(_ merge: MeetingTagRenameSession.Merge) -> String {
-    let batch = merge.batch
-    let target = merge.survey.usage(of: batch.tag.renamed(to: batch.newName))
+    let batch = merge.batch, newName = batch.newName ?? ""
+    guard merge.survey.isInUse(batch.tag) else { return "没有会议和待办用「\(batch.tag.name)」，它会成为「\(newName)」的叫法。合并后，列表上方的提示还在时可以撤销。" }
+    let target = merge.survey.usage(of: batch.tag.renamed(to: newName))
     let onlyInTrash = target.meetings == 0 && target.todos > 0 && target.todos == target.trashedTodos
     return lines(
-      "会把「\(batch.tag.name)」的 \(usage(merge.survey.usage(of: batch.tag)))改成「\(batch.newName)」。",
-      pastMinutes(merge), unreadable(merge.survey),
-      onlyInTrash ? "「\(batch.newName)」现在只用在回收箱的待办里。" : nil,
+      "会把「\(batch.tag.name)」的 \(usage(merge.survey.usage(of: batch.tag)))改成「\(newName)」。" + (merge.survey.hasRoster ? "「\(batch.tag.name)」会成为它的叫法。" : ""),
+      pastMinutes(batch, merge.survey), unreadable(merge.survey),
+      onlyInTrash ? "「\(newName)」现在只用在回收箱的待办里。" : nil,
       "已写好的纪要不变。", "合并后，列表上方的提示还在时可以撤销。")
   }
 
+  static func removalTitle(_ tag: MeetingTag) -> String {
+    "从名册删除\(tag.isClient ? "客户" : "项目")「\(tag.name)」？"
+  }
+
+  static func pairingTitle(_ pairing: MeetingTagRenameSession.Pairing) -> String {
+    "把「\(pairing.first.name)」和「\(pairing.second.name)」合成一条？"
+  }
+
+  static func pairingNote(_ pairing: MeetingTagRenameSession.Pairing, includeActions: Bool = true) -> String {
+    let (survey, tags) = (pairing.survey, [pairing.first, pairing.second])
+    let used = tags.map { survey.isInUse($0) ? "「\($0.name)」用在 \(usage(survey.usage(of: $0)))" : "「\($0.name)」还没用过" }
+    return lines(
+      includeActions ? "选留下哪个名字，另一个会成为它的叫法。" : nil, used.joined(separator: "，") + "。",
+      pastMinutes(survey.batch(renaming: pairing.first, to: pairing.second.name), survey), unreadable(survey), "已写好的纪要不变。",
+      includeActions ? "合成后，列表上方的提示还在时可以撤销。" : nil)
+  }
+
+  /// `canMerge`：有别的可以合过去，没有时不提合并。`projects`、`people` 是写着属于它的。
+  static func removalNote(_ removal: MeetingTagRenameSession.Removal, projects: Int, people: Int, canMerge: Bool) -> String {
+    let tag = removal.batch.tag, used = removal.survey.usage(of: tag)
+    let owned = [projects > 0 ? "\(projects) 个项目" : nil, people > 0 ? "\(people) 个人" : nil].compactMap { $0 }
+    let kept = owned.isEmpty ? "" : "它的 \(owned.joined(separator: "和 "))留下，不再属于任何客户。"
+    let undo = "删除后，列表上方的提示还在时可以撤销。"
+    guard isUsed(removal) else {
+      return lines(
+        used.todos > 0 ? "只有\(trashOnly(used.trashedTodos))写着它，会一起去掉。" : "没有会议和待办用它。", kept.isEmpty ? nil : kept, undo)
+    }
+    let places = used.todos == 0 ? "这些会" : used.meetings == 0 ? "这些待办" : "这些会和待办"
+    return lines(
+      "还有 \(usage(used))写着它。可以\(canMerge ? "合并到别的\(tag.isClient ? "客户" : "项目")，或者" : "")从\(places)上去掉。",
+      unreadable(removal.survey), "会议、待办和已写好的纪要都在。" + kept, undo)
+  }
+
+  static func trashOnly(_ count: Int) -> String { "回收箱里的 \(count) 条待办" }
+
+  /// 没有会议和待办在用就只有删除这一步。
+  static func isUsed(_ removal: MeetingTagRenameSession.Removal) -> Bool {
+    let usage = removal.survey.usage(of: removal.batch.tag)
+    return usage.meetings > 0 || usage.todos > usage.trashedTodos
+  }
+
   static func result(_ batch: MeetingTagBatch) -> String {
-    let (old, new) = ("「\(batch.tag.name)」", "「\(batch.newName)」")
+    let (old, new) = ("「\(batch.tag.name)」", batch.newName.map { "「\($0)」" })
     let done = count(meetings: batch.changedMeetings.count, todos: batch.changedTodos.count)
     guard batch.isFinished else {
-      return (batch.isUndoing ? "还没全改回\(old)。" : "\(old)还没全改成\(new)。") + partial(batch, done: done)
+      return (batch.isUndoing ? "还没全改回\(old)。" : new.map { "\(old)还没全改成\($0)。" } ?? "\(old)还没全去掉。")
+        + partial(batch, done: done)
     }
     guard batch.isUndoing else {
+      guard let new else { return "已删除\(old)" + (done.map { "，从 \($0)上去掉了" } ?? "") }
+      if done == nil, batch.touchedRoster { return "已把\(old)\(batch.mergesIntoExisting ? "合并到" : "改名为")\(new)" }
       return "已把\(old)\(batch.mergesIntoExisting ? "合并到" : "改名为")\(new)：\(done ?? "0 场会")"
     }
     guard let skipped = count(meetings: batch.skippedMeetings, todos: batch.skippedTodos) else { return "已改回\(old)" }
@@ -269,9 +385,12 @@ enum MeetingTagRenameText {
     let verb = batch.isUndoing ? "改回" : "改成"
     let reason =
       batch.failure.map {
-        "：" + trimmedFailureReason(FailureReason.text(of: $0, what: "改归类", other: "无法写入会议信息"))
+        "：" + trimmedFailureReason($0 is RosterStore.Failure
+          ? RosterPageModel.reason($0) : FailureReason.text(of: $0, what: "改归类", other: "无法写入会议信息"))
       } ?? ""
-    let left = count(meetings: batch.pendingMeetings.count, todos: batch.pendingTodos.count) ?? ""
+    guard let left = count(meetings: batch.pendingMeetings.count, todos: batch.pendingTodos.count) else {
+      return (done == nil ? "" : "会议和待办都\(batch.isUndoing ? "改回" : "改")了，") + "名册没存上\(reason)"
+    }
     guard !batch.pendingMeetings.isEmpty else {
       return (batch.changedMeetings.isEmpty ? "" : "会议都\(batch.isUndoing ? "改回" : "改")了，") + "\(left)没\(verb)\(reason)"
     }
@@ -290,16 +409,16 @@ enum MeetingTagRenameText {
 
   /// 问答只带客户和项目都相同的往期纪要（`MeetingQAContextBuilder.pastMeetings`）：
   /// 合并客户只有同名项目会多带；合并项目，两边都有会时就会；没填客户的一直不带。
-  private static func pastMinutes(_ merge: MeetingTagRenameSession.Merge) -> String? {
-    let batch = merge.batch, survey = merge.survey
+  private static func pastMinutes(_ batch: MeetingTagBatch, _ survey: MeetingTagSurvey) -> String? {
+    guard let newName = batch.newName else { return nil }
     switch batch.tag {
     case .client(let name):
-      let shared = survey.sharedProjects(name, batch.newName)
+      let shared = survey.sharedProjects(name, newName)
       guard !shared.isEmpty else { return nil }
       let names = shared.prefix(3).map { "「\($0)」" }.joined() + (shared.count > 3 ? "等 \(shared.count) 个" : "")
       return "两边都有项目\(names)，会\(shared.count > 1 ? "各" : "")合成一个，以后提问可能带上两边的往期纪要。"
     case .project(_, let client):
-      let both = [batch.tag, batch.tag.renamed(to: batch.newName)].allSatisfy { survey.usage(of: $0).meetings > 0 }
+      let both = [batch.tag, batch.tag.renamed(to: newName)].allSatisfy { survey.usage(of: $0).meetings > 0 }
       return client != nil && both ? "以后提问可能带上两边的往期纪要。" : nil
     }
   }
@@ -404,6 +523,18 @@ struct MeetingTagRenameDialogs: ViewModifier {
       .sheet(item: $session.form, onDismiss: session.formDismissed) {
         MeetingTagRenameForm(form: $0, session: session)
       }
+      .sheet(item: $session.spellingMerge) { pair in
+        let batch = pair.survey.batch(renaming: pair.second, to: pair.first.name)
+        RosterMergeSheet(
+          first: pair.first.name, second: pair.second.name, additionalNames: batch.additionalNames,
+          summary: { _ in MeetingTagRenameText.pairingNote(pair, includeActions: false) },
+          cancel: { session.spellingMerge = nil },
+          merge: { first, off in
+            session.spellingMerge = nil
+            session.confirm(pair, keeping: first ? pair.first : pair.second, sendMerged: !off)
+          }
+        ) { EmptyView() }
+      }
       .confirmationDialog(
         session.merge.map { MeetingTagRenameText.mergeTitle($0.batch) } ?? "",
         isPresented: Binding(get: { session.merge != nil }, set: { if !$0 { session.merge = nil } }),
@@ -415,6 +546,65 @@ struct MeetingTagRenameDialogs: ViewModifier {
       } message: { merge in
         Text(MeetingTagRenameText.mergeNote(merge))
       }
+  }
+}
+
+/// 名册里删除客户、项目的确认。默认是「取消」：回车不会删东西。
+struct MeetingTagRemovalDialog: ViewModifier {
+  @Bindable var session: MeetingTagRenameSession
+  /// 写着属于它的项目和人各有几个。
+  let owned: (MeetingTag) -> (projects: Int, people: Int)
+  /// 有没有别的可以合过去。
+  let canMerge: (MeetingTag) -> Bool
+  let onMerge: (MeetingTag) -> Void
+
+  private var isPresented: Binding<Bool> {
+    Binding(get: { session.removal != nil }, set: { if !$0 { session.removal = nil } })
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .confirmationDialog(
+        session.removal.map { MeetingTagRenameText.removalTitle($0.batch.tag) } ?? "", isPresented: isPresented,
+        titleVisibility: .visible, presenting: session.removal
+      ) { removal in
+        let tag = removal.batch.tag
+        if MeetingTagRenameText.isUsed(removal) {
+          if canMerge(tag) { Button("合并到别的\(tag.isClient ? "客户" : "项目")…") { onMerge(tag) } }
+          Button("从会议和待办上去掉，并删除", role: .destructive) { session.confirm(removal) }
+        } else {
+          Button("删除", role: .destructive) { session.confirm(removal) }
+        }
+        Button("取消", role: .cancel) {}.keyboardShortcut(.defaultAction)
+      } message: { removal in
+        let tag = removal.batch.tag, owned = owned(tag)
+        Text(MeetingTagRenameText.removalNote(removal, projects: owned.projects, people: owned.people, canMerge: canMerge(tag)))
+      }
+      .escapeDismissesDialog(isPresented)
+  }
+}
+
+/// 名册里「合成一条」：两个名字各一颗按钮，点哪个留哪个。
+struct MeetingTagPairingDialog: ViewModifier {
+  @Bindable var session: MeetingTagRenameSession
+
+  private var isPresented: Binding<Bool> {
+    Binding(get: { session.pairing != nil }, set: { if !$0 { session.pairing = nil } })
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .confirmationDialog(
+        session.pairing.map(MeetingTagRenameText.pairingTitle) ?? "", isPresented: isPresented, titleVisibility: .visible,
+        presenting: session.pairing
+      ) { pairing in
+        ForEach([pairing.first, pairing.second], id: \.self) { tag in
+          Button("留「\(tag.name)」") { session.confirm(pairing, keeping: tag) }
+        }
+        // 两个名字没有默认的，回车是取消。
+        Button("取消", role: .cancel) {}.keyboardShortcut(.defaultAction)
+      } message: { Text(MeetingTagRenameText.pairingNote($0)) }
+      .escapeDismissesDialog(isPresented)
   }
 }
 

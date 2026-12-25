@@ -52,6 +52,8 @@ struct TodoComposeForm<Followup: View, Trailing: View>: View {
   var assigneeSuggestions: [String]
   var clients: [String]
   var projects: [String]
+  var clientAliases: [String: [String]] = [:]
+  var projectAliases: [String: [String]] = [:]
   var onSelectClient: (String) -> Void
   var onSelectProject: (String) -> Void
   var referenceTime: () -> Date
@@ -86,7 +88,7 @@ struct TodoComposeForm<Followup: View, Trailing: View>: View {
         TodoComposeField("负责人") {
           TodoAssigneeComboBox(
             draft: $draft, suggestions: assigneeSuggestions,
-            details: spokenAssignee.map { [$0: "会议里说的"] } ?? [:],
+            spoken: spokenAssignee,
             identifier: identifiers.assignee, onCommit: onAssigneeChosen)
         }
         TodoComposeField("截止") {
@@ -114,12 +116,12 @@ struct TodoComposeForm<Followup: View, Trailing: View>: View {
       HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
         TodoComposeField("客户") {
           V1ComboBox(
-            label: "客户", value: draft.client, suggestions: clients,
+            label: "客户", value: draft.client, suggestions: clients, aliases: clientAliases,
             identifier: identifiers.client, onSelect: onSelectClient)
         }
         TodoComposeField("项目") {
           V1ComboBox(
-            label: "项目", value: draft.project, suggestions: projects,
+            label: "项目", value: draft.project, suggestions: projects, aliases: projectAliases,
             identifier: identifiers.project, onSelect: onSelectProject)
         }
       }
@@ -138,13 +140,12 @@ extension TodoComposeForm where Followup == EmptyView, Trailing == EmptyView {
   init(
     draft: Binding<TodoEditorDraft>, due: Binding<TodoDue>, identifiers: TodoComposeIdentifiers,
     assigneeSuggestions: [String], clients: [String], projects: [String],
-    onSelectClient: @escaping (String) -> Void, onSelectProject: @escaping (String) -> Void,
-    referenceTime: @escaping () -> Date, focusTitle: Bool
+    clientAliases: [String: [String]], projectAliases: [String: [String]], onSelectClient: @escaping (String) -> Void, onSelectProject: @escaping (String) -> Void, referenceTime: @escaping () -> Date, focusTitle: Bool
   ) {
     self.init(
       draft: draft, due: due, source: nil, identifiers: identifiers,
       assigneeSuggestions: assigneeSuggestions, clients: clients, projects: projects,
-      onSelectClient: onSelectClient, onSelectProject: onSelectProject,
+      clientAliases: clientAliases, projectAliases: projectAliases, onSelectClient: onSelectClient, onSelectProject: onSelectProject,
       referenceTime: referenceTime, dueHint: nil,
       dueBasis: nil, focusTitle: focusTitle, spokenAssignee: nil, onAssigneeChosen: {},
       followup: { EmptyView() }, trailing: { EmptyView() })
@@ -295,11 +296,12 @@ struct TodoComposeNotice<Actions: View>: View {
   }
 }
 
-/// 负责人只有一个框：「我」「待确认」加用过的名字，可搜索、Return 新建名字。列表里已有「待确认」，不另画「清除」。
+/// 负责人只有一个框：「我」「待确认」、会议里说的、用过的名字，下面是名册里的人。存的是名字，打字回车就用这个字。
+/// 列表里已有「待确认」，不另画「清除」。
 struct TodoAssigneeComboBox: View {
   @Binding var draft: TodoEditorDraft
   let suggestions: [String]
-  var details: [String: String] = [:]
+  var spoken: String?
   var size: V1FormSize = .regular
   var identifier: String
   var focusRequested = false
@@ -311,14 +313,209 @@ struct TodoAssigneeComboBox: View {
   var body: some View {
     V1ComboBox(
       label: "负责人", value: draft.assigneeComboValue, suggestions: suggestions,
-      details: details, size: size, identifier: identifier, focusRequested: focusRequested,
+      size: size, identifier: identifier, focusRequested: focusRequested,
       focusRequest: focusRequest, listsEmptyChoice: true,
-      valueWarns: warnsPending && draft.assigneeKind == .pending
+      valueWarns: warnsPending && draft.assigneeKind == .pending,
+      options: { select in
+        AnyView(TodoAssigneeOptions(
+          value: draft.assigneeComboValue, suggestions: suggestions, spoken: spoken, identifier: identifier,
+          onSelect: select))
+      }
     ) { value in
       draft.setAssignee(fromComboValue: value)
       onCommit()
     }
-    .help("点开选人；列表里没有就直接输入名字，回车新建")
+    .help("点开选人；列表里没有就直接输入名字，回车就用")
+  }
+}
+
+struct TodoAssigneeOptions: View {
+  let value: String
+  /// 「我」「待确认」在前，再是会议里说的人和待办里用过的名字。
+  let suggestions: [String]
+  let spoken: String?
+  let identifier: String
+  let onSelect: (String) -> Void
+  @State private var query = ""
+  @State private var highlighted: String?
+  @State private var listHeight: CGFloat = 0
+  @State private var failed = false
+  /// 正在问「是不是这个人」的那个叫法。
+  @State private var asked: String?
+  @Environment(\.dismiss) private var dismiss
+
+  private struct Row: Identifiable {
+    let id: String
+    let title: String
+    var isMe = false
+    var aliases: [String] = []
+    var detail: String?
+    /// 选中后存下的名字。
+    let value: String
+    /// 只有一个人叫这个名字时才知道选的是谁。
+    var person: UUID?
+  }
+
+  private static let create = "create", createInRoster = "create.roster"
+
+  private var people: RosterPeople { .shared }
+  private var name: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+  private var isNew: Bool {
+    !name.isEmpty && !suggestions.contains(name) && people.roster?.newcomer(name, offersMe: true) != .known
+  }
+
+  /// 上半段：「我」、待确认、会议里说的、待办里用过的。用过的名册里也有时，只在下半段出。
+  private var upper: [Row] {
+    let me = people.roster?.candidates(matching: name, offersMe: true).first(where: \.isMe)
+    let listed = Set(people.roster.map { [$0.me.name] + $0.people.map(\.name) } ?? [])
+    return suggestions.compactMap { option in
+      if option == TodoEditorDraft.assigneeMe, people.roster != nil {
+        return me.map { Row(id: "option.\(option)", title: $0.title, isMe: true, value: option) }
+      }
+      guard name.isEmpty || option.localizedStandardContains(name), option == spoken || !listed.contains(option)
+      else { return nil }
+      let detail: String? = switch option {
+      case TodoEditorDraft.assigneeMe, TodoEditorDraft.assigneePending: nil
+      case spoken: "会议里说的"
+      default: "待办里用过"
+      }
+      return Row(id: "option.\(option)", title: option, detail: detail, value: option)
+    }
+  }
+
+  /// 下半段：名册里的人。待办只存名字，同名的合成一行。
+  private var lower: [Row] {
+    guard let roster = people.roster else { return [] }
+    var seen = Set([spoken].compactMap { $0 })
+    return roster.candidates(matching: name, offersMe: false).compactMap { candidate in
+      guard seen.insert(candidate.title).inserted else { return nil }
+      let count = roster.people.count { $0.name == candidate.title }
+      return Row(
+        id: "option.\(candidate.id.uuidString)", title: candidate.title, aliases: count > 1 ? [] : candidate.person.aliases,
+        detail: count > 1 ? "名册里有 \(count) 个" : candidate.detail, value: candidate.title,
+        person: count > 1 ? nil : candidate.id)
+    }
+  }
+
+  /// 新名字默认停在「用「…」」上，回车就是它。
+  private var current: String? { highlighted ?? (isNew ? Self.create : nil) }
+
+  /// 光标在框里时，SwiftUI 一直用刚聚焦那次的 `onSubmit`，所以这里都现取，不能用画那一次算好的。
+  private func submit() {
+    if let row = (upper + lower).first(where: { $0.id == current }) {
+      choose(row)
+    } else if current == Self.createInRoster {
+      addToRoster()
+    } else if !name.isEmpty {
+      use(name)
+    }
+  }
+
+  var body: some View {
+    let upper = upper, lower = lower, isNew = isNew, current = current
+    // 看到的先后。
+    let visible = (upper + lower).map(\.id) + (isNew ? [Self.create] + (people.roster == nil ? [] : [Self.createInRoster]) : [])
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      V1TextField(
+        placeholder: "搜索或输入负责人", text: $query, focusRequested: true, identifier: "\(identifier).search")
+        .onSubmit { submit() }
+        .onVerticalArrows { highlighted = RosterCandidateList.move(current, by: $0, in: visible) }
+        .onChange(of: query) {
+          highlighted = nil
+          failed = false
+          asked = nil
+        }
+      ScrollViewReader { proxy in
+        ScrollView {
+          VStack(alignment: .leading, spacing: .zero) {
+            ForEach(upper) { row($0, current: current) }
+            if !upper.isEmpty, !lower.isEmpty { Divider().padding(.vertical, Tokens.V1.Space.s2xs) }
+            ForEach(lower) { row($0, current: current) }
+            if upper.isEmpty && lower.isEmpty {
+              Text("名册里没有匹配的人").font(Tokens.V1.Text.meta.font)
+                .foregroundStyle(Tokens.V1.Color.ink3)
+                .padding(.horizontal, Tokens.V1.Space.xs)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+          }
+          .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { listHeight = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(height: min(listHeight, Tokens.V1.Size.sideWidth))
+        .onChange(of: highlighted) { _, id in if let id { proxy.scrollTo(id) } }
+      }
+      if isNew { newName(current) }
+    }
+    .padding(Tokens.V1.Space.sm)
+    .frame(width: Tokens.V1.Size.sideWidth)
+    .background(Tokens.V1.Color.raised)
+    .onExitCommand { dismiss() }
+    .runtimeAccessibilityIdentifier("\(identifier).options")
+  }
+
+  private func row(_ row: Row, current: String?) -> some View {
+    RosterPickRow(
+      title: row.title, isMe: row.isMe, aliases: row.aliases, detail: row.detail, isHighlighted: row.id == current,
+      isCurrent: row.value == value, identifier: "\(identifier).\(row.id)"
+    ) { choose(row) }
+    .id(row.id)
+  }
+
+  @ViewBuilder private func newName(_ current: String?) -> some View {
+    Divider()
+    VStack(alignment: .leading, spacing: .zero) {
+      RosterPickRow(
+        title: "用「\(name)」", isHighlighted: current == Self.create, identifier: "\(identifier).\(Self.create)"
+      ) { onSelect(name) }
+      if people.roster != nil {
+        if asked == name, case .alias(let owners) = people.roster?.newcomer(name, offersMe: true) {
+          AliasQuestion(
+            name: name, owners: owners, offersMe: true, identifier: identifier,
+            onChoose: { $0.isMe ? onSelect(TodoEditorDraft.assigneeMe) : choose($0.person) }, onAdd: add)
+            .padding(Tokens.V1.Space.xs)
+        } else {
+          RosterPickRow(
+            title: "用「\(name)」，并加到名册", isHighlighted: current == Self.createInRoster,
+            identifier: "\(identifier).\(Self.createInRoster)", onChoose: addToRoster)
+        }
+      }
+      if failed {
+        Text(RosterPeople.addFailure(nicknameSaved: false))
+          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.warn)
+          .padding(.horizontal, Tokens.V1.Space.xs)
+      }
+    }
+  }
+
+  /// 打的字正好是自己的名字，就是「我」；其余存的都是这个字。
+  private func use(_ name: String) {
+    switch people.roster?.choice(for: name, offersMe: true) {
+    case .me: onSelect(TodoEditorDraft.assigneeMe)
+    case .person(let person): choose(person)
+    case .typed, nil: onSelect(name)
+    }
+  }
+
+  private func choose(_ row: Row) {
+    if let person = row.person { people.note(person) }
+    onSelect(row.value)
+  }
+
+  private func choose(_ person: Roster.Person) {
+    people.note(person.id)
+    onSelect(person.name)
+  }
+
+  /// 有人用它当叫法的，先问是不是他。
+  private func addToRoster() {
+    if case .alias = people.roster?.newcomer(name, offersMe: true) { asked = name } else { add() }
+  }
+
+  private func add() {
+    let name = name
+    Task {
+      do { choose(try await people.add(name)) } catch { failed = true }
+    }
   }
 }
 

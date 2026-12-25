@@ -3,7 +3,7 @@
 > 日期:2026-09-04
 > 状态:已确定的发布策略（执行前仍须通过候选树扫描）
 > 用途:说明 private canonical repository 到独立 sanitized public repository 的可重复导出边界
-> Policy revision:2026-12-14.1
+> Policy revision:2026-12-24.1
 
 这不是当前仓库的可见性声明，也不是对历史提交的清洗。当前仓库继续作为 private
 canonical repository；公开仓库只接受导出脚本生成、扫描通过并由作者另行批准的候选树。
@@ -22,6 +22,8 @@ canonical repository；公开仓库只接受导出脚本生成、扫描通过并
   包括 `OpenMDW-1.1.txt`。CAM++ 的 iic 原卡标注 Apache 2.0，复用
   `Qwen3-ASR-MODEL-LICENSE.txt` 的许可全文。清单只指向 sherpa-onnx 上游，权重不导出、不镜像。
   再次导出直接读取公开路径；
+- `Support/AgentSkills/justsaid-meetings/` 中的 skill 说明。装好以后，Claude Code、Codex
+  可以获取原始会议记录文件，补会议的客户和项目；
 - 经过审查的通用脚本、公开低权限 GitHub Actions；
 - `.gitignore`、`.gitattributes`、`LICENSE` 和本文件。
 
@@ -84,7 +86,7 @@ canonical repository；公开仓库只接受导出脚本生成、扫描通过并
 | `Verification/` | `PUBLIC_EXCLUDE` | 整树不复制，公开 manifest 也不声明 verification target |
 | `Package.swift` | `PUBLIC_REWRITE` | 使用 `docs/publication/Package.public.swift` 模板 |
 | `Package.resolved` | `PUBLIC_COPY` | 保留锁定依赖版本 |
-| `Scripts/` | `PUBLIC_COPY` | 只复制 exporter、scanner、低风险通用策略脚本，以及两个 public workflow 调用的 `Scripts/ci/*.sh` |
+| `Scripts/` | `PUBLIC_COPY` | 只复制 exporter、scanner、低风险通用策略脚本，以及两个 public workflow 调用的 `Scripts/ci/*.sh` 和它们用的 `Scripts/lib/swift-tool.py` |
 | `Support/` | `PUBLIC_COPY` | 只复制审查过的文本、JSON 和必要 plist |
 | `.github/workflows/` | `PUBLIC_COPY` | 只复制低权限 public workflow |
 | `README.md` / `README.en.md` / `CHANGELOG.md` | `PUBLIC_REWRITE` | 由公开模板生成 |

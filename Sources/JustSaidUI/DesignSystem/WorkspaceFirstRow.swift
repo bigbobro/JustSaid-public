@@ -36,6 +36,19 @@ struct V1CountText: View {
   }
 }
 
+/// 墨青底的角标：有几件等着处理。左侧栏「名册」和名册「术语」一段用同一个。
+struct V1CountBadge: View {
+  let count: Int
+
+  var body: some View {
+    Text(count.formatted())
+      .font(Tokens.V1.Text.micro.font)
+      .foregroundStyle(Tokens.V1.Color.accentInk)
+      .padding(.horizontal, Tokens.V1.Space.s2xs)
+      .background(Tokens.V1.Color.accent, in: Capsule())
+  }
+}
+
 extension View {
   /// 铺底色。凡是盖到窗口顶带的底色（页根、标题栏、各栏、第一行）都用它，不要写 `.background(颜色)`。
   /// 系统会在标题栏的可拖区域里给按钮和输入框挖洞；后面垫一层接收点击的底色，洞就没了，

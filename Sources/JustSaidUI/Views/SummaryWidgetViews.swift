@@ -112,6 +112,7 @@ struct SummaryWidgetContainer<Content: View>: View {
           .font(V1.Text.strong.font)
           .foregroundStyle(V1.Color.accent)
           .accessibilityLabel(kind.badgeText)
+          .help(kind.badgeText)
         if title != topic && !kind.isPlaceholder(title) {
           let heading = Text(title)
             .readingText(headingStyle, size: textScale.size(headingStyle.size))

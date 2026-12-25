@@ -120,6 +120,10 @@ extension MeetingLibraryView {
         ? .constant(nil) : $model.transcriptJumpRequest,
       notice: notice
     )
+    .offering(model.rosterChoices(for: selected)) { line, person in
+      guard isCurrentContext() else { return }
+      model.setSpeakerOverride(person, for: line, of: selected)
+    }
     // Esc 先退搜索,再沿用 0.7 的“清选段 → 清高亮”顺序。
     // 输入框内的 Esc 在字段级先行消费。
     .onExitCommand {

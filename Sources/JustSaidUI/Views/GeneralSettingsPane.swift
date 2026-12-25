@@ -54,6 +54,7 @@ public struct GeneralSettingsPane: View {
           }
           .runtimeAccessibilityIdentifier("settings.app-updates.disabled")
         }
+        AgentToolsSettingsCard()
         DiagnosticsExportCard(settingsStore: settingsStore)
       }
     }

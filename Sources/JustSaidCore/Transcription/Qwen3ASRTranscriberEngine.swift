@@ -199,18 +199,23 @@ public final class Qwen3ASRTranscriberEngine: TranscriberEngine,
     return composite
   }
 
-  /// 文件没有实时出字的约束。先等 Pro 接手或确定回退，再逐块交给同一套切句处理器。
-  func transcribeFile(
-    _ file: URL, language: MeetingLanguage, progress: (Double, Double) -> Void
-  ) async throws -> ([TranscriptSegment], Int) {
+  /// 热词用了几个、重听了几段。Pro 关或已 stop 时都是 0。
+  func hotwordUse() async -> (count: Int, retries: Int) {
+    await proComposite.withLock { $0 }?.hotwordUse ?? (0, 0)
+  }
+
+  /// 文件没有实时出字的约束。先等 Pro 接手或确定回退，再切句、逐句听写。
+  func transcribeFiles(
+    _ tracks: [LocalOfflineTranscription.Track], language: MeetingLanguage, progress: (Double, Double) -> Void
+  ) async throws -> ([TranscriptSegment], [Int]) {
     languageBox.language = language
     let recognizer = try makeRecognizer()
     let composite = proComposite.withLock { $0 }
     let abort = await composite?.prepareFile()
     return try await withTaskCancellationHandler {
       try Task.checkCancellation()
-      return try await runtime.transcribeFile(
-        file, vadModelURL: vadModelURL, recognizer: recognizer, progress: progress)
+      return try await runtime.transcribeFiles(
+        tracks, vadModelURL: vadModelURL, recognizer: recognizer, progress: progress)
     } onCancel: {
       abort?()
     }

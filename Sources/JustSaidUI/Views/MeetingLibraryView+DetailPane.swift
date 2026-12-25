@@ -349,6 +349,8 @@ extension MeetingLibraryView {
       }
     return stale ?? model.minutesExclusionNotice(for: item, onePager: onePager).map {
       ($0, "library.minutes.exclusions-changed")
+    } ?? model.minutesSelfNotice(for: item, onePager: onePager).map {
+      ($0, "library.minutes.self-changed")
     }
   }
 

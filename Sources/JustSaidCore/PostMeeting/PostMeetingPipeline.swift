@@ -280,7 +280,7 @@ public struct PostMeetingPipeline: Sendable {
   var namingIsCurrent: (@MainActor @Sendable () -> Bool)?
   private let meetingStore: MeetingStore
   private let configuration: PostMeetingPipelineConfiguration
-  private let dictionaryStore: DictionaryStore
+  let outboundNames: OutboundNames
   /// 瞬时进度观测。默认 nil 时行为与今天逐字节等同;抛错被 report() 吞掉。
   private var onProgress: (@Sendable (PostMeetingProgress) throws -> Void)?
   private var afterProcessingBegins: (@Sendable () -> Void)?
@@ -308,7 +308,7 @@ public struct PostMeetingPipeline: Sendable {
     namingClient: (any LLMClient)? = nil,
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
-    dictionaryStore: DictionaryStore = DictionaryStore(),
+    outboundNames: OutboundNames,
     onProgress: (@Sendable (PostMeetingProgress) throws -> Void)? = nil
   ) {
     self.storage = storage
@@ -317,7 +317,7 @@ public struct PostMeetingPipeline: Sendable {
     self.namingClient = namingClient
     self.meetingStore = meetingStore
     self.configuration = configuration
-    self.dictionaryStore = dictionaryStore
+    self.outboundNames = outboundNames
     self.onProgress = onProgress
   }
 
@@ -326,7 +326,7 @@ public struct PostMeetingPipeline: Sendable {
     minutesClient: any LLMClient,
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
-    dictionaryStore: DictionaryStore = DictionaryStore(),
+    outboundNames: OutboundNames,
     onProgress: (@Sendable (PostMeetingProgress) throws -> Void)? = nil
   ) {
     self.storage = nil
@@ -335,13 +335,13 @@ public struct PostMeetingPipeline: Sendable {
     self.namingClient = nil
     self.meetingStore = meetingStore
     self.configuration = configuration
-    self.dictionaryStore = dictionaryStore
+    self.outboundNames = outboundNames
     self.onProgress = onProgress
   }
 
   init(
     liveNamingClient: (any LLMClient)?, meetingStore: MeetingStore,
-    dictionaryStore: DictionaryStore, onProgress: @escaping @Sendable (PostMeetingProgress) -> Void
+    outboundNames: OutboundNames, onProgress: @escaping @Sendable (PostMeetingProgress) -> Void
   ) {
     storage = nil
     batchTranscriber = nil
@@ -349,7 +349,7 @@ public struct PostMeetingPipeline: Sendable {
     namingClient = liveNamingClient
     self.meetingStore = meetingStore
     configuration = PostMeetingPipelineConfiguration()
-    self.dictionaryStore = dictionaryStore
+    self.outboundNames = outboundNames
     self.onProgress = onProgress
   }
 
@@ -468,14 +468,10 @@ public struct PostMeetingPipeline: Sendable {
   }
 
   func prepareLocalTranscript(
-    transcript: URL, speakerFile: URL, meetingID: UUID,
+    _ inputs: LocalTranscriptInputs, meetingID: UUID,
     beforeDecode: (@Sendable () -> Void)?, diagnosticLedger: DiagnosticEventLedger
   ) throws -> LiveTranscriptRoute.Prepared {
-    guard let bytes = try? Data(contentsOf: transcript) else {
-      throw LiveTranscriptUnavailable.invalidData
-    }
-    let speakers = try? Data(contentsOf: speakerFile)
-    let prepared = try LiveTranscriptRoute.prepare(bytes, speakers: speakers, beforeDecode: beforeDecode)
+    let prepared = try LiveTranscriptRoute.prepare(inputs, beforeDecode: beforeDecode)
     if let reason = prepared.speakerFallback {
       diagnosticLedger.append(
         event: "postMeeting.liveSpeakersFallback", severity: .notice, source: "LiveTranscriptRoute",
@@ -499,16 +495,15 @@ public struct PostMeetingPipeline: Sendable {
       paths: paths, context: RunLogContext(meetingID: metadata.id),
       recoveryCandidate: nil, run: PostMeetingRecoveryRun(metadata))
     // metadata 是准入时的快照。即使上次命名失败、标题仍为默认值，重跑也不重复请求。
-    if source.kind == TranscriptSource.localOffline, metadata.transcriptSource == nil {
+    if metadata.importedRecording == true, source.kind == TranscriptSource.localOffline, metadata.transcriptSource == nil {
       await suggestImportedTitle(prepared.publication.content, at: paths, initial: metadata)
     }
     if VoiceprintMode.current.includesSelf, source.kind == TranscriptSource.localOffline,
-      metadata.importedRecording == true, prepared.speakerFallback == nil,
-      let speakerFingerprint = prepared.speakerFingerprint {
+      prepared.speakerFallback == nil, let speakerFingerprint = prepared.speakerFingerprint {
       await VoiceprintImportQueue.shared.enqueue(
         meeting: meetingStore, paths: paths, meetingID: metadata.id,
         fingerprint: MinutesFingerprint.hex(of: Data(prepared.publication.content.utf8)),
-        inputs: .init(jsonl: prepared.fingerprint, timeline: speakerFingerprint), dictionary: dictionaryStore,
+        inputs: .init(jsonl: prepared.fingerprint, timeline: speakerFingerprint), dictionary: outboundNames.dictionary,
         modelsRoot: LocalModelAssetManager.defaultModelsRoot())
     }
   }
@@ -528,7 +523,7 @@ public struct PostMeetingPipeline: Sendable {
     let initial = try currentSnapshot()
     let started = ContinuousClock.now
     let prepared = try prepareLocalTranscript(
-      transcript: paths.liveTranscript, speakerFile: paths.liveSpeakers,
+      .read(sentences: paths.liveTranscript, speakers: paths.liveSpeakers, microphone: .onlyMe),
       meetingID: initial.metadata.id, beforeDecode: beforeDecode, diagnosticLedger: diagnosticLedger)
     guard let engine = initial.metadata.liveTranscriber else {
       throw LiveTranscriptUnavailable.inputsChanged
@@ -575,7 +570,7 @@ public struct PostMeetingPipeline: Sendable {
       _ = try meetingStore.finishPostMeetingProcessing(at: paths, ifCurrentRun: run)
       if debt != nil {
         await LiveVoiceprintReview.shared.enqueue(
-          meeting: meetingStore, dictionary: dictionaryStore, paths: paths, meetingID: initial.metadata.id)
+          meeting: meetingStore, dictionary: outboundNames.dictionary, paths: paths, meetingID: initial.metadata.id)
       }
     } catch {
       if let run, (error as? PostMeetingRecoveryError) != .superseded {
@@ -1506,7 +1501,7 @@ public struct PostMeetingPipeline: Sendable {
         )
         return
       }
-      let entries = (try? dictionaryStore.loadEntries()) ?? []
+      let entries = (try? outboundNames.entries()) ?? []
       let request = Self.speakerNamingRequest(
         transcript: sentTranscript,
         dictionaryEntries: entries
@@ -2328,7 +2323,9 @@ public struct PostMeetingPipeline: Sendable {
     reviewPrefix: String
   ) async throws {
     let session = try meetingStore.beginStreamingChineseMinutes(at: paths)
-    let (response, modelTranscript, sentActionItems, excludedLines) = try await generateMinutes(
+    let (
+      response, modelTranscript, sentActionItems, ownershipWithheld, excludedLines, exclusionRules, selfLines
+    ) = try await generateMinutes(
       outputLanguage: .chinese,
       transcript: transcript,
       notes: notes,
@@ -2345,6 +2342,7 @@ public struct PostMeetingPipeline: Sendable {
       let document = Self.parseMinutes(
         response.text,
         frozenActionItems: sentActionItems,
+        ownershipWithheld: ownershipWithheld,
         extraction: minutesExtractionContext(
           transcript: transcript, source: source, harvestTranscript: modelTranscript),
         reviewPrefix: reviewPrefix
@@ -2369,6 +2367,8 @@ public struct PostMeetingPipeline: Sendable {
       document: document,
       inputTranscriptFingerprint: fingerprint,
       inputExcludedLines: excludedLines,
+      inputExclusionRules: Self.recordedRules(exclusionRules, renderedWith: currentMetadata),
+      inputSelfLines: selfLines,
       at: paths
     )
     applySuggestedTitleIfNeeded(document.suggestedTitle, at: paths)
@@ -2386,7 +2386,9 @@ public struct PostMeetingPipeline: Sendable {
     reviewPrefix: String
   ) async throws {
     let partialURL = try meetingStore.beginStreamingEnglishMinutes(at: paths)
-    let (response, modelTranscript, sentActionItems, excludedLines) = try await generateMinutes(
+    let (
+      response, modelTranscript, sentActionItems, ownershipWithheld, excludedLines, exclusionRules, selfLines
+    ) = try await generateMinutes(
       outputLanguage: .english,
       transcript: transcript,
       notes: notes,
@@ -2402,6 +2404,7 @@ public struct PostMeetingPipeline: Sendable {
       let document = Self.parseMinutes(
         response.text,
         frozenActionItems: sentActionItems,
+        ownershipWithheld: ownershipWithheld,
         extraction: minutesExtractionContext(
           transcript: transcript, source: source, harvestTranscript: modelTranscript),
         reviewPrefix: reviewPrefix
@@ -2422,8 +2425,15 @@ public struct PostMeetingPipeline: Sendable {
       partialURL: partialURL,
       inputTranscriptFingerprint: fingerprint,
       inputExcludedLines: excludedLines,
+      inputExclusionRules: Self.recordedRules(exclusionRules, renderedWith: currentMetadata),
+      inputSelfLines: selfLines,
       at: paths
     )
+  }
+
+  /// 章节视图是模型回来后按那时的排除拼的。请求途中改过排除，这份纪要就不是照任何一套规则写的，不记。
+  private static func recordedRules(_ sent: String, renderedWith metadata: MeetingMetadata) -> String? {
+    (try? ExclusionPolicy.rulesFingerprint(of: metadata)) == sent ? sent : nil
   }
 
   /// 替你记复核前缀(M23,post-meeting-transcription-modes 票 06):送给模型的这份正文是已验证会中速记时写
@@ -2445,12 +2455,13 @@ public struct PostMeetingPipeline: Sendable {
     paths: MeetingPaths,
     onAccumulatedContent: (@Sendable (String) -> Void)? = nil
   ) async throws -> (
-    response: LLMResponse, modelTranscript: String, sentActionItems: [SummaryActionItem], excludedLines: String
+    response: LLMResponse, modelTranscript: String, sentActionItems: [SummaryActionItem], ownershipWithheld: Bool,
+    excludedLines: String, exclusionRules: String, selfLines: String
   ) {
     guard let minutesClient else {
       throw ProviderRuntimeConfigurationError.missingRoleSelection(.minutesLLM)
     }
-    let entries = try dictionaryStore.loadEntries()
+    let entries = try outboundNames.entries()
     let metadata = try meetingStore.read(from: paths)
     guard !metadata.finalized else {
       throw MeetingStoreError.finalized
@@ -2460,10 +2471,11 @@ public struct PostMeetingPipeline: Sendable {
       snapshot.transcriptFingerprint == MinutesFingerprint.hex(of: Data(transcript.utf8))
     else { throw MeetingStoreError.transcriptChanged }
     let labelsByLine = snapshot.modelLabelsByLine
-    // 发给模型的转写只带会内编号(local-voiceprint-naming 票 01):不套称呼,不加映射;
+    // 发给模型的转写只带会内编号(local-voiceprint-naming 票 01):不套称呼,不加映射,用户标的「我」写「我」;
     // 单段更正换成会内编号(明确指向的编号原样,其余逐段匿名),模型仍知道那一段换了人。
     // 单段更正按原文行序记键,删排除段会挪行序,由 ExclusionPolicy 统一重映射。
     let exclusion = ExclusionPolicy(metadata: metadata)
+    let exclusionRules = try ExclusionPolicy.rulesFingerprint(of: metadata)
     let modelTranscript = exclusion.filterTranscriptForModel(
       transcript,
       labelsByLine: labelsByLine
@@ -2475,7 +2487,10 @@ public struct PostMeetingPipeline: Sendable {
     // 从闲聊写出来的线索、替你记和标记重点都不发。对账用发出去的那份替你记，不然闲聊会从复核留痕回到行动。
     let pendingSuggestions = exclusion.filterSuggestions(
       meetingStore.pendingTextSuggestions(at: paths, snapshot: snapshot), transcript: transcript)
-    let sentActionItems = exclusion.filterActionItems(frozenActionItems, topics: topics)
+    // 排除要看更新记录的时刻，先过滤再去归属。
+    let ownershipWithheld = snapshot.metadata.distrustsLiveOwnership(at: paths)
+    let keptActionItems = exclusion.filterActionItems(frozenActionItems, topics: topics)
+    let sentActionItems = ownershipWithheld ? keptActionItems.map { $0.withoutOwnership() } : keptActionItems
     // 睡眠暂停的接缝只插在带给模型的这一份里,模型不会把睡前睡后的话接成一句、一个话题;
     // 认名与收割仍读不带接缝的 `modelTranscript`。
     let sentTranscript = SleepPause.insertingModelSeams(
@@ -2493,8 +2508,7 @@ public struct PostMeetingPipeline: Sendable {
     // 正文不扫描。不通过按本次纪要失败处理,不重试。
     try OutboundSpeakerCheck.verify(
       transcript: sentTranscript, in: request,
-      expected: OutboundSpeakerCheck.expectedSpeakers(
-        transcript: transcript, exclusion: exclusion, labelsByLine: labelsByLine),
+      expected: OutboundSpeakerCheck.expectedSpeakers(snapshot, exclusion: exclusion),
       context: LLMCallDiagnosticContext(
         role: ProviderRole.minutesLLM.rawValue, purpose: "minutes", origin: "postMeeting",
         meetingHash: meetingHash)
@@ -2580,8 +2594,11 @@ public struct PostMeetingPipeline: Sendable {
         ),
         to: paths
       )
-      // 请求在路上时改的排除不算：这份纪要没用上，写好后要提示。
-      return (response, modelTranscript, sentActionItems, exclusion.excludedLinesFingerprint(in: transcript))
+      // 请求在路上时改的排除和「我」不算：这份纪要没用上，写好后要提示。
+      return (
+        response, modelTranscript, sentActionItems, ownershipWithheld,
+        exclusion.excludedLinesFingerprint(in: transcript), exclusionRules,
+        exclusion.selfLinesFingerprint(in: snapshot))
     }
   }
 
@@ -3491,8 +3508,7 @@ extension PostMeetingPipeline {
     harvestTranscript: String = ""
   ) -> MinutesExtractionContext {
     MinutesExtractionContext(
-      rosterForms: ((try? dictionaryStore.loadEntries()) ?? [])
-        .flatMap(\.allSpokenForms),
+      rosterForms: outboundNames.knownForms,
       speakerLabels: TranscriptSpeakerNaming.speakerLabels(in: transcript, source: source),
       harvestTranscript: harvestTranscript
     )
@@ -4028,6 +4044,7 @@ extension PostMeetingPipeline {
   fileprivate static func parseMinutes(
     _ text: String,
     frozenActionItems: [SummaryActionItem] = [],
+    ownershipWithheld: Bool = false,
     extraction: MinutesExtractionContext = MinutesExtractionContext(),
     reviewPrefix: String = ActionReviewTrace.refinedTranscript
   ) -> MeetingMinutesDocument? {
@@ -4038,6 +4055,7 @@ extension PostMeetingPipeline {
     return normalizedMinutes(
       wire,
       frozenActionItems: frozenActionItems,
+      ownershipWithheld: ownershipWithheld,
       extraction: extraction,
       reviewPrefix: reviewPrefix
     )
@@ -4189,12 +4207,14 @@ extension PostMeetingPipeline {
   fileprivate static func normalizedMinutes(
     _ wire: MinutesResponseWire,
     frozenActionItems: [SummaryActionItem] = [],
+    ownershipWithheld: Bool = false,
     extraction: MinutesExtractionContext = MinutesExtractionContext(),
     reviewPrefix: String = ActionReviewTrace.refinedTranscript
   ) -> MeetingMinutesDocument {
     let actions = reconcileActions(
       reviewPrefix: reviewPrefix,
       frozen: frozenActionItems,
+      ownershipWithheld: ownershipWithheld,
       final: wire.actionItems.map {
         NormalizedActionCandidate(
           action: normalizedAction($0.action),
@@ -4544,6 +4564,7 @@ extension PostMeetingPipeline {
   private static func reconcileActions(
     reviewPrefix: String,
     frozen: [SummaryActionItem],
+    ownershipWithheld: Bool,
     final: [NormalizedActionCandidate]
   ) -> [SummaryActionItem] {
     let isLiveReview = reviewPrefix == ActionReviewTrace.minutesReview
@@ -4551,7 +4572,7 @@ extension PostMeetingPipeline {
     var usedIDs = Set<UUID>()
 
     return final.map { candidate in
-      let match: SummaryActionItem?
+      var match: SummaryActionItem?
       if let providedID = candidate.providedID {
         match = normalizedFrozen.first {
           $0.id == providedID && !usedIDs.contains($0.id)
@@ -4574,12 +4595,37 @@ extension PostMeetingPipeline {
         }
       }
 
+      // 发出去时就没有负责人，模型填上的不算改过，它自己写的「负责人改过」也不留。
+      var final = candidate.action
+      if ownershipWithheld {
+        match = match.map { $0.replacing(owner: final.owner, updates: $0.updates) }
+        final = final.replacing(
+          owner: final.owner,
+          updates: final.updates.compactMap { withoutOwnerReview($0, reviewPrefix: reviewPrefix) })
+      }
+
       // A model can repeat a candidate UUID for a different action. Resolve identity before linking.
-      var id = match?.id ?? candidate.action.id
+      var id = match?.id ?? final.id
       while !usedIDs.insert(id).inserted { id = UUID() }
-      if match == nil && !isLiveReview && id == candidate.action.id { return candidate.action }
-      return reconciledAction(id: id, frozen: match, final: candidate.action, reviewPrefix: reviewPrefix)
+      if match == nil && !isLiveReview && id == final.id { return final }
+      return reconciledAction(id: id, frozen: match, final: final, reviewPrefix: reviewPrefix)
     }
+  }
+
+  /// 去掉复核记录里只说负责人变动的那几项，一项不剩就整条不要。会上说的补充不是复核记录，原样留着。
+  private static func withoutOwnerReview(
+    _ update: SummaryActionUpdate, reviewPrefix: String
+  ) -> SummaryActionUpdate? {
+    guard let detail = ActionReviewTrace.detail(in: update.text) else { return update }
+    let changes = ActionReviewTrace.changes(in: detail)
+    let kept = changes.filter { change in
+      let fields = Set(ReviewTransition.matches(in: normalizedActionUpdateText(change)).map(\.transition.field))
+      return fields != [.owner]
+    }
+    guard kept.count < changes.count else { return update }
+    guard !kept.isEmpty else { return nil }
+    return SummaryActionUpdate(
+      id: update.id, text: reviewPrefix + kept.joined(separator: "；"), anchor: update.anchor)
   }
 
   private struct ActionChange {

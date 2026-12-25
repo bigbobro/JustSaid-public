@@ -3369,6 +3369,28 @@ def run_self_test() -> int:
     _run_scope_mode_self_test()
     cases.append("scope roots are mode-aware and fail closed")
 
+    probes = [
+        "DictionaryEntry.parseAll(try d.load())",
+        "try outboundNames.dictionary.load()",
+        "try Data(contentsOf: d.fileURL)",
+        "let read = d.loadEntries; try read()",
+        "try d.update { lines in send(lines); return lines }",
+        "let url = DictionaryStore.defaultFileURL()",
+        "try d.rawDictionaryLines",
+        "try Data(contentsOf: d.dictionaryFileURL)",
+        "let edit = d.updateDictionaryLines",
+        "try d.transact(roster: r) { _, lines, _ in send(lines) }",
+        "let store = outboundNames.dictionary",
+        'try Data(contentsOf: base.appendingPathComponent("词典.txt"))',
+    ]
+    missed = []
+    for body in probes:
+        source = f"func send(d: DictionaryStore, outboundNames: OutboundNames) throws {{ {body} }}"
+        if not direct_dictionary_reads({"Sources/Probe.swift": source}):
+            missed.append(body)
+    _expect(not missed, f"unblocked dictionary reads: {missed}")
+    cases.append("raw dictionary reads must go through OutboundNames")
+
     print("Concurrency policy self-test:")
     for case in cases:
         print(f"PASS {case}")
@@ -3381,10 +3403,76 @@ def _exit_code(evaluation: Evaluation) -> int:
     return 0 if evaluation.passed else 1
 
 
+def direct_dictionary_reads(files: Mapping[str, str]) -> list[str]:
+    """Each approved raw read may occur once. Include method references and transaction closures."""
+    core = "Sources/JustSaidCore"
+    ui = "Sources/JustSaidUI/Views"
+    allowed = {
+        (f"{core}/Voiceprint/VoiceprintImportQueue.swift", "listen", "dictionary", "loadEntries"),
+        (f"{core}/Voiceprint/LiveVoiceprintReview.swift", "run", "dictionary", "loadEntries"),
+        (f"{ui}/MeetingLibraryModel+Naming.swift", "rosterForms", "dictionaryStore", "loadEntries"),
+        (f"{ui}/MeetingLibraryModel+Naming.swift", "allRosterForms", "dictionaryStore", "loadEntries"),
+        (f"{core}/Persistence/OutboundNames.swift", "rows", "dictionary", "rawDictionaryLines"),
+        (f"{core}/Persistence/RosterTerms.swift", "snapshot", "dictionary", "rawDictionaryLines"),
+        (f"{ui}/Roster/RosterPageModel.swift", "prepareIntro", "terms", "rawDictionaryLines"),
+        (f"{ui}/DictionarySettingsView.swift", "", "store", "dictionaryFileURL"),
+        (f"{ui}/MainWorkspaceView.swift", "init", "dictionaryStore", "dictionaryFileURL"),
+        (f"{core}/Persistence/DictionaryStore.swift", "", "DictionaryStore", "defaultFileURL"),
+        (f"{core}/Persistence/HarvestIgnoreStore.swift", "defaultFileURL", "DictionaryStore", "defaultFileURL"),
+        (f"{core}/Todos/TodoStore.swift", "defaultFileURL", "DictionaryStore", "defaultFileURL"),
+        (f"{core}/Persistence/MeetingTagRenamer.swift", "writeRoster", "dictionary", "transact"),
+    }
+    for name in ("undo", "resolve", "editTerms", "setSpelling", "removePerson", "move", "accept"):
+        allowed.add((f"{core}/Persistence/RosterTerms.swift", name, "dictionary", "transact"))
+    for name in ("finishLocalPublication", "runLiveTranscript"):
+        allowed.add((f"{core}/PostMeeting/PostMeetingPipeline.swift", name, "outboundNames", "dictionary"))
+
+    guarded = {"loadEntries", "rawDictionaryLines", "dictionaryFileURL", "updateDictionaryLines", "transact"}
+    markers = guarded | {"DictionaryStore", "dictionary", "词典.txt", "DictionaryEntry.parseAll"}
+    findings = []
+    for path, source in files.items():
+        if not path.startswith("Sources/") or not any(word in source for word in markers):
+            continue
+        tokens = tokenize(source)
+        scopes = _parse_function_scopes(tokens, _brace_pairs(tokens))
+        # Also diagnose the former API in source snippets before Swift rejects private access.
+        stores = {"dictionary", "dictionaryStore"}
+        stores.update(tokens[i - 2].value for i, t in enumerate(tokens)
+                      if i >= 2 and t.value == "DictionaryStore" and tokens[i - 1].value in (":", "="))
+        for index, token in enumerate(tokens):
+            if token.kind == "string" and "词典.txt" in token.value and path != f"{core}/Persistence/DictionaryStore.swift":
+                findings.append(f"{path}:{token.line}: direct dictionary path bypasses OutboundNames")
+            if index < 2 or tokens[index - 1].value != ".":
+                continue
+            receiver = tokens[index - 2].value
+            member = token.value
+            if member == "load" and any(t.value == "parseAll" for t in tokens[max(0, index - 6):index]):
+                findings.append(f"{path}:{token.line}: parsing a raw load bypasses OutboundNames")
+                continue
+            if member not in guarded and not (
+                (member == "defaultFileURL" and receiver == "DictionaryStore")
+                or (member == "dictionary" and receiver == "outboundNames")
+                or (member in {"load", "update", "fileURL"} and receiver in stores)
+            ):
+                continue
+            function = next((scope.name for scope in reversed(scopes)
+                             if scope.open_index < index < scope.close_index), "")
+            site = (path, function, receiver, member)
+            if site in allowed:
+                allowed.remove(site)
+            else:
+                findings.append(f"{path}:{token.line}: direct {member} bypasses OutboundNames")
+    return findings
+
+
 def run_policy() -> int:
     try:
-        baseline_files = _read_baseline_sources()
         current_files = _read_current_sources()
+        findings = direct_dictionary_reads(current_files)
+        if findings:
+            print("\n".join(findings), file=sys.stderr)
+            return 1
+        baseline_files = _read_baseline_sources()
         evaluation = evaluate_sources(baseline_files, current_files)
     except PolicyError as error:
         print(f"Concurrency policy FAIL_CLOSED: {error}", file=sys.stderr)

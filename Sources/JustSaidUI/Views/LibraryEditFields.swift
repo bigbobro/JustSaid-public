@@ -144,12 +144,13 @@ struct EditableTagChip: View {
     .modifier(HugWidth(maxWidth: Tokens.V1.Size.popoverCompactWidth))
     .help(current.isEmpty ? "" : current)
     .accessibilityLabel("\(kind.displayLabel)：\(current.isEmpty ? "选择或新建" : current)")
-    .runtimeAccessibilityIdentifier(kind.chipIdentifier)
+    .runtimeAccessibilityIdentifier(kind.chipIdentifier, probeLabel: current)
     .runtimeAccessibilityIdentifier("\(kind.chipIdentifier).control.combo")
     .popover(isPresented: $presented, arrowEdge: .bottom) {
       V1ComboOptions(
         label: kind.displayLabel, value: current,
         suggestions: kind == .client ? directory.clients : directory.projects(for: client),
+        aliases: kind == .client ? directory.clientAliases : directory.projectAliases(for: client),
         identifier: kind.chipIdentifier
       ) {
         onCommit($0)
@@ -197,7 +198,10 @@ private struct HugWidthLayout: Layout {
 /// 自由输入只属于本段，不添加到编号菜单。
 struct NewSpeakerNameField: View {
   let line: TranscriptSpeechLine
-  let onCommit: (String) -> Void
+  var roster: Roster?
+  /// 正好是名册里唯一一个人的名字，就是选了他。
+  let onCommit: (SpeakerChoice) -> Void
+  let onAddToRoster: (String) -> Void
   let onCancel: () -> Void
 
   @State private var draft = ""
@@ -225,6 +229,12 @@ struct NewSpeakerNameField: View {
         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       Button("取消", action: onCancel)
         .buttonStyle(.v1Quiet)
+      let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let newcomer = roster?.newcomer(name, offersMe: false) {
+        AddToRosterPrompt(
+          name: name, newcomer: newcomer, offersMe: false, identifier: "transcript.override.roster",
+          onChoose: { onCommit($0.choice) }, onAdd: { onAddToRoster(name) })
+      }
       Spacer(minLength: 0)
     }
     .focusedOnAppear($isFocused)
@@ -236,7 +246,7 @@ struct NewSpeakerNameField: View {
       onCancel()
       return
     }
-    onCommit(trimmed)
+    onCommit(roster?.choice(for: trimmed, offersMe: false) ?? .typed(trimmed))
   }
 }
 
@@ -303,7 +313,7 @@ public enum SpeakerChannelHint {
 
 // MARK: - 说话人输入框
 
-/// 核对区里的昵称框:失焦或回车即写回 `meeting.json`。编号和声道来源写在框外。
+/// 核对区里的昵称框:失焦或回车即写回本机昵称库。编号和声道来源写在框外。点进去就在下面列出名册里的人。
 /// 栏里只有这一个框，换人时整个换掉，没存的草稿由核对栏先提交（`commitSpeakerDraft`）。
 struct SpeakerNameField: View {
   let label: String
@@ -314,8 +324,24 @@ struct SpeakerNameField: View {
   var onDraftChange: (String?) -> Void
   /// 按 Esc 离开了框，草稿照失焦存下。焦点交给谁由外面定。
   var onExit: () -> Void
+  /// 读不出名册时没有，只能手打。
+  var roster: Roster?
+  /// 只有能标「这是我」的编号，才在第一个列「我」。
+  var offersMe: Bool
+  /// 框里这个名字的来历，决定下面写哪一句。
+  var origin: Origin
+  let onChoose: (SpeakerChoice) -> Void
+  let onAddToRoster: (String) -> Void
   let onCommit: (String) -> Bool
 
+  enum Origin { case typed, picked, other }
+
+  @State private var isListing = false
+  /// 用来搜名册的字。只是点进来时是空的，全列。
+  @State private var query = ""
+  @State private var highlighted: UUID?
+  /// 换人时焦点自动落进来，不展开，免得每换一个人都盖住下面的按钮。
+  @State private var opensOnFocus = true
   @State private var draft: String
   /// 只有用户自己敲过的草稿才允许提交。
   ///
@@ -334,10 +360,20 @@ struct SpeakerNameField: View {
     canCommit: Bool = true,
     onDraftChange: @escaping (String?) -> Void = { _ in },
     onExit: @escaping () -> Void = {},
+    roster: Roster? = nil,
+    offersMe: Bool = false,
+    origin: Origin = .other,
+    onChoose: @escaping (SpeakerChoice) -> Void = { _ in },
+    onAddToRoster: @escaping (String) -> Void = { _ in },
     onCommit: @escaping (String) -> Bool
   ) {
     self.label = label
     self.name = name
+    self.roster = roster
+    self.offersMe = offersMe
+    self.origin = origin
+    self.onChoose = onChoose
+    self.onAddToRoster = onAddToRoster
     self.onCommit = onCommit
     self.onExit = onExit
     self.focusRequest = focusRequest
@@ -348,35 +384,135 @@ struct SpeakerNameField: View {
     _userDidEdit = State(initialValue: savedDraft != nil)
   }
 
-  var body: some View {
-    field
-      .task(id: focusRequest) {
-        guard focusRequest != nil, canCommit else { return }
-        focusNextTurn { isFocused = true }
-      }
+  private var candidates: [RosterCandidate] {
+    isListing && canCommit ? roster?.candidates(matching: query, offersMe: offersMe) ?? [] : []
   }
 
-  private var field: some View {
-    TextField(
-      "填昵称", text: $draft, prompt: Text("填昵称").foregroundColor(Tokens.V1.Color.ink3)
+  private var identifier: String { "transcript.naming.roster.\(label)" }
+
+  var body: some View {
+    let candidates = candidates
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      field(candidates)
+        .overlay(alignment: .topLeading) {
+          if !candidates.isEmpty {
+            RosterCandidateList(candidates: candidates, highlighted: highlighted, identifier: identifier) {
+              choose($0.choice)
+            }
+            .padding(Tokens.V1.Space.s2xs)
+            .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+            .overlay {
+              RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+                .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+            }
+            .tokenShadow(Tokens.V1.Shadow.popNear)
+            .tokenShadow(Tokens.V1.Shadow.popFar)
+            .offset(y: Tokens.V1.Size.controlLg + Tokens.V1.Space.s2xs)
+          }
+        }
+        .zIndex(1)
+      hint
+    }
+    .task(id: focusRequest) {
+      guard focusRequest != nil, canCommit else { return }
+      focusNextTurn {
+        opensOnFocus = false
+        isFocused = true
+      }
+    }
+  }
+
+  @ViewBuilder private var hint: some View {
+    if userDidEdit || origin == .typed {
+      let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+      if canCommit, let newcomer = roster?.newcomer(text, offersMe: offersMe) {
+        AddToRosterPrompt(
+          name: text, newcomer: newcomer, offersMe: offersMe, identifier: identifier, onChoose: { choose($0.choice) }
+        ) {
+          dropDraft()
+          onAddToRoster(text)
+        }
+      }
+    } else if origin == .picked {
+      Text("名册里的人，改名时这里会跟着变。")
+        .font(Tokens.V1.Text.meta.font)
+        .foregroundStyle(Tokens.V1.Color.ink3)
+        .fixedSize(horizontal: false, vertical: true)
+        .runtimeAccessibilityIdentifier("\(identifier).picked")
+    }
+  }
+
+  /// 光标在框里时，SwiftUI 一直用刚聚焦那次的 `onSubmit`，所以这里都现取，不能用画那一次算好的。
+  private func submit() {
+    let candidates = candidates
+    if let candidate = candidates.first(where: { $0.id == highlighted }) { return choose(candidate.choice) }
+    let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    commitDraft()
+    // 有两个同名的不替用户选，列表留着让他点。
+    isListing = candidates.count { $0.person.name == text } > 1
+  }
+
+  /// 打了一半的字先丢掉再选，不然失焦会把它写回去，盖掉刚选的。
+  private func choose(_ choice: SpeakerChoice) {
+    dropDraft()
+    onChoose(choice)
+  }
+
+  private func dropDraft() {
+    userDidEdit = false
+    isListing = false
+    highlighted = nil
+    onDraftChange(nil)
+  }
+
+  private func list() {
+    query = ""
+    highlighted = nil
+    isListing = true
+  }
+
+  private func field(_ candidates: [RosterCandidate]) -> some View {
+    let prompt = roster?.people.isEmpty == false ? "填昵称，或选名册里的人" : "填昵称"
+    return TextField(
+      "填昵称", text: $draft, prompt: Text(prompt).foregroundColor(Tokens.V1.Color.ink3)
     )
     .textFieldStyle(.plain)
     .font(Tokens.V1.Text.body.font)
     .foregroundStyle(Tokens.V1.Color.ink)
     .focused($isFocused)
+    // 光标已经在框里时再点一下，也展开。
+    .simultaneousGesture(TapGesture().onEnded { if isFocused, !isListing { list() } })
     .onChange(of: draft) { _, _ in
       if isFocused {
+        let wasEdited = userDidEdit
         userDidEdit = draft != name
         onDraftChange(userDidEdit ? draft : nil)
+        guard userDidEdit || wasEdited else { return }
+        query = userDidEdit ? draft : ""
+        highlighted = nil
+        isListing = true
       }
     }
-    .onSubmit { commitDraft() }
+    .onSubmit { submit() }
+    .onVerticalArrows { step in
+      if isListing { highlighted = RosterCandidateList.move(highlighted, by: step, in: candidates.map(\.id)) } else { list() }
+    }
     .onFieldEscape {
+      guard candidates.isEmpty else {
+        isListing = false
+        return
+      }
       isFocused = false
       onExit()
     }
     .onChange(of: isFocused) { _, focused in
-      if !focused { commitDraft() }
+      if focused {
+        if opensOnFocus { list() }
+        opensOnFocus = true
+      } else {
+        isListing = false
+        commitDraft()
+      }
     }
     .accessibilityLabel("给\(label)填写昵称")
     .runtimeAccessibilityIdentifier("transcript.naming.field.\(label)")

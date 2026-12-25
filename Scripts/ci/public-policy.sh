@@ -42,7 +42,7 @@ step_candidate_manifest() {
   local candidate
   candidate="$(candidate_dir)"
   if command -v swift >/dev/null 2>&1; then
-    swift package --package-path "$candidate" dump-package >/dev/null
+    Scripts/lib/swift-tool.py swift package --package-path "$candidate" dump-package >/dev/null
   elif [[ "${JUSTSAID_REQUIRE_SWIFT:-0}" == "1" ]]; then
     echo "MANIFEST_ERROR: swift is not on PATH and this run requires it" >&2
     exit 1

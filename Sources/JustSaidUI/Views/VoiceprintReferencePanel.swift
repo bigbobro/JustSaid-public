@@ -66,7 +66,7 @@ struct VoiceprintReferenceSummary {
       verdict = "这个编号已排除，不参考。"
     case .noProfiles:
       lists = false
-      verdict = "还没有启用的已登记声音。"
+      verdict = "还没有能用来比对的声音。这里只比认识的人，不比你自己。"
     case .noSpeech:
       lists = false
       verdict = "挑不出能用的片段，无法比对。"
@@ -80,7 +80,7 @@ struct VoiceprintReferenceSummary {
       choice = nil
       return
     }
-    // 与声纹管理同一套称呼：按完整档案集合去重（「陈晨 1」「我（熟人）」），
+    // 重名时加序号：按完整档案集合去重（「陈晨 1」「我（认识的人）」），
     // 不露内部 ID；本人写「我」。会议里的署名与 Core 不受影响。
     var names = VoiceprintPanelName.make(snapshot.profiles).mapValues(\.title)
     for profile in snapshot.profiles where profile.isSelf {
@@ -164,7 +164,7 @@ struct VoiceprintReferencePanel: View {
             .fixedSize(horizontal: false, vertical: true)
             .runtimeAccessibilityIdentifier("voiceprint.reference.conclusion")
           if let choice = summary.choice, choice.reserved {
-            Text("这位熟人的昵称是「\(TranscriptSpeakerNaming.selfSpeakerLabel)」，先到声纹管理里改名再采纳。")
+            Text("这个人的名字是「\(TranscriptSpeakerNaming.selfSpeakerLabel)」，先到名册里改名再采纳。")
               .font(Tokens.V1.Text.meta.font)
               .foregroundStyle(Tokens.V1.Color.ink3)
               .fixedSize(horizontal: false, vertical: true)

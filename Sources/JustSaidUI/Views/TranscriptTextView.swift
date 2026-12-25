@@ -243,6 +243,8 @@ private struct TranscriptTextActions {
   var onDragTimestamp: (Int, Int) -> Void = { _, _ in }
   var onOverride: (TranscriptSpeechLine, String?) -> Void = { _, _ in }
   var onRequestNewName: (TranscriptSpeechLine) -> Void = { _ in }
+  var rosterChoices: [RosterCandidate] = []
+  var onChoosePerson: (TranscriptSpeechLine, Roster.Person) -> Void = { _, _ in }
   var onExcludeLine: ((TranscriptSpeechLine) -> Void)?
   /// 右键落在选区内时用的批量排除:与底部动作条同一个入口,按整个选区结算。
   var onExcludeSelection: (() -> Void)?
@@ -308,6 +310,8 @@ struct TranscriptTextView: NSViewRepresentable {
   let onDragTimestamp: (Int, Int) -> Void
   let onOverride: (TranscriptSpeechLine, String?) -> Void
   let onRequestNewName: (TranscriptSpeechLine) -> Void
+  var rosterChoices: [RosterCandidate] = []
+  var onChoosePerson: (TranscriptSpeechLine, Roster.Person) -> Void = { _, _ in }
   let onExcludeLine: ((TranscriptSpeechLine) -> Void)?
   let onExcludeSelection: (() -> Void)?
   let onRemoveExclusion: ((UUID) -> Void)?
@@ -389,6 +393,8 @@ struct TranscriptTextView: NSViewRepresentable {
       onDragTimestamp: onDragTimestamp,
       onOverride: onOverride,
       onRequestNewName: onRequestNewName,
+      rosterChoices: rosterChoices,
+      onChoosePerson: onChoosePerson,
       onExcludeLine: onExcludeLine,
       onExcludeSelection: onExcludeSelection,
       onRemoveExclusion: onRemoveExclusion,
@@ -2106,6 +2112,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
         }
       }
     }
+    addRosterChoices(for: line, to: menu) { "改成「\($0)」" }
     addAction("新昵称…", to: menu) { [actions] in actions.onRequestNewName(line) }
     if line.hasOverride {
       menu.addItem(.separator())
@@ -2116,6 +2123,30 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     menu.addItem(.separator())
     addCopyItem(to: menu)
     return menu
+  }
+
+  /// 名册里的人排在本场的编号后面。人多时只直接列最近选过的 8 个，其余收进子菜单；只多出一两个就都列出来。
+  private func addRosterChoices(
+    for line: TranscriptSpeechLine, to menu: NSMenu, title: (String) -> String
+  ) {
+    let people = actions.rosterChoices
+    guard !people.isEmpty else { return }
+    let shown = people.count <= 10 ? people.count : 8
+    func add(_ candidate: RosterCandidate, to menu: NSMenu) {
+      addAction(title(candidate.menuTitle(among: people)), to: menu) { [actions] in
+        actions.onChoosePerson(line, candidate.person)
+      }
+    }
+    menu.addItem(.separator())
+    for candidate in people.prefix(shown) { add(candidate, to: menu) }
+    if people.count > shown {
+      let more = NSMenuItem(title: "名册里的其他人", action: nil, keyEquivalent: "")
+      let submenu = NSMenu()
+      for candidate in people.dropFirst(shown) { add(candidate, to: submenu) }
+      more.submenu = submenu
+      menu.addItem(more)
+    }
+    menu.addItem(.separator())
   }
 
   /// 说话人菜单。按作用域分两区:上半管这个人(全部 N 段),下半管这一段。
@@ -2160,6 +2191,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
         }
       }
     }
+    addRosterChoices(for: line, to: menu) { "其实是「\($0)」说的" }
     addAction("其实是别人说的…", to: menu) { [actions] in actions.onRequestNewName(line) }
     if line.hasOverride {
       addAction("撤销这段的更正（回到「\(line.speakerWithoutOverride)」）", to: menu) { [actions] in

@@ -12,9 +12,12 @@ package struct NormalizedTranscriptSegment: EchoDeduplicatableSegment, Sendable 
   let volumeDB: Double?
   let gender: SpeakerGender?
 
-  package init(t0: TimeInterval, t1: TimeInterval, text: String, source: AudioSource) {
+  /// `source` 只说来自哪一路，是谁由调用方给，不从来源猜。
+  package init(
+    t0: TimeInterval, t1: TimeInterval, speaker: SentenceSpeaker, text: String, source: AudioSource
+  ) {
     self.init(
-      t0: t0, t1: t1, speaker: source == .me ? "我" : "其他人", speakerCluster: nil, text: text,
+      t0: t0, t1: t1, speaker: speaker.label, speakerCluster: nil, text: text,
       source: source, volumeDB: nil, gender: nil)
   }
 

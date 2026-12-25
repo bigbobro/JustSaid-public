@@ -30,8 +30,8 @@ package actor VoiceprintExtractor {
     guard Double(end - start) >= quality.minimumSeconds * 16_000 else {
       throw VoiceprintFailure.tooShort
     }
-    let samples = try read(file, range: start..<end)
-    let other = try reference.map { try read($0, range: start..<end) }
+    let samples = try read(file, range: start..<end, padded: false)
+    let other = try reference.map { try read($0, range: start..<end, padded: true) }
     return (samples, other)
   }
 
@@ -53,12 +53,13 @@ package actor VoiceprintExtractor {
 
   /// 登记前听一段。没过质检也给出整段的声音，只用来看这一段是不是同一个人，不能拿来登记。
   /// 人声不满最低要求时没有声音可比。
-  func audition(mono16k samples: [Float]) throws -> (vector: [Float]?, passed: Bool) {
-    do { return (try extract(mono16k: samples), true) }
+  /// 和电脑里的声音叠在一起的也没有：听到的可能是外放的人。
+  func audition(mono16k samples: [Float], reference: [Float]? = nil) throws -> (vector: [Float]?, passed: Bool) {
+    do { return (try extract(mono16k: samples, reference: reference), true) }
     catch let failure as VoiceprintFailure {
       switch failure {
-      case .unavailable, .modelIntegrityFailed: throw failure
-      case .tooShort, .noSpeech, .clipped, .excessSilence, .inconsistent, .referenceOverlap: break
+      case .unavailable, .modelIntegrityFailed, .referenceOverlap: throw failure
+      case .tooShort, .noSpeech, .clipped, .excessSilence, .inconsistent: break
       }
       let speech = try models.voicedSamples(samples)
       guard Double(speech.count) >= quality.minimumSpeechSeconds * 16_000 else { return (nil, false) }
@@ -74,6 +75,14 @@ package actor VoiceprintExtractor {
     return try (0..<count).map { index in
       try models.embedding(Array(speech[(index * speech.count / count)..<((index + 1) * speech.count / count)]))
     }
+  }
+
+  /// 一段整个听着什么样，不查前后像不像，也不挑清不清楚。人声太短的没有。只给问「是你吗」用。
+  func sound(mono16k samples: [Float]) throws -> SelfVoiceQuestion.Sound? {
+    guard !samples.isEmpty else { return nil }
+    let speech = try models.voicedSamples(samples)
+    guard Double(speech.count) >= SelfVoiceQuestion.v1.minimumPieceSpeech * 16_000 else { return nil }
+    return .init(vector: try models.embedding(speech), speech: Double(speech.count) / 16_000)
   }
 
   private func checkedSpeech(
@@ -94,18 +103,11 @@ package actor VoiceprintExtractor {
     return speech
   }
 
-  private func read(_ file: URL, range: Range<Int>) throws -> [Float] {
+  private func read(_ file: URL, range: Range<Int>, padded: Bool) throws -> [Float] {
     guard file.isFileURL else { throw VoiceprintFailure.unavailable }
     do {
-      let reader = try ImportAudioReader(file: file, primeMethod: .normal)
-      var samples: [Float] = []
-      while reader.sampleCount < range.upperBound, let block = try reader.next() {
-        try Task.checkCancellation()
-        let offset = reader.sampleCount - block.count
-        let slice = range.clamped(to: offset..<reader.sampleCount)
-        samples.append(contentsOf: block[(slice.lowerBound - offset)..<(slice.upperBound - offset)])
-      }
-      guard samples.count == range.count else {
+      var audio = ForwardAudio(file: file)
+      guard let samples = try audio.read(range, padded: padded), samples.count == range.count else {
         throw VoiceprintFailure.unavailable
       }
       return samples

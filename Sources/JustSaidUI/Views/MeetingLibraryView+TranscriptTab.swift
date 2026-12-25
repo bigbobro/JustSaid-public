@@ -167,10 +167,18 @@ extension MeetingLibraryView {
           )
         }
         if let pending = model.pendingSpeakerOverride {
-          NewSpeakerNameField(line: pending.line) { name in
+          NewSpeakerNameField(line: pending.line, roster: RosterPeople.shared.roster) { choice in
             guard model.isCurrentTranscriptUIContext(for: pending.item, revision: contextRevision)
             else { return }
-            model.setSpeakerOverride(name, for: pending.line, of: pending.item)
+            switch choice {
+            case .person(let person): model.setSpeakerOverride(person, for: pending.line, of: pending.item)
+            case .typed(let name): model.setSpeakerOverride(name, for: pending.line, of: pending.item)
+            case .me: break  // 这里不列「我」。
+            }
+          } onAddToRoster: { name in
+            guard model.isCurrentTranscriptUIContext(for: pending.item, revision: contextRevision)
+            else { return }
+            Task { await model.addToRoster(name, for: pending.line, of: pending.item) }
           } onCancel: {
             model.pendingSpeakerOverride = nil
           }

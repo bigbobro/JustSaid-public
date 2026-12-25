@@ -195,7 +195,7 @@ extension LocalModelsSettingsCard {
           // 档案在「声纹管理」里，删模型不动档案。
           modelRow(
             title: "声纹模型",
-            help: "实验功能，只在本机识别，结果可能有误。登记和档案在「声纹管理」。",
+            help: "实验功能，只在本机识别，结果可能有误。登记和档案在「名册 › 人」。",
             capabilityID: LocalModelKnownIDs.voiceprint,
             identifier: "settings.models.voiceprint",
             removalLead: "已登记的声音会保留。"

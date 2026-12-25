@@ -36,9 +36,9 @@ extension Notification.Name {
 @MainActor
 func observeVoiceprintNames() async {
   guard VoiceprintMode.current.includesSelf else { return }
-  let changes = NotificationCenter.default.notifications(named: VoiceprintStore.didChange)
+  let changes = VoiceprintStore.nameChanges()
   func refresh() async {
-    let names = (try? await VoiceprintMode.current.displayNames(VoiceprintStore.shared.snapshot())) ?? [:]
+    let names = (try? await VoiceprintStore.shared.displayNames()) ?? [:]
     guard !Task.isCancelled else { return }
     MeetingPaths.setProfileNameResolver { names[$0] }
     NotificationCenter.default.post(name: .voiceprintDisplayChanged, object: nil)
@@ -57,13 +57,25 @@ struct VoiceprintManagementView: View {
   @State private var displayNames: [UUID: String] = [:]
   @State private var removal: VoiceprintProfile?
   @State private var clear = false
+  @State private var pending = false
+  @State private var retrying = false
+  @State private var retryFailed = false
   @State private var damaged = false
   @State private var notice: String?
   @State private var busy = false
 
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-      if damaged {
+      if pending {
+        MergeRecoveryNotice(identifier: "voiceprint.pending", retrying: retrying, failed: retryFailed) {
+          retrying = true
+          Task {
+            await refresh()
+            retryFailed = pending
+            retrying = false
+          }
+        }
+      } else if damaged {
         VoiceprintRepairPrompt { clear = true }
       } else if !profiles.isEmpty {
         HStack {
@@ -75,6 +87,8 @@ struct VoiceprintManagementView: View {
       ForEach(profiles) { profile in
         VoiceProfileRow(profile: profile, displayName: displayNames[profile.id] ?? profile.nickname, edit: { change in
           perform { try await store.edit(profile.id, change) }
+        }, rename: { name in
+          perform { try await store.rename(profile.id, to: name) }
         }, forget: { removal = profile })
       }
       #if DEBUG
@@ -88,7 +102,7 @@ struct VoiceprintManagementView: View {
     }
     .disabled(busy)
     .task {
-      let changes = NotificationCenter.default.notifications(named: VoiceprintStore.didChange)
+      let changes = VoiceprintStore.nameChanges()
       await refresh()
       for await _ in changes { await refresh() }
     }
@@ -135,13 +149,20 @@ struct VoiceprintManagementView: View {
 
   private func refresh() async {
     do {
-      let snapshot = try await store.snapshot()
-      displayNames = snapshot.displayNames
+      let snapshot = try await store.namedSnapshot()
+      displayNames = try await store.displayNames()
       profiles = snapshot.profiles.sorted {
         $0.isSelf == $1.isSelf ? $0.registered > $1.registered : $0.isSelf
       }
       damaged = false
+      pending = false
+      retryFailed = false
+    } catch is RosterStore.RecoveryRequired {
+      pending = true
+      profiles = []
+      damaged = false
     } catch {
+      pending = false
       profiles = []
       damaged = true
     }
@@ -154,6 +175,7 @@ struct VoiceprintManagementView: View {
       defer { busy = false }
       notice = nil
       do { try await action() }
+      catch is RosterStore.RecoveryRequired { pending = true }
       catch VoiceprintStore.Error.insufficient { notice = "请先补录声音。" }
       catch { notice = deleting ? "删除未完成，重试" : "操作未完成，请重试。" }
       await refresh()
@@ -179,6 +201,7 @@ private struct VoiceProfileRow: View {
   let profile: VoiceprintProfile
   let displayName: String
   let edit: (VoiceprintStore.Edit) -> Void
+  let rename: (String) -> Void
   let forget: () -> Void
   @State private var draft = ""
 
@@ -193,7 +216,7 @@ private struct VoiceProfileRow: View {
             .onChange(of: profile.nickname, initial: true) { _, value in draft = value }
             .onSubmit {
               let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-              if !name.isEmpty { edit(.nickname(name)) } else { draft = profile.nickname }
+              if !name.isEmpty { rename(name) } else { draft = profile.nickname }
             }
         }
         Button(profile.enabled ? "暂停识别" : "恢复识别") { edit(.enabled(!profile.enabled)) }

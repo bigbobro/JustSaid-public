@@ -583,6 +583,17 @@ public final class MeetingLibraryModel: ObservableObject {
     if reloadTask != nil { reload() }
   }
 
+  /// 外面请 App 补好一场：只换这一行。不动筛选，和 `follow` 不同。
+  func apply(_ fill: MeetingTagFill) {
+    if !meetings.isEmpty {
+      meetings = fill.apply(to: meetings)
+      queueSnapshotCache = nil
+      tagDirectory.replaceMeetings(meetings)
+      onSnapshotApplied?(meetings)
+    }
+    if reloadTask != nil { reload() }
+  }
+
   weak var readingMemory: MeetingPageMemory?
   @Published public internal(set) var isExporting = false
   @Published public internal(set) var exportProgressText: String?
@@ -603,6 +614,8 @@ public final class MeetingLibraryModel: ObservableObject {
       if oldValue != tab {
         cancelTranscriptBatch()
         if tab != .transcript { clearSpeakerReview() }
+        // 导入落地是从别的会跳过来的，那边点的页签不算数。
+        if pendingFocus != nil, !opensLandedImport { pickedTabWhileOpening = true }
         HangSentinel.shared.note("tab:\(tab.rawValue)")
       }
     }
@@ -773,6 +786,9 @@ public final class MeetingLibraryModel: ObservableObject {
   /// 当前设置里的默认方式与云端就绪(视图从环境同步进来,验证直接赋值)。
   @Published public var transcriptionSettings = PostMeetingTranscriptionSettings()
   /// 待确认的转写动作:确认框作用于打开时的这场会与这个动作。
+  @Published var localPrompt: LocalTranscriptionPrompt?
+  @Published var localPromptError: String?
+  var loadingLocalPrompt = false
   @Published var pendingTranscriptionConfirmation: PendingTranscriptionConfirmation?
   private let artifactLoader: MeetingArtifactSnapshotLoader
   let exportService: MeetingLibraryExportService
@@ -815,7 +831,11 @@ public final class MeetingLibraryModel: ObservableObject {
   /// 落地后要跳时，等列表读到新会再翻页：每翻一次加一，首页和会议库各自打开那场会议页。
   @Published private(set) var importLandings = 0
   private var opensLandedImport = false
-  private var pendingFocus: URL?
+  private var pendingFocus: URL? {
+    didSet { pickedTabWhileOpening = false }
+  }
+  /// 要打开的那场还在等列表读完，人已经点过页签：落到那场时不再换页签。
+  private var pickedTabWhileOpening = false
   /// 完整重扫确认原场已消失时，让会议页按原路退回。列表仍按原来的规则兜底选中。
   private(set) var missingSelectionID: String?
   /// 待办来源或词典「最近」的转写定位。必须在 `select` 清掉跳转请求之后再消费。
@@ -981,7 +1001,7 @@ public final class MeetingLibraryModel: ObservableObject {
       {
         if item.id != identity {
           refreshTranscriptReview(item, previous: previous, refreshList: true)
-        } else if item.isImportedRecording, item.transcriptSource == .localOffline,
+        } else if item.transcriptSource == .localOffline,
           !postMeetingTasks.isRunning(directory: item.paths.directory),
           let task = postMeetingTasks.snapshot(forIdentity: identity), task.kind == .fullPostMeeting,
           case .finished = task.stage
@@ -1113,7 +1133,7 @@ public final class MeetingLibraryModel: ObservableObject {
     else { throw TranscriptEditError.unavailable }
     if postMeetingTasks.isRunning(directory: item.paths.directory) {
       // 本机稿已发布，留下的认名和标题任务不再换稿。仍按下方指纹校验每次编辑。
-      guard item.isImportedRecording, item.transcriptSource == .localOffline,
+      guard item.transcriptSource == .localOffline,
         case .finished = postMeetingStage(for: item)
       else { throw TranscriptEditError.unavailable }
     }
@@ -1132,8 +1152,14 @@ public final class MeetingLibraryModel: ObservableObject {
     snapshot.transcript.metadata = metadata
     if namingChanged {
       let latest = try? meetingStore.readNamedTranscript(at: item.paths)
-      snapshot.transcript.referenceNames = latest?.metadata.id == item.meetingID
-        && latest?.transcriptFingerprint == item.transcriptFingerprint ? latest?.referenceNames ?? [:] : [:]
+      let isCurrent = latest?.metadata.id == item.meetingID
+        && latest?.transcriptFingerprint == item.transcriptFingerprint
+      snapshot.transcript.referenceNames = isCurrent ? latest?.referenceNames ?? [:] : [:]
+      snapshot.transcript.selfLabels = isCurrent ? latest?.selfLabels ?? [] : []
+      snapshot.transcript.modelLabelsByLine = isCurrent ? latest?.modelLabelsByLine ?? [:] : [:]
+      snapshot.transcript.selfQuestion = isCurrent ? latest?.selfQuestion : nil
+      snapshot.transcript.pickedLabels = isCurrent ? latest?.pickedLabels ?? [:] : [:]
+      snapshot.transcript.recognizedSpeakers = isCurrent ? latest?.recognizedSpeakers ?? [:] : [:]
     }
     artifactCache[item.id] = snapshot
   }
@@ -1307,13 +1333,14 @@ public final class MeetingLibraryModel: ObservableObject {
     isReloading = false
 
     if let pendingFocus {
+      let keepsTab = pickedTabWhileOpening
       self.pendingFocus = nil
-      select(pendingFocus.standardizedFileURL.path)
+      open(pendingFocus.standardizedFileURL.path, keepsTab: keepsTab)
       // 要打开的那场不在了，下面会换成别的会：「去认名」不带过去。
       if selectedItem == nil { readingMemory?.opensSpeakerReview = false }
       // 又开了一张导入表单或确认框时不翻页，免得把它一起关掉。
       if opensLandedImport, selectedItem != nil, pendingImportSheet == nil, pendingDeletion == nil,
-        pendingMinutesGeneration == nil, pendingTranscriptionConfirmation == nil
+        pendingMinutesGeneration == nil, pendingTranscriptionConfirmation == nil, localPrompt == nil
       {
         importLandings += 1
       }
@@ -1364,8 +1391,10 @@ public final class MeetingLibraryModel: ObservableObject {
   }
 
   /// 在录/在精转的会议不许删:录音进行中删除等于拔硬盘,精转进行中删除会留下野任务。
+  /// 本机转写的状态不写进会议资料，单独问；还在排队的可以删。
   func isDeletable(_ item: MeetingLibraryItem) -> Bool {
-    item.status != .recording && item.status != .processing
+    if case .running? = localOfflineProgress(for: item) { return false }
+    return item.status != .recording && item.status != .processing
   }
 
   /// item 由对话框 presenting 按值传入,不回读 pendingDeletion——关框动作先于本
@@ -1412,6 +1441,7 @@ public final class MeetingLibraryModel: ObservableObject {
       deletionFailure = nil
       if selectedID == item.id {
         willChangeSelection()
+        resetMeetingState()
         selectedID = adjacentSelectionID
         didDeleteSelectedItem = true
       }
@@ -1425,6 +1455,8 @@ public final class MeetingLibraryModel: ObservableObject {
       pendingFocus = URL(fileURLWithPath: adjacentSelectionID)
     }
     reload()
+    // 相邻那场还没人看过，没有要恢复的核对现场。
+    if didDeleteSelectedItem { suspendedTranscriptReview = nil }
   }
 
   /// 生效滤镜:选中 lane 的计数掉到 0(任务跑完/会议删除)即回落「全部」,
@@ -1548,16 +1580,32 @@ public final class MeetingLibraryModel: ObservableObject {
   }
 
   public func select(_ id: String?) {
-    clearSpeakerReview()
-    suspendedTranscriptReview = nil
+    // 人已经自己选了一场，列表读完不再拉去原来要打开的那场。
+    pendingFocus = nil
+    opensLandedImport = false
+    // 恢复的页签是上次那场的，不带到别的会。
+    if id != selectedID { pendingRestoredTab = nil }
+    resetMeetingState()
     selectedID = id
-    if pendingTranscriptJump?.directoryPath != id {
+    land(onMeeting: id, keepsTab: false)
+  }
+
+  /// 列表读完，落到要打开的那场。页面可能已经画着它，人也可能动过了：同一场就不清它的状态。
+  private func open(_ id: String, keepsTab: Bool) {
+    if selectedID != id { resetMeetingState() }
+    selectedID = id
+    if keepsTab, tab != .transcript {
+      // 人已经去看别的页签，不再拉回来源那句。
       pendingTranscriptJump = nil
+      pendingTranscriptAtTop = nil
       sourceJumpFailure = nil
     }
-    if pendingTranscriptAtTop != id {
-      pendingTranscriptAtTop = nil
-    }
+    land(onMeeting: id, keepsTab: keepsTab)
+  }
+
+  /// 换会时清掉上一场的阅读和编辑状态。
+  private func resetMeetingState() {
+    clearSpeakerReview()
     snapshotID = nil
     minutesRevisionID = nil
     minutesVariant = .chinese
@@ -1573,28 +1621,36 @@ public final class MeetingLibraryModel: ObservableObject {
     cancelTranscriptBatch()
     transcriptJumpRequest = nil
     returnTrail = nil
+  }
+
+  private func land(onMeeting id: String?, keepsTab: Bool) {
+    if pendingTranscriptJump?.directoryPath != id {
+      pendingTranscriptJump = nil
+      sourceJumpFailure = nil
+    }
+    if pendingTranscriptAtTop != id {
+      pendingTranscriptAtTop = nil
+    }
     guard let item = meetings.first(where: { $0.id == id }) else { return }
     // 默认落签只依赖 reload 已经预读的轻量文件事实；完整正文继续在后台加载。
     // 会话恢复的页签优先:它是用户上次停的地方,不该被「这场会该落在哪一签」盖掉。
-    if let restored = pendingRestoredTab {
-      pendingRestoredTab = nil
-      land(on: restored)
-    } else {
-      land(on: preferredLandingTab(for: item))
-    }
-    if let id, pendingTranscriptAtTop == id {
-      tab = .transcript
+    let restored = pendingRestoredTab
+    pendingRestoredTab = nil
+    if !keepsTab {
+      land(on: restored ?? preferredLandingTab(for: item))
+      if let id, pendingTranscriptAtTop == id {
+        tab = .transcript
+      }
     }
     if item.hasEnglishMinutes, !item.hasChineseMinutes {
       minutesVariant = .english
-    } else {
-      minutesVariant = .chinese
     }
     openVoiceprintReview(item)
     scheduleArtifactLoad(for: item)
     // 英文版局部失败:同一场同一失败首次选中时落到这场会·正式纪要·EN,否则提示条藏在
     // 没打开的看法里等于静默吞掉(D2/R2);后续选中不再强拉,新失败(以 failedAt 区分)再提示一次。
-    if let failure = item.englishMinutesPartialFailure {
+    // 人自己点过页签就这次不拉，留到下次选中。
+    if !keepsTab, let failure = item.englishMinutesPartialFailure {
       let navigationKey = EnglishFailureNavigationKey(
         meetingID: item.id,
         detail: failure.detail,

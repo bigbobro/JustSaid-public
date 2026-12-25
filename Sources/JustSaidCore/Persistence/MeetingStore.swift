@@ -69,7 +69,7 @@ public struct PostMeetingRecoveryCandidate: Sendable {
 }
 
 public struct PostMeetingRecoveryRun: Equatable, Sendable {
-  private let meetingID: UUID
+  let meetingID: UUID
   private let generation: Int?
 
   public init(_ metadata: MeetingMetadata) {
@@ -124,6 +124,8 @@ public struct MeetingPaths: Sendable {
   public let directory: URL
 
   public var metadata: URL { directory.appendingPathComponent("meeting.json") }
+  /// 这一路的录音。两路都从会议 0 秒开始，同一句话要到它来的那一路去取。
+  package func audio(of source: AudioSource) -> URL { source == .me ? microphoneAudio : systemAudio }
   public var systemAudio: URL { directory.appendingPathComponent("system.m4a") }
   public var microphoneAudio: URL { directory.appendingPathComponent("mic.m4a") }
   public var liveSpeakers: URL { directory.appendingPathComponent("speakers-live.json") }
@@ -170,8 +172,17 @@ public struct MeetingRecord: Sendable {
 public struct MeetingTranscriptSnapshot: Sendable {
   package var localSuggestions: SpeakerSuggestionsSidecar?
   package var localNamesUnavailable = false
-  var modelLabelsByLine: [String: String] = [:]
+  /// 发给模型的说话人，和原文不同的才有：匿名编号，和属于「我」的句子。
+  package var modelLabelsByLine: [String: String] = [:]
+  /// 库里找得到依据、可以当「我」发出去的句子。和上面分开算，出站时拿来核对。
+  var recordedLinesOfMe: Set<String> = []
   package var referenceNames: [String: String] = [:]
+  /// 用户点过「这是我」的编号。自动写上的「我」不在里面。
+  package var selfLabels: Set<String> = []
+  /// 要问「是你吗」的编号，用户还没回答。
+  package var selfQuestion: String?
+  /// 编号到从名册选的人。
+  package var pickedLabels: [String: UUID] = [:]
   package var recognizedSpeakers: [String: [RecognizedSpeaker]] = [:]
   public var metadata: MeetingMetadata
   public let transcript: String?
@@ -184,7 +195,9 @@ public struct MeetingTranscriptSnapshot: Sendable {
   }
 
   public var verifiedSource: VerifiedTranscriptSource {
-    guard transcript != nil else { return .noTranscript }
+    guard transcript != nil else {
+      return metadata.transcriptSource == nil && transcriptFingerprint == nil ? .noTranscript : .uncertain
+    }
     guard let source = metadata.transcriptSource, let transcriptFingerprint,
       source.transcriptFingerprint == transcriptFingerprint
     else { return .uncertain }
@@ -252,9 +265,9 @@ extension MinutesInputFreshness {
   }
 }
 
-/// 各份纪要生成时排除的是哪几句。nil = 不判断：没有记录、纪要被改过，或转写已经换了。
-/// 和 `MinutesFreshnessSnapshot` 分开放：那边一有提示，昵称和会议包就按旧稿处理，改排除不该连带它们。
-package struct MinutesExclusionSnapshot: Equatable, Sendable {
+/// 各份纪要生成时用的是哪几句（排除的，或当「我」发的）。nil = 不判断：没有记录、纪要被改过，或转写已经换了。
+/// 和 `MinutesFreshnessSnapshot` 分开放：那边一有提示，昵称和会议包就按旧稿处理，改排除、改「我」不该连带它们。
+package struct MinutesLinesSnapshot: Equatable, Sendable {
   package let displayedChinese: String?
   package let english: String?
   package let onePager: String?
@@ -269,34 +282,71 @@ public struct MeetingDetailSnapshot: Sendable {
       let (old, new) = (oldValue.metadata, transcript.metadata)
       if old.excludedRanges != new.excludedRanges || old.excludedSpeakers != new.excludedSpeakers
         || oldValue.transcriptFingerprint != transcript.transcriptFingerprint
+        || oldValue.modelLabelsByLine != transcript.modelLabelsByLine
       {
         excludedLines = currentExcludedLines()
+        selfLines = currentSelfLines()
       }
     }
   }
   public var minutesFreshness: MinutesFreshnessSnapshot
-  private let minutesExclusions: MinutesExclusionSnapshot
+  private let minutesExclusions: MinutesLinesSnapshot
+  private let minutesSelfLines: MinutesLinesSnapshot
   /// 现在排除的是哪几句。没有一份纪要要比时不算。
   private var excludedLines: String?
+  /// 现在当「我」发的是哪几句，同上。
+  private var selfLines: String?
+  /// 最近一次换稿时，旧稿里排除了几个人。
+  private let speakersExcludedBefore: Int
 
   init(
     artifacts: MeetingArtifacts, transcript: MeetingTranscriptSnapshot,
-    minutesFreshness: MinutesFreshnessSnapshot, minutesExclusions: MinutesExclusionSnapshot
+    minutesFreshness: MinutesFreshnessSnapshot, minutesExclusions: MinutesLinesSnapshot,
+    minutesSelfLines: MinutesLinesSnapshot, speakersExcludedBefore: Int
   ) {
     self.artifacts = artifacts
     self.transcript = transcript
     self.minutesFreshness = minutesFreshness
     self.minutesExclusions = minutesExclusions
+    self.minutesSelfLines = minutesSelfLines
+    self.speakersExcludedBefore = speakersExcludedBefore
     excludedLines = currentExcludedLines()
+    selfLines = currentSelfLines()
+  }
+
+  /// 换稿清掉了几个人的排除，还要重新排除。已经重新排除过一个，或者照这份新稿出过纪要，就不再提。
+  package var speakersToExcludeAgain: Int {
+    let metadata = transcript.metadata
+    guard let current = transcript.transcriptFingerprint, (metadata.excludedSpeakers ?? []).isEmpty,
+      !(metadata.minutesInputFingerprints ?? [:]).values.contains(where: { $0.transcript == current })
+    else { return 0 }
+    return speakersExcludedBefore
   }
 
   /// 会后存进一条补充记录时只换这一样，别的都不重读。
   package mutating func replaceNotes(_ notes: String?) { artifacts.notes = notes }
 
   /// 这份纪要写好以后，排除的句子变了。
-  package func exclusionsChanged(since minutes: KeyPath<MinutesExclusionSnapshot, String?>) -> Bool {
+  package func exclusionsChanged(since minutes: KeyPath<MinutesLinesSnapshot, String?>) -> Bool {
     guard let used = minutesExclusions[keyPath: minutes], let excludedLines else { return false }
     return used != excludedLines
+  }
+
+  /// 这份纪要写好以后，当「我」的句子变了。排除也会让它变，先看 `exclusionsChanged`。
+  package func selfChanged(since minutes: KeyPath<MinutesLinesSnapshot, String?>) -> Bool {
+    guard let used = minutesSelfLines[keyPath: minutes], let selfLines else { return false }
+    return used != selfLines
+  }
+
+  /// 几个人用一个麦克风的本机稿，还没有一句算「我」。以前自动写上的不算，它不会发给模型。
+  package var needsSelfMarked: Bool {
+    transcript.metadata.distrustsLiveOwnership && transcript.verifiedSource == .localOffline
+      && !transcript.localNamesUnavailable && ExclusionPolicy.none.selfLines(in: transcript).isEmpty
+  }
+
+  private func currentSelfLines() -> String? {
+    guard !minutesSelfLines.isEmpty, transcript.transcript != nil, !transcript.localNamesUnavailable else { return nil }
+    return ExclusionPolicy(metadata: transcript.metadata).selfLinesFingerprint(in: transcript)
   }
 
   private func currentExcludedLines() -> String? {
@@ -722,9 +772,6 @@ public final class MeetingStore: @unchecked Sendable {
         continue
       }
       guard !active.contains(record.paths.directory.standardizedFileURL) else { continue }
-      // 本机导入由协调者区分运行中和仅排队，不能先按云端孤儿结算。
-      if record.metadata.importedRecording == true, record.metadata.localOfflinePending != nil,
-        record.metadata.status == .processing { continue }
       let openSleepPause = record.metadata.sleepPauses?.last(where: { $0.resumedAt == nil })
       let fallbackEnd = openSleepPause?.sleptAt ?? lastWriteDate(in: record.paths)
       let saved = try? mutateMetadata(at: record.paths) {
@@ -778,6 +825,7 @@ public final class MeetingStore: @unchecked Sendable {
         if voiceprintReviews()[confirmedID.uuidString] != nil {
           try? editVoiceprintReviews { $0[confirmedID.uuidString] = nil }
         }
+        try? LocalTranscriptionLedger().forget(confirmedID)
       }
     }
   }
@@ -834,14 +882,18 @@ public final class MeetingStore: @unchecked Sendable {
 
   public func write(_ metadata: MeetingMetadata, to paths: MeetingPaths) throws {
     try synchronized {
-      let encoder = JSONEncoder()
-      encoder.dateEncodingStrategy = .iso8601
-      encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-      let data = try encoder.encode(metadata)
+      let data = try Self.encode(metadata)
       // 内容没变就不写：修改时间变新，同步时会盖掉另一台电脑真正改过的那份。
       guard (try? Data(contentsOf: paths.metadata)) != data else { return }
       try data.write(to: paths.metadata, options: .atomic)
     }
+  }
+
+  private static func encode(_ metadata: MeetingMetadata) throws -> Data {
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+    return try encoder.encode(metadata)
   }
 
   public func read(from paths: MeetingPaths) throws -> MeetingMetadata {
@@ -884,30 +936,22 @@ public final class MeetingStore: @unchecked Sendable {
     try minutesInput(for: artifact, at: paths).freshness
   }
 
-  /// `excludedLines` 只在这份纪要依据的就是当前转写时给出。
+  /// 后两样只在这份纪要依据的就是当前转写时给出。
   private func minutesInput(for artifact: MinutesArtifact, at paths: MeetingPaths) throws
-    -> (freshness: MinutesInputFreshness, excludedLines: String?)
+    -> (freshness: MinutesInputFreshness, excludedLines: String?, selfLines: String?)
   {
     try synchronized {
       let metadata = try read(from: paths)
       guard let transcript = try? Data(contentsOf: paths.transcript), !transcript.isEmpty else {
-        return (.unmarked, nil)
-      }
-      func textArtifact(_ url: URL) -> (url: URL, data: Data)? {
-        guard let data = try? Data(contentsOf: url),
-          let text = String(data: data, encoding: .utf8),
-          !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-          url != paths.minutes || !MinutesHistoryWriter.isQuickDraftPlaceholder(text)
-        else { return nil }
-        return (url, data)
+        return (.unmarked, nil, nil)
       }
       let minutes: (url: URL, data: Data)?
       switch artifact {
-      case .chinese: minutes = textArtifact(paths.minutes)
-      case .chineseFull: minutes = textArtifact(paths.minutesFull)
-      case .english: minutes = textArtifact(paths.minutesEnglish)
+      case .chinese: minutes = formalMinutes(paths.minutes, at: paths)
+      case .chineseFull: minutes = formalMinutes(paths.minutesFull, at: paths)
+      case .english: minutes = formalMinutes(paths.minutesEnglish, at: paths)
       case .displayedChinese:
-        minutes = textArtifact(paths.minutesFull) ?? textArtifact(paths.minutes)
+        minutes = formalMinutes(paths.minutesFull, at: paths) ?? formalMinutes(paths.minutes, at: paths)
       case .exportedChinese:
         minutes = MeetingPackageExporter.activeChineseMinutes(at: paths, fileManager: fileManager)
       case .onePager:
@@ -916,20 +960,39 @@ public final class MeetingStore: @unchecked Sendable {
         {
           minutes = (paths.minutesStructured, data)
         } else {
-          minutes = textArtifact(paths.minutesFull) ?? textArtifact(paths.minutes)
+          minutes = formalMinutes(paths.minutesFull, at: paths) ?? formalMinutes(paths.minutes, at: paths)
         }
       }
-      guard let minutes else { return (.unmarked, nil) }
-      if let fingerprint = metadata.minutesInputFingerprints?[minutes.url.lastPathComponent],
-        fingerprint.artifact == MinutesFingerprint.hex(of: minutes.data)
-      {
-        return fingerprint.transcript == MinutesFingerprint.hex(of: transcript)
-          ? (.current, fingerprint.excludedLines) : (.stale, nil)
-      }
-      return TranscriptHistoryWriter.hasReplacedTranscript(
-        at: paths, transcriptData: transcript, requirePreviousTranscript: true)
-        ? (.possiblyStale, nil) : (.unmarked, nil)
+      guard let minutes else { return (.unmarked, nil, nil) }
+      return minutesInput(
+        of: minutes, transcriptFingerprint: MinutesFingerprint.hex(of: transcript), metadata: metadata, at: paths)
     }
+  }
+
+  /// 一份正式纪要。空的、会中速记拼的占位稿都不算。
+  func formalMinutes(_ url: URL, at paths: MeetingPaths) -> (url: URL, data: Data)? {
+    guard let data = try? Data(contentsOf: url),
+      let text = String(data: data, encoding: .utf8),
+      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      url != paths.minutes || !MinutesHistoryWriter.isQuickDraftPlaceholder(text)
+    else { return nil }
+    return (url, data)
+  }
+
+  /// 核对的就是传进来的这份内容，不再另开文件。
+  func minutesInput(
+    of minutes: (url: URL, data: Data), transcriptFingerprint: String, metadata: MeetingMetadata,
+    at paths: MeetingPaths
+  ) -> (freshness: MinutesInputFreshness, excludedLines: String?, selfLines: String?) {
+    if let fingerprint = metadata.minutesInputFingerprints?[minutes.url.lastPathComponent],
+      fingerprint.artifact == MinutesFingerprint.hex(of: minutes.data)
+    {
+      return fingerprint.transcript == transcriptFingerprint
+        ? (.current, fingerprint.excludedLines, fingerprint.selfLines) : (.stale, nil, nil)
+    }
+    return TranscriptHistoryWriter.hasReplacedTranscript(
+      at: paths, transcriptFingerprint: transcriptFingerprint, requirePreviousTranscript: true)
+      ? (.possiblyStale, nil, nil) : (.unmarked, nil, nil)
   }
 
   /// 会中问答可引用的往期纪要(local-voiceprint-naming 票 01):`minutes.md` 带「未注入署名」标记,
@@ -954,8 +1017,10 @@ public final class MeetingStore: @unchecked Sendable {
   public func readDetailSnapshot(at paths: MeetingPaths) throws -> MeetingDetailSnapshot {
     try synchronized {
       let transcript = try readNamedTranscript(at: paths)
-      func input(_ artifact: MinutesArtifact) -> (freshness: MinutesInputFreshness, excludedLines: String?) {
-        (try? minutesInput(for: artifact, at: paths)) ?? (.unmarked, nil)
+      func input(_ artifact: MinutesArtifact)
+        -> (freshness: MinutesInputFreshness, excludedLines: String?, selfLines: String?)
+      {
+        (try? minutesInput(for: artifact, at: paths)) ?? (.unmarked, nil, nil)
       }
       let (chinese, english, onePager) = (input(.displayedChinese), input(.english), input(.onePager))
       return MeetingDetailSnapshot(
@@ -964,9 +1029,14 @@ public final class MeetingStore: @unchecked Sendable {
         minutesFreshness: MinutesFreshnessSnapshot(
           displayedChinese: chinese.freshness, english: english.freshness,
           onePager: onePager.freshness, exportedChinese: input(.exportedChinese).freshness),
-        minutesExclusions: MinutesExclusionSnapshot(
+        minutesExclusions: MinutesLinesSnapshot(
           displayedChinese: chinese.excludedLines, english: english.excludedLines,
-          onePager: onePager.excludedLines))
+          onePager: onePager.excludedLines),
+        minutesSelfLines: MinutesLinesSnapshot(
+          displayedChinese: chinese.selfLines, english: english.selfLines, onePager: onePager.selfLines),
+        speakersExcludedBefore: transcript.transcriptFingerprint.map {
+          TranscriptHistoryWriter.speakersExcludedBeforeReplacement(at: paths, current: $0)
+        } ?? 0)
     }
   }
 
@@ -1037,14 +1107,41 @@ public final class MeetingStore: @unchecked Sendable {
     _ name: String?,
     for speakerLabel: String,
     at paths: MeetingPaths,
-    expectedTranscriptFingerprint: String? = nil
+    expectedTranscriptFingerprint: String? = nil,
+    person: UUID? = nil
   ) throws -> MeetingMetadata {
     try updateLocalNames(at: paths, expected: expectedTranscriptFingerprint) {
       let label = speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !label.isEmpty else { return }
-      $0.names[label] = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      // 采纳本人会写本人绑定；之后手填或清空就是改主意，绑定一并撤掉。
-      $0.selfBindings[label] = nil
+      $0.setName(name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", for: label, person: person)
+      // 标过「我」以后又手填或清空，就是改主意，标记一并撤掉。
+      $0.unmarkSelf(label)
+    }
+  }
+
+  /// 「这是我」和「不是我」。只认本机稿里的编号，只存在这份稿子的本机昵称里，不碰登记过的声音。
+  @discardableResult
+  package func setSpeakerIsMe(
+    _ isMe: Bool, for label: String, at paths: MeetingPaths, meetingID: UUID, expectedTranscriptFingerprint: String
+  ) throws -> MeetingMetadata {
+    try synchronized {
+      let raw = try readTranscriptSnapshot(at: paths)
+      guard raw.metadata.id == meetingID, raw.transcriptFingerprint == expectedTranscriptFingerprint,
+        raw.verifiedSource == .localOffline, TranscriptSpeakerNaming.isNumbered(label)
+      else { throw MeetingStoreError.transcriptChanged }
+      let lines = TranscriptSpeakerNaming.rows(in: raw.transcript ?? "").compactMap { row -> String? in
+        if case .speech(let line) = row, line.originalSpeaker == label { return line.overrideKey }
+        return nil
+      }
+      guard !lines.isEmpty else { throw MeetingStoreError.transcriptChanged }
+      return try updateLocalNames(at: paths, expected: expectedTranscriptFingerprint, meetingID: meetingID) {
+        if isMe {
+          $0.markSelf(label)
+        } else {
+          guard $0.isMe(label) || $0.selfQuestion == label else { throw MeetingStoreError.transcriptChanged }
+          $0.markNotSelf(label, lines: lines)
+        }
+      }
     }
   }
 
@@ -1116,13 +1213,15 @@ public final class MeetingStore: @unchecked Sendable {
     forSegment key: String,
     selectedLabel: Bool = false,
     at paths: MeetingPaths,
-    expectedTranscriptFingerprint: String? = nil
+    expectedTranscriptFingerprint: String? = nil,
+    person: UUID? = nil
   ) throws -> MeetingMetadata {
     try updateLocalNames(at: paths, expected: expectedTranscriptFingerprint) {
       let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !key.isEmpty else { return }
       let value = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      $0.corrections[key] = value.isEmpty ? .cleared : (selectedLabel ? .label(value) : .text(value))
+      $0.setCorrection(
+        value.isEmpty ? .cleared : (selectedLabel ? .label(value) : .text(value)), for: key, person: person)
     }
   }
 
@@ -2041,6 +2140,8 @@ public final class MeetingStore: @unchecked Sendable {
     partialURL: URL,
     inputTranscriptFingerprint: String? = nil,
     inputExcludedLines: String? = nil,
+    inputExclusionRules: String? = nil,
+    inputSelfLines: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
@@ -2054,7 +2155,7 @@ public final class MeetingStore: @unchecked Sendable {
       try recordMinutesInputs(
         content: content, target: paths.minutesEnglish,
         transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
-        metadata: metadata, at: paths)
+        exclusionRules: inputExclusionRules, selfLines: inputSelfLines, metadata: metadata, at: paths)
       try? fileManager.removeItem(at: partialURL)
     }
   }
@@ -2068,6 +2169,8 @@ public final class MeetingStore: @unchecked Sendable {
     document: MeetingMinutesDocument?,
     inputTranscriptFingerprint: String? = nil,
     inputExcludedLines: String? = nil,
+    inputExclusionRules: String? = nil,
+    inputSelfLines: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
     now: Date = Date()
@@ -2102,7 +2205,7 @@ public final class MeetingStore: @unchecked Sendable {
       try recordMinutesInputs(
         content: content, target: paths.minutes, structuredSidecar: structuredSidecar,
         transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
-        metadata: metadata, at: paths)
+        exclusionRules: inputExclusionRules, selfLines: inputSelfLines, metadata: metadata, at: paths)
     }
   }
 
@@ -2150,6 +2253,8 @@ public final class MeetingStore: @unchecked Sendable {
     document: MeetingMinutesDocument?,
     inputTranscriptFingerprint: String? = nil,
     inputExcludedLines: String? = nil,
+    inputExclusionRules: String? = nil,
+    inputSelfLines: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
@@ -2176,13 +2281,14 @@ public final class MeetingStore: @unchecked Sendable {
       try recordMinutesInputs(
         content: content, target: paths.minutes, structuredSidecar: structuredSidecar,
         transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
-        metadata: metadata, at: paths)
+        exclusionRules: inputExclusionRules, selfLines: inputSelfLines, metadata: metadata, at: paths)
     }
   }
 
   private func recordMinutesInputs(
     content: String, target: URL, structuredSidecar: Data? = nil,
-    transcriptFingerprint: String?, excludedLines: String?, metadata: MeetingMetadata, at paths: MeetingPaths
+    transcriptFingerprint: String?, excludedLines: String?, exclusionRules: String?, selfLines: String?,
+    metadata: MeetingMetadata, at paths: MeetingPaths
   ) throws {
     var updated = metadata
     // 写纪要的路径都经过这里：有纪要可看了，上次为什么没成就不再说。
@@ -2193,7 +2299,7 @@ public final class MeetingStore: @unchecked Sendable {
       inputs[url.lastPathComponent] = transcriptFingerprint.map {
         MinutesInputFingerprint(
           transcript: $0, artifact: MinutesFingerprint.hex(of: data), speakerNamesWithheld: true,
-          excludedLines: excludedLines)
+          excludedLines: excludedLines, exclusionRules: exclusionRules, selfLines: selfLines)
       }
     }
     record(Data(content.utf8), for: target)
@@ -2308,6 +2414,24 @@ public final class MeetingStore: @unchecked Sendable {
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
+    try publishTranscript(content, source: source, at: paths, ifCurrentRecovery: expected, local: nil)
+  }
+
+  /// 本机换稿多做的两件事。启动时要能认出停在哪一步，所以一律先归档，meeting.json 只写一次。
+  struct LocalReplacement {
+    /// 归档以后、写 meeting.json 以前，把账本要记的四样交出来。抛错就不换。
+    let willReplace: (LocalTranscriptionTask.Publishing) throws -> Void
+    /// 和新来源同一次写进 meeting.json。
+    let finish: (inout MeetingMetadata) -> Void
+  }
+
+  func publishTranscript(
+    _ content: String,
+    source: TranscriptSource?,
+    at paths: MeetingPaths,
+    ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
+    local: LocalReplacement?
+  ) throws {
     try synchronized {
       var metadata = try read(from: paths)
       try Self.requireCurrentRecovery(expected, in: metadata)
@@ -2330,14 +2454,22 @@ public final class MeetingStore: @unchecked Sendable {
         try? bindLiveCorrections(meetingID: metadata.id, fingerprint: fingerprint)
       }
       if previous == replacement {
-        guard let publication, !publication.isReplay(of: metadata.transcriptSource) else {
+        let replayed = publication?.isReplay(of: metadata.transcriptSource) == true
+        guard let publication, !replayed || local != nil else {
           bindCorrections()
           return
         }
         guard try history.readRegularIfPresent(paths.metadata) == oldMetadata,
           try history.readRegularIfPresent(paths.transcript) == previous
         else { throw MeetingStoreError.unsafeTranscriptPublicationPath }
-        metadata.transcriptSource = publication
+        if !replayed { metadata.transcriptSource = publication }
+        if let local {
+          local.finish(&metadata)
+          try local.willReplace(.init(
+            archive: nil, metadataBefore: MinutesFingerprint.hex(of: oldMetadata),
+            metadataAfter: MinutesFingerprint.hex(of: Self.encode(metadata)),
+            transcript: MinutesFingerprint.hex(of: replacement)))
+        }
         try write(metadata, to: paths)
         bindCorrections()
         return
@@ -2351,8 +2483,11 @@ public final class MeetingStore: @unchecked Sendable {
         || !(metadata.speakerChannelStats ?? [:]).isEmpty
         || !(metadata.speakerAcousticObservations ?? [:]).isEmpty
         || (metadata.excludedRanges ?? []).contains { $0.transcriptLineKeys != nil }
-      if previous != nil || hasOldAssociations || suggestions != nil {
-        try history.archive(transcript: previous, metadata: oldMetadata, suggestions: suggestions)
+      var archive: String?
+      let replaces = previous != nil || hasOldAssociations || suggestions != nil
+      if replaces || local != nil {
+        archive = try history.archive(
+          transcript: previous, metadata: oldMetadata, suggestions: suggestions, replaces: replaces)
       }
       metadata.transcriptSource = publication
       metadata.speakerNames = nil
@@ -2367,10 +2502,12 @@ public final class MeetingStore: @unchecked Sendable {
         preserved.transcriptLineKeys = nil
         return preserved
       }
-      let encoder = JSONEncoder()
-      encoder.dateEncodingStrategy = .iso8601
-      encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-      let updatedMetadata = try encoder.encode(metadata)
+      local?.finish(&metadata)
+      let updatedMetadata = try Self.encode(metadata)
+      try local?.willReplace(.init(
+        archive: archive, metadataBefore: MinutesFingerprint.hex(of: oldMetadata),
+        metadataAfter: MinutesFingerprint.hex(of: updatedMetadata),
+        transcript: MinutesFingerprint.hex(of: replacement)))
       do {
         // Recheck before each replacement. Never follow an output symlink or overwrite a
         // concurrent external edit observed after the archive was prepared.

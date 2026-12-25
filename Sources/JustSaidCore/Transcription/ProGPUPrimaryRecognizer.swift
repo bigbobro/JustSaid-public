@@ -25,7 +25,10 @@ import OSLog
 /// Pro 模式的 GPU 主识别一侧。产品里只有 `TranscribeGPUSession`;验证程序可接假的,不需要 GGUF。
 /// 约定同 `TranscribeGPUSession.run`:同步阻塞,只由持有者串行调用。
 public protocol ProGPUTranscribing: AnyObject, Sendable {
-  func run(samples: [Float], language: MeetingLanguage) throws -> TranscribeGPURunResult
+  func run(samples: [Float], language: MeetingLanguage, hotwords: [String]) throws
+    -> TranscribeGPURunResult
+  /// 装上之前问一次：这些热词里模型收得下哪些。
+  func acceptedHotwords(_ hotwords: [String]) -> [String]
 }
 
 extension TranscribeGPUSession: ProGPUTranscribing {}
@@ -149,6 +152,8 @@ public struct ProRecognizerConfiguration: Sendable {
   let recorder: ProDecodeRecorder?
   /// 验证专用:引擎不建真的 0.6B,改用这个热备;产品为 nil。
   let hotSpareOverride: (any ProHotSpareDecoding)?
+  /// 只有导入录音给。会中为空，热备 0.6B 也不用它（总长只有 512）。
+  @_spi(Verification) public var hotwords: [String] = []
 
   /// 产品入口:faultPlan 与记录器固定为 nil。
   public init(proModelURL: URL) {
@@ -251,6 +256,10 @@ struct ProRecognizerHooks: Sendable {
   private var processingFile = false
   private var stopped = false
   private var readinessValue: ProGPUReadiness?
+  /// 模型收下的热词，和按它查背词典的检查。接手前为空。
+  private var hotwords: [String] = []
+  private var echo = HotwordEcho(hotwords: [])
+  private var hotwordRetries = 0
   private let hotSpare: any ProHotSpareDecoding
   private let language: @Sendable () -> MeetingLanguage
   private let events: AsyncStream<LiveEngineEvent>.Continuation
@@ -297,6 +306,11 @@ struct ProRecognizerHooks: Sendable {
   /// 1.7B 装好接手时的读回;还没接手、没能装好为 nil。
   public var readiness: ProGPUReadiness? {
     readinessValue
+  }
+
+  /// 送了几个热词，有几段因为背词典、截断、重复或拒收改成不带热词重听。只有个数。
+  @_spi(Verification) public var hotwordUse: (count: Int, retries: Int) {
+    (hotwords.count, hotwordRetries)
   }
 
   /// 开录时调一次:把 1.7B 的加载、建会话与预热放进后台任务,立刻返回。之后的 decode 在接手前都交热备。
@@ -375,7 +389,11 @@ struct ProRecognizerHooks: Sendable {
         languageOptionValue: languageCode
       ))
     let gpuStarted = Self.uptimeNanos()
-    let outcome = Self.run(gpu, samples: samples, language: selectedLanguage)
+    var outcome = Self.run(gpu, samples: samples, language: selectedLanguage, hotwords: hotwords)
+    if !hotwords.isEmpty, needsPlainRetry(outcome), !Task.isCancelled {
+      hotwordRetries += 1
+      outcome = Self.run(gpu, samples: samples, language: selectedLanguage, hotwords: [])
+    }
     let gpuEnded = Self.uptimeNanos()
     // 文件取消触发的 ABORTED 不能再送 0.6B 重解这一段。
     if processingFile && Task.isCancelled { return "" }
@@ -418,14 +436,25 @@ struct ProRecognizerHooks: Sendable {
     }
   }
 
+  /// 带热词的这一次不能用。拒收也算：词里写着模型的控制标记时，库会整段不收。
+  private func needsPlainRetry(_ outcome: GPUOutcome) -> Bool {
+    switch outcome {
+    case .result(let result): return !result.status.isOK || echo.matches(result.text)
+    case .rejected: return true
+    case .backend: return false
+    }
+  }
+
   /// 加载任务做完回到 actor:装好就从下一段起走 GPU;失败就当场回退(事件 callIndex 0);已散会就丢掉,
   /// 会话随加载任务结束释放。
   private func finishLoading(_ outcome: LoadOutcome) {
     loader = nil
     guard !stopped else { return }
     switch outcome {
-    case .ready(let session, let readiness):
+    case .ready(let session, let readiness, let accepted):
       gpu = session
+      hotwords = accepted
+      echo = HotwordEcho(hotwords: accepted)
       readinessValue = readiness
       hooks?.ready(readiness)
       let load = String(format: "%.2f", readiness.loadSeconds)
@@ -449,7 +478,7 @@ struct ProRecognizerHooks: Sendable {
 
   /// 后台加载的结局。
   private enum LoadOutcome: Sendable {
-    case ready(any ProGPUTranscribing, ProGPUReadiness)
+    case ready(any ProGPUTranscribing, ProGPUReadiness, hotwords: [String])
     case failed(String, injected: Bool)
     /// 散会时被取消;建好的会话(如果有)随它释放。
     case cancelled
@@ -496,7 +525,8 @@ struct ProRecognizerHooks: Sendable {
         warmupSeconds: warmupSeconds,
         readyAfterSeconds: seconds(from: startedAt, to: readyAt),
         readyAtUptimeNanos: readyAt
-      ))
+      ),
+      hotwords: configuration.hotwords.isEmpty ? [] : session.acceptedHotwords(configuration.hotwords))
   }
 
   /// 用 0.1 s 噪声跑一次 GPU,把 Metal 管线的首次编译挪到接手之前,返回用时(秒)。
@@ -504,7 +534,7 @@ struct ProRecognizerHooks: Sendable {
   private static func warmUp(_ gpu: any ProGPUTranscribing) throws -> Double? {
     let started = uptimeNanos()
     do {
-      _ = try gpu.run(samples: warmupNoise(), language: .auto)
+      _ = try gpu.run(samples: warmupNoise(), language: .auto, hotwords: [])
     } catch TranscribeGPUError.inputRejected(let status) {
       logger.notice("Pro 预热没有被 GPU 接收(\(status.description, privacy: .public)),会话照用")
       return nil
@@ -608,10 +638,11 @@ struct ProRecognizerHooks: Sendable {
   private static func run(
     _ gpu: any ProGPUTranscribing,
     samples: [Float],
-    language: MeetingLanguage
+    language: MeetingLanguage,
+    hotwords: [String]
   ) -> GPUOutcome {
     do {
-      return .result(try gpu.run(samples: samples, language: language))
+      return .result(try gpu.run(samples: samples, language: language, hotwords: hotwords))
     } catch TranscribeGPUError.backend(let status) {
       return .backend(status)
     } catch TranscribeGPUError.inputRejected(let status) {

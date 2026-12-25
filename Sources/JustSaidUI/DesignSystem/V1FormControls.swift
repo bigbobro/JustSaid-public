@@ -226,6 +226,8 @@ struct V1ComboBox: View {
   let suggestions: [String]
   /// 选项右侧的一行灰字说明，例如负责人列表里「会议里说的」。
   var details: [String: String] = [:]
+  /// 选项别的叫法：搜得到，选中后给出的仍是选项本身。
+  var aliases: [String: [String]] = [:]
   var size: V1FormSize = .regular
   var homeSymbol: String? = nil
   /// 首页样式里可以不填的项：空着时写这句（如「+ 项目」），不带箭头。
@@ -239,6 +241,8 @@ struct V1ComboBox: View {
   var listsEmptyChoice = false
   /// 有值时把值画成警示色，见 `V1PopupLabel.warns`。
   var valueWarns = false
+  /// 弹层里换成别的内容（负责人），传进去的动作会选中并收起。
+  var options: ((_ select: @escaping (String) -> Void) -> AnyView)? = nil
   var onSelect: (String) -> Void
   @State private var presented = false
   @State private var hovering = false
@@ -276,12 +280,16 @@ struct V1ComboBox: View {
     .onChange(of: focusRequested) { _, value in if value { presented = true } }
     .onChange(of: focusRequest) { _, _ in if focusRequested { presented = true } }
     .popover(isPresented: $presented, arrowEdge: .bottom) {
-      V1ComboOptions(
-        label: label, value: value, suggestions: suggestions, details: details,
-        listsEmptyChoice: listsEmptyChoice, isHome: size == .home, identifier: identifier
-      ) {
-        onSelect($0)
+      let select = { (value: String) in
+        onSelect(value)
         presented = false
+      }
+      if let options {
+        options(select)
+      } else {
+        V1ComboOptions(
+          label: label, value: value, suggestions: suggestions, details: details, aliases: aliases,
+          listsEmptyChoice: listsEmptyChoice, isHome: size == .home, identifier: identifier, onSelect: select)
       }
     }
   }
@@ -292,7 +300,10 @@ struct V1ComboOptions: View {
   let value: String
   let suggestions: [String]
   var details: [String: String] = [:]
+  var aliases: [String: [String]] = [:]
   var listsEmptyChoice = false
+  /// 只能从列表里选，不给「新建」「清除」。
+  var onlyExisting = false
   var isHome = false
   let identifier: String
   var onSelect: (String) -> Void
@@ -302,20 +313,33 @@ struct V1ComboOptions: View {
 
   private var name: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
   // 搜索前缀可能只是为了筛选，首页有匹配项时需点选带名称的新建动作。
-  private var createOnReturn: Bool { !name.isEmpty && (!isHome || matches.isEmpty) }
+  private var createOnReturn: Bool { !onlyExisting && !name.isEmpty && (!isHome || matches.isEmpty) }
   private var matches: [String] {
-    suggestions.filter { name.isEmpty || $0.localizedStandardContains(name) }
+    suggestions.filter { name.isEmpty || $0.localizedStandardContains(name) || matchedAlias($0) != nil }
+  }
+
+  /// 名字对不上、靠它搜到的那个叫法。写在行尾，免得看不出为什么出现。
+  private func matchedAlias(_ option: String) -> String? {
+    guard !name.isEmpty, !option.localizedStandardContains(name) else { return nil }
+    return aliases[option]?.first { $0.localizedStandardContains(name) }
+  }
+
+  /// 打的字正好是一个选项，或正好是唯一一个选项的叫法。
+  private var exact: String? {
+    if suggestions.contains(name) { return name }
+    let owners = suggestions.filter { aliases[$0]?.contains(name) == true }
+    return owners.count == 1 ? owners[0] : nil
   }
 
   var body: some View {
     let showsReturn = isHome && createOnReturn
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       V1TextField(
-        placeholder: "搜索或新建\(label)", text: $query, focusRequested: true,
+        placeholder: onlyExisting ? "搜索\(label)" : "搜索或新建\(label)", text: $query, focusRequested: true,
         identifier: "\(identifier).search", onCommit: {}
       )
       .onSubmit {
-        if let exact = suggestions.first(where: { $0 == name }) {
+        if let exact {
           onSelect(exact)
         } else if createOnReturn {
           onSelect(name)
@@ -330,7 +354,7 @@ struct V1ComboOptions: View {
               HStack {
                 Text(option)
                 Spacer(minLength: Tokens.V1.Space.xs)
-                if let detail = details[option] {
+                if let detail = details[option] ?? matchedAlias(option) {
                   Text(detail).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
                 }
                 if option == value { Image(systemName: "checkmark") }
@@ -351,8 +375,8 @@ struct V1ComboOptions: View {
       // 列表按内容收放（最多 side-w 高再滚动），输入新名字时弹层跟着变矮，不留一块空白。
       .frame(height: min(listHeight, Tokens.V1.Size.sideWidth))
       let canCreate = !name.isEmpty && !suggestions.contains(name)
-      let showsCreate = isHome ? canCreate : (!listsEmptyChoice || !name.isEmpty)
-      let showsClear = !listsEmptyChoice && !value.isEmpty
+      let showsCreate = onlyExisting ? false : isHome ? canCreate : (!listsEmptyChoice || !name.isEmpty)
+      let showsClear = !onlyExisting && !listsEmptyChoice && !value.isEmpty
       if !showsReturn && (showsCreate || showsClear) { Divider() }
       if showsCreate {
         Button { onSelect(name) } label: {

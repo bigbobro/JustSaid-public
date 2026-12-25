@@ -129,6 +129,9 @@ public struct DiagnosticEventFields: Codable, Equatable, Sendable {
   public var diarizationNumberCount: Int?
   public var localPro: Bool?
   public var localFellBack: Bool?
+  /// 只记个数，不记词。
+  public var localHotwordCount: Int?
+  public var localHotwordRetries: Int?
 
   /// 允许原样进账本的错误参数名。参数名由服务端给出,可能回显请求里的任意文本,
   /// 因此不做 token 消毒后放行,只认这几个已知字段名(10-06 PR #179 评审 F3)。

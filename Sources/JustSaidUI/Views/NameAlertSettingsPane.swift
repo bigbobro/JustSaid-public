@@ -4,10 +4,15 @@ import SwiftUI
 /// 设置 · 点名提醒。两种方式的预览直接承担选择入口，预览复用实际提醒组件。
 struct NameAlertSettingsPane: View {
   @ObservedObject var preferences: NameAlertPreferencesStore
-  @State private var draft = ""
+  @Environment(RosterPageModel.self) private var roster: RosterPageModel?
 
   private var aliases: [String] { preferences.preferences.aliases }
   private var hasValidAliases: Bool { !NameAlertAliasSet(aliases).isEmpty }
+  /// 名册里「我」的名字和叫法，加上名册还没接过去的。
+  private var names: [String] {
+    let mine = roster?.roster.me.allNames ?? []
+    return mine + aliases.filter { !mine.contains($0) }
+  }
   private var remindersEnabled: Bool { preferences.preferences.remindersEnabled }
 
   /// 预览使用第一个已设名字，不编造会议内容。
@@ -32,7 +37,6 @@ struct NameAlertSettingsPane: View {
         styleGroup
           .disabled(!remindersEnabled)
         aliasGroup
-          .disabled(!remindersEnabled)
       }
     }
     .runtimeAccessibilityIdentifier("settings.name-alerts")
@@ -74,66 +78,37 @@ struct NameAlertSettingsPane: View {
     }
   }
 
+  /// 名字和叫法在名册里改，这里只管听哪几个。
   private var aliasGroup: some View {
     SettingsFormGroup("名字或昵称") {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-        if !aliases.isEmpty {
-          NameAlertAliasFlow {
-            ForEach(Array(aliases.enumerated()), id: \.offset) { index, alias in
-              aliasChip(alias, at: index)
-            }
-          }
-          .runtimeAccessibilityIdentifier("settings.name-alerts.alias-chips")
-        }
-        HStack(spacing: Tokens.V1.Space.xs) {
-          V1TextField(
-            placeholder: "输入名字或昵称", text: $draft,
-            identifier: "settings.name-alerts.alias-input"
-          )
-          .onSubmit(addDraft)
-          Button("添加", action: addDraft)
-            .buttonStyle(.v1Outline)
-            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .runtimeAccessibilityIdentifier("settings.name-alerts.alias-add")
+      SettingsFormRow("你的名字和叫法", isFirst: true) {
+        Button("在名册里改") { roster?.openPeople(selecting: roster?.roster.me.id) }
+          .buttonStyle(.v1Outline)
+          .disabled(roster == nil)
+          .runtimeAccessibilityIdentifier("settings.name-alerts.roster")
+      }
+      ForEach(names, id: \.self) { name in
+        SettingsFormRow(name) {
+          Toggle(name, isOn: Binding(get: { aliases.contains(name) }, set: { setHeard(name, $0) }))
+            .labelsHidden()
+            .toggleStyle(.v1Switch)
+            .disabled(!remindersEnabled || roster?.canEdit == false)
+            .runtimeAccessibilityIdentifier("settings.name-alerts.alias.\(name)")
         }
       }
-      .padding(.vertical, Tokens.V1.Space.xs)
       if !hasValidAliases {
         SettingsFormNote("还没有有效的名字或昵称，添加后才会提醒", tone: .warn)
           .runtimeAccessibilityIdentifier("settings.name-alerts.needs-aliases")
       }
-      SettingsFormNote("名字只保存在本机，识别在本机完成。")
+      SettingsFormNote("识别在本机完成。关掉的叫法不提醒。")
     }
+    .task { await roster?.observe() }
   }
 
-  private func aliasChip(_ alias: String, at index: Int) -> some View {
-    HStack(spacing: Tokens.V1.Space.s2xs) {
-      Text(alias)
-        .font(Tokens.V1.Text.body.font)
-        .foregroundStyle(Tokens.V1.Color.ink)
-        .lineLimit(1)
-        .truncationMode(.tail)
-        .help(alias)
-      Button {
-        var updated = aliases
-        updated.remove(at: index)
-        preferences.setAliases(updated)
-      } label: {
-        Image(systemName: "xmark")
-          .font(Tokens.V1.Text.meta.font)
-      }
-      .buttonStyle(.v1Quiet)
-      .accessibilityLabel("删除名字「\(alias)」")
-      .runtimeAccessibilityIdentifier("settings.name-alerts.alias-remove.\(index)")
-    }
-    .padding(.leading, Tokens.V1.Space.sm)
-    .padding(.trailing, Tokens.V1.Space.s2xs)
-    .frame(height: Tokens.V1.Size.control)
-    .background(Tokens.V1.Color.raised, in: Capsule())
-    .overlay {
-      Capsule().strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-    }
-    .runtimeAccessibilityIdentifier("settings.name-alerts.alias.\(index)")
+  /// 只动听哪几个，名册不变。照名册的先后排，提醒预览用第一个。
+  private func setHeard(_ name: String, _ on: Bool) {
+    let order = names
+    preferences.setAliases(order.filter { $0 == name ? on : aliases.contains($0) })
   }
 
   /// 「悬浮显示」管的是主窗在后时会中内容的位置,不是提醒方式的一层,单独成组(ui-polish D-15)。
@@ -241,15 +216,6 @@ struct NameAlertSettingsPane: View {
     .allowsHitTesting(false)
     .accessibilityHidden(true)
   }
-
-  private func addDraft() {
-    let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
-    if !aliases.contains(trimmed) {
-      preferences.setAliases(aliases + [trimmed])
-    }
-    draft = ""
-  }
 }
 
 private struct NameAlertPreviewButtonStyle: ButtonStyle {
@@ -281,47 +247,5 @@ private struct NameAlertPreviewButtonStyle: ButtonStyle {
         .opacity(configuration.isPressed ? Tokens.V1.Feedback.pressedOpacity : 1)
         .onHover { isHovering = $0 }
     }
-  }
-}
-
-/// Chip 按真实文字宽度换行；长名字在一行可用宽度内截断。
-private struct NameAlertAliasFlow: Layout {
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    arrange(subviews, width: proposal.width ?? .infinity).size
-  }
-
-  func placeSubviews(
-    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
-  ) {
-    let arrangement = arrange(subviews, width: bounds.width)
-    for (index, frame) in arrangement.frames.enumerated() {
-      subviews[index].place(
-        at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
-        anchor: .topLeading, proposal: ProposedViewSize(frame.size))
-    }
-  }
-
-  private func arrange(_ subviews: Subviews, width: CGFloat) -> (size: CGSize, frames: [CGRect]) {
-    let gap = Tokens.V1.Space.xs
-    var x: CGFloat = .zero
-    var y: CGFloat = .zero
-    var rowHeight: CGFloat = .zero
-    var usedWidth: CGFloat = .zero
-    var frames: [CGRect] = []
-    for subview in subviews {
-      let ideal = subview.sizeThatFits(.unspecified)
-      let size = subview.sizeThatFits(
-        ProposedViewSize(width: min(width, ideal.width), height: ideal.height))
-      if x > .zero && x + size.width > width {
-        x = .zero
-        y += rowHeight + gap
-        rowHeight = .zero
-      }
-      frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
-      usedWidth = max(usedWidth, x + size.width)
-      rowHeight = max(rowHeight, size.height)
-      x += size.width + gap
-    }
-    return (CGSize(width: usedWidth, height: y + rowHeight), frames)
   }
 }

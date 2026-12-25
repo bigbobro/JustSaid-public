@@ -23,6 +23,7 @@ public struct MeetingQAContext: Sendable {
   var expectedSpeakers: [String] = []
   var fingerprint: String?
   var exclusionFingerprint: String?
+  var selfLinesFingerprint: String?
   var duration: TimeInterval?
   var history: [MeetingQAExchange] = []
 
@@ -103,8 +104,7 @@ public enum MeetingQAContextBuilder {
     else { throw MeetingStoreError.transcriptChanged }
     let exclusion = ExclusionPolicy(metadata: snapshot.metadata)
     let filtered = exclusion.filterTranscriptForModel(raw, labelsByLine: snapshot.modelLabelsByLine)
-    let expected = OutboundSpeakerCheck.expectedSpeakers(
-      transcript: raw, exclusion: exclusion, labelsByLine: snapshot.modelLabelsByLine)
+    let expected = OutboundSpeakerCheck.expectedSpeakers(snapshot, exclusion: exclusion)
     let lines = TranscriptSpeakerNaming.rows(in: filtered).compactMap { row -> Line? in
       guard case .speech(let line) = row, let time = MeetingQATimeLabel.parse(line.timestamp) else { return nil }
       let segment = TranscriptSegment(
@@ -132,8 +132,11 @@ public enum MeetingQAContextBuilder {
     encoder.outputFormatting = .sortedKeys
     let exclusionFingerprint = MinutesFingerprint.hex(of: try encoder.encode(state))
     context.exclusionFingerprint = exclusionFingerprint
+    let selfLinesFingerprint = exclusion.selfLinesFingerprint(in: snapshot)
+    context.selfLinesFingerprint = selfLinesFingerprint
     context.history = try MeetingQALog.history(
-      paths, fingerprint: fingerprint, exclusionFingerprint: exclusionFingerprint)
+      paths, fingerprint: fingerprint, exclusionFingerprint: exclusionFingerprint,
+      selfLinesFingerprint: selfLinesFingerprint)
     return context
   }
 

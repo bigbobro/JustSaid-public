@@ -122,7 +122,7 @@ public enum TranscriptionAction: String, Equatable, Sendable, CaseIterable {
   case continueCloud = "continue-cloud"
   /// 提交结果不明(M28):先按原编号查。
   case verifyCloudTask = "verify-cloud-task"
-  /// 导入的录音在本机转写(import-local-transcription I9):不上传、不弹确认。
+  /// 首次本机转写。自己录的会先确认麦克风里有谁。
   case localTranscribe = "local-transcribe"
   /// 已有本机稿时重跑(I9),确认框 I13。
   case localRerun = "local-rerun"
@@ -161,7 +161,7 @@ public enum TranscriptionAction: String, Equatable, Sendable, CaseIterable {
     }
   }
 
-  /// 导入录音的本机转写两项。
+  /// 本机转写两项。
   public var isLocalOffline: Bool { self == .localTranscribe || self == .localRerun }
 
   var isCloud: Bool { self != .useLiveTranscript && !isLocalOffline }
@@ -172,12 +172,15 @@ public enum TranscriptionActionBlock: Equatable, Sendable {
   case missing(String)
   case credentialsUnconfirmed
   case audioDeleted
+  case proRequired, proMissing
   case finalized
 
   public var text: String {
     switch self {
     case .missing(let items): return "还需配置\(items)"
     case .credentialsUnconfirmed: return "暂时无法确认凭证"
+    case .proRequired: return "需要打开 Pro 模式"
+    case .proMissing: return "Pro 模型还没装好"
     case .audioDeleted: return "没有录音"
     case .finalized: return "已定稿"
     }
@@ -187,7 +190,7 @@ public enum TranscriptionActionBlock: Equatable, Sendable {
   public enum Exit: Equatable, Sendable { case openSettings, recheck }
   public var exit: Exit? {
     switch self {
-    case .missing: return .openSettings
+    case .missing, .proRequired, .proMissing: return .openSettings
     case .credentialsUnconfirmed: return .recheck
     case .audioDeleted, .finalized: return nil
     }
@@ -198,6 +201,8 @@ public enum TranscriptionActionBlock: Equatable, Sendable {
     switch self {
     case .missing: return "missing"
     case .credentialsUnconfirmed: return "credentials-unconfirmed"
+    case .proRequired: return "pro-required"
+    case .proMissing: return "pro-missing"
     case .audioDeleted: return "audio-deleted"
     case .finalized: return "finalized"
     }
@@ -210,6 +215,8 @@ public struct TranscriptionActionOption: Equatable, Sendable {
   /// 计费确认:会上传或可能重传的动作弹;核实云端任务只在录音还在(查无会重传)时弹。
   public let needsBillingConfirmation: Bool
 
+  var replacingLive = false
+  var menuTitle: String { replacingLive ? "本机转写…" : action.menuTitle }
   public var isEnabled: Bool { block == nil }
 
   /// 探针:`<动作>.on` 或 `<动作>.off.<原因>`。
@@ -276,6 +283,8 @@ public struct LocalOfflineInputs: Equatable, Sendable {
     case unreadable
   }
 
+  enum RecordedPro: Sendable { case off, missing, ready }
+  var recordedPro: RecordedPro?
   public var audio: Audio
   /// 本机任务排队、等开会结束或在跑:转写这一步只出进度和「取消」。
   public var inProgress: Bool
@@ -306,6 +315,8 @@ extension MeetingPipelineState {
         block = readinessBlock
       } else if action.uploadsRecording || action.isLocalOffline, !inputs.hasAudio {
         block = .audioDeleted
+      } else if action.isLocalOffline, let pro = inputs.localOffline?.recordedPro, pro != .ready {
+        block = pro == .off ? .proRequired : .proMissing
       }
       let confirms: Bool =
         switch action {
@@ -313,7 +324,9 @@ extension MeetingPipelineState {
         case .verifyCloudTask: inputs.hasAudio
         case .cloudTranscribe, .cloudUpgrade, .cloudRerun, .continueCloud, .localRerun: true
         }
-      return TranscriptionActionOption(action: action, block: block, needsBillingConfirmation: confirms)
+      return TranscriptionActionOption(
+        action: action, block: block, needsBillingConfirmation: confirms,
+        replacingLive: action == .localTranscribe && inputs.source == .liveTranscript)
     }
     let cloudForSource: TranscriptionAction =
       switch inputs.source {
@@ -335,8 +348,27 @@ extension MeetingPipelineState {
         }
       return TranscriptionActions(primary: option(action), menu: [])
     }
-    if let local = inputs.localOffline {
+    if let local = inputs.localOffline, local.recordedPro == nil {
       return importedActions(inputs, local: local, cloud: option(cloudForSource), option: option)
+    }
+    if let local = inputs.localOffline {
+      if local.inProgress { return TranscriptionActions(primary: nil, menu: []) }
+      let cloud = option(cloudForSource)
+      let offline = option(inputs.source == .localOffline ? .localRerun : .localTranscribe)
+      switch inputs.source {
+      case .noTranscript:
+        if inputs.mode == .cloudBatch {
+          let live = inputs.liveTranscript == .available ? [option(.useLiveTranscript)] : []
+          return TranscriptionActions(primary: cloud, menu: live + [offline])
+        }
+        switch inputs.liveTranscript {
+        case .available?: return TranscriptionActions(primary: option(.useLiveTranscript), menu: [offline, cloud])
+        case nil: return TranscriptionActions(primary: nil, menu: [offline, cloud])
+        default: return TranscriptionActions(primary: offline, menu: [offline, cloud])
+        }
+      case .liveTranscript, .localOffline: return TranscriptionActions(primary: nil, menu: [offline, cloud])
+      case .cloudBatch, .uncertain: return TranscriptionActions(primary: nil, menu: [cloud])
+      }
     }
     switch inputs.source {
     case .noTranscript:

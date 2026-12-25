@@ -111,7 +111,9 @@ public struct AudioRetentionSweeper {
             }
             if store.hasAudioReadLease(for: metadata.id) { return "读录音租约" }
             // 重启后自动重排尚未取得进程内租约时，同样保护待处理的导入母带。
-            if metadata.localOfflinePending != nil { return "localOffline" }
+            if metadata.localOfflinePending != nil || LocalTranscriptionLedger().task(for: metadata.id) != nil {
+              return "localOffline"
+            }
             let transcript = try? store.transcriptSnapshot(at: paths, metadata: metadata)
             // 本轮已发布且仅纪要失败时，旧任务号仍在账本中，已经无需母带。
             if let recovery = PostMeetingRecoveryBinding(metadata: metadata),

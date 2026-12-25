@@ -23,6 +23,12 @@ public struct WorkspaceRunningAppLookup: RunningAppLookup {
       .map(Self.info)
   }
 
+  /// 除了自己，还有别的 JustSaid 开着。
+  @MainActor static var hasOtherJustSaid: Bool {
+    NSRunningApplication.runningApplications(withBundleIdentifier: "com.justsaid.app")
+      .contains { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier && !$0.isTerminated }
+  }
+
   private static func info(_ app: NSRunningApplication) -> RunningAppInfo {
     RunningAppInfo(
       pid: app.processIdentifier,

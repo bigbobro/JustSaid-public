@@ -8,7 +8,7 @@ extension MeetingPaths {
   }
 }
 
-package struct VoiceprintMeeting: Codable, Sendable {
+package struct VoiceprintMeeting: Codable, Sendable, Equatable {
   package enum Track: String, Codable, Sendable { case microphone, system, reading }
   package let meetingID: UUID
   package let date: Date
@@ -17,10 +17,10 @@ package struct VoiceprintMeeting: Codable, Sendable {
   let vector: [Float]
 }
 
-package struct VoiceprintProfile: Codable, Sendable, Identifiable {
+package struct VoiceprintProfile: Codable, Sendable, Identifiable, Equatable {
   static let currentModel = "campplus-zh-en-advanced/2026-11-19"
   static let preprocessing = VoiceprintQuality.uncalibratedV1.version
-  package let id: UUID
+  package internal(set) var id: UUID
   package internal(set) var nickname: String
   package internal(set) var isSelf: Bool
   // 旧档案的 enabled=false 不区分停用原因，保守地保持暂停，直到用户明确恢复。
@@ -31,7 +31,12 @@ package struct VoiceprintProfile: Codable, Sendable, Identifiable {
   private enum CodingKeys: String, CodingKey {
     case id, nickname, isSelf, meetings, fused, modelVersion, preprocessingVersion, created, registered, deletionPending
     case recognitionRequested = "enabled"
+    case previousIDs, mergedEnabled, mergedInto
   }
+  // 旧版只读 enabled 和昵称。新版还原真实开关，旧编号只作为名字索引。
+  var previousIDs: [UUID]?
+  fileprivate var mergedEnabled: Bool?
+  fileprivate var mergedInto: UUID?
   package internal(set) var meetings: [VoiceprintMeeting]
   package internal(set) var fused: [Float]
   package let modelVersion: String
@@ -54,6 +59,8 @@ package struct VoiceprintProfile: Codable, Sendable, Identifiable {
       >= VoiceprintQuality.uncalibratedV1.minimumDays
   }
 
+  mutating func pauseForMerge() { recognitionRequested = false }
+
   mutating func recompute() throws {
     fused = meetings.isEmpty ? [] : try VoiceprintFusion.fuse(meetings: meetings.map { [$0.vector] })
   }
@@ -61,8 +68,55 @@ package struct VoiceprintProfile: Codable, Sendable, Identifiable {
 
 package struct VoiceprintSnapshot: Codable, Sendable {
   var schema = 1
+  var mergeCommit: UUID?
   package internal(set) var generation = 0
   package internal(set) var profiles: [VoiceprintProfile] = []
+
+  var profileAliases: [UUID: UUID] {
+    var aliases: [UUID: UUID] = [:]
+    for profile in profiles {
+      for old in profile.previousIDs ?? [] { aliases[old] = profile.id }
+    }
+    return aliases
+  }
+
+  /// 1.14.1 只按档案编号取名，也只按单个编号查拒绝。旧版可显示，默认不识别。
+  fileprivate func forDisk() -> Self {
+    var disk = self
+    for index in profiles.indices {
+      let profile = profiles[index]
+      guard let previous = profile.previousIDs, !previous.isEmpty else { continue }
+      disk.profiles[index].mergedEnabled = profile.recognitionRequested
+      disk.profiles[index].recognitionRequested = false
+      for id in previous {
+        var alias = disk.profiles[index]
+        alias.id = id
+        alias.isSelf = false
+        alias.meetings = []
+        alias.fused = []
+        alias.previousIDs = nil
+        alias.mergedEnabled = nil
+        alias.mergedInto = profile.id
+        disk.profiles.append(alias)
+      }
+    }
+    return disk
+  }
+
+  fileprivate mutating func restoreAliases(_ list: Roster?) {
+    profiles.removeAll { profile in
+      profile.mergedInto != nil || (profile.meetings.isEmpty && list?.person(profile.id).map { $0.id != profile.id } == true)
+    }
+    for index in profiles.indices {
+      if let enabled = profiles[index].mergedEnabled {
+        profiles[index].recognitionRequested = enabled
+        profiles[index].mergedEnabled = nil
+      }
+      if let person = list?.person(profiles[index].id), person.id == profiles[index].id {
+        profiles[index].previousIDs = person.previousIDs.isEmpty ? nil : person.previousIDs
+      }
+    }
+  }
 
   package var active: [VoiceprintProfile] {
     profiles.filter(\.participates)
@@ -95,15 +149,29 @@ package actor VoiceprintStore {
   package static let didChange = Notification.Name("JustSaid.voiceprintProfilesDidChange")
   package static let shared = VoiceprintStore(file: MeetingPaths.voiceprintFile)
   private let file: URL
+  /// 人的名字以它为准，档案里的昵称只是副本。
+  package nonisolated let roster: RosterStore
   // 清空会删除文件。进程内仍可能有等待提交的旧任务，不能从零重新计数。
   private var lastGeneration = 0
-  package init(file: URL) { self.file = file }
+  package init(file: URL, roster: RosterStore = .shared) {
+    self.file = file
+    self.roster = roster
+  }
 
   // 统一日志自带时间、进程名和 PID。只记录观察点，不把读取进程当成删除者。
   private static let reportedMissing = Atomic(false)
   private static let logger = Logger(subsystem: "com.justsaid.app", category: "VoiceprintStore")
 
   package func snapshot(source: StaticString = #fileID, line: UInt = #line) throws -> VoiceprintSnapshot {
+    let list: Roster?
+    do { list = try roster.recoveredRoster(voices: file) }
+    catch is RosterStore.Failure { list = nil }
+    var value = try rawSnapshot(source: source, line: line)
+    value.restoreAliases(list)
+    return value
+  }
+
+  private func rawSnapshot(source: StaticString, line: UInt) throws -> VoiceprintSnapshot {
     var info = stat()
     guard lstat(file.path, &info) == 0 else {
       if errno == ENOENT {
@@ -117,12 +185,23 @@ package actor VoiceprintStore {
       }
       throw Error.invalid
     }
+    let value = try Self.readArchive(file, info: info)
+    Self.reportedMissing.store(false, ordering: .relaxed)
+    lastGeneration = max(lastGeneration, value.generation)
+    return value
+  }
+
+  static func readArchive(_ file: URL) throws -> VoiceprintSnapshot {
+    var info = stat()
+    guard lstat(file.path, &info) == 0 else { throw Error.invalid }
+    return try readArchive(file, info: info)
+  }
+
+  private static func readArchive(_ file: URL, info: stat) throws -> VoiceprintSnapshot {
     guard info.st_uid == geteuid(), info.st_mode & S_IFMT == S_IFREG,
       info.st_mode & 0o777 == 0o600 else { throw Error.invalid }
     let value = try JSONDecoder().decode(VoiceprintSnapshot.self, from: Data(contentsOf: file))
     try value.validate()
-    Self.reportedMissing.store(false, ordering: .relaxed)
-    lastGeneration = max(lastGeneration, value.generation)
     return value
   }
 
@@ -134,15 +213,17 @@ package actor VoiceprintStore {
     return try perform()
   }
 
-  private func update(
-    source: StaticString, line: UInt,
+  func update(
+    source: StaticString, line: UInt, prepared: VoiceprintSnapshot? = nil,
     _ change: (inout VoiceprintSnapshot) throws -> Void
   ) throws {
-    var next = try snapshot(source: source, line: line)
+    if let prepared, try rawSnapshot(source: source, line: line).generation != prepared.generation { throw Error.stale }
+    var next = try prepared ?? snapshot(source: source, line: line)
     let previousProfiles = next.profiles.count
     try change(&next)
     next.generation += 1
-    try next.validate()
+    let disk = next.forDisk()
+    try disk.validate()
     let directory = file.deletingLastPathComponent()
     let fm = FileManager.default
     try fm.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -159,10 +240,10 @@ package actor VoiceprintStore {
     let before = fileCount()
     let temp = directory.appendingPathComponent(UUID().uuidString)
     defer { try? fm.removeItem(at: temp) }
-    guard fm.createFile(atPath: temp.path, contents: try JSONEncoder().encode(next),
+    guard fm.createFile(atPath: temp.path, contents: try JSONEncoder().encode(disk),
       attributes: [.posixPermissions: 0o600]) else { throw Error.invalid }
     try Task.checkCancellation()
-    guard rename(temp.path, file.path) == 0 else { throw Error.invalid }
+    guard Darwin.rename(temp.path, file.path) == 0 else { throw Error.invalid }
     Self.reportedMissing.store(false, ordering: .relaxed)
     if let before, let after = fileCount(), after < before {
       Self.logger.notice("save files=\(before)->\(after) source=\(source, privacy: .public):\(line)")
@@ -173,17 +254,18 @@ package actor VoiceprintStore {
     NotificationCenter.default.post(name: Self.didChange, object: nil)
   }
 
+  /// `person` 是名单里还没有声音的人，新建的档案用他的编号。
   @discardableResult
   package func register(
     _ meetings: [VoiceprintMeeting], nickname: String, isSelf: Bool,
-    replacing id: UUID? = nil, append: Bool = false, generation: Int,
+    replacing id: UUID? = nil, person: UUID? = nil, append: Bool = false, generation: Int,
     source: StaticString = #fileID, line: UInt = #line
   ) throws -> UUID {
-    let target = id ?? UUID()
+    let target = id ?? person ?? UUID()
     try update(source: source, line: line) { state in
       guard generation == state.generation else { throw Error.stale }
       let old = state.profiles.first { $0.id == target }
-      guard !meetings.isEmpty, id == nil || old != nil, old?.deletionPending != true,
+      guard !meetings.isEmpty, (id == nil) == (old == nil), old?.deletionPending != true,
         !append || old?.compatible == true else { throw Error.invalid }
       let now = Date()
       var saved = append ? old?.meetings ?? [] : []
@@ -193,6 +275,9 @@ package actor VoiceprintStore {
         meetings: saved + meetings, fused: [], modelVersion: VoiceprintProfile.currentModel,
         preprocessingVersion: VoiceprintProfile.preprocessing, created: old?.created ?? now,
         registered: now)
+      if let previous = old?.previousIDs ?? (try? roster.load().person(target)?.previousIDs), !previous.isEmpty {
+        profile.previousIDs = previous
+      }
       try profile.recompute()
       guard profile.sufficient || append else { throw Error.insufficient }
       state.profiles.removeAll { $0.id == target }
@@ -202,7 +287,7 @@ package actor VoiceprintStore {
   }
 
   package enum Edit: Sendable {
-    case nickname(String), enabled(Bool), isSelf(Bool), removeMeeting(UUID)
+    case enabled(Bool), isSelf(Bool), removeMeeting(UUID)
   }
 
   package func edit(_ id: UUID, _ edit: Edit, source: StaticString = #fileID, line: UInt = #line) throws {
@@ -211,7 +296,6 @@ package actor VoiceprintStore {
       else { throw Error.invalid }
       var profile = state.profiles[index]
       switch edit {
-      case .nickname(let name): profile.nickname = name
       case .enabled(let enabled):
         guard !enabled || (profile.sufficient && profile.compatible) else { throw Error.insufficient }
         profile.recognitionRequested = enabled
@@ -228,6 +312,13 @@ package actor VoiceprintStore {
     }
   }
 
+  /// 昵称和名单不同的改成名单上的。本人的不改，他一直显示「我」。
+  func copyNicknames(from list: Roster, source: StaticString = #fileID, line: UInt = #line) throws {
+    let current = try snapshot(source: source, line: line)
+    guard current.named(by: list).profiles.map(\.nickname) != current.profiles.map(\.nickname) else { return }
+    try update(source: source, line: line) { $0 = $0.named(by: list) }
+  }
+
   /// nil 表示全部清空。先持久化停用，署名清理失败或中断时可重试。
   package func forget(
     _ id: UUID?, source: StaticString = #fileID, line: UInt = #line,
@@ -237,7 +328,7 @@ package actor VoiceprintStore {
     do {
       current = try snapshot(source: source, line: line)
     } catch {
-      guard id == nil else { throw error }
+      guard id == nil, !(error is RosterStore.RecoveryRequired) else { throw error }
       // 仅明确要求全清时允许绕过损坏内容，仍需核对受控文件和父目录。
       try clearFile(source: source, line: line) { try purge([]) }
       return
@@ -300,9 +391,12 @@ package enum VoiceprintMode: Sendable {
     return result
   }
 
-  package func displayNames(_ library: VoiceprintSnapshot) -> [UUID: String] {
-    var result = library
-    result.profiles.removeAll { !includes($0) }
-    return result.displayNames
+  package func displayNames(_ library: VoiceprintSnapshot, _ roster: Roster?) -> [UUID: String] {
+    var names = library.displayNames(roster)
+    for profile in library.profiles where !includes(profile) {
+      names[profile.id] = nil
+      for old in profile.previousIDs ?? roster?.person(profile.id)?.previousIDs ?? [] { names[old] = nil }
+    }
+    return names
   }
 }

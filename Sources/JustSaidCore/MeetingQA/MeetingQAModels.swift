@@ -150,6 +150,8 @@ public struct MeetingQALogEntry: Codable, Equatable, Sendable {
   public var afterMeeting: Bool?
   public var transcriptFingerprint: String?
   public var exclusionFingerprint: String?
+  /// 提问时哪几句当「我」发出去，只有指纹。
+  public var selfLinesFingerprint: String?
 
   /// `answer` 为 nil = 没答完。
   static func turn(
@@ -188,6 +190,7 @@ extension MeetingQALogEntry {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     afterMeeting = try container.decodeIfPresent(Bool.self, forKey: .afterMeeting)
     exclusionFingerprint = try container.decodeIfPresent(String.self, forKey: .exclusionFingerprint)
+    selfLinesFingerprint = try container.decodeIfPresent(String.self, forKey: .selfLinesFingerprint)
     transcriptFingerprint = try container.decodeIfPresent(String.self, forKey: .transcriptFingerprint)
     kind = try container.decode(String.self, forKey: .kind)
     askedAt = try container.decodeIfPresent(TimeInterval.self, forKey: .askedAt)
@@ -252,7 +255,7 @@ public enum MeetingQALog {
   }
 
   static func history(
-    _ paths: MeetingPaths, fingerprint: String, exclusionFingerprint: String
+    _ paths: MeetingPaths, fingerprint: String, exclusionFingerprint: String, selfLinesFingerprint: String
   ) throws -> [MeetingQAExchange] {
     guard FileManager.default.fileExists(atPath: paths.meetingQALog.path) else { return [] }
     let decoder = decoder()
@@ -261,8 +264,9 @@ public enum MeetingQALog {
     for line in lines.reversed() {
       guard let entry = try? decoder.decode(MeetingQALogEntry.self, from: line),
         entry.kind != MeetingQALogEntry.resetKind, entry.transcriptFingerprint == fingerprint else { break }
-      // 排除变化时略过这一轮，继续找撤销后重新匹配的历史。旧记录缺指纹，只供回看。
+      // 排除或「我」变化时略过这一轮，继续找撤销后重新匹配的历史。旧记录缺指纹，只供回看。
       guard entry.exclusionFingerprint == exclusionFingerprint,
+        entry.selfLinesFingerprint == selfLinesFingerprint,
         let record = MeetingQARecord(id: 0, entry), let answer = entry.answer else { continue }
       recent.append(MeetingQAExchange(
         question: record.question, answer: answer, hasWebCitations: entry.web?.citations.isEmpty == false))

@@ -116,23 +116,31 @@ package enum VoiceprintRecognition {
     }
   }
 
-  /// 仅由本机导入发布调用。重放同一发布函数对齐行，不用 Markdown 秒级时间戳切音频。
+  /// 仅由本机稿发布后调用，导入的和自己录的都走这里。重放同一发布函数对齐行，不用 Markdown 秒级时间戳切音频。
   package static func imported(
-    inputs: ImportInputs, paths: MeetingPaths, fingerprint: String, snapshot: VoiceprintSnapshot,
-    engine: VoiceprintExtractor
+    inputs: ImportInputs, paths: MeetingPaths, fingerprint: String,
+    microphone: MicrophoneSpeakers? = nil, snapshot: VoiceprintSnapshot, engine: VoiceprintExtractor
   ) async throws -> [Evidence] {
     guard !snapshot.active.isEmpty else { return [] }
-    let bytes = try Data(contentsOf: paths.localSpeakers)
-    let prepared = try LiveTranscriptRoute.prepare(Data(contentsOf: paths.localTranscript), speakers: bytes)
-    let publication = prepared.publication
-    guard prepared.speakerFallback == nil, prepared.fingerprint == inputs.jsonl,
+    let (prepared, timeline) = try republished(
+      inputs: inputs, paths: paths, fingerprint: fingerprint, microphone: microphone)
+    return try await evidence(prepared: prepared, timeline: timeline, audio: paths.audio,
+      engine: engine, allowMultipleSpans: true)
+  }
+
+  /// 重算一遍，和发布时的输入、盘上的正文都对得上才用。
+  static func republished(
+    inputs: ImportInputs, paths: MeetingPaths, fingerprint: String, microphone: MicrophoneSpeakers?
+  ) throws -> (LiveTranscriptRoute.Prepared, timeline: Data) {
+    let source = try LocalTranscriptInputs.read(
+      sentences: paths.localTranscript, speakers: paths.localSpeakers, microphone: microphone)
+    let prepared = try LiveTranscriptRoute.prepare(source)
+    guard let timeline = source.speakers, prepared.speakerFallback == nil, prepared.fingerprint == inputs.jsonl,
       prepared.speakerFingerprint == inputs.timeline,
-      MinutesFingerprint.hex(of: Data(publication.content.utf8)) == fingerprint,
+      MinutesFingerprint.hex(of: Data(prepared.publication.content.utf8)) == fingerprint,
       try MinutesFingerprint.hex(of: Data(contentsOf: paths.transcript)) == fingerprint
     else { throw VoiceprintStore.Error.stale }
-    guard publication.segments.allSatisfy({ $0.source == .others }) else { return [] }
-    return try await evidence(prepared: prepared, timeline: bytes, systemAudio: paths.systemAudio,
-      engine: engine, allowMultipleSpans: true)
+    return (prepared, timeline)
   }
 
   /// 区间已按起点排序。即使已找到可用段，也要检查句内剩余区间是否有异槽或重叠。
@@ -158,46 +166,50 @@ package enum VoiceprintRecognition {
     return best
   }
 
+  /// 一路的分人结果和录音。
+  private struct Track {
+    let timeline: SpeakerTimeline
+    let intervals: [SpeakerTimeline.Interval]
+    var cursor = 0
+    var audio: ForwardAudio
+    var reference: ForwardAudio?
+
+    init(_ timeline: SpeakerTimeline, file: URL, reference: URL?) {
+      self.timeline = timeline
+      intervals = timeline.intervals.sorted { $0.t0 < $1.t0 }
+      audio = ForwardAudio(file: file)
+      self.reference = reference.map(ForwardAudio.init)
+    }
+  }
+
   /// 共享取段逻辑，不触发发布。调用方校验正文和来源，这里核对时间线与重放输入相同。
+  /// 每句到它来的那一路取声音。选了「只有我」时麦克风里都是「我」，没有编号，不参与。
   /// `listening` 是会中写着名字的编号：它们取不到声音的句子也整句听一遍，看是不是别人。
   package static func evidence(
-    prepared: LiveTranscriptRoute.Prepared, timeline bytes: Data, systemAudio: URL,
+    prepared: LiveTranscriptRoute.Prepared, timeline bytes: Data, audio: @Sendable (AudioSource) -> URL,
     engine: VoiceprintExtractor, allowMultipleSpans: Bool = false, listening: Set<String> = []
   ) async throws -> [Evidence] {
-    guard prepared.speakerFallback == nil,
+    guard prepared.speakerFallback == nil, let speakers = prepared.speakers,
       prepared.speakerFingerprint == MinutesFingerprint.hex(of: bytes)
     else { throw VoiceprintStore.Error.stale }
-    let publication = prepared.publication
-    let timeline = try JSONDecoder().decode(SpeakerTimeline.self, from: bytes)
-    guard timeline.uncovered.allSatisfy({ $0.t0 >= 0 && $0.t1 > $0.t0 }) else { return [] }
-    let reader = try ImportAudioReader(file: systemAudio, primeMethod: .normal)
-    var block: [Float] = []
-    var result: [Evidence] = []
-    let intervals = timeline.intervals.sorted { $0.t0 < $1.t0 }
-    var cursor = 0
-    /// 录音只顺着读一遍。已经读过去的取不回来，返回 nil；录音比要的短，返回读得到的。
-    func read(_ range: Range<Int>) throws -> [Float]? {
-      guard range.lowerBound >= reader.sampleCount - block.count else { return nil }
-      var samples: [Float] = []
-      while true {
-        let offset = reader.sampleCount - block.count
-        let slice = range.clamped(to: offset..<reader.sampleCount)
-        samples += block[(slice.lowerBound - offset)..<(slice.upperBound - offset)]
-        if reader.sampleCount >= range.upperBound { return samples }
-        try Task.checkCancellation()
-        guard let next = try reader.next() else { return samples }
-        block = next
-      }
+    guard speakers.tracks.allSatisfy({ $0.timeline.uncovered.allSatisfy { $0.t0 >= 0 && $0.t1 > $0.t0 } })
+    else { return [] }
+    var tracks: [AudioSource: Track] = [:]
+    for track in speakers.tracks {
+      tracks[track.source] = Track(
+        track.timeline, file: audio(track.source), reference: ForwardAudio.reference(for: track.source, in: audio))
     }
-    for (index, segment) in publication.segments.enumerated() {
+    var result: [Evidence] = []
+    for (index, segment) in prepared.publication.segments.enumerated() {
       try Task.checkCancellation()
-      guard segment.source == .others else { continue }
-      guard let slot = timeline.numbers.first(where: { segment.speaker == "发言人 \($0.number)" })?.slot
+      guard var track = tracks[segment.source],
+        let slot = track.timeline.numbers.first(where: { segment.speaker == "发言人 \($0.number)" })?.slot
       else { continue }
+      let timeline = track.timeline
       let key = TranscriptSpeakerNaming.overrideKey(
         timestamp: TranscriptPublisher.elapsedLabel(segment.t0), index: index)
-      while cursor < intervals.count, intervals[cursor].t1 <= segment.t0 { cursor += 1 }
-      let spans = intervals[cursor...].prefix { $0.t0 < segment.t1 }.filter { $0.t1 > segment.t0 }
+      while track.cursor < track.intervals.count, track.intervals[track.cursor].t1 <= segment.t0 { track.cursor += 1 }
+      let spans = track.intervals[track.cursor...].prefix { $0.t0 < segment.t1 }.filter { $0.t1 > segment.t0 }
       var vector: [Float]?
       var sounds: [[Float]] = []
       if segment.t1 <= timeline.coveredUntil,
@@ -210,20 +222,59 @@ package enum VoiceprintRecognition {
           let start = Int(exactly: (segment.t0 * 16_000).rounded()), let end = Int(exactly: (segment.t1 * 16_000).rounded()) {
           whole = start..<end
         }
-        if let range = whole ?? clip, let samples = try read(range) {
+        if let range = whole ?? clip, let samples = try track.audio.read(range) {
           if let clip {
             guard clip.upperBound <= range.lowerBound + samples.count else { throw VoiceprintFailure.unavailable }
             let own = samples[(clip.lowerBound - range.lowerBound)..<(clip.upperBound - range.lowerBound)]
-            do { vector = try await engine.extract(mono16k: Array(own)) }
-            catch VoiceprintFailure.unavailable { throw VoiceprintFailure.unavailable }
-            catch is VoiceprintFailure { vector = nil }
+            let reference = try track.reference?.read(clip, padded: true)
+            // 该对照却读不到对照的，不用这一段。
+            if track.reference == nil || reference != nil {
+              do { vector = try await engine.extract(mono16k: Array(own), reference: reference) }
+              catch VoiceprintFailure.unavailable { throw VoiceprintFailure.unavailable }
+              catch is VoiceprintFailure { vector = nil }
+            }
           }
           if vector == nil, whole != nil { sounds = try await engine.sounds(mono16k: samples) }
         }
       }
+      tracks[segment.source] = track
       result.append(Evidence(label: segment.speaker, key: key, vector: vector, sounds: sounds))
     }
     try Task.checkCancellation()
     return result
+  }
+}
+
+/// 一路录音，用到才打开，只顺着读一遍。
+struct ForwardAudio {
+  private let file: URL
+  private var reader: ImportAudioReader?
+  private var block: [Float] = []
+
+  init(file: URL) { self.file = file }
+
+  /// 麦克风里可能有外放的回声，取麦克风的声音时拿电脑里的声音对照：同一刻那边有人说话就不用这一段。
+  static func reference(for source: AudioSource, in audio: (AudioSource) -> URL) -> URL? {
+    let system = audio(.others)
+    return source == .me && FileManager.default.fileExists(atPath: system.path) ? system : nil
+  }
+
+  /// 已经读过去的取不回来，返回 nil。录音比要的短，返回读得到的；`padded` 时补静音到一样长。
+  mutating func read(_ range: Range<Int>, padded: Bool = false) throws -> [Float]? {
+    let reader = try reader ?? ImportAudioReader(file: file, primeMethod: .normal)
+    self.reader = reader
+    guard range.lowerBound >= reader.sampleCount - block.count else { return nil }
+    var samples: [Float] = []
+    while true {
+      let offset = reader.sampleCount - block.count
+      let slice = range.clamped(to: offset..<reader.sampleCount)
+      samples += block[(slice.lowerBound - offset)..<(slice.upperBound - offset)]
+      if reader.sampleCount >= range.upperBound { return samples }
+      try Task.checkCancellation()
+      guard let next = try reader.next() else {
+        return padded ? samples + [Float](repeating: 0, count: range.count - samples.count) : samples
+      }
+      block = next
+    }
   }
 }

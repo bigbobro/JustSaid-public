@@ -41,7 +41,7 @@ enum PostMeetingMicrophoneAEC {
   static func makeCopy(
     microphoneURL: URL, systemURL: URL, outputURL: URL,
     makeCanceller: @Sendable () throws -> any AcousticEchoCancelling,
-    report: inout Report
+    report: inout Report, progress: (TimeInterval) -> Void = { _ in }
   ) async throws {
     let started = Date()
     defer { report.elapsedSeconds = Date().timeIntervalSince(started) }
@@ -82,7 +82,10 @@ enum PostMeetingMicrophoneAEC {
       buffer.frameLength = AVAudioFrameCount(validSamples)
       try output.write(from: buffer)
       frames += 1
-      if frames % 1000 == 0 { try snapshot(canceller, report: &report) }
+      if frames % 1000 == 0 {
+        try snapshot(canceller, report: &report)
+        progress(Double(frames) / 100)
+      }
     }
     try snapshot(canceller, report: &report)
     report.state = "processed"

@@ -27,7 +27,7 @@ struct MeetingDiagramView: View {
   var body: some View {
     SummaryWidgetContainer(title: title, kind: kind, review: live ? AnyView(disclosure) : nil) {
       VStack(alignment: .leading, spacing: V1.Space.sm) {
-        if let layout = MeetingDiagramLayout(nodes: nodes, edges: edges, width: width, scale: scale) {
+        if let layout = MeetingDiagramLayout.fitting(nodes: nodes, edges: edges, width: width, scale: scale, live: live) {
           diagram(layout)
         } else if width > 0 {
           outline
@@ -41,45 +41,108 @@ struct MeetingDiagramView: View {
     }
   }
 
+  @ViewBuilder
   private var outline: some View {
-    let rows = MeetingDiagramRow.rows(nodes, edges)
-    let depth = CGFloat(rows.map(\.depth).max() ?? 0)
-    let indent: CGFloat = width - depth * V1.Space.md < scale.size(12 * V1.Text.body.size) ? 10 : V1.Space.md
-    return FigureRows(items: rows, spacing: 0) { row in
-      let next = rows.indices.contains(row.id + 1) ? rows[row.id + 1] : nil
-      if kind == .architecture {
-        let first = row.group != nil
-        let last = next == nil || next?.group != nil
-        outlineItem(row)
-          .padding(.horizontal, V1.Space.sm)
-          .padding(.top, first ? V1.Space.xs : V1.Space.s2xs)
-          .padding(.bottom, last ? V1.Space.xs : V1.Space.s2xs)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background {
-            bandBackground
-              .padding(.top, first ? 0 : -V1.Radius.md)
-              .padding(.bottom, last ? 0 : -V1.Radius.md)
-              .clipped()
-          }
-          .padding(.bottom, last && next != nil ? V1.Space.xs : 0)
-      } else {
-        outlineItem(row)
-          .padding(.leading, CGFloat(row.depth) * indent)
-          .padding(.bottom, next == nil ? 0 : V1.Space.xs)
-          .overlay(alignment: .leading) {
-            ZStack(alignment: .leading) {
-              ForEach(0..<row.depth, id: \.self) { level in
-                Rectangle().fill(V1.Color.controlRule).frame(width: V1.Size.controlRuleWidth)
-                  .padding(.leading, CGFloat(level) * indent)
-                  .padding(.bottom, next != nil && (next?.depth ?? 0) <= level ? V1.Space.xs : 0)
-              }
-            }
-            .allowsHitTesting(false)
-          }
-      }
+    Group {
+      if kind == .architecture { architectureRows } else { stackedSteps }
     }
     .readingText(V1.Text.meta, size: scale.size(V1.Text.meta.size))
     .runtimeAccessibilityIdentifier("summary.flow.outline")
+  }
+
+  private var architectureRows: some View {
+    let rows = MeetingDiagramRow.rows(nodes, edges)
+    return FigureRows(items: rows, spacing: 0) { row in
+      let next = rows.indices.contains(row.id + 1) ? rows[row.id + 1] : nil
+      let first = row.group != nil
+      let last = next == nil || next?.group != nil
+      outlineItem(row)
+        .padding(.horizontal, V1.Space.sm)
+        .padding(.top, first ? V1.Space.xs : V1.Space.s2xs)
+        .padding(.bottom, last ? V1.Space.xs : V1.Space.s2xs)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+          bandBackground
+            .padding(.top, first ? 0 : -V1.Radius.md)
+            .padding(.bottom, last ? 0 : -V1.Radius.md)
+            .clipped()
+        }
+        .padding(.bottom, last && next != nil ? V1.Space.xs : 0)
+    }
+  }
+
+  private var stackedSteps: some View {
+    let steps = MeetingDiagramStep.steps(nodes, edges)
+    return FigureRows(items: steps, spacing: 0, unit: "步") { step in
+      VStack(alignment: .leading, spacing: 0) {
+        // 竖线归下一步，收起时不会留一根没有着落的箭头。
+        if let i = step.entry {
+          edgeItem(i) { Text(edges[i].diagramLabel ?? " ") }
+            .padding(.leading, V1.Space.lg + V1.Space.sm)
+            .padding(.vertical, V1.Space.sm)
+            .background(alignment: .leading) { stackedLine(dashed: edges[i].status == .proposed) }
+        } else if step.id > 0 {
+          Color.clear.frame(height: V1.Space.md)
+        }
+        FigureItem(anchor: step.node.anchor, jump: onJumpToTranscript) {
+          HuggingWidth {
+            FigureNode(title: step.node.title, detail: step.node.detail, marks: step.node.diagramEvidence(edges),
+              shape: shape(step.node), number: step.id + 1)
+          }
+        }
+        .runtimeAccessibilityIdentifier("summary.flow.node.\(nodes.firstIndex(of: step.node) ?? 0)")
+        ForEach(step.exits, id: \.edge) { exit in
+          edgeItem(exit.edge) { exitText(exit) }
+            .padding(.leading, V1.Space.lg + V1.Space.xl + V1.Space.xs)
+            .padding(.top, V1.Space.xs)
+            .background(alignment: .leading) {
+              stackedExit(dashed: edges[exit.edge].status == .proposed, last: exit.edge == step.exits.last?.edge)
+            }
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+
+  private func edgeItem(_ i: Int, @ViewBuilder text: () -> Text) -> some View {
+    let content = text()
+    return FigureItem(anchor: edges[i].anchor, jump: onJumpToTranscript) {
+      content.foregroundStyle(V1.Color.ink2).fixedSize(horizontal: false, vertical: true)
+    }
+    .accessibilityLabel(spoken(edges[i]))
+    .runtimeAccessibilityIdentifier("summary.flow.edge.\(i)")
+  }
+
+  private func exitText(_ exit: (edge: Int, target: Int?, back: Bool)) -> Text {
+    let condition = edges[exit.edge].diagramLabel.map { $0 + "，" } ?? ""
+    let number = Text(exit.target.map { "\($0 + 1) " } ?? "").foregroundColor(V1.Color.ink3)
+    let target = Text(name(edges[exit.edge].to)).fontWeight(.semibold).foregroundColor(V1.Color.ink)
+    return Text("\(condition)\(exit.back ? "回到" : "到") \(number)\(target)")
+  }
+
+  private func stackedLine(dashed: Bool) -> some View {
+    Canvas { context, size in
+      draw([[CGPoint(x: V1.Space.lg, y: 0), CGPoint(x: V1.Space.lg, y: size.height)]], dashed: dashed, in: context)
+    }
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+
+  /// 主干从框底往下，到每条去向的第一行拐出去。
+  private func stackedExit(dashed: Bool, last: Bool) -> some View {
+    Canvas { context, size in
+      let x = V1.Space.lg
+      let y = V1.Space.xs + scale.size(V1.Text.meta.lineHeight) / 2
+      draw([[CGPoint(x: x, y: 0), CGPoint(x: x, y: y), CGPoint(x: x + V1.Space.xl, y: y)]], dashed: dashed, in: context)
+      if !last {
+        var trunk = Path()
+        trunk.move(to: CGPoint(x: x, y: 0))
+        trunk.addLine(to: CGPoint(x: x, y: size.height))
+        context.stroke(trunk, with: .color(FigureLine.color), lineWidth: FigureLine.width)
+      }
+    }
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
   }
 
   private var bandBackground: some View {
@@ -91,25 +154,14 @@ struct MeetingDiagramView: View {
   private func outlineItem(_ row: MeetingDiagramRow) -> some View {
     VStack(alignment: .leading, spacing: V1.Space.s2xs) {
       if let group = row.group { Text(group).foregroundStyle(V1.Color.ink3) }
-      RecapFlowLayout(spacing: kind == .architecture ? 0 : V1.Space.s2xs, lineSpacing: V1.Space.s2xs) {
-        if let i = row.incoming {
-          let edge = edges[i]
-          FigureItem(anchor: edge.anchor, jump: onJumpToTranscript) {
-            Text([edge.diagramLabel, "→", row.reference].compactMap { $0 }.joined(separator: " "))
-              .foregroundStyle(V1.Color.ink2)
-          }
-          .accessibilityLabel(spoken(edge))
-          .runtimeAccessibilityIdentifier("summary.flow.edge.\(i)")
+      RecapFlowLayout(spacing: 0, lineSpacing: V1.Space.s2xs) {
+        FigureItem(anchor: row.node.anchor, jump: onJumpToTranscript) {
+          FigureLabel(title: row.node.title, marks: row.node.diagramEvidence(edges))
         }
-        if let node = row.node {
-          FigureItem(anchor: node.anchor, jump: onJumpToTranscript) {
-            FigureLabel(title: node.title, marks: node.diagramEvidence(edges))
-          }
-          .runtimeAccessibilityIdentifier("summary.flow.node.\(nodes.firstIndex(of: node) ?? 0)")
-        }
+        .runtimeAccessibilityIdentifier("summary.flow.node.\(nodes.firstIndex(of: row.node) ?? 0)")
         ForEach(row.destinations, id: \.self) { i in
           let edge = edges[i]
-          let prefix = row.destinations.first == i ? (kind == .architecture ? " → " : "→ ") : ""
+          let prefix = row.destinations.first == i ? " → " : ""
           let separator = row.destinations.last == i ? "" : "、"
           let suffix = edge.diagramLabel.map { "（\($0)）" } ?? ""
           let target = nodes.first { $0.nodeID == edge.to }
@@ -120,7 +172,7 @@ struct MeetingDiagramView: View {
           .runtimeAccessibilityIdentifier("summary.flow.edge.\(i)")
         }
       }
-      if let detail = row.node?.detail { Text(detail).foregroundStyle(V1.Color.ink2) }
+      if let detail = row.node.detail { Text(detail).foregroundStyle(V1.Color.ink2) }
     }
   }
 
@@ -163,8 +215,8 @@ struct MeetingDiagramView: View {
           if edges[i].diagramLabel == nil { Text(spoken(edges[i])) }
         }
       }
-      ForEach(nodes.indices, id: \.self) { i in
-        let node = nodes[i]
+      ForEach(layout.nodes.indices, id: \.self) { i in
+        let node = layout.nodes[i]
         if let box = layout.boxes[node.nodeID] {
           FigureItem(anchor: node.anchor, jump: onJumpToTranscript) {
             FigureNode(title: node.title, detail: node.detail, marks: node.diagramEvidence(edges), shape: shape(node))
@@ -380,5 +432,18 @@ struct MeetingDiagramView: View {
     .foregroundStyle(V1.Color.content)
     .fixedSize(horizontal: false, vertical: true)
     .runtimeAccessibilityIdentifier("summary.flow.details")
+  }
+}
+
+/// 框跟着字走，超过框宽上限才折行。
+private struct HuggingWidth: Layout {
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    guard let content = subviews.first else { return .zero }
+    let ideal = content.sizeThatFits(.unspecified).width
+    return content.sizeThatFits(ProposedViewSize(width: min(ideal, proposal.width ?? ideal), height: nil))
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
   }
 }

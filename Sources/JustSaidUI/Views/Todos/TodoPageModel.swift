@@ -489,6 +489,28 @@ public final class TodoPageModel: ObservableObject {
   /// 改名、合并的待办这一半：重读，整批提交一次，换快照。
   func replaceTags(_ batch: inout MeetingTagBatch) throws { apply(try store.replaceTags(&batch)) }
 
+  /// 名册里改名时一起改负责人：整批提交一次，换快照，没存的草稿跟着换。
+  func renameAssignee(from old: String, to new: String) throws {
+    apply(try store.renameAssignee(from: old, to: new))
+    func moved(_ draft: TodoEditorDraft) -> TodoEditorDraft {
+      guard draft.assigneeKind == .named, draft.assigneeComboValue == old else { return draft }
+      var draft = draft
+      draft.assigneeName = new
+      return draft
+    }
+    editor = editor.map(moved)
+    for index in cleanLines.indices where !cleanLines[index].submitted {
+      cleanLines[index].draft = moved(cleanLines[index].draft)
+    }
+  }
+
+  /// 外面请 App 补好一场：正看着它的候选，之后新建的待办带新值。已有的待办和打开的草稿不动。
+  func apply(_ fill: MeetingTagFill) {
+    guard var context = candidateContext, context.meetingID == fill.meetingID else { return }
+    (context.client, context.project) = (fill.tags.client, fill.tags.project)
+    candidateContext = context
+  }
+
   /// 没存的草稿和选中的客户、项目跟着换，不然一保存又写回旧名。
   func follow(_ swap: MeetingTagSwap) {
     tagDirectory.follow(swap)
@@ -497,7 +519,7 @@ public final class TodoPageModel: ObservableObject {
       let moves =
         editor.itemID.map { id in
           swap.todos.contains(id)
-            || swap.movesDrafts && item(id).map { !swap.from.matches(client: $0.client, project: $0.project) } == true
+            || swap.movesDrafts && item(id).map { !swap.matches(client: $0.client, project: $0.project) } == true
         } ?? swap.movesDrafts
       if moves, swap.apply(client: &editor.client, project: &editor.project) { self.editor = editor }
     }
@@ -512,9 +534,9 @@ public final class TodoPageModel: ObservableObject {
         candidateContext = context
       }
     }
-    if case .client = swap.from, expandedClients.contains(swap.from.name) { expandedClients.insert(swap.to.name) }
+    if swap.tag.isClient, let from = swap.from, let to = swap.to, expandedClients.contains(from) { expandedClients.insert(to) }
     var (client, project) = (selectedClient ?? "", selectedProject ?? "")
-    if !activeItems.contains(where: { swap.from.matches(client: $0.client, project: $0.project) }),
+    if swap.from != nil, !activeItems.contains(where: { swap.matches(client: $0.client, project: $0.project) }),
       swap.apply(client: &client, project: &project)
     {
       (selectedClient, selectedProject) = (client.nilIfBlank, project.nilIfBlank)

@@ -115,9 +115,10 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       wrappedValue: DictionaryPaneModel(
         store: dictionaryStore, meetingStore: appCoordinator.meetingStore,
         harvestIgnoreStore: HarvestIgnoreStore(
-          fileURL: dictionaryStore.fileURL
+          fileURL: dictionaryStore.dictionaryFileURL
             .deletingLastPathComponent().appendingPathComponent("dictionary-harvest-ignored.json"),
-          conflicts: dictionaryStore.conflicts))
+          conflicts: dictionaryStore.conflicts),
+        rosterStore: appCoordinator.rosterPage.dependencies.store.roster, todoStore: appCoordinator.todoStore)
     )
     _transcriptPresentation = State(
       initialValue: LiveTranscriptPresentationState(
@@ -264,6 +265,18 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     )
   }
 
+  /// 左侧栏「名册」；内部仍叫 `.dictionary`。
+  private var rosterPage: some View {
+    RosterPageView(
+      model: appCoordinator.rosterPage, manager: modelAssetManager,
+      isRecording: recordingSession.phase.isBusy, harvestCount: dictionaryPane.actionableHarvestCount,
+      dictionary: dictionaryPane.store, meetingStore: appCoordinator.meetingStore,
+      harvestIgnoreStore: dictionaryPane.harvestIgnoreStore,
+      onHarvestCountChange: { _ in dictionaryPane.reload() },
+      onOpenRecent: { appCoordinator.openRecentHarvestMeeting(directory: $0, seconds: $1) },
+      onDone: { appCoordinator.leaveDictionary() })
+  }
+
   var workspaceRoot: some View {
     // 主导航和录制控件共用唯一图标轨，切页不改变录制生命周期。
     AppShellView(
@@ -321,14 +334,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
             case .settings:
               settingsPage
             case .dictionary:
-              DictionaryPageView(
-                store: dictionaryPane.store, meetingStore: appCoordinator.meetingStore,
-                harvestIgnoreStore: dictionaryPane.harvestIgnoreStore,
-                onHarvestCountChange: { _ in dictionaryPane.reload() },
-                onOpenRecent: { directory, seconds in
-                  appCoordinator.openRecentHarvestMeeting(directory: directory, seconds: seconds)
-                },
-                onDone: { appCoordinator.leaveDictionary() })
+              rosterPage
             case .todos:
               TodoDestinationView(
                 coordinator: appCoordinator,
@@ -353,12 +359,13 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         appCoordinator.showRecoverySettings(request)
       }
     )
+    .environment(appCoordinator.rosterPage)
     .environment(\.openStorageSettings) { appCoordinator.showSettings(section: .providers) }
     // 单场转写动作的投影读当前默认方式与云端就绪(票 07);「重新检查」只读就绪缓存外的非交互查询。
     .environment(
       \.postMeetingTranscriptionSettings,
       PostMeetingTranscriptionSettings(
-        settings: providerSettings,
+        settings: providerSettings, assets: modelAssetManager,
         localModelsReady: modelAssetManager.startGate(forProviderID: LocalModelKnownIDs.qwenProvider) == .ready)
     )
     .environment(\.recheckCloudTranscription) { [providerSettings] in
@@ -462,6 +469,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     }
     .task { await observeVoiceprintNames() }
     .onAppear {
+      appCoordinator.tagRename.dictionary = dictionaryPane.store
       appCoordinator.registerRecordingSession(recordingSession)
       // 会中呈现(点名检测、摘要桥接、悬浮载体)只安装一次,主窗重建时是空操作。
       appCoordinator.installMeetingPresence(
@@ -720,6 +728,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     .meetingTrail($appCoordinator.meetingTrail)
     .environment(appCoordinator.meetingPageMemory)
     .environment(appCoordinator.tagRename)
+    .environment(appCoordinator.tagInbox)
     .environment(\.voiceprintTrialBusy, recordingSession.phase.isBusy || modelAssetManager.isBusy)
     .id(appCoordinator.libraryRefreshGeneration)
   }

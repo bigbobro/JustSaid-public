@@ -1,7 +1,8 @@
 import Foundation
 
 public final class DictionaryStore: @unchecked Sendable {
-  public let fileURL: URL
+  private let fileURL: URL
+  package var dictionaryFileURL: URL { fileURL }
 
   /// 词典页拿它给同目录的忽略列表用。
   public let conflicts: SyncConflictCopies?
@@ -28,11 +29,16 @@ public final class DictionaryStore: @unchecked Sendable {
   }
 
   /// 解析为主体条目(主体=称呼 语法;纯词行=术语/无别称主体)。
-  public func loadEntries() throws -> [DictionaryEntry] {
+  package func loadEntries() throws -> [DictionaryEntry] {
     DictionaryEntry.parseAll(try load())
   }
 
-  public func load() throws -> [String] {
+  /// 原始行仅供名册事务、词典界面及验证使用。外发统一走 OutboundNames。
+  package var rawDictionaryLines: [String] {
+    get throws { try load() }
+  }
+
+  private func load() throws -> [String] {
     try synchronized { try loadAssumingLock() }
   }
 
@@ -41,7 +47,7 @@ public final class DictionaryStore: @unchecked Sendable {
   }
 
   /// 改盘上当前的词典，不用调用方手里的旧表：停在词典页时同步可能已经换进新词。
-  public func update(_ change: ([String]) -> [String]) throws {
+  package func updateDictionaryLines(_ change: ([String]) -> [String]) throws {
     try synchronized {
       let words = try loadAssumingLock()
       let changed = change(words)
@@ -101,7 +107,7 @@ public final class DictionaryStore: @unchecked Sendable {
     return normalized(result)
   }
 
-  private static func line(_ canonical: String, _ appellations: [String]) -> String {
+  static func line(_ canonical: String, _ appellations: [String]) -> String {
     appellations.isEmpty ? canonical : "\(canonical)=\(appellations.joined(separator: ","))"
   }
 
@@ -144,5 +150,78 @@ public final class DictionaryStore: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     return try work()
+  }
+}
+
+package struct TermReceipt: Sendable {
+  let before: Roster
+  let after: Roster
+  let original: Data?
+  let written: Data?
+  package let skipped: [String]
+}
+
+extension DictionaryStore {
+  typealias BeforeReplace = (Roster, Roster, () throws -> Void, inout Bool) throws -> Void
+
+  // 名单先写临时文件并读回，确认词典仍是刚才那份后再写词典，最后换上名单。
+  // 如果最后一次改名失败，只回滚自己写出的那份，不能覆盖刚同步的内容。
+  @discardableResult
+  func transact(
+    roster: RosterStore, undo: TermReceipt? = nil,
+    beforeReplace: BeforeReplace = { _, _, write, _ in try write() },
+    _ change: (inout Roster, inout [String], inout [String]) throws -> Void
+  ) throws -> TermReceipt {
+    try synchronized {
+      func bytes() throws -> Data? {
+        do { return try Data(contentsOf: fileURL) } catch CocoaError.fileReadNoSuchFile { return nil }
+      }
+      func write(_ data: Data?) throws {
+        if let data {
+          try fileManager.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try data.write(to: fileURL, options: .atomic)
+        } else {
+          try fileManager.removeItem(at: fileURL)
+        }
+      }
+      let original = try bytes()
+      let lines = try loadAssumingLock()
+      var next = lines, skipped: [String] = []
+      var before = Roster(), written = original, voicesCommitted = false
+      func commit() throws {
+        guard try bytes() == original else { throw TermFailure.stale }
+        let target: Data?
+        if let undo { target = undo.original } else {
+          target = next == lines ? original : Self.encode(Self.normalized(next))
+        }
+        if target != original {
+          try write(target)
+          written = target
+        }
+      }
+      do {
+        let after = try roster.edit({ list in
+          before = list
+          if let undo {
+            guard list == undo.after, original == undo.written else { throw TermFailure.stale }
+            list = undo.before
+          } else {
+            list.absorb(lines)
+            try change(&list, &next, &skipped)
+          }
+          // 名单没有变化时 RosterStore 不写临时文件。
+          if list == before { try commit() }
+        }, check: { saved in
+          if before != saved {
+            try beforeReplace(before, saved, commit, &voicesCommitted)
+          }
+        })
+        return TermReceipt(before: before, after: after, original: original, written: written, skipped: skipped)
+      } catch {
+        // 声音已提交时，重开将补完名单，词典也要保留新值。
+        if !voicesCommitted, written != original, try bytes() == written { try write(original) }
+        throw error
+      }
+    }
   }
 }

@@ -285,15 +285,10 @@ public struct CompletenessScanner: Sendable {
         }
       }
       if let mic { consider(name: "mic", sample: mic, expectedDuration: recordingDuration) }
-      let idleTailStart = metadata.systemIdleTailStart
-      let expectedSystemDuration =
-        if let idleTailStart, idleTailStart >= 0, idleTailStart <= recordingDuration {
-          idleTailStart
-        } else {
-          recordingDuration
-        }
-      if idleTailStart != 0 {
-        consider(name: "system", sample: system, expectedDuration: expectedSystemDuration)
+      if metadata.systemIdleTailStart != 0 {
+        consider(
+          name: "system", sample: system,
+          expectedDuration: metadata.expectedSystemDuration ?? recordingDuration)
       }
       if (recordingDuration - effective) > Self.lateThreshold {
         redReasons.insert(
@@ -314,7 +309,7 @@ public struct CompletenessScanner: Sendable {
       blocking.append("还没有完整转写，暂时查不了转写里有没有空白；有了转写会自动重查。")
     } else if let timestamps, timestamps.count < 2 {
       blocking.append("完整转写不足 2 行，查不了句间空白。")
-    } else if let timestamps, !liveRules {
+    } else if let timestamps, !liveRules || (!metadata.importedRecording && sourceKind == TranscriptSource.localOffline) {
       for (a, b) in zip(timestamps, timestamps.dropFirst()) {
         let gap = b - a
         if Double(gap) > Self.gapThreshold {
@@ -736,6 +731,23 @@ extension CompletenessGap {
   public var gapKey: String { "\(startSeconds)-\(endSeconds)-\(kind)" }
 }
 
+extension MeetingMetadata {
+  /// 只录某个 App 时，从这一刻起它不再出声。0 是从头没出过声。
+  var systemIdleTailStart: TimeInterval? {
+    systemAudioScope.flatMap { $0.mode == .perApp ? $0.idleTailStartedAt : nil }
+  }
+
+  /// 这一路录音该有多长。不知道何时散会是 nil。
+  /// 母带不含暂停段，要从墙钟跨度扣掉暂停。只录某个 App 的，电脑里的声音只算到它不再出声为止。
+  func expectedAudioDuration(of source: AudioSource) -> TimeInterval? {
+    guard let endedAt, endedAt > startedAt, let recorded = recordedDuration else { return nil }
+    guard source == .others, let idle = systemIdleTailStart, (0...max(0, recorded)).contains(idle) else {
+      return recorded
+    }
+    return idle
+  }
+}
+
 /// 评估用同一份会议元数据和文本，写盘前在发布锁里复核。母带由 afinfo 读，前后比较文件版本。
 struct CompletenessScanInputs: Equatable {
   struct Metadata: Equatable {
@@ -744,6 +756,7 @@ struct CompletenessScanInputs: Equatable {
     let startedAt: Date
     let importedRecording: Bool
     let recordingDuration: TimeInterval?
+    let expectedSystemDuration: TimeInterval?
     let systemIdleTailStart: TimeInterval?
     let transcriptSource: TranscriptSource?
     let verifiedLiveTranscript: Bool
@@ -757,13 +770,9 @@ struct CompletenessScanInputs: Equatable {
       status = value.status
       startedAt = value.startedAt
       importedRecording = value.importedRecording == true
-      // 母带不含暂停段，录音时长要从墙钟跨度扣掉暂停。
-      if let endedAt = value.endedAt, endedAt > startedAt {
-        recordingDuration = value.recordedDuration
-      } else {
-        recordingDuration = nil
-      }
-      systemIdleTailStart = value.systemAudioScope.flatMap { $0.mode == .perApp ? $0.idleTailStartedAt : nil }
+      recordingDuration = value.expectedAudioDuration(of: .me)
+      expectedSystemDuration = value.expectedAudioDuration(of: .others)
+      systemIdleTailStart = value.systemIdleTailStart
       transcriptSource = value.transcriptSource
       verifiedLiveTranscript = CompletenessScanner.isVerifiedLiveTranscript(metadata: value, transcriptData: transcript)
       inMeetingFailures = value.inMeetingFailures

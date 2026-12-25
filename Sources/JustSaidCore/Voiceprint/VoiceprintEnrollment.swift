@@ -151,9 +151,19 @@ package func stopAndWait() async {
     guard !cancelled else { throw CancellationError() }
     let reading = VoiceprintMeeting(meetingID: UUID(), date: Date(), track: .reading,
       ranges: [0..<(Double(pcm.count) / 16_000)], vector: vector)
+    try await store.saveReading(reading, snapshot: snapshot)
+  }
+}
+
+extension VoiceprintStore {
+  // 保存和撤问在同一个 actor 上连续完成，避免撤掉按新声音刚问的问题。
+  fileprivate func saveReading(_ reading: VoiceprintMeeting, snapshot: VoiceprintSnapshot) throws {
     let previous = snapshot.profiles.first(where: \.isSelf)
-    try await store.register([reading], nickname: previous?.nickname ?? "我", isSelf: true,
-      replacing: previous?.id, generation: snapshot.generation)
+    let person = previous == nil ? selfID() : nil
+    try register([reading], nickname: previous?.nickname ?? "我", isSelf: true,
+      replacing: previous?.id, person: person, generation: snapshot.generation)
+    // 换了声音，照旧声音问的不作数。声音已经存好，撤不掉也不算登记失败。
+    if previous != nil { try? MeetingStore.withdrawSelfQuestions() }
   }
 }
 
@@ -163,12 +173,12 @@ package enum VoiceprintEnrollment {
   /// 熟人登记由调用方先展示并确认整组。
   package static func confirmedMeeting(
     meetingID: UUID, date: Date, track: VoiceprintMeeting.Track, ranges: [Range<Double>],
-    file: URL, engine: VoiceprintExtractor
+    file: URL, reference: URL? = nil, engine: VoiceprintExtractor
   ) async throws -> VoiceprintMeeting {
-    guard track == .system, !ranges.isEmpty else { throw VoiceprintStore.Error.invalid }
+    guard track != .reading, !ranges.isEmpty else { throw VoiceprintStore.Error.invalid }
     var vectors: [[Float]] = []
     for range in ranges {
-      vectors.append(try await engine.extract(file: file, seconds: range))
+      vectors.append(try await engine.extract(file: file, seconds: range, reference: reference))
     }
     try rules.checkConsistency(vectors)
     return VoiceprintMeeting(meetingID: meetingID, date: date, track: track, ranges: ranges,

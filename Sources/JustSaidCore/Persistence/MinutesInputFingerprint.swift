@@ -10,6 +10,12 @@ struct MinutesInputFingerprint: Codable, Equatable, Sendable {
   /// 发请求那一刻被排除的是哪几句（`ExclusionPolicy.excludedLinesFingerprint`），只有指纹，没有原话和名字。
   /// 这个版本以前生成的没有这个键，解码为 nil，不拿来判断；旧版 App 不认识这个键，照样读得出来。
   var excludedLines: String? = nil
+  /// 同一刻的排除规则（`ExclusionPolicy.rulesFingerprint`），命令 `justsaid` 靠它判断这份纪要能不能给。
+  /// 以前生成的没有这个键，不追填。
+  var exclusionRules: String? = nil
+  /// 同一刻哪几句当「我」发出去（`ExclusionPolicy.selfLinesFingerprint`），也只有指纹。
+  /// 以前生成的没有这个键，不拿来判断。
+  var selfLines: String? = nil
 }
 
 public enum MinutesInputFreshness: Equatable, Sendable {

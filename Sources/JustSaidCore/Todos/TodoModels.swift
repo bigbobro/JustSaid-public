@@ -216,6 +216,8 @@ public struct TodoItem: Codable, Equatable, Sendable, Identifiable {
   public var removedAt: Date?
   /// 会议库批量给客户、项目改名的时间。改名不动 `updatedAt`，合并两台电脑的待办时靠它认出改过名的那份。
   public var tagsRenamedAt: Date?
+  /// 负责人最后一次换人的时间，手改的和名册里改名一起改的都记。改名不动 `updatedAt`，合并两台电脑的待办时听它。
+  public var assigneeChangedAt: Date?
   public var sources: [TodoSource]
 
   public init(

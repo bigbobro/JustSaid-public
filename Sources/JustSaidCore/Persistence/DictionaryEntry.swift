@@ -27,12 +27,19 @@ public struct DictionaryEntry: Equatable, Sendable {
     return ([canonical] + appellations).filter { seen.insert($0).inserted }
   }
 
+  /// 整份词典的热词：按文件顺序，全场去重。
+  package static func hotwords(_ entries: [DictionaryEntry]) -> [String] {
+    var seen = Set<String>()
+    return entries.flatMap(\.allSpokenForms).filter { seen.insert($0).inserted }
+  }
+
   public static func parse(_ line: String) -> DictionaryEntry? {
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
     let parts = trimmed.split(separator: "=", maxSplits: 1)
-    let canonical = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !canonical.isEmpty else { return nil }
+    // 只写了等号的行没有主体名，读的时候跳过，文件里原样留着。
+    guard let canonical = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines), !canonical.isEmpty
+    else { return nil }
     guard parts.count == 2 else {
       return DictionaryEntry(canonical: canonical)
     }

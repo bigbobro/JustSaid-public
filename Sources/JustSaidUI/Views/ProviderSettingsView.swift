@@ -254,10 +254,8 @@ public struct ProviderSettingsView: View {
                 settingsStore.setSpeakerDiarization(false)
               }
             }
-            // 声纹档案独立管理，与「本机模型」同级。
-            if VoiceprintMode.current.includesSelf {
-              VoiceprintSettingsRow(manager: modelAssetManager, isRecording: isRecording)
-            }
+            // 声音档案独立管理，与「本机模型」同级。
+            if VoiceprintMode.current.includesSelf { VoiceprintSettingsRow() }
           }
           // 会中总结拆成快、慢两张卡(10-01 三路配置),各自定位恢复锚点。
           ForEach([LLMLane.fastSummary, .slowSummary], id: \.self) { lane in

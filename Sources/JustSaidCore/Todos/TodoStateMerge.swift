@@ -60,6 +60,12 @@ enum TodoStateMerge {
         let renamed = theirRename > myRename ? their : mine
         (kept.client, kept.project, kept.tagsRenamedAt) = (renamed.client, renamed.project, renamed.tagsRenamedAt)
       }
+      // 负责人听换得晚的那份：一台在名册里改了名，另一台之后只改过标题，不能把旧名带回来。
+      let (myChange, theirChange) = (mine.assigneeChangedAt ?? .distantPast, their.assigneeChangedAt ?? .distantPast)
+      if myChange != theirChange {
+        let changed = theirChange > myChange ? their : mine
+        (kept.assignee, kept.assigneeChangedAt) = (changed.assignee, changed.assigneeChangedAt)
+      }
       kept.sources = sources(mine.sources, their.sources)
       return kept
     }

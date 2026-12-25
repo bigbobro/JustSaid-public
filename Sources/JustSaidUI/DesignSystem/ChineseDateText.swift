@@ -71,6 +71,9 @@ public enum ChineseDateText {
     return formatter(sameYear ? "MM-dd HH:mm" : "yyyy-MM-dd HH:mm").string(from: date)
   }
 
+  /// 「9月20日」。名册里重名的人用加入日期分。
+  static func day(_ date: Date) -> String { formatter("M月d日").string(from: date) }
+
   /// 「17:00」。只要钟点。
   public static func time(_ date: Date) -> String {
     formatter("HH:mm").string(from: date)

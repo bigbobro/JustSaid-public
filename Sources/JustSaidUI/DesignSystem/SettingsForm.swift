@@ -452,11 +452,10 @@ extension SettingsSheetShell where Footer == SettingsSheetDoneButton {
   public init(
     _ title: String,
     done kind: SettingsSheetDoneButton.Kind = .form,
-    isHeld: Bool = false,
     onDone: @escaping () -> Void,
     @ViewBuilder content: @escaping () -> Content
   ) {
-    self.init(title, content: content) { SettingsSheetDoneButton(kind: kind, isHeld: isHeld, action: onDone) }
+    self.init(title, content: content) { SettingsSheetDoneButton(kind: kind, action: onDone) }
   }
 }
 
@@ -470,8 +469,6 @@ public struct SettingsSheetDoneButton: View {
   }
 
   var kind: Kind = .form
-  /// 里面有一步收起就会丢东西（如正在录登记的声音）：这颗先点不动，回车让给那一步自己的按钮。
-  var isHeld = false
   let action: () -> Void
 
   public var body: some View {
@@ -483,8 +480,7 @@ public struct SettingsSheetDoneButton: View {
         Button("关闭", action: action).buttonStyle(.v1Outline)
       }
     }
-    .keyboardShortcut(isHeld ? nil : .defaultAction)
-    .disabled(isHeld)
+    .keyboardShortcut(.defaultAction)
     .runtimeAccessibilityIdentifier("settings.sheet.done")
   }
 }

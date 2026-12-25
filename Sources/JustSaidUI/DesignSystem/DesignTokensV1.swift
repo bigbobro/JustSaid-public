@@ -173,8 +173,14 @@ extension Tokens {
       static let libraryColProject: CGFloat = 84
       static let checkBox: CGFloat = 14
       static let searchFieldWidth: CGFloat = 320
-      /// 词典搜索框最窄。窗口放不下时先缩它，「新增词条」不缩。
+      /// 名册搜索框最窄。窗口放不下时先缩它，「新增…」不缩。
       static let dictionarySearchMinWidth: CGFloat = 200
+      /// 名册的表：不足这个宽时一人排两行。
+      static let rosterTableMinWidth: CGFloat = 700
+      static let rosterRow: CGFloat = 44
+      static let rosterColVoice: CGFloat = 108
+      static let rosterColUsage: CGFloat = 168
+      static let rosterColProjects: CGFloat = 72
       static let chipsRowHeight: CGFloat = 40
       static let libraryRow: CGFloat = 48
       /// 会议库不按天分组时的时间列，写「12-14 16:30」。
@@ -269,7 +275,7 @@ extension Tokens {
       static let settingsModelField: CGFloat = 220
       static let settingsRow: CGFloat = 32
       static let settingsSheetMinHeight: CGFloat = 420
-      /// 按内容收短的设置浮层（声纹管理、本机模型）的高度上限，超出滚动。
+      /// 按内容收短的设置浮层（本机模型）的高度上限，超出滚动。
       static let settingsSheetMaxHeight: CGFloat = 640
       static let sideWidth: CGFloat = 332
       static let liveSideMin: CGFloat = 296

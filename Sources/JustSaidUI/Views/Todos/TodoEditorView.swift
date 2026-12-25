@@ -48,6 +48,8 @@ struct TodoEditorView: View {
           draft: draft, due: due, identifiers: .newTodo,
           assigneeSuggestions: model.assigneeSuggestions(), clients: model.tagDirectory.clients,
           projects: model.tagDirectory.projects(for: model.editor?.client ?? ""),
+          clientAliases: model.tagDirectory.clientAliases,
+          projectAliases: model.tagDirectory.projectAliases(for: model.editor?.client ?? ""),
           onSelectClient: model.selectEditorClient, onSelectProject: model.selectEditorProject,
           referenceTime: { model.now }, focusTitle: true
         )
@@ -115,14 +117,14 @@ struct TodoEditorView: View {
   private var client: some View {
     V1ComboBox(
       label: "客户", value: model.editor?.client ?? "", suggestions: model.tagDirectory.clients,
-      size: size, identifier: "todos.editor.client", onSelect: model.selectEditorClient)
+      aliases: model.tagDirectory.clientAliases, size: size, identifier: "todos.editor.client", onSelect: model.selectEditorClient)
   }
 
   private var project: some View {
     V1ComboBox(
       label: "项目", value: model.editor?.project ?? "",
       suggestions: model.tagDirectory.projects(for: model.editor?.client ?? ""),
-      size: size, identifier: "todos.editor.project", onSelect: model.selectEditorProject)
+      aliases: model.tagDirectory.projectAliases(for: model.editor?.client ?? ""), size: size, identifier: "todos.editor.project", onSelect: model.selectEditorProject)
   }
 
   private var note: some View {

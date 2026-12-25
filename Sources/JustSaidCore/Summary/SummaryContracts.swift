@@ -349,6 +349,19 @@ public struct SummaryActionItem: Identifiable, Codable, Equatable, Sendable {
       recordedAt: recordedAt, updates: updates, evidence: evidence, origin: origin)
   }
 
+  /// 只留事项、时间和期限。更新记录里会写着「负责人改成我」，一起去掉。
+  func withoutOwnership() -> Self {
+    Self(
+      id: id, text: text, deadline: deadline, topicTitle: topicTitle, kind: kind, recordedAt: recordedAt,
+      evidence: evidence, origin: origin)
+  }
+
+  func replacing(owner: String?, updates: [SummaryActionUpdate]) -> Self {
+    Self(
+      id: id, text: text, owner: owner, deadline: deadline, topicTitle: topicTitle, kind: kind, ownership: ownership,
+      recordedAt: recordedAt, updates: updates, evidence: evidence, origin: origin)
+  }
+
   /// 勾掉这条待办时存进 `MeetingMetadata.completedActionItems` 的键:正文去首尾空白、连续空白并成一个。
   /// 不用 `id`:纪要里没写 id 的条目每读一次就新生成一个 UUID,勾选会丢。
   public var completionKey: String {

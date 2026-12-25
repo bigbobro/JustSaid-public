@@ -27,13 +27,15 @@ https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
 ## What it does
 
 - **Live transcription on your Mac.** Your microphone and the system audio are transcribed side by side with Qwen3-ASR running locally. Live transcription never uploads audio.
-- **Knows who is talking.** Optional on-device speaker separation labels different remote speakers as 发言人 1, 发言人 2 (Speaker 1, Speaker 2).
+- **Knows who is talking.** Optional on-device speaker separation labels different remote speakers as 发言人 1, 发言人 2 (Speaker 1, Speaker 2). If several people share one microphone, transcribing the recording again on your Mac after the meeting can separate them too.
 - **Follow a discussion as it unfolds.** Read a quick recap of the last few minutes, review conclusions so far or revisit earlier topics. Notes can include tables, timelines, key figures, architecture diagrams and flowcharts.
 - **Track a question (experimental).** Add a question under 视角 (Focus) in the right sidebar or choose 设为视角 after an answer. Once you confirm, Focus reviews this meeting from the start and follows new remarks. Pause at any time or revisit the results under 会中记录 → 我的视角 after the meeting.
 - **Covered when someone calls your name.** If someone says your name, a floating window alerts you and shows what the conversation is about.
 - **Promises don't get lost.** Commitments and to-dos mentioned in the meeting are captured with owner and deadline, then land in My To-dos, where you can sort them on an Eisenhower matrix.
 - **Reminds you when a call starts.** When a meeting app starts a call, a prompt appears at the top of the screen; one click starts recording. Recordings started this way capture only that meeting app's audio by default.
-- **Minutes on one page.** After the meeting, the live transcript is turned into the full transcript on your Mac, without uploading the recording; then your model writes the minutes and action items. Bring your own API key, or use your ChatGPT subscription. If you want, you can send the recording to your own cloud speech-recognition service for a second pass instead. If the job is queued, the meeting page shows how long you’ve been waiting.
+- **Minutes on one page.** After the meeting, the live transcript is turned into the full transcript on your Mac, without uploading the recording; then your model writes the minutes and action items. Bring your own API key, or use your ChatGPT subscription. For a second pass over the recording, turn on Pro 模式 (Pro mode) to transcribe on your Mac, or use your own cloud speech-recognition service. If a cloud job is queued, the meeting page shows how long you’ve been waiting.
+- **Names in one place.** People, clients, projects and terms live in 名册 (Roster). Pick from it when you name a speaker, assign a to-do or tag a meeting.
+- **Works with Claude Code and Codex.** Install it once under Settings → 通用 (General) → Claude Code、Codex, and Claude Code and Codex can get your original meeting transcripts and notes as files and fill in a meeting's missing client and project.
 
 <table>
   <tr>
@@ -77,7 +79,7 @@ No cloud accounts or keys are bundled. Live transcription and the post-meeting t
 | Role | What you need |
 | --- | --- |
 | Live transcription | Nothing; local Qwen3-ASR by default. Turning on 区分发言人 (Speaker separation) downloads one local model |
-| Post-meeting transcript | Nothing; the default 用会中速记 (Use live transcript) builds it on your Mac. Only 云端精转 (Cloud transcription) needs the next row |
+| Post-meeting transcript | Nothing; the default 用会中速记 (Use live transcript) builds it on your Mac. Only 云端精转 (Cloud transcription) needs the next row. To transcribe your own recordings again on your Mac, turn on Pro 模式 (Pro mode) and download its model, about 2.2 GB |
 | Cloud transcription (optional) | Credentials for Volcengine Doubao recording-file recognition, plus your own Cloudflare R2 bucket for temporary audio transfer |
 | Fast and slow live summaries | An OpenAI-compatible chat model service (API endpoint, model name, API key), or sign in with your ChatGPT subscription |
 | Minutes | Same as above. Choose a channel, model and reasoning level for each role. |
@@ -93,14 +95,18 @@ If you use cloud transcription, step-by-step guides (in Chinese) for Doubao reco
 | --- | --- | --- |
 | Recording and live transcription | Your Mac | Qwen3-ASR runs locally; live audio is never uploaded |
 | Post-meeting transcript (default) | Your Mac | Built from the live transcript; the recording is not uploaded |
+| On-device transcription (optional) | Your Mac | Listens to the recording again without uploading it. Meetings you recorded need Pro mode |
 | Speaker separation | Your Mac | Optional; the model runs locally |
 | Voice recognition (experimental) | Your Mac | Enrollment is optional. Voice profiles and matching stay on this Mac. The enrollment reading is not saved. |
 | Echo cancellation | Your Mac | Applied live and again after the meeting; the original recording is kept |
 | Meeting files | Your Mac, `~/JustSaid/meetings` | Audio, transcripts, minutes and notes, one folder per meeting; back up or delete freely |
-| Live summaries and minutes | Your model service or ChatGPT | The model receives transcript text. It also uses your saved notes when writing minutes. |
+| Terms and roster names | Your cloud transcription, live summary, minutes and speaker suggestion services | Services receive terms and all names and aliases enabled with 帮它写对这个名字. Voiceprints and links between speaker numbers and names stay on your Mac. Turning this off still allows names in spoken words, notes and earlier minutes used in Q&A to appear in requests. |
+| Live summaries and minutes | Your model service or ChatGPT | The model receives transcript text. It also uses your saved notes when writing minutes. Once you mark which speaker is you, your lines are labeled 我 (Me) in the transcript sent for minutes and post-meeting Q&A. |
+| Speaker name suggestions | Your fast live summary model service or ChatGPT | Each new full transcript is sent once to look for clues about who is who, which may incur charges. Small talk and passages you excluded are left out. Nothing is sent if no fast live summary model is set up |
 | Live and post-meeting Q&A (optional) | Your Q&A model | The model receives your question and transcript text. It may also receive topics, saved notes, up to five recent exchanges and earlier minutes from the same project. Post-meeting questions skip excluded passages. Content you saved as a note may still be sent with your notes. Supported services can search the web when explicitly asked. |
 | Focus (optional) | The same Q&A model | Once you confirm, the model receives your question, transcript excerpts from this meeting and earlier findings in batches. Focus does not search the web. Catching up can incur charges even during silence. |
 | Cloud transcription (optional) | Your R2 bucket and recognition service | The recording is uploaded temporarily and JustSaid deletes the transfer copy when recognition ends. If transcription is interrupted, the copy is deleted once its read link expires, about a day later. If deletion fails, the meeting still completes, the meeting page shows a notice, and the app retries at launch, after you save storage settings and periodically while running. The R2 guide shows how to add a 3-day lifecycle rule to the bucket as a backstop |
+| Claude Code and Codex (optional) | Your working folder and the agent's model service | Meeting files are saved in the working folder. Any text the agent reads is sent to the model service it uses. The command that comes with JustSaid doesn't go online or call a model |
 | API keys and ChatGPT sign-in | Your Mac's keychain | Stored separately |
 | Update checks | This repository's public update feed | No meeting content or system information is sent |
 
@@ -109,18 +115,19 @@ Recordings started from a meeting prompt capture only that meeting app's system 
 <details>
 <summary>More features</summary>
 
-- **Name-call alerts.** Add your name or nicknames in Settings → 点名提醒 (Name alerts); alerts work only while recording. They reuse live transcription, so they lag a few seconds and can miss a name. The floating display can dock to an edge, float as a small window, or stay off; the strong alert shows the name with a 知道了 (Got it) button even when the floating display is off. The 点名 button in the left sidebar pauses or resumes alerts.
+- **Name-call alerts.** Add your name and aliases in 名册 → 人 → 我 (Roster → People → Me). Choose which ones to listen for in Settings → 点名提醒 (Name alerts). Alerts work only while recording. They reuse live transcription, so they lag a few seconds and can miss a name. The floating display can dock to an edge, float as a small window, or stay off; the strong alert shows the name with a 知道了 (Got it) button even when the floating display is off. The 点名 button in the left sidebar pauses or resumes alerts.
 - **Notes and highlights.** Add a note or mark the current moment with a shortcut. You can delete individual notes during or after the meeting and undo a deletion within 10 seconds.
 - **Share an answer or Focus finding.** Choose 存为补充记录 (Save as a note) on the item. It will appear in the exported meeting package and the model can use it the next time you generate minutes. Other Q&A and Focus entries stay in the meeting folder and are left out of the export.
 - **Off-the-record.** During a recording, click 闲聊 (Small talk) next to the 实时转写 (Live transcript) heading or press `⌥⌘X` to start, and again to stop. That stretch is still recorded and transcribed but left out of the minutes. You can also exclude passages later in the full transcript.
 - **Speaker naming.** Once the post-meeting transcript is ready, the app suggests who is who from the conversation (introductions, people being addressed by name), with the quote as evidence. Text suggestions change names only when you accept them.
-- **On-device voice recognition (experimental).** Download the voice model under 模型与服务 → 会中速记. Read a sentence in 声纹管理 to enroll yourself for imported recordings. You can also enroll other speakers during transcript review. Automatic names can be wrong. You can correct them, pause recognition or remove a profile.
+- **On-device voice recognition (experimental).** Download the voice model under 模型与服务 → 会中速记. Read a sentence in 名册 → 人 → 我 (Roster → People → Me) to enroll yourself. In meetings transcribed on your Mac, the app then asks whether a speaker who sounds like you is you, and you decide. You can also enroll other speakers during transcript review. Automatic names can be wrong. You can correct them, pause recognition or remove a profile.
 - **Three meeting tabs.** Read minutes, check off to-dos and jump to quotes in 这场会 (This meeting). Check speakers in 完整转写 (Full transcript). Revisit live summaries, notes, Q&A and Focus findings in 会中记录 (Live record).
 - **Ask a follow-up after the meeting.** Once the full transcript is ready, click 问这一场 (Ask about this meeting) on the meeting page or press `⌘J`. Reviewing past answers is free. Each new question uses your chosen Q&A model and may incur charges.
 - **Meeting library.** Chronological, with full-text search, client and project grouping, and meeting package export.
 - **Import recordings.** Drop existing audio or video files (mp3, m4a, wav and more) anywhere in the main area of the home screen, choose on-device or cloud transcription, then generate minutes.
 - **My To-dos.** Add items by hand or confirm candidates from a meeting; filter by smart views (today, overdue, incomplete) or by client and project, and switch between a list and the four-quadrant matrix.
-- **Glossary.** Keep names and their variants for better transcription and minutes. New terms found while writing minutes wait in a review box until you merge, add or ignore them.
+- **Roster and suggested terms.** Duplicate entries can be merged into one. File a term or a new suggestion under people, customers or projects. Entries created this way have 帮它写对这个名字 (Help spell this name) on by default. For manual entries, voice profiles and name alerts, the default is off. When enabled, it includes aliases you add later.
+- **Using two Macs.** If you sync `词典.txt`, each Mac keeps its own categories. Turning off or deleting a name filed from the glossary removes its line. The other Mac stops sending it unless it has already filed the name and enabled it independently. Older versions send whatever is in the glossary. If a sync conflict brings a deleted name back, the app checks this Mac’s deletion records and withholds matching names. Choose 再删一次 (Delete again) or 留着 (Keep) under 术语 (Terms).
 
 </details>
 
@@ -152,7 +159,7 @@ This produces an unpackaged executable; the DMG on Releases is the packaged, sig
 
 Pinned versions of sherpa-onnx, Sparkle, WebRTC Audio Processing, transcribe.cpp and FluidAudio (only the parts used for speaker separation). SwiftPM downloads a roughly 1.25 MB arm64 static XCFramework from the separate `deps-webrtc-apm-2.1` Release, and an arm64 dynamic XCFramework built from transcribe.cpp 0.4.0 (with ggml, MIT, plus one local ggml-metal patch) from the separate `deps-transcribe-cpp-0.4.0-js1` Release, and checks each pinned SHA-256; to install the app, still download the app's DMG.
 
-This repository holds product source selected and exported from the development repository: the app and its two libraries. Verification fixtures, internal research notes and real meeting material are not included. Every export writes `PUBLIC_EXPORT_MANIFEST.json`, recording the source commit and file list; the export boundary is described in `docs/publication/PUBLIC_SCOPE.md`. Please don't submit recordings, credentials, signing material or any meeting data to this repository.
+This repository holds product source selected and exported from the development repository: the app, its two libraries and the bundled command. Verification fixtures, internal research notes and real meeting material are not included. Every export writes `PUBLIC_EXPORT_MANIFEST.json`, recording the source commit and file list; the export boundary is described in `docs/publication/PUBLIC_SCOPE.md`. Please don't submit recordings, credentials, signing material or any meeting data to this repository.
 
 </details>
 

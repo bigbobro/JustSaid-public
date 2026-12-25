@@ -33,6 +33,8 @@ struct AcquaintanceView: View {
   let item: MeetingLibraryItem
   let label: String
   let nickname: String
+  /// 昵称是从名册选的那个人。声音记到他身上，不多建一个。
+  var person: UUID?
   let meetings: MeetingStore
   var store: VoiceprintStore = .shared
   #if DEBUG
@@ -53,20 +55,21 @@ struct AcquaintanceView: View {
   @State private var selected = false
   @State private var source: AcquaintanceEnrollment?
   @State private var snapshot: VoiceprintSnapshot?
-  @State private var playback: AVAudioEngine?
-  @State private var playing: Int?
-  @State private var playbackID: UUID?
+  @State private var displayNames: [UUID: String] = [:]
+  @State private var player = VoiceSamplePlayer()
   @State private var save: Task<Void, Never>?
   @State private var message: String?
   /// 勾自动去掉以后，说明结果的那句留着，到重新勾上为止。
   @State private var keepsMessage = false
   @Environment(\.voiceprintTrialBusy) private var busy
+  @Environment(RosterPageModel.self) private var roster: RosterPageModel?
+  /// 选的这个人的声音是旧版本记的，加不进去。
+  @State private var isOutdated = false
   #if DEBUG
     @Environment(\.voiceprintReferenceVerification) private var referenceVerification
   #endif
   @State private var refresh = 0
   @State private var screening = false
-  @State private var lease: MeetingAudioReadLease?
   @State private var reference = VoiceprintReferenceState.hidden
   @State private var referenceJob: Task<Void, Never>?
   @State private var referenceToken: UUID?
@@ -81,6 +84,7 @@ struct AcquaintanceView: View {
     .task(id: taskKey) {
       stop()
       source = nil
+      isOutdated = false
       if !keepsMessage { message = nil }
       guard selected, let fingerprint = item.transcriptFingerprint else { return }
       keepsMessage = false
@@ -89,7 +93,12 @@ struct AcquaintanceView: View {
       screening = true
       defer { screening = false }
       do {
-        let state = try await store.snapshot()
+        let state = try await store.namedSnapshot()
+        guard state.profiles.first(where: { $0.id == person && !$0.deletionPending })?.compatible != false else {
+          isOutdated = true
+          return
+        }
+        let names = try await store.displayNames()
         let prepared = try await AcquaintanceEnrollment.prepare(paths: item.paths,
           meetingID: item.meetingID, fingerprint: fingerprint, label: label,
           meetings: meetings, snapshot: state)
@@ -101,6 +110,7 @@ struct AcquaintanceView: View {
         let preview = try await prepared.screened(meetings: meetings, store: store, engine: engine)
         try Task.checkCancellation()
         snapshot = state
+        displayNames = names
         source = preview
       } catch {
         if !Task.isCancelled { finish(Self.screeningFailure(error)) }
@@ -129,10 +139,25 @@ struct AcquaintanceView: View {
 
   @ViewBuilder private var enrollment: some View {
     RememberVoiceToggle(selected: $selected, audioAvailable: item.hasAudio)
+    if selected, isOutdated {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        Text("这个人的声音是旧版本记的，用不了了。先到名册里忘记声音，再回来勾选。")
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .fixedSize(horizontal: false, vertical: true)
+        if let person, let roster {
+          Button("去名册 ›") { roster.openPeople(selecting: person) }
+            .buttonStyle(.textAction)
+            .foregroundStyle(Tokens.V1.Color.accent)
+            .runtimeAccessibilityIdentifier("voiceprint.outdated.roster")
+        }
+      }
+      .font(Tokens.V1.Text.meta.font)
+      .runtimeAccessibilityIdentifier("voiceprint.outdated")
+    }
     if selected, let source, let snapshot {
       HStack(spacing: Tokens.V1.Space.xs) {
         ForEach(source.ranges.indices, id: \.self) { i in
-          Button(playing == i ? "停止" : "试听 \(i + 1)") { play(source, i) }
+          Button(player.playing == i ? "停止" : "试听 \(i + 1)") { play(source, i) }
             .buttonStyle(.v1Quiet)
             .runtimeAccessibilityIdentifier("voiceprint.preview.\(i)")
         }
@@ -146,12 +171,15 @@ struct AcquaintanceView: View {
           .font(Tokens.V1.Text.body.font)
           .foregroundStyle(Tokens.V1.Color.ink2)
           .fixedSize(horizontal: false, vertical: true)
-        Button("确认并新建档案") { confirm(source, id: nil) }.buttonStyle(.v1Outline)
-          .runtimeAccessibilityIdentifier("voiceprint.new")
-        let names = snapshot.displayNames
+        // 选了人、他已经有声音的，只能加到他那份。
+        let owned = person.flatMap { id in snapshot.profiles.first { $0.id == id && !$0.deletionPending } }
+        if owned == nil {
+          Button("是，记住声音") { confirm(source, id: nil) }.buttonStyle(.v1Outline)
+            .runtimeAccessibilityIdentifier("voiceprint.new")
+        }
         ForEach(snapshot.profiles.filter { !$0.isSelf && $0.nickname == nickname &&
-          !$0.deletionPending && $0.compatible }) { profile in
-          Button("加到\(names[profile.id] ?? nickname)") {
+          !$0.deletionPending && $0.compatible && (person == nil || $0.id == person) }) { profile in
+          Button("加到\(displayNames[profile.id] ?? nickname)") {
             confirm(source, id: profile.id)
           }.buttonStyle(.v1Quiet)
             #if DEBUG
@@ -172,54 +200,21 @@ struct AcquaintanceView: View {
   }
 
   private var taskKey: String {
-    "\(selected):\(refresh):\(busy)"
+    "\(selected):\(refresh):\(busy):\(person?.uuidString ?? "")"
   }
 
-  private func stop() {
-    playbackID = nil
-    playback?.stop()
-    playback = nil
-    playing = nil
-    lease?.release()
-    lease = nil
-  }
+  private func stop() { player.stop() }
 
   private func play(_ source: AcquaintanceEnrollment, _ i: Int) {
-    let previous = playing
+    let previous = player.playing
     stop()
     guard previous != i else { return }
     do {
-      lease = try source.playbackLease(meetings: meetings)
-      let file = try AVAudioFile(forReading: source.paths.systemAudio)
-      let rate = file.processingFormat.sampleRate
-      let range = source.ranges[i]
-      guard let start = AVAudioFramePosition(exactly: (range.lowerBound * rate).rounded()),
-        let count = AVAudioFrameCount(exactly: ((range.upperBound - range.lowerBound) * rate).rounded()),
-        count > 0, start <= file.length - Int64(count) else { throw VoiceprintFailure.unavailable }
       #if DEBUG
-        if let offlinePreview {
-          defer { stop() }
-          try offlinePreview(file, start, count)
-          return
-        }
+        player.offlinePreview = offlinePreview
       #endif
-      let engine = AVAudioEngine()
-      let node = AVAudioPlayerNode()
-      engine.attach(node)
-      engine.connect(node, to: engine.mainMixerNode, format: file.processingFormat)
-      try engine.start()
-      let token = UUID()
-      playbackID = token
-      playing = i
-      playback = engine
-      node.scheduleSegment(file, startingFrame: start, frameCount: count, at: nil,
-        completionCallbackType: .dataPlayedBack) { _ in
-        Task { @MainActor in
-          guard playbackID == token else { return }
-          stop()
-        }
-      }
-      node.play()
+      try player.play(file: AVAudioFile(forReading: source.file), range: source.ranges[i],
+        index: i, lease: source.playbackLease(meetings: meetings)) {}
     } catch {
       stop()
       if case .audioDeleted? = error as? MeetingStoreError {
@@ -236,7 +231,10 @@ struct AcquaintanceView: View {
       defer { save = nil }
       do {
         let engine = try await extractor()
-        _ = try await source.confirm(nickname: nickname, addingTo: id, meetings: meetings,
+        // 选了人就记到他身上；只打了字的，正好是名册里唯一一个还没有声音的人，也记给他。
+        let silent = id == nil && person == nil ? await store.silentPerson(named: nickname) : nil
+        _ = try await source.confirm(
+          nickname: nickname, addingTo: id, person: id == nil ? person ?? silent : nil, meetings: meetings,
           store: store, engine: engine)
         finish("已记住声音。")
       } catch { if !Task.isCancelled { finish("没记住，请重新勾选再试。") } }
@@ -327,7 +325,7 @@ extension AcquaintanceView {
     #endif
     try Task.checkCancellation()
     // 档案在查询期间有变化就作废，不显示旧代次的结果。
-    let latest = try await store.snapshot()
+    let latest = try await store.namedSnapshot()
     guard latest.generation == state.generation else { throw VoiceprintStore.Error.stale }
     try Task.checkCancellation()
     var summary = VoiceprintReferenceSummary(result, snapshot: latest)
@@ -418,6 +416,9 @@ extension AcquaintanceView {
 
   private static func referenceFailure(_ error: Error) -> String {
     if error is TrialFailure { return "本机声音模型不可用，请到设置里下载。" }
+    if case .referenceOverlap? = error as? AcquaintanceEnrollment.Refusal {
+      return "每段都和电脑里的人声重叠，无法比对。"
+    }
     if case .noLongSpeech? = error as? AcquaintanceEnrollment.Refusal {
       return "没有一段够长的单独说话，无法比对。"
     }
@@ -437,6 +438,7 @@ extension AcquaintanceView {
     if let refusal = error as? AcquaintanceEnrollment.Refusal {
       switch refusal {
       case .noLongSpeech: return "没记住：没有一段够长的单独说话。换一场会再试。"
+      case .referenceOverlap: return "没记住：每段都和电脑里的人声重叠。换一场会再试。"
       case .unclear: return "没记住：挑不出能用的片段，可能有杂音或别人插话。换一场会再试。"
       case .mixed: return "没记住：这个编号里可能混了几个人。换一场会再试。"
       }
@@ -466,3 +468,65 @@ extension AcquaintanceView {
     }
   }
 #endif
+
+/// 试听中持有原录音的读租约。停止、换一段、关闭时都让旧的播放完成回调失效。
+@MainActor @Observable
+final class VoiceSamplePlayer {
+  typealias Preview = (AVAudioFile, AVAudioFramePosition, AVAudioFrameCount) throws -> Void
+  #if DEBUG
+    var offlinePreview: Preview?
+  #endif
+  private var playback: AVAudioEngine?
+  private var playbackID: UUID?
+  private var lease: MeetingAudioReadLease?
+  private(set) var playing: Int?
+
+  func stop() {
+    playbackID = nil
+    playback?.stop()
+    playback = nil
+    playing = nil
+    lease = nil
+  }
+
+  func play(file: AVAudioFile, range: Range<Double>, index: Int, lease: MeetingAudioReadLease,
+    completed: @escaping @MainActor @Sendable () -> Void) throws {
+    stop()
+    self.lease = lease
+    do {
+      let rate = file.processingFormat.sampleRate
+      guard let start = AVAudioFramePosition(exactly: (range.lowerBound * rate).rounded()),
+        let count = AVAudioFrameCount(exactly: ((range.upperBound - range.lowerBound) * rate).rounded()),
+        count > 0, start <= file.length - Int64(count) else { throw VoiceprintFailure.unavailable }
+      #if DEBUG
+        if let offlinePreview {
+          defer { stop() }
+          try offlinePreview(file, start, count)
+          completed()
+          return
+        }
+      #endif
+      let engine = AVAudioEngine()
+      let node = AVAudioPlayerNode()
+      engine.attach(node)
+      engine.connect(node, to: engine.mainMixerNode, format: file.processingFormat)
+      try engine.start()
+      let token = UUID()
+      playbackID = token
+      playing = index
+      playback = engine
+      node.scheduleSegment(file, startingFrame: start, frameCount: count, at: nil,
+        completionCallbackType: .dataPlayedBack) { _ in
+        Task { @MainActor [weak self] in
+          guard let self, self.playbackID == token else { return }
+          self.stop()
+          completed()
+        }
+      }
+      node.play()
+    } catch {
+      stop()
+      throw error
+    }
+  }
+}

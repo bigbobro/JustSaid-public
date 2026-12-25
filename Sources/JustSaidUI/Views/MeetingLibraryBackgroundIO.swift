@@ -90,8 +90,10 @@ private enum MeetingLibraryDiskSnapshot {
   static func makeItems(from store: MeetingStore) -> MeetingLibrarySnapshotLoader.Snapshot {
     var items: [MeetingLibraryItem] = []
     let listing = store.meetingListing()
-    for record in listing.records {
+    let localResults = LocalTranscriptionLedger().results()
+    for var record in listing.records {
       guard !Task.isCancelled else { return ([], false) }
+      record.metadata = record.metadata.reflecting(localResults[record.metadata.id.uuidString])
       let paths = record.paths
       let microphoneOK = isNonEmptyFile(paths.microphoneAudio)
       let systemOK = isNonEmptyFile(paths.systemAudio)
@@ -109,7 +111,7 @@ private enum MeetingLibraryDiskSnapshot {
       let snapshot = local || recovery != nil
         ? try? store.readTranscriptSnapshot(at: paths) : nil
       let transcriptSource: VerifiedTranscriptSource =
-        if !hasTranscript { .noTranscript }
+        if !hasTranscript { record.metadata.transcriptSource == nil ? .noTranscript : .uncertain }
         else if local { snapshot?.verifiedSource ?? .uncertain }
         else if sourceKind == TranscriptSource.cloudBatch { .cloudBatch }
         else { .uncertain }

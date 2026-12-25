@@ -354,6 +354,20 @@ public struct ExclusionPolicy: Equatable, Sendable {
   /// 有没有整人排除。整轨录音没法按人裁，回听据此收窄到单句。
   public var excludesSpeakers: Bool { !excludedSpeakerLabels.isEmpty }
 
+  /// 这场会有没有任何排除。`hidesContent` 不含整个排除的人。
+  package var hasExclusions: Bool { hidesContent || excludesSpeakers || !transcriptLineKeys.isEmpty }
+
+  /// 会中转写的一句，从开口到说完只要碰到任何一段排除就算。会后选段只记整秒，所以按整秒比，两头都算。
+  /// 小数时间另比一次，右键排除的话题说完的那一秒不会漏。
+  package func overlaps(from start: TimeInterval, to end: TimeInterval) -> Bool {
+    // 时间坏了就没法证明它在外面。
+    guard start.isFinite, end.isFinite else { return hidesContent }
+    let end = max(start, end)
+    let seconds = start.rounded(.down)...end.rounded(.down)
+    return normalizedRanges.contains { $0.overlaps(start...end) }
+      || wholeSecondRanges.contains { ($0.lowerBound.rounded(.down)...$0.upperBound.rounded(.down)).overlaps(seconds) }
+  }
+
   public func isExcluded(speakerLabel: String) -> Bool {
     excludedSpeakerLabels.contains(
       speakerLabel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -378,6 +392,57 @@ public struct ExclusionPolicy: Equatable, Sendable {
       return line.overrideKey
     }
     return MinutesFingerprint.hex(of: Data(keys.sorted().joined(separator: "\n").utf8))
+  }
+
+  /// 哪几句当「我」发出去。排除的句子没有发，不算。
+  func selfLines(in snapshot: MeetingTranscriptSnapshot) -> [String] {
+    TranscriptSpeakerNaming.rows(in: snapshot.transcript ?? "").compactMap { row in
+      guard case .speech(let line) = row, !isExcluded(line: line),
+        (snapshot.modelLabelsByLine[line.overrideKey] ?? line.originalSpeaker) == TranscriptSpeakerNaming.selfSpeakerLabel
+      else { return nil }
+      return line.overrideKey
+    }
+  }
+
+  /// 上面那几句取成一个指纹，改回去就回到原值。
+  func selfLinesFingerprint(in snapshot: MeetingTranscriptSnapshot) -> String {
+    MinutesFingerprint.hex(of: Data(selfLines(in: snapshot).sorted().joined(separator: "\n").utf8))
+  }
+
+  /// 怎么排除的，取成一个指纹：两次的指纹一样，对同一份转写、补充记录和话题的过滤结果就一样。
+  /// 换一种排除方式、去掉的还是同几句时，`excludedLinesFingerprint` 不变，这个会变。
+  /// 记录的编号、创建时间、备注和话题名不影响过滤，不算，所以撤销后重新加同样的一段能对上。
+  /// `ExcludedRange` 加了会影响过滤的字段，要加到这里。
+  package static func rulesFingerprint(of metadata: MeetingMetadata) throws -> String {
+    struct Rule: Encodable {
+      // 时间写成文字：没有封口是 nil，小数也不会因为编码方式不同而变。
+      let start: String
+      let end: String?
+      let origin: String
+      let lineKeys: [String]?
+      let topic: Topic?
+    }
+    struct Topic: Encodable {
+      let id: UUID
+      let itemID: UUID?
+      let chat: [String]
+      let quotes: [String]
+    }
+    func spans(_ spans: [ExcludedTopic.Span]) -> [String] { Set(spans.map { "\($0.start) \($0.end)" }).sorted() }
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = .sortedKeys
+    let rules = try (metadata.excludedRanges ?? []).map { range in
+      let rule = Rule(
+        start: "\(range.start)", end: range.end.map { "\($0)" }, origin: range.origin,
+        lineKeys: range.transcriptLineKeys.map { Set($0).sorted() },
+        topic: range.topic.map {
+          Topic(id: $0.id, itemID: $0.itemID, chat: spans($0.chat), quotes: spans($0.quotes))
+        })
+      return String(decoding: try encoder.encode(rule), as: UTF8.self)
+    }
+    let speakers = ExclusionPolicy(metadata: metadata).excludedSpeakerLabels
+    let parts = [Set(rules).sorted(), speakers.sorted()]
+    return MinutesFingerprint.hex(of: try encoder.encode(parts))
   }
 
   /// 只删能由固定行格式确定归属的发言；普通行与解析失败的行逐字保留。
@@ -452,7 +517,7 @@ public struct ExclusionPolicy: Equatable, Sendable {
 
   /// 发给模型的转写(local-voiceprint-naming 票 01):先删排除段,不套称呼;
   /// 单段更正换成 `TranscriptSpeakerNaming.modelOverrideLabels` 给的会内编号。
-  func filterTranscriptForModel(_ content: String, labelsByLine: [String: String]) -> String {
+  package func filterTranscriptForModel(_ content: String, labelsByLine: [String: String]) -> String {
     filterTranscriptApplyingNames(
       content,
       names: [:],

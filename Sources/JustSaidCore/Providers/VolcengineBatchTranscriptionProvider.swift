@@ -158,20 +158,20 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
   private let configuration: VolcengineBatchTranscriptionConfiguration
   private let transport: any HTTPTransport
   private let requestID: @Sendable () -> UUID
-  private let dictionaryStore: DictionaryStore
+  private let outboundNames: OutboundNames
   private let diagnosticsLedger: DiagnosticEventLedger
 
   public init(
     configuration: VolcengineBatchTranscriptionConfiguration,
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     requestID: @escaping @Sendable () -> UUID = { UUID() },
-    dictionaryStore: DictionaryStore = DictionaryStore(),
+    outboundNames: OutboundNames,
     diagnosticsLedger: DiagnosticEventLedger = .shared
   ) {
     self.configuration = configuration
     self.transport = transport
     self.requestID = requestID
-    self.dictionaryStore = dictionaryStore
+    self.outboundNames = outboundNames
     self.diagnosticsLedger = diagnosticsLedger
     model = configuration.resourceID
   }
@@ -463,7 +463,7 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
     request.setValue(submissionRequestID, forHTTPHeaderField: "X-Api-Request-Id")
     request.setValue("-1", forHTTPHeaderField: "X-Api-Sequence")
     // 主体与称呼都进热词:它们都是会被说出口的真词(人物主体模型,2026-07-30)。
-    let hotwords = try dictionaryStore.loadEntries().flatMap(\.allSpokenForms)
+    let hotwords = try outboundNames.entries().flatMap(\.allSpokenForms)
     // 导入源可能是 mp3/wav 等;空串回落 m4a,既有本机录制行为不变。
     let trimmed = audioFormat.trimmingCharacters(in: .whitespacesAndNewlines)
     let resolvedFormat = trimmed.isEmpty ? "m4a" : trimmed
@@ -687,7 +687,7 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
       ),
       transport: transport,
       requestID: requestID,
-      dictionaryStore: dictionaryStore,
+      outboundNames: outboundNames,
       diagnosticsLedger: diagnosticsLedger
     )
   }

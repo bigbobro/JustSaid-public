@@ -106,70 +106,67 @@ package struct MeetingDiagramTopology {
   }
 }
 
-/// 列表也只展开一次。重访已完成的分支是汇合，回到当前祖先才是回路。
+/// 旧文件直接解码，会有重复编号的节点，也会有缺失的起点。重复编号只认领一次出边，缺失的起点补列一项。
+private func claimedMembers(_ nodes: [SummaryFlowNode], _ edges: [SummaryFlowEdge])
+  -> [(node: SummaryFlowNode, exits: [Int])] {
+  var members = nodes
+  for edge in edges where !members.contains(where: { $0.nodeID == edge.from }) {
+    members.append(SummaryFlowNode(id: edge.id, nodeID: edge.from, title: edge.from))
+  }
+  var claimed = Set<String>()
+  return members.map { node in
+    (node, claimed.insert(node.nodeID).inserted ? edges.indices.filter { edges[$0].from == node.nodeID } : [])
+  }
+}
+
+/// 画不成图的流程竖着排，每步只出现一次，去向用序号指路。
+struct MeetingDiagramStep: Identifiable {
+  let id: Int
+  let node: SummaryFlowNode
+  /// 上一步唯一的去向正好是这一步，用竖线接下来。
+  let entry: Int?
+  /// 其余去向一条一行，紧跟在框下面。
+  let exits: [(edge: Int, target: Int?, back: Bool)]
+
+  static func steps(_ nodes: [SummaryFlowNode], _ edges: [SummaryFlowEdge]) -> [Self] {
+    var members = claimedMembers(nodes, edges)
+    if Set(nodes.map(\.nodeID)).count == nodes.count, members.count == nodes.count {
+      let order = MeetingDiagramTopology(nodes: nodes, edges: edges).layers.flatMap { $0 }
+      members = order.compactMap { id in members.first { $0.node.nodeID == id } }
+    }
+    func position(_ edge: Int) -> Int? { members.firstIndex { $0.node.nodeID == edges[edge].to } }
+    func direct(_ index: Int) -> Int? {
+      guard members.indices.contains(index), members[index].exits.count == 1,
+        position(members[index].exits[0]) == index + 1 else { return nil }
+      return members[index].exits[0]
+    }
+    return members.indices.map { i in
+      Self(id: i, node: members[i].node, entry: direct(i - 1),
+        exits: direct(i) != nil ? [] : members[i].exits.map { edge in
+          let target = position(edge)
+          return (edge, target, target.map { $0 <= i } ?? false)
+        })
+    }
+  }
+}
+
+/// 架构画不成图时按层列组件和去向，每个组件只列一次。
 struct MeetingDiagramRow: Identifiable {
   let id: Int
-  let node: SummaryFlowNode?
-  let depth: Int
-  let incoming: Int?
-  let reference: String?
+  let node: SummaryFlowNode
   let group: String?
   let destinations: [Int]
 
   static func rows(_ nodes: [SummaryFlowNode], _ edges: [SummaryFlowEdge]) -> [Self] {
+    let members = claimedMembers(nodes, edges)
+    var groups: [String?] = members.contains { $0.node.group == nil } ? [nil] : []
+    for member in members where !groups.contains(member.node.group) { groups.append(member.node.group) }
     var rows: [Self] = []
-    let outgoing = Dictionary(grouping: edges.indices, by: { edges[$0].from })
-    // 旧文件直接解码，缺失的起点保留原编号。重复编号只能认领一次出边，节点仍各列一行。
-    let ids = Set(nodes.map(\.nodeID))
-    let missing = edges.filter { !ids.contains($0.from) }
-    if nodes.contains(where: { $0.group != nil }) || ids.count != nodes.count || !missing.isEmpty {
-      var claimed = Set<String>()
-      var members = nodes
-      for edge in missing where !members.contains(where: { $0.nodeID == edge.from }) {
-        members.append(SummaryFlowNode(id: edge.id, nodeID: edge.from, title: edge.from))
-      }
-      var groups: [String?] = []
-      if members.contains(where: { $0.group == nil }) { groups.append(nil) }
-      for node in members where !groups.contains(node.group) { groups.append(node.group) }
-      for group in groups {
-        for (index, node) in members.filter({ $0.group == group }).enumerated() {
-          rows.append(Self(id: rows.count, node: node, depth: 0, incoming: nil, reference: nil,
-            group: index == 0 ? group : nil, destinations: claimed.insert(node.nodeID).inserted ? outgoing[node.nodeID] ?? [] : []))
-        }
-      }
-      return rows
-    }
-    var seen = Set<String>()
-    var path = Set<String>()
-    func visit(_ id: String, depth: Int, via edge: Int?) {
-      let node = nodes.first { $0.nodeID == id }
-      if let node, seen.insert(id).inserted {
-        path.insert(id)
-        let next = outgoing[id] ?? []
-        // 多条无条件路径共用的终点可直接接在动作后面。
-        let inline = next.count == 1 && next.allSatisfy { index in
-          let edge = edges[index]
-          guard let target = nodes.first(where: { $0.nodeID == edge.to }),
-            target.detail == nil, target.diagramEvidence(edges).isEmpty else { return false }
-          return edge.diagramLabel == nil && outgoing[edge.to] == nil
-            && edges.filter { $0.to == edge.to }.count > 1
-        }
-        rows.append(Self(id: rows.count, node: node, depth: depth, incoming: edge, reference: nil,
-          group: nil, destinations: inline ? next : []))
-        if inline {
-          seen.insert(edges[next[0]].to)
-        } else {
-          for index in next { visit(edges[index].to, depth: depth + 1, via: index) }
-        }
-        path.remove(id)
-      } else {
-        let title = node?.title ?? id
-        rows.append(Self(id: rows.count, node: nil, depth: depth, incoming: edge,
-          reference: path.contains(id) ? "回到「\(title)」" : title, group: nil, destinations: []))
+    for group in groups {
+      for (index, member) in members.filter({ $0.node.group == group }).enumerated() {
+        rows.append(Self(id: rows.count, node: member.node, group: index == 0 ? group : nil, destinations: member.exits))
       }
     }
-    let roots = nodes.filter { node in !edges.contains { $0.to == node.nodeID && !$0.feedbackMarked } }
-    for node in roots + nodes where !seen.contains(node.nodeID) { visit(node.nodeID, depth: 0, via: nil) }
     return rows
   }
 }

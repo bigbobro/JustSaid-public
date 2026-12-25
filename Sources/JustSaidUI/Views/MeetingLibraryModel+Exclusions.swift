@@ -239,6 +239,17 @@ extension MeetingLibraryModel {
     of item: MeetingLibraryItem,
     selectedLabel: Bool = false
   ) {
+    saveSpeakerOverride(name, person: nil, for: line, of: item, selectedLabel: selectedLabel)
+  }
+
+  /// 这一段是谁说的，从名册选。
+  func setSpeakerOverride(_ person: Roster.Person, for line: TranscriptSpeechLine, of item: MeetingLibraryItem) {
+    saveSpeakerOverride(person.name, person: person.id, for: line, of: item, selectedLabel: false)
+  }
+
+  private func saveSpeakerOverride(
+    _ name: String?, person: UUID?, for line: TranscriptSpeechLine, of item: MeetingLibraryItem, selectedLabel: Bool
+  ) {
     guard let index = meetings.firstIndex(where: { $0.id == item.id }) else { return }
     do {
       let fingerprint = try requireTranscriptEditContext(for: item)
@@ -247,8 +258,10 @@ extension MeetingLibraryModel {
         forSegment: line.overrideKey,
         selectedLabel: selectedLabel,
         at: item.paths,
-        expectedTranscriptFingerprint: fingerprint
+        expectedTranscriptFingerprint: fingerprint,
+        person: person
       )
+      if let person { RosterPeople.shared.note(person) }
       meetings[index].speakerOverrides = metadata.speakerOverrides ?? [:]
       updateTranscriptMetadata(metadata, for: item, namingChanged: true)
       invalidateTranscriptPresentation(forMeetingID: item.id)
@@ -281,34 +294,113 @@ extension MeetingLibraryModel {
 
   /// 失焦即存。只写本机昵称库，不碰 `transcript.md`(F2 红线:权威转写保持产物纯净)。
   public func setSpeakerName(_ name: String, for label: String, of item: MeetingLibraryItem) {
+    setSpeaker(.typed(name.trimmingCharacters(in: .whitespacesAndNewlines)), for: label, of: item)
+  }
+
+  /// 昵称框里回车或离开时：正好是名册里唯一一个人的名字，就算选了他。
+  func fillSpeakerName(_ text: String, for label: String, of item: MeetingLibraryItem) {
+    let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let choice = RosterPeople.shared.roster?.choice(for: text, offersMe: canMarkSelf(label, of: item))
+    setSpeaker(choice ?? .typed(text), for: label, of: item)
+  }
+
+  /// 选「我」和点「这是我」都走这里。
+  func setSpeaker(_ choice: SpeakerChoice, for label: String, of item: MeetingLibraryItem) {
+    saveSpeaker(label, of: item) {
+      guard speakerLabels(for: item).contains(label) else { return nil }
+      if case .typed(let text) = choice, text == detailItem(for: item).speakerNames[label] ?? "" {
+        speakerNameError = nil
+        speakerReviewDrafts.removeValue(forKey: label)
+        return nil
+      }
+      return try meetingStore.setSpeaker(
+        choice, for: label, at: item.paths, meetingID: item.meetingID, expectedTranscriptFingerprint: $0)
+    }
+    if case .person(let person) = choice, speakerNameError == nil { RosterPeople.shared.note(person.id) }
+  }
+
+  /// 「加到名册」。没加上时打的字照样存成昵称。
+  func addToRoster(_ name: String, for label: String, of item: MeetingLibraryItem) async {
+    do {
+      setSpeaker(.person(try await RosterPeople.shared.add(name)), for: label, of: item)
+    } catch {
+      setSpeakerName(name, for: label, of: item)
+      if speakerNameError == nil { speakerNameError = RosterPeople.addFailure(nicknameSaved: true) }
+    }
+  }
+
+  func addToRoster(_ name: String, for line: TranscriptSpeechLine, of item: MeetingLibraryItem) async {
+    do {
+      setSpeakerOverride(try await RosterPeople.shared.add(name), for: line, of: item)
+    } catch {
+      setSpeakerOverride(name, for: line, of: item)
+      if speakerNameError == nil { speakerNameError = RosterPeople.addFailure(nicknameSaved: true) }
+    }
+  }
+
+  private func saveSpeaker(
+    _ label: String, of item: MeetingLibraryItem, _ write: (_ fingerprint: String) throws -> MeetingMetadata?
+  ) {
     guard let index = meetings.firstIndex(where: { $0.id == item.id }) else { return }
     do {
       let fingerprint = try requireTranscriptEditContext(for: item)
-      guard speakerLabels(for: item).contains(label) else { return }
-      let current = detailItem(for: item)
-      let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-      guard trimmed != (current.speakerNames[label] ?? "") else {
-        speakerNameError = nil
-        speakerReviewDrafts.removeValue(forKey: label)
-        return
+      func shown(_ names: [String: String]) -> String {
+        names[label].flatMap { $0.isEmpty ? nil : $0 } ?? label
       }
       // Follow the renamed display bucket without changing the transcript version.
-      let oldDisplayName = current.speakerNames[label].flatMap { $0.isEmpty ? nil : $0 } ?? label
-      let newDisplayName = trimmed.isEmpty ? label : trimmed
-      let metadata = try meetingStore.setSpeakerName(
-        trimmed.isEmpty ? nil : trimmed,
-        for: label,
-        at: item.paths,
-        expectedTranscriptFingerprint: fingerprint
-      )
+      let before = shown(detailItem(for: item).speakerNames)
+      guard let metadata = try write(fingerprint) else { return }
       applySpeakerNaming(metadata, at: index, of: item, label: label,
-        from: oldDisplayName, to: newDisplayName)
+        from: before, to: shown(metadata.speakerNames ?? [:]))
     } catch {
       speakerNameError = "这个名字没能保存：\(FailureReason.speakerNames(error))"
     }
   }
 
-  /// 命名写盘后的界面同步。手填与「采纳声音参考」共用，显示桶跟着改名走。
+  /// 从名册选的那个人，名单里已经没有他了就没有。
+  func pickedPerson(_ label: String, of item: MeetingLibraryItem) -> Roster.Person? {
+    artifactCache[item.id]?.transcript.pickedLabels[label].flatMap { RosterPeople.shared.roster?.person($0) }
+  }
+
+  /// 单句改人的菜单里列谁：这场已经有编号写着他的，选那个编号就行，不再列。
+  func rosterChoices(for item: MeetingLibraryItem) -> [RosterCandidate] {
+    guard let transcript = artifactCache[item.id]?.transcript else { return [] }
+    let named = Set(transcript.pickedLabels.values).union(
+      transcript.recognizedSpeakers.values.joined().filter { $0.line == nil }.map(\.profileID))
+    return RosterPeople.shared.roster?.candidates(offersMe: false).filter { !named.contains($0.id) } ?? []
+  }
+
+  /// 「这是我」「不是我」只对本机稿里的编号。
+  func canMarkSelf(_ label: String, of item: MeetingLibraryItem) -> Bool {
+    item.transcriptSource == .localOffline && TranscriptSpeakerNaming.isNumbered(label)
+  }
+
+  func isMarkedSelf(_ label: String, of item: MeetingLibraryItem) -> Bool {
+    artifactCache[item.id]?.transcript.selfLabels.contains(label) == true
+  }
+
+  /// 整个编号以前自动写成了「我」，用户还没认。
+  func isAutomaticSelf(_ label: String, of item: MeetingLibraryItem) -> Bool {
+    canMarkSelf(label, of: item) && recognizedSpeakers(label, for: item).contains {
+      $0.line == nil && $0.name == TranscriptSpeakerNaming.selfSpeakerLabel
+    }
+  }
+
+  /// 声音像你，用户还没回答。整个排除以后不问，恢复了再问。
+  func asksIfMe(_ label: String, of item: MeetingLibraryItem) -> Bool {
+    canMarkSelf(label, of: item) && !item.excludedSpeakers.contains(label)
+      && artifactCache[item.id]?.transcript.selfQuestion == label
+  }
+
+  func setSpeakerIsMe(_ isMe: Bool, for label: String, of item: MeetingLibraryItem) {
+    guard !isMe else { return setSpeaker(.me, for: label, of: item) }
+    saveSpeaker(label, of: item) {
+      try meetingStore.setSpeakerIsMe(
+        false, for: label, at: item.paths, meetingID: item.meetingID, expectedTranscriptFingerprint: $0)
+    }
+  }
+
+  /// 命名写盘后的界面同步。手填、标「我」与「采纳声音参考」共用，显示桶跟着改名走。
   func applySpeakerNaming(
     _ metadata: MeetingMetadata, at index: Int, of item: MeetingLibraryItem, label: String,
     from oldDisplayName: String, to newDisplayName: String
@@ -479,14 +571,7 @@ extension MeetingLibraryModel {
   public func textForCopy(for item: MeetingLibraryItem, tab: MeetingDetailTab) -> String? {
     guard tab == .transcript else { return document(for: item, tab: tab).body }
     _ = artifacts(for: item)
-    guard let snapshot = artifactCache[item.id]?.transcript,
-      let transcript = snapshot.transcript
-    else { return nil }
-    return ExclusionPolicy(metadata: snapshot.metadata).filterTranscriptApplyingNames(
-      transcript,
-      names: snapshot.metadata.speakerNames ?? [:],
-      overrides: snapshot.metadata.speakerOverrides ?? [:]
-    )
+    return artifactCache[item.id]?.transcript.transcriptText(includingExcluded: false)
   }
 
   func document(

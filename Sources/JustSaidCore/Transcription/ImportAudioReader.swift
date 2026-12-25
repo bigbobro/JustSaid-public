@@ -2,7 +2,7 @@ import AVFAudio
 import AudioToolbox
 import Foundation
 
-/// 两遍分别持有自己的解码器和重采样状态。按源帧位置固定分块，避免可变解码包长改变重采样边界。
+/// 每一遍各自持有自己的解码器和重采样状态。按源帧位置固定分块，避免可变解码包长改变重采样边界。
 final class ImportAudioReader {
   private let audio: AVAudioFile
   private var length: AVAudioFramePosition
@@ -23,6 +23,14 @@ final class ImportAudioReader {
     }
   }
 
+  /// 这份录音有多长。读不出是 nil。
+  static func seconds(of file: URL) -> TimeInterval? {
+    guard let reader = try? ImportAudioReader(file: file, primeMethod: .normal),
+      (try? reader.next())?.isEmpty == false
+    else { return nil }
+    return reader.estimatedSeconds
+  }
+
   private static func storedFormat(for file: URL) -> String {
     let paths = MeetingPaths(directory: file.deletingLastPathComponent())
     guard file.lastPathComponent == paths.systemAudio.lastPathComponent else {
@@ -33,7 +41,7 @@ final class ImportAudioReader {
   }
 
   init(file: URL, format: String? = nil, primeMethod: AVAudioConverterPrimeMethod) throws {
-    // 两遍分别对齐会中的处理器。转写若跟分人一样跳过重采样预热，会改变 Silero 的切句边界。
+    // 转写的几遍都用 .normal，切出的位置才对得上取出的声音。分人对齐会中，跳过重采样预热。
     converter = PCMBufferConverter(
       outputFormat: AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!,
       primeMethod: primeMethod, downmix: true)

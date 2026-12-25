@@ -61,8 +61,13 @@ struct MeetingDiagramLayout {
     }
   }
 
-  let width: CGFloat
-  private let metrics: MeetingDiagramMetrics
+  private(set) var width: CGFloat
+  /// 实际画出的框。会中排不下时说明已收起，画的人照这份写字。
+  private(set) var nodes: [SummaryFlowNode]
+  private var metrics: MeetingDiagramMetrics
+  private var sizes: [String: CGSize]
+  /// 跳层的线在经过的每一层各占一格，和那一层的框左右排开。
+  private var lanes: [Int: [CGRect]] = [:]
   private(set) var height: CGFloat = 0
   private(set) var bands: [Band] = []
   private(set) var boxes: [String: CGRect] = [:]
@@ -70,42 +75,96 @@ struct MeetingDiagramLayout {
   private(set) var routes: [Route] = []
   private(set) var entry: [CGPoint] = []
 
-  init?(nodes: [SummaryFlowNode], edges: [SummaryFlowEdge], width: CGFloat, scale: TextScale) {
+  /// 会后能往下滚，不限高度。会中的上限随阅读字号放大，流程超过时先收起框里的说明再排一次。
+  static func fitting(nodes: [SummaryFlowNode], edges: [SummaryFlowEdge], width: CGFloat, scale: TextScale,
+    live: Bool) -> Self? {
+    let maxHeight = live ? scale.size(460) : .infinity
+    if let full = Self(nodes: nodes, edges: edges, width: width, scale: scale, maxHeight: maxHeight) { return full }
+    guard live, nodes.contains(where: { $0.detail != nil }), !nodes.contains(where: { $0.group != nil })
+    else { return nil }
+    let titles = nodes.map {
+      SummaryFlowNode(id: $0.id, nodeID: $0.nodeID, title: $0.title, anchor: $0.anchor, evidence: $0.evidence, decision: $0.decision)
+    }
+    return Self(nodes: titles, edges: edges, width: width, scale: scale, maxHeight: maxHeight)
+  }
+
+  private init?(nodes: [SummaryFlowNode], edges: [SummaryFlowEdge], width: CGFloat, scale: TextScale,
+    maxHeight: CGFloat) {
     let ids = Set(nodes.map(\.nodeID))
     guard width.isFinite, width > 0, (1...8).contains(nodes.count), edges.count <= 12,
       ids.count == nodes.count, edges.allSatisfy({ ids.contains($0.from) && ids.contains($0.to) && $0.from != $0.to }),
       let metrics = MeetingDiagramMetrics(nodes: nodes, edges: edges, scale: scale) else { return nil }
     self.width = width
+    self.nodes = nodes
     self.metrics = metrics
+    sizes = metrics.sizes
     if nodes.contains(where: { $0.group != nil }) {
-      guard architecture(nodes, edges) else { return nil }
+      guard architecture(nodes, edges), height <= maxHeight, connect(edges), fits(edges) else { return nil }
+      return
+    }
+    let plan = MeetingDiagramTopology(nodes: nodes, edges: edges)
+    guard plan.backwardEdges.count <= 1 else { return nil }
+    let empty = self
+    for leading in [false, true] {
+      self = empty
+      if flow(plan, edges, lanesLeading: leading), height <= maxHeight, connect(edges), fits(edges) { return }
+      if lanes.isEmpty { break }
+    }
+    return nil
+  }
+
+  private mutating func flow(_ plan: MeetingDiagramTopology, _ edges: [SummaryFlowEdge],
+    lanesLeading: Bool) -> Bool {
+    let order = plan.layers.flatMap { $0 }
+    if plan.layers.allSatisfy({ $0.count == 1 }), adjacent(order, edges, excluding: plan.backwardEdges),
+      rowWidth(order, edges) + Space.lg <= width {
+      height = placeRow(order, edges, left: Space.lg, right: width, top: 0)
+      if !plan.backwardEdges.isEmpty { height += metrics.line + Space.lg }
     } else {
-      let plan = MeetingDiagramTopology(nodes: nodes, edges: edges)
-      guard plan.backwardEdges.count <= 1 else { return nil }
-      let order = plan.layers.flatMap { $0 }
-      if plan.layers.allSatisfy({ $0.count == 1 }), adjacent(order, edges, excluding: plan.backwardEdges),
-        rowWidth(order, edges) + Space.lg <= width {
-        height = placeRow(order, edges, left: Space.lg, right: width, top: 0)
-        if !plan.backwardEdges.isEmpty { height += metrics.line + Space.lg }
-      } else {
-        guard edges.count != 1 else { return nil }
-        let rail = plan.backwardEdges.map { metrics.labelWidths[$0, default: 0] + Space.md }.max() ?? 0
-        height = Space.lg
-        guard placeLayers(plan.layers, edges, left: rail + Space.s3xs, right: width - Space.s3xs) else { return nil }
-        if rail > 0, let left = boxes.values.map(\.minX).min(), let right = boxes.values.map(\.maxX).max() {
-          let shift = (width - (left - rail) - right) / 2
-          boxes = boxes.mapValues { $0.offsetBy(dx: shift, dy: 0) }
-        }
+      guard edges.count != 1 else { return false }
+      let rail = plan.backwardEdges.map { metrics.labelWidths[$0, default: 0] + Space.md }.max() ?? 0
+      height = Space.lg
+      let (layers, links, held) = reserveLanes(plan, edges, leading: lanesLeading)
+      guard placeLayers(layers, links, left: rail + Space.s3xs, right: width - Space.s3xs) else { return false }
+      if rail > 0, let left = boxes.values.map(\.minX).min(), let right = boxes.values.map(\.maxX).max() {
+        let shift = (width - (left - rail) - right) / 2
+        boxes = boxes.mapValues { $0.offsetBy(dx: shift, dy: 0) }
       }
-      if plan.layers.first?.count == 1, let id = order.first, let first = boxes[id] {
-        if first.minY == 0 || order.allSatisfy({ boxes[$0]?.midY == first.midY }) {
-          entry = [CGPoint(x: first.minX - 18, y: first.midY), CGPoint(x: first.minX, y: first.midY)]
-        } else {
-          entry = [CGPoint(x: first.midX, y: 5), CGPoint(x: first.midX, y: first.minY)]
-        }
+      for (i, ids) in held { lanes[i] = ids.compactMap { boxes.removeValue(forKey: $0) } }
+    }
+    if plan.layers.first?.count == 1, let id = order.first, let first = boxes[id] {
+      if first.minY == 0 || order.allSatisfy({ boxes[$0]?.midY == first.midY }) {
+        entry = [CGPoint(x: first.minX - 18, y: first.midY), CGPoint(x: first.minX, y: first.midY)]
+      } else {
+        entry = [CGPoint(x: first.midX, y: 5), CGPoint(x: first.midX, y: first.minY)]
       }
     }
-    guard boxes.count == nodes.count, height <= 460, connect(edges), fits(edges) else { return nil }
+    return true
+  }
+
+  /// 把跳层的边拆成逐层相接的几段，中间的占位和框一起参加排布。条件写在离开起点后的第一段上。
+  private mutating func reserveLanes(_ plan: MeetingDiagramTopology, _ edges: [SummaryFlowEdge],
+    leading: Bool) -> (layers: [[String]], links: [SummaryFlowEdge], held: [Int: [String]]) {
+    var layers = plan.layers
+    var links: [SummaryFlowEdge] = []
+    var held: [Int: [String]] = [:]
+    let level = Dictionary(uniqueKeysWithValues: plan.layers.enumerated().flatMap { i, row in row.map { ($0, i) } })
+    for (i, edge) in edges.enumerated() {
+      let from = level[edge.from]!, to = level[edge.to]!
+      guard to > from + 1 else { links.append(edge); continue }
+      var previous = edge.from
+      for row in (from + 1)..<to {
+        let id = "lane.\(edge.id).\(row)"
+        let label = previous == edge.from ? metrics.labelWidths[i] : nil
+        sizes[id] = CGSize(width: max(Space.md, label ?? 0), height: 0)
+        layers[row].insert(id, at: leading ? 0 : layers[row].count)
+        links.append(SummaryFlowEdge(from: previous, to: id, label: label == nil ? nil : edge.diagramLabel))
+        held[i, default: []].append(id)
+        previous = id
+      }
+      links.append(SummaryFlowEdge(from: previous, to: edge.to))
+    }
+    return (layers, links, held)
   }
 
   private func adjacent(_ row: [String], _ edges: [SummaryFlowEdge], excluding: Set<Int> = []) -> Bool {
@@ -120,17 +179,17 @@ struct MeetingDiagramLayout {
   }
 
   private func rowWidth(_ row: [String], _ edges: [SummaryFlowEdge]) -> CGFloat {
-    row.reduce(0) { $0 + metrics.sizes[$1]!.width }
+    row.reduce(0) { $0 + sizes[$1]!.width }
       + row.dropLast().reduce(0) { $0 + interval(after: $1, edges: edges) }
   }
 
   @discardableResult
   private mutating func placeRow(_ row: [String], _ edges: [SummaryFlowEdge], left: CGFloat,
     right: CGFloat, top: CGFloat) -> CGFloat {
-    let h = row.map { metrics.sizes[$0]!.height }.max() ?? 0
+    let h = row.map { sizes[$0]!.height }.max() ?? 0
     var x = left + (right - left - rowWidth(row, edges)) / 2
     for id in row {
-      let size = metrics.sizes[id]!
+      let size = sizes[id]!
       boxes[id] = CGRect(x: x, y: top + (h - size.height) / 2, width: size.width, height: size.height)
       x += size.width + interval(after: id, edges: edges)
     }
@@ -146,14 +205,15 @@ struct MeetingDiagramLayout {
         let merge = row.map { id in edges.filter { $0.to == id }.count }.max() ?? 0
         height += (labeled ? metrics.line + 42 : 32) + CGFloat(max(0, merge - 2)) * 8
       }
-      let sizes = row.map { metrics.sizes[$0]! }
+      let sizes = row.map { self.sizes[$0]! }
       let lineHeight = sizes.map(\.height).max() ?? 0
       let spare = right - left - sizes.reduce(0) { $0 + $1.width }
       guard spare >= CGFloat(row.count - 1) * Space.md else { return false }
       let gap = min(72, spare / CGFloat(max(1, row.count - 1)))
       var x = left + (spare - gap * CGFloat(row.count - 1)) / 2
       for (id, size) in zip(row, sizes) {
-        boxes[id] = CGRect(x: x, y: height, width: size.width, height: size.height)
+        // 占位没有自己的高度，贯穿整层。
+        boxes[id] = CGRect(x: x, y: height, width: size.width, height: size.height == 0 ? lineHeight : size.height)
         x += size.width + gap
       }
       height += lineHeight
@@ -237,7 +297,7 @@ struct MeetingDiagramLayout {
     let upward = edges.filter { levels[$0.from]! > levels[$0.to]! }
     let targets = Set(upward.map(\.to))
     guard targets.count <= 1 else { return false }
-    let rail = targets.first.map { metrics.sizes[$0]!.width + Space.lg } ?? 0
+    let rail = targets.first.map { sizes[$0]!.width + Space.lg } ?? 0
     for (index, group) in groups.enumerated() {
       let top = height
       let heading = CGRect(x: Space.sm, y: top + Space.xs, width: metrics.textWidth(group), height: metrics.line)
@@ -269,8 +329,9 @@ struct MeetingDiagramLayout {
   private mutating func connect(_ edges: [SummaryFlowEdge]) -> Bool {
     for (i, edge) in edges.enumerated() {
       guard let a = boxes[edge.from], let b = boxes[edge.to] else { return false }
+      let lane = lanes[i, default: []]
       let incoming = edges.indices.filter { edges[$0].to == edge.to }.sorted {
-        boxes[edges[$0].from]!.midX < boxes[edges[$1].from]!.midX
+        (lanes[$0]?.last ?? boxes[edges[$0].from]!).midX < (lanes[$1]?.last ?? boxes[edges[$1].from]!).midX
       }
       let rank = incoming.firstIndex(of: i)!
       let offset = (CGFloat(rank) - CGFloat(incoming.count - 1) / 2) * 16
@@ -294,21 +355,37 @@ struct MeetingDiagramLayout {
             CGPoint(x: x, y: y), CGPoint(x: x, y: b.maxY)]
           labelCenter = CGPoint(x: x, y: (y + b.maxY) / 2)
         } else {
-          let x = (boxes.values.map(\.minX).min() ?? 0) - Space.md - metrics.labelWidths[i, default: 0] / 2
+          let x = ((Array(boxes.values) + lanes.values.joined()).map(\.minX).min() ?? 0) - Space.md - metrics.labelWidths[i, default: 0] / 2
           points = [CGPoint(x: a.minX, y: a.midY), CGPoint(x: x, y: a.midY),
             CGPoint(x: x, y: b.midY), CGPoint(x: b.minX, y: b.midY)]
           labelCenter = CGPoint(x: x, y: (a.midY + b.midY) / 2)
         }
       } else {
         let x = b.midX + offset
-        let turn = a.maxY + Space.md + max(0, abs(offset) - 8)
-        guard turn <= b.minY - Space.sm else { return false }
-        points = [CGPoint(x: a.midX, y: a.maxY), CGPoint(x: a.midX, y: turn),
-          CGPoint(x: x, y: turn), CGPoint(x: x, y: b.minY)]
+        let last = lane.last ?? a
+        let drop = max(0, abs(offset) - 8)
+        // 几条汇到一处时落点只隔 16，写不下条件。条件改写在汇合前各自的竖线上，线到终点前再拐。
+        let carried = bands.isEmpty && incoming.count > 1 && incoming.contains { ownsTrunk($0, edges) }
+        let late = carried && (!lane.isEmpty || ownsTrunk(i, edges) || metrics.labelWidths[i] == nil)
+        let deepest = max(0, CGFloat(incoming.count - 1) * 8 - 8)
+        let turn = late ? b.minY - Space.md - deepest + drop : last.maxY + Space.md + drop
+        guard turn <= b.minY - Space.sm, turn >= last.maxY + Space.sm else { return false }
+        var path = [CGPoint(x: a.midX, y: a.maxY)]
+        var above = a
+        for cell in lane {
+          let y = above.maxY + Space.md
+          path += [CGPoint(x: above.midX, y: y), CGPoint(x: cell.midX, y: y)]
+          above = cell
+        }
+        points = path + [CGPoint(x: last.midX, y: turn), CGPoint(x: x, y: turn), CGPoint(x: x, y: b.minY)]
         let acrossBands = bands.first { $0.frame.contains(a) }
         if let upper = acrossBands, let lower = bands.first(where: { $0.frame.contains(b) }),
           upper.frame.maxY < lower.frame.minY {
           labelCenter = CGPoint(x: x, y: (upper.frame.maxY + lower.frame.minY) / 2)
+        } else if let first = lane.first {
+          labelCenter = CGPoint(x: first.midX, y: (a.maxY + Space.md + first.minY) / 2)
+        } else if late {
+          labelCenter = CGPoint(x: a.midX, y: (a.maxY + turn) / 2)
         } else {
           labelCenter = CGPoint(x: x, y: (turn + b.minY) / 2)
         }
@@ -322,6 +399,19 @@ struct MeetingDiagramLayout {
       routes.append(route)
     }
     return true
+  }
+
+  /// 带条件、不跳层，而且起点只有这一条去路，离开起点的竖线就只属于它。
+  private func ownsTrunk(_ i: Int, _ edges: [SummaryFlowEdge]) -> Bool {
+    metrics.labelWidths[i] != nil && lanes[i] == nil && !edges.indices.contains { $0 != i && edges[$0].from == edges[i].from }
+  }
+
+  /// 同一起点的线共用离开起点的那一段，分开以后不能再碰到。
+  private func separated(_ a: Route, _ b: Route) -> Bool {
+    let branches = [a, b].map { route in
+      zip(route.points, route.points.dropFirst()).dropFirst(2).filter { $0.0 != $0.1 }.map { Route.segment($0.0, $0.1) }
+    }
+    return !branches[0].contains { segment in branches[1].contains { $0.intersects(segment) } }
   }
 
   private func fits(_ edges: [SummaryFlowEdge]) -> Bool {
@@ -340,7 +430,7 @@ struct MeetingDiagramLayout {
         if edges[i].to == edges[j].to, let end = other.last,
           hypot(tip.x - end.x, tip.y - end.y) < 16 { return false }
         if edges[i].from == edges[j].from, route.points.first == other.first,
-          route.points[1].y != other[1].y { return false }
+          route.points[1].y != other[1].y || !separated(route, routes[j]) { return false }
       }
       for stroke in strokes {
         for (a, b) in zip(stroke, stroke.dropFirst()) where a != b {

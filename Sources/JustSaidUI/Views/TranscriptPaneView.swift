@@ -309,15 +309,26 @@ private struct TranscriptRow: View {
   /// 昵称没存上：填昵称弹层开着时写在输入框下面，弹层不关、输入保留；从「不是某某」来的
   /// 写在这一行正文下面。不再弹只有一颗「好」的系统框（ui-polish D-22）。
   @State private var saveFailed = false
+  /// 是「加到名册」没成，昵称也还没存。
+  @State private var addFailed = false
   @State private var isSaving = false
 
-  private func save(_ nickname: String?) {
-    guard let voiceprint, let number else { return }
+  private func save(_ nickname: String?, person: Roster.Person? = nil, addsToRoster: Bool = false) {
+    guard let voiceprint, let number, !isSaving else { return }
     saveFailed = false
+    addFailed = false
     isSaving = true
     Task {
       do {
-        try await voiceprint.correctLiveVoiceprint(number: number, nickname: nickname)
+        var person = person
+        if addsToRoster, let nickname {
+          addFailed = true
+          person = try await RosterPeople.shared.add(nickname)
+          addFailed = false
+        }
+        try await voiceprint.correctLiveVoiceprint(
+          number: number, nickname: person?.name ?? nickname, person: person?.id)
+        if let person { RosterPeople.shared.note(person.id) }
         editing = false
       } catch {
         saveFailed = true
@@ -326,7 +337,29 @@ private struct TranscriptRow: View {
     }
   }
 
+  /// 回车和「保存」：正好是名册里唯一一个人的名字，就算选了他。没改过字的，还是原来那个人。
+  private func saveDraft() {
+    let roster = RosterPeople.shared.roster
+    if let candidate = candidates.first(where: { $0.id == highlighted }) {
+      return save(nil, person: candidate.person)
+    }
+    if let number, !draft.isEmpty, draft == voiceprint?.liveVoiceprintNames[number],
+      let person = voiceprint?.liveVoiceprintPerson(number).flatMap({ roster?.person($0) })
+    {
+      return save(nil, person: person)
+    }
+    if case .person(let person) = roster?.choice(for: draft, offersMe: false) { return save(nil, person: person) }
+    save(draft)
+  }
+
+  /// 打开时全列，改了字才按字搜。
+  private var candidates: [RosterCandidate] {
+    let isEdited = draft != (number.flatMap { voiceprint?.liveVoiceprintNames[$0] } ?? "")
+    return RosterPeople.shared.roster?.candidates(matching: isEdited ? draft : "", offersMe: false) ?? []
+  }
+
   @State private var draft = ""
+  @State private var highlighted: UUID?
   private var number: Int? {
     guard segment.source == .others, speakerLabel?.isProvisional == false,
       excludedRangeID == nil else { return nil }
@@ -375,8 +408,25 @@ private struct TranscriptRow: View {
       .padding(.horizontal, Tokens.V1.Space.sm)
       .frame(minHeight: Tokens.V1.Size.control)
       .modifier(V1FormSurface())
-      .onSubmit { save(draft) }
+      .onSubmit { saveDraft() }
+      .onVerticalArrows { highlighted = RosterCandidateList.move(highlighted, by: $0, in: candidates.map(\.id)) }
+      .onChange(of: draft) { highlighted = nil }
       .runtimeAccessibilityIdentifier("transcript.live.nickname.input")
+      if !candidates.isEmpty {
+        RosterCandidateList(candidates: candidates, highlighted: highlighted, identifier: "transcript.live.nickname") {
+          save(nil, person: $0.person)
+        }
+        .disabled(isSaving)
+      }
+      let name = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+      if let number, name != voiceprint?.liveVoiceprintNames[number],
+        let newcomer = RosterPeople.shared.roster?.newcomer(name, offersMe: false)
+      {
+        AddToRosterPrompt(
+          name: name, newcomer: newcomer, offersMe: false, identifier: "transcript.live.nickname",
+          onChoose: { save(nil, person: $0.person) }, onAdd: { save(name, addsToRoster: true) })
+          .disabled(isSaving)
+      }
       if saveFailed {
         saveFailedNote
       }
@@ -385,7 +435,7 @@ private struct TranscriptRow: View {
         Button("取消", role: .cancel) { editing = false }
           .buttonStyle(.v1Quiet)
           .keyboardShortcut(.cancelAction)
-        Button("保存") { save(draft) }
+        Button("保存") { saveDraft() }
           .buttonStyle(.v1Primary)
           .keyboardShortcut(.defaultAction)
           .disabled(isSaving)
@@ -393,12 +443,12 @@ private struct TranscriptRow: View {
       }
     }
     .padding(Tokens.V1.Space.md)
-    .frame(width: Tokens.V1.Size.popoverCompactWidth)
+    .frame(width: Tokens.V1.Size.sideWidth)
     .onDisappear { saveFailed = false }
   }
 
   private var saveFailedNote: some View {
-    Text("昵称未保存，请重试。")
+    Text(addFailed ? RosterPeople.addFailure(nicknameSaved: false) : "昵称未保存，请重试。")
       .font(Tokens.V1.Text.meta.font)
       .foregroundStyle(Tokens.V1.Color.warn)
       .runtimeAccessibilityIdentifier("transcript.live.nickname.failed")
@@ -472,6 +522,7 @@ private struct TranscriptRow: View {
     if let voiceprint, let number {
       Button("填昵称") {
         draft = voiceprint.liveVoiceprintNames[number] ?? ""
+        highlighted = nil
         saveFailed = false
         editing = true
       }

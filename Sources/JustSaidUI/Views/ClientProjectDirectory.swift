@@ -2,8 +2,8 @@ import Combine
 import Foundation
 import JustSaidCore
 
-/// One in-memory projection of existing meeting/todo records, shared by all entry points.
-/// New names are visible immediately during this run; durable ownership stays with their records.
+/// 会议、待办和名册记录里的客户、项目，合成一份内存里的候选，各处都从这里取。
+/// 本次运行里新填的马上看得到；名字归会议和待办，叫法和手动新建的归名册，这里不存盘。
 @MainActor
 final class ClientProjectDirectory: ObservableObject {
   private struct Entry: Equatable {
@@ -15,6 +15,8 @@ final class ClientProjectDirectory: ObservableObject {
   private var meetings: [Entry] = []
   private var todos: [Entry] = []
   private var additions: [Entry] = []
+  private var recorded: [Entry] = []
+  @Published private var roster = Roster()
   @Published private var entries: [Entry] = []
 
   var clients: [String] { unique(entries.map(\.client)) }
@@ -24,12 +26,33 @@ final class ClientProjectDirectory: ObservableObject {
     return unique(entries.filter { client.isEmpty || $0.client == client }.map(\.project))
   }
 
-  /// 会议和未移除待办里真写着的名字，不含本次运行新填、还没存进去的。
-  func recordedClients() -> [String] { unique((meetings + todos).map(\.client)).sorted() }
+  /// 按叫法也搜得到。选中以后写进去的是名字，不是叫法。
+  var clientAliases: [String: [String]] { aliases(clients.map { .client($0) }) }
+
+  /// 和 `projects(for:)` 列的是同一批。没选客户时，几个客户的同名项目叫法放一起。
+  func projectAliases(for client: String) -> [String: [String]] {
+    let client = clean(client)
+    return aliases(
+      Set(entries.filter { !$0.project.isEmpty && (client.isEmpty || $0.client == client) }.map {
+        .project($0.project, client: MeetingTag.clean($0.client))
+      }))
+  }
+
+  private func aliases(_ tags: some Sequence<MeetingTag>) -> [String: [String]] {
+    var result: [String: [String]] = [:]
+    for tag in tags {
+      let names = roster.aliases(of: tag)
+      if !names.isEmpty { result[tag.name, default: []] += names }
+    }
+    return result
+  }
+
+  /// 会议和未移除待办里真写着的，加名册里记着的，不含本次运行新填、还没存进去的。
+  func recordedClients() -> [String] { unique((meetings + todos + recorded).map(\.client)).sorted() }
 
   /// 只列这个客户下面的；nil 是没填客户的那一组。
   func recordedProjects(client: String?) -> [String] {
-    unique((meetings + todos).filter { $0.client == client ?? "" }.map(\.project)).sorted()
+    unique((meetings + todos + recorded).filter { $0.client == client ?? "" }.map(\.project)).sorted()
   }
 
   /// 本次运行里填过旧名的跟着换，不然旧名会一直留在候选里，直到退出。
@@ -39,6 +62,7 @@ final class ClientProjectDirectory: ObservableObject {
     additions = []
     for var entry in old {
       swap.apply(client: &entry.client, project: &entry.project)
+      if entry.client.isEmpty, entry.project.isEmpty { continue }
       entry.key = "\(entry.client)\u{0}\(entry.project)"
       additions.removeAll { $0.key == entry.key }
       additions.append(entry)
@@ -70,6 +94,17 @@ final class ClientProjectDirectory: ObservableObject {
     rebuild()
   }
 
+  /// 名册里记着的排在最后，别的顺序不变。
+  func replaceRoster(_ roster: Roster) {
+    guard roster != self.roster else { return }
+    self.roster = roster
+    recorded = roster.listedTags.map { tag in
+      let (client, project) = tag.isClient ? (tag.name, "") : (tag.owner ?? "", tag.name)
+      return Entry(client: client, project: project, date: .distantPast, key: "\(client)\u{0}\(project)")
+    }
+    rebuild()
+  }
+
   func remember(client: String, project: String, at date: Date = .now) {
     let client = clean(client)
     let project = clean(project)
@@ -93,7 +128,7 @@ final class ClientProjectDirectory: ObservableObject {
   }
 
   private func rebuild() {
-    let next = (meetings + todos + additions).sorted {
+    let next = (meetings + todos + additions + recorded).sorted {
       $0.date == $1.date ? $0.key < $1.key : $0.date > $1.date
     }
     if next != entries { entries = next }

@@ -66,16 +66,16 @@ extension SpeakerTimeline {
 struct SpeakerNumbering: Equatable, Sendable {
   private(set) var numbers: [Int: Int] = [:]
 
-  /// 定稿句只判一次。灰字不走这里，所以灰字不领号。
+  /// 定稿句只判一次。灰字不走这里，所以灰字不领号。两路一起发号时由 `next` 给下一个编号。
   mutating func attributeFinal(
-    from t0: TimeInterval, to t1: TimeInterval, in timeline: SpeakerTimeline
+    from t0: TimeInterval, to t1: TimeInterval, in timeline: SpeakerTimeline, next: Int? = nil
   ) -> SpeakerAttribution {
     guard timeline.coveredUntil + SpeakerTimeline.tolerance >= t1 else { return .pending }
     if case .slot(let slot) = timeline.dominantSlot(from: t0, to: t1), numbers[slot] == nil,
       timeline.activity(from: 0, to: t1)[slot, default: 0] + SpeakerTimeline.tolerance
         >= SpeakerTimeline.numberingActivity
     {
-      numbers[slot] = numbers.count + 1
+      numbers[slot] = next ?? numbers.count + 1
     }
     return timeline.attribute(from: t0, to: t1, numbers: numbers)
   }

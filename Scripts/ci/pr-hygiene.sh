@@ -127,7 +127,7 @@ step_commit_attribution() {
 
 step_manifest() {
   if command -v swift >/dev/null 2>&1; then
-    swift package dump-package >/dev/null
+    Scripts/lib/swift-tool.py swift package dump-package >/dev/null
   elif [[ "${JUSTSAID_REQUIRE_SWIFT:-0}" == "1" ]]; then
     echo "MANIFEST_ERROR: swift is not on PATH and this run requires it" >&2
     exit 1
@@ -148,7 +148,12 @@ step_verification_args() {
 
 step_core_gate_retry() {
   canonical_or_skip CORE_GATE_RETRY
-  python3 Scripts/verify-core-retry-selftest.py
+  python3 Scripts/verify-core-retry-selftest.py --ci
+}
+
+step_swift_tool() {
+  canonical_or_skip SWIFT_TOOL
+  python3 Scripts/swift-tool-selftest.py
 }
 
 step_core_gate_counts() {
@@ -191,13 +196,14 @@ case "${1:-}" in
   check-map) step_check_map ;;
   verification-args) step_verification_args ;;
   core-gate-retry) step_core_gate_retry ;;
+  swift-tool) step_swift_tool ;;
   core-gate-counts) step_core_gate_counts ;;
   shell-syntax) step_shell_syntax ;;
   shellcheck) step_shellcheck ;;
   concurrency-policy) step_concurrency_policy ;;
   ci-cost-policy) step_ci_cost_policy ;;
   *)
-    echo "usage: $0 whitespace|merge-markers|synthetic-fixtures|commit-attribution|manifest|check-map|verification-args|core-gate-retry|core-gate-counts|shell-syntax|shellcheck|concurrency-policy|ci-cost-policy" >&2
+    echo "usage: $0 whitespace|merge-markers|synthetic-fixtures|commit-attribution|manifest|check-map|verification-args|core-gate-retry|swift-tool|core-gate-counts|shell-syntax|shellcheck|concurrency-policy|ci-cost-policy" >&2
     exit 2
     ;;
 esac

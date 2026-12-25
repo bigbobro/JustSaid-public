@@ -115,6 +115,7 @@ struct HomeView<Notices: View>: View {
     }
     .onDisappear { model.cancelViewScopedWork() }
     .onReceive(coordinator.tagRename.swaps) { model.follow($0) }
+    .onReceive(coordinator.tagInbox.fills) { model.apply($0) }
     .onChange(of: model.librarySearchQuery) { _, query in coordinator.homeSearchQuery = query }
     .onChange(of: model.importLandings) { _, _ in
       guard let item = model.selectedItem else { return }
@@ -253,7 +254,7 @@ struct HomeView<Notices: View>: View {
   private var clientField: some View {
     tagField(
       label: "客户", symbol: "person", text: $client,
-      suggestions: tagDirectory.clients, identifier: "home.client"
+      suggestions: tagDirectory.clients, aliases: tagDirectory.clientAliases, identifier: "home.client"
     ) { chosen in
       let pair = tagDirectory.selectingClient(chosen, project: project)
       client = pair.client
@@ -264,7 +265,7 @@ struct HomeView<Notices: View>: View {
   private var projectField: some View {
     tagField(
       label: "项目", symbol: "folder", emptyTitle: "+ 项目", text: $project,
-      suggestions: tagDirectory.projects(for: client), identifier: "home.project"
+      suggestions: tagDirectory.projects(for: client), aliases: tagDirectory.projectAliases(for: client), identifier: "home.project"
     ) { chosen in
       let pair = tagDirectory.selectingProject(chosen, client: client)
       client = pair.client
@@ -349,10 +350,10 @@ struct HomeView<Notices: View>: View {
 
   private func tagField(
     label: String, symbol: String, emptyTitle: String? = nil, text: Binding<String>, suggestions: [String],
-    identifier: String, onSelect: @escaping (String) -> Void
+    aliases: [String: [String]], identifier: String, onSelect: @escaping (String) -> Void
   ) -> some View {
     V1ComboBox(
-      label: label, value: text.wrappedValue, suggestions: suggestions, size: .home,
+      label: label, value: text.wrappedValue, suggestions: suggestions, aliases: aliases, size: .home,
       homeSymbol: symbol, homeEmptyTitle: emptyTitle, identifier: identifier
     ) {
       onSelect($0)

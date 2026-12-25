@@ -189,7 +189,7 @@ package final class LiveVoiceprintReview {
       transcript.transcriptFingerprint == debt.fingerprint,
       FileManager.default.fileExists(atPath: paths.systemAudio.path),
       let live = try? Data(contentsOf: paths.liveTranscript), let speakers = try? Data(contentsOf: paths.liveSpeakers),
-      let prepared = try? LiveTranscriptRoute.prepare(live, speakers: speakers), prepared.speakerFallback == nil,
+      let prepared = try? LiveTranscriptRoute.prepare(.live(live, speakers: speakers)), prepared.speakerFallback == nil,
       MinutesFingerprint.hex(of: Data(prepared.publication.content.utf8)) == debt.fingerprint
     else {
       replace(debt, of: id, with: nil, in: meeting)
@@ -300,12 +300,12 @@ package final class LiveVoiceprintReview {
     let names = try meeting.readLocalNames(at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint)
     let shown = names.automaticLabels.filter { $0.value.source == LocalSpeakerNames.duringMeeting }
     let evidence = try await VoiceprintRecognition.evidence(prepared: prepared, timeline: timeline,
-      systemAudio: paths.systemAudio, engine: engine, listening: Set(shown.keys))
+      audio: paths.audio, engine: engine, listening: Set(shown.keys))
     try Task.checkCancellation()
     guard audio.matches(paths), try Data(contentsOf: paths.liveSpeakers) == timeline else { throw VoiceprintStore.Error.stale }
     await beforeCommit()
     try await store.commit(evidence, snapshot: snapshot, meeting: meeting, paths: paths,
-      meetingID: meetingID, fingerprint: fingerprint, imported: false, roster: roster)
+      meetingID: meetingID, fingerprint: fingerprint, roster: roster)
   }
 }
 
@@ -313,25 +313,27 @@ extension VoiceprintStore {
   /// 会中现在写着的名字，每变一次存一次。和忘记、手改同一个写入者，已忘记的不会写回去。
   func saveLiveNames(meeting: MeetingStore, paths: MeetingPaths, meetingID: UUID, names: [Int: UUID]) throws {
     let current = try snapshot()
+    let aliases = current.profileAliases
     let labels = names.compactMap { number, id in
-      current.acquaintances.first { $0.id == id }.map {
+      current.acquaintances.first { $0.id == (aliases[id] ?? id) }.map {
         ("发言人 \(number)", LocalSpeakerNames.Automatic(profileID: id, source: LocalSpeakerNames.duringMeeting,
           generation: current.generation, modelVersion: $0.modelVersion))
       }
     }
-    try meeting.saveLiveNames(at: paths, meetingID: meetingID, labels: Dictionary(uniqueKeysWithValues: labels))
+    try meeting.saveLiveNames(at: paths, meetingID: meetingID, labels: Dictionary(uniqueKeysWithValues: labels),
+      roster: try? roster.load())
   }
 
   /// 与忘记共用同一个写入者，已忘记的 ID 不能由迟到的拒绝重新写回。
   func saveLiveCorrection(meeting: MeetingStore, paths: MeetingPaths, meetingID: UUID,
-    number: Int, nickname: String?, rejected: UUID?
+    number: Int, nickname: String?, person: UUID? = nil, rejected: UUID?
   ) throws {
     guard (1...8).contains(number) else { throw Error.invalid }
     if let rejected {
-      guard try snapshot().profiles.contains(where: { $0.id == rejected && !$0.deletionPending })
+      guard try snapshot().profiles.contains(where: { ($0.id == rejected || $0.previousIDs?.contains(rejected) == true) && !$0.deletionPending })
       else { throw Error.stale }
     }
     try meeting.saveLiveCorrection(at: paths, meetingID: meetingID,
-      label: "发言人 \(number)", nickname: nickname, rejected: rejected)
+      label: "发言人 \(number)", nickname: nickname, person: person, rejected: rejected)
   }
 }

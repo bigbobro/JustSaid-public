@@ -88,6 +88,15 @@ let package = Package(
         .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
       ]
     ),
+    // 随 App 装进 Contents/Helpers/justsaid 的命令。target 不能叫 justsaid:系统盘不分大小写,会和 JustSaid 撞名。
+    .executableTarget(
+      name: "JustSaidCLI",
+      dependencies: ["JustSaidCore"],
+      swiftSettings: [.swiftLanguageMode(.v6)],
+      linkerSettings: [
+        .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
+      ]
+    ),
   ],
   swiftLanguageModes: [.v5]
 )
