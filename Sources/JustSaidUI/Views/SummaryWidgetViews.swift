@@ -976,44 +976,6 @@ private struct SummaryVisualizationView: View {
   }
 }
 
-/// 部件内的核验记号,和「这场会」同一套标记(ui-polish E-06、A-17):待核是提醒
-/// (`type-meta` `color-warn`,不画底、不带括号),已修正、已确认是状态(`color-ink-3`)。
-private struct EvidenceBadge: View {
-  let mark: SummaryEvidenceMark?
-
-  var body: some View {
-    switch mark {
-    case .toVerify: SummaryMarkerBadge(kind: .toVerify)
-    case .corrected: SummaryMarkerBadge(kind: .revision)
-    case .confirmed: SummaryMarkerBadge(kind: .convergence, label: "✓ 已确认")
-    case nil: EmptyView()
-    }
-  }
-}
-
-/// 部件条目的最后一行:核验记号在前,能跳的时间在后。两样都是定长小件,按内在宽度画,
-/// 窄列里也不把「待核」或「01:02」拆成几行(走查 P-1)。
-private struct EvidenceMarkLine: View {
-  let mark: SummaryEvidenceMark?
-  let anchor: TranscriptAnchor?
-  let onJump: ((TimeInterval) -> Void)?
-
-  var body: some View {
-    if mark != nil || TranscriptAnchorButton.canRender(anchor, onJump: onJump) {
-      ViewThatFits(in: .horizontal) {
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-          EvidenceBadge(mark: mark)
-          TranscriptAnchorButton(anchor: anchor, onJump: onJump)
-        }.fixedSize()
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-          EvidenceBadge(mark: mark)
-          TranscriptAnchorButton(anchor: anchor, onJump: onJump)
-        }.fixedSize()
-      }
-    }
-  }
-}
-
 /// 界面上会内时码的唯一入口:不到一小时 `mm:ss`,到了一小时 `h:mm:ss`(小时不补零),
 /// 写法本身在 `TopicTimeRangeDisplay.clock`。会中整理区和会中记录一场会一种写法(ui-polish A-05):
 /// 整场到了一小时,调用方经 `meetingClockUsesHours` 让不到一小时的时间也写 `0:mm:ss`。

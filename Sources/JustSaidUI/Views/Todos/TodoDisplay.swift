@@ -47,10 +47,8 @@ enum TodoText {
   static let noOpenAction = "查看已完成"
   static let noMatchTitle = "没有符合条件的待办"
   static let noMatchDetail = "换个搜索词试试"
-  static let noMatchAction = "清除搜索"
   static let loading = "正在读取待办…"
   static let pinLimit = "最多钉住 3 条，先取消一条再试"
-  static let noMeetingSource = "无会议来源"
   static let unavailable = "来源暂不可用"
   static let deleted = "已删除"
   static let quadrantEmpty = "这里还没有待办"
@@ -117,10 +115,6 @@ enum TodoText {
     case .neither: "稍后考虑"
     case .duePending: ""
     }
-  }
-
-  static func pinnedMeta(total: Int, overdue: Int) -> String {
-    "\(total) / 3 · 含逾期 \(overdue) 条"
   }
 
   static func saveFailure(_ reason: String) -> String {

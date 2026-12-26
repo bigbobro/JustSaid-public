@@ -22,8 +22,6 @@ final class GlobalHotkeyManager: ObservableObject {
   @Published private(set) var statusErrors: [GlobalHotkeyAction: Bool] = [:]
   @Published private(set) var captureHint: String?
 
-  var isCapturing: Bool { capturingAction != nil }
-
   private var onPressed: ((GlobalHotkeyAction) -> Void)?
   private var isInstalled = false
   private var hotKeyRefs: [UInt32: EventHotKeyRef] = [:]

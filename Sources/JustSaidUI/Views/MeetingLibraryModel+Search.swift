@@ -48,6 +48,8 @@ extension MeetingLibraryModel {
       let clock = ContinuousClock()
       let scanStart = clock.now
       var hitLineCount = 0
+      var pending: [LibrarySearchResult] = []
+      var nextUpdate = scanStart
       for input in inputs {
         // 会议间取消检查:上一轮被新输入取消后,不再多读一份文件。
         guard !Task.isCancelled else { return }
@@ -55,13 +57,17 @@ extension MeetingLibraryModel {
         guard let self, !Task.isCancelled else { return }
         if !hits.isEmpty {
           hitLineCount += hits.count
-          // 流式回填:每完成一场就追加上屏,首批结果不等全库扫完。
-          librarySearchResults.append(
-            LibrarySearchResult(meetingID: input.meetingID, hits: hits)
-          )
+          pending.append(LibrarySearchResult(meetingID: input.meetingID, hits: hits))
+        }
+        // 首场立即显示。之后合并短时间内的命中，避免常见词每场都重绘整份结果。
+        if !pending.isEmpty, clock.now >= nextUpdate {
+          librarySearchResults.append(contentsOf: pending)
+          pending.removeAll(keepingCapacity: true)
+          nextUpdate = clock.now.advanced(by: .milliseconds(50))
         }
       }
       guard let self, !Task.isCancelled else { return }
+      if !pending.isEmpty { librarySearchResults.append(contentsOf: pending) }
       isLibrarySearching = false
       let elapsed = scanStart.duration(to: clock.now)
       let elapsedMilliseconds =
@@ -88,8 +94,15 @@ extension MeetingLibraryModel {
     guard
       let snapshot = try? store.readNamedTranscript(at: input.paths),
       let transcript = snapshot.transcript,
-      !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      !Task.isCancelled
     else {
+      return []
+    }
+    // 基本汉字没有大小写。先规范化兼容汉字再整稿排除，避免漏掉规范等价的原话。
+    // 时间戳和人名也可能命中整稿，最终仍只按结算后的发言正文判定。
+    if query.unicodeScalars.allSatisfy({ (0x4E00...0x9FFF).contains($0.value) }),
+      transcript.precomposedStringWithCanonicalMapping.range(of: query, options: .literal) == nil
+    {
       return []
     }
     let rows = TranscriptSpeakerNaming.rows(

@@ -185,6 +185,7 @@ public final class LocalModelAssetManager: ObservableObject {
     let capturedGeneration = generation
     // 下载或删除作业在跑时,它的 journal 与 receipt 归它自己写;这里只看盘,不去「恢复」也不认领。
     let reconciling = !isBusy
+    let initialCheck = reconciling && capabilityStates.values.allSatisfy { $0.status == .checking }
     let result = await Task.detached(priority: .utility) {
       () -> Result<
         ([String: LocalModelCapabilitySnapshot], [String: LocalModelFileFingerprint]), Error
@@ -197,7 +198,7 @@ public final class LocalModelAssetManager: ObservableObject {
           capacity: capacity
         )
         let output = try engine.refresh(
-          cachedFingerprints: cached, reconcilingJournals: reconciling)
+          cachedFingerprints: cached, reconcilingJournals: reconciling, parallelInspection: initialCheck)
         return .success(output)
       } catch {
         return .failure(error)

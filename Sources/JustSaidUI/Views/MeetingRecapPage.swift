@@ -1,7 +1,7 @@
 import JustSaidCore
 import SwiftUI
 
-/// 同页阅读的一份输入：结构、显示文字与章节视图来自同一版最新中文纪要。
+/// 同页阅读的一份输入：结构、显示文字与章节视图来自同一版中文纪要。
 struct MeetingRecapReading {
   let recap: MeetingRecap
   let display: MeetingMinutesDocument
@@ -17,7 +17,7 @@ struct MeetingRecapReading {
 ///
 /// 结构来自 `MeetingRecap`（按原始文档建，下标与 UUID 只在这一版里有效）；
 /// 文字取自同一版按显示名结算后的 `display`，两者条目顺序一致，所以下标可以直接对读。
-/// 只给最新中文版用：英文与中文历史版本没有这份结构，由宿主改画所选正文。
+/// 给最新中文版和带结构的中文历史版本用，后者行动只读；没有结构的由宿主改画所选正文。
 struct MeetingRecapPage: View {
   let recap: MeetingRecap
   let display: MeetingMinutesDocument
@@ -1048,17 +1048,18 @@ private struct RecapDisagreementBox: View {
 // MARK: - 「这场会」交给外框的东西
 
 extension MeetingLibraryView {
-  /// 「这场会」(meeting-recap 票 02):最新中文版有结构时同页阅读;英文版、中文历史版本、
-  /// 生成中草稿与没有结构的纪要只画所选正文,不混入最新结构、行动和待办候选。
+  /// 「这场会」(meeting-recap 票 02、10):最新中文版和中文历史版本有自己的结构时同页阅读,历史版本
+  /// 的行动只读、没有右栏;英文版、生成中草稿与没有结构的纪要只画所选正文。都不混入别的版本。
   func recapParts(_ item: MeetingLibraryItem) -> MeetingDetailParts {
     let notice = AnyView(meetingNotices(item))
     // 内部核对工作台开着时整块交给正文 pane(它自带工作台),不被同页阅读挡住。
     let isChecking =
       model.verifyWorkbenchEnabled && model.showsCheckWorkbench && model.canOpenCheckWorkbench(for: item)
-    if !isChecking, let reading = model.recapReading(for: item) {
+    let isLatest = model.isReadingLatestChinese
+    if !isChecking, let reading = isLatest ? model.recapReading(for: item) : model.historyReading(for: item) {
       let key = meetingPageKey(for: item, block: .recap)
       let actions = RecapActionInput(
-        recap: reading.recap, meetingID: item.meetingID, editable: true, references: reading.references)
+        recap: reading.recap, meetingID: item.meetingID, editable: isLatest, references: reading.references)
       let focus = meetingPageMemory.contents
       let page = MeetingRecapPage(
         recap: reading.recap,
@@ -1070,14 +1071,16 @@ extension MeetingLibraryView {
         scrollOffset: meetingPageMemory.offset(for: key),
         expanded: meetingPageMemory.expansion(for: key),
         quoteSource: reading.quoteRecap,
-        actionInput: actions, todos: todoPage, actionOutputs: AnyView(actionOutputs(item)),
+        actionInput: actions, todos: isLatest ? todoPage : nil,
+        actionOutputs: isLatest ? AnyView(actionOutputs(item)) : nil,
         notice: notice, focus: focus, actionFocus: meetingPageMemory.actions)
       return MeetingDetailParts(
-        contents: page.contents, rail: actionListRail(item, input: actions),
+        contents: page.contents, rail: isLatest ? actionListRail(item, input: actions) : nil,
         body: { columns in
           var page = page
           page.hasContentsColumn = columns.contentsWidth > 0
-          page.listBeside = columns.listBeside
+          // 历史版本没有右栏，清单总排在正文末尾。
+          page.listBeside = isLatest && columns.listBeside
           page.hasOpenForm = columns.mode == .form
           return AnyView(page.modifier(RecapActionQuotes(input: actions)).id(key))
         })

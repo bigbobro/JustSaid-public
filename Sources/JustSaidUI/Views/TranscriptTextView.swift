@@ -2671,7 +2671,14 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   /// 高度，把下面的字裁掉，要滚一下才补上。所以长高以后下一拍再排一次。
   private var hasOutgrownText = false
 
+  override func viewDidMoveToWindow() {
+    super.viewDidMoveToWindow()
+    if window != nil { scheduleViewportRefresh() }
+  }
+
   func refreshViewportDecorations() {
+    // 下一拍可能已经切走，脱窗后的无限视口会让 TextKit 排完整篇。重新挂窗时再量。
+    guard window != nil, !visibleRect.isInfinite, !visibleRect.isEmpty else { return }
     if hasOutgrownText {
       hasOutgrownText = false
       needsLayout = true

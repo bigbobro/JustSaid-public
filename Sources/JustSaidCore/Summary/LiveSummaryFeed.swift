@@ -746,7 +746,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     let startedPendingInput = postMeetingTasks.startPendingInput(for: directory, claim: claim)
     let startedRecovery =
       !startedPendingInput
-      && pendingPostMeetingRecovery(for: MeetingPaths(directory: directory)).map {
+      && meetingStore.pendingPostMeetingRecovery(at: MeetingPaths(directory: directory)).map {
         postMeetingTasks.startRecovery($0)
       } == true
     guard
@@ -1932,7 +1932,7 @@ public final class LiveSummaryFeed: SummaryFeed {
       return
     }
     let identity = PostMeetingTaskCoordinator.identity(for: meetingPaths.directory)
-    if let candidate = pendingPostMeetingRecovery(for: meetingPaths) {
+    if let candidate = meetingStore.pendingPostMeetingRecovery(at: meetingPaths) {
       // 普通 query/网络错误不会写终态 attempt，request_id 仍是已付费任务的唯一身份。
       // 失败横幅上的「重试」只能续查它；若这次只是在暂存散会输入，也至少不能清掉它。
       guard runCloudPipeline else { return }
@@ -1977,15 +1977,6 @@ public final class LiveSummaryFeed: SummaryFeed {
     }
     postMeetingTasks.discardPendingInput(for: meetingPaths.directory)
     launchPostMeetingPipeline(input)
-  }
-
-  private func pendingPostMeetingRecovery(
-    for paths: MeetingPaths
-  ) -> PostMeetingRecoveryCandidate? {
-    let identity = PostMeetingTaskCoordinator.identity(for: paths.directory)
-    return meetingStore.pendingPostMeetingRecoveries().first {
-      PostMeetingTaskCoordinator.identity(for: $0.paths.directory) == identity
-    }
   }
 
   /// 任务的所有权、终态写盘与进度消费全在 `PostMeetingTaskCoordinator`;

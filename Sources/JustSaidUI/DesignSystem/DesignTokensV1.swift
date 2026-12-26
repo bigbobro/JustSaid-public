@@ -259,9 +259,6 @@ extension Tokens {
       /// 会议右栏的编辑态宽（#146）：加入待办表单在右栏原位展开，左边纪要与转写照常可读。
       static let meetingEditorWidth: CGFloat = 480
       /// 宽内容（表格类）的列宽；成段正文用 `readingMeasure`（ui-polish Q3）。
-      /// 设计系统 `reading-w` 一直是 1040,但正文一直用遗留的
-      /// `Tokens.Layout.readingContentWidth = 780` 断行,窗口再宽也在 780 折
-      /// (owner 2026-09-20:「页面还有很大,文章文本却在中间一个地方开始换行」)。
       static let reading: CGFloat = 1040
       static let dictionaryWordsShare: CGFloat = 0.6
       static let dictionaryWordsMinHeight: CGFloat = 264

@@ -370,9 +370,9 @@ extension MeetingLibraryModel {
     return RosterPeople.shared.roster?.candidates(offersMe: false).filter { !named.contains($0.id) } ?? []
   }
 
-  /// 「这是我」「不是我」只对本机稿里的编号。
+  /// 「这是我」「不是我」和昵称框里的「我」给不给，和写入时同一个判断。
   func canMarkSelf(_ label: String, of item: MeetingLibraryItem) -> Bool {
-    item.transcriptSource == .localOffline && TranscriptSpeakerNaming.isNumbered(label)
+    artifactCache[item.id]?.transcript.canMarkSelf(label) == true
   }
 
   func isMarkedSelf(_ label: String, of item: MeetingLibraryItem) -> Bool {
@@ -646,7 +646,7 @@ extension MeetingLibraryModel {
         return MeetingDocument(
           body: body.map(render),
           emptyHint: chineseMinutesEmptyHint(for: item),
-          // 历史修订只有 Markdown、没有对应 sidecar；拿最新结构渲染旧版会所见非所得。
+          // 历史版本自己的结构由 `historyReading` 交给同页阅读；这里不拿最新结构画旧版，核对工作台也不出。
           structuredMinutes: structuredMinutes,
           onJumpToTranscript: onJumpToTranscript
         )

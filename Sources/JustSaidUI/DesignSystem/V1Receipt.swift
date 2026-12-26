@@ -34,6 +34,13 @@ enum V1ReceiptMetrics {
   static let listBottomRoom = minHeight + 2 * Tokens.V1.Space.md
 }
 
+/// 会议库最后一场下面的空行，给回执留地方。
+/// 不用滚动视图的 `contentInsets.bottom`：那一条里照样画着会议行，鼠标却点不到，强行转过去表格又会自己滚。
+/// 不用一整行 72：没画过的行，表格先按 `libraryRow` 估高，停在底部再回来会短一截。所以按整行凑够。
+package enum LibraryListTail {
+  package static let rows = Int((V1ReceiptMetrics.listBottomRoom / Tokens.V1.Size.libraryRow).rounded(.up))
+}
+
 extension View {
   /// 把回执贴在这一列的右下角，内缩 `space-md`。挂在正文列（或待办中栏）上，不挂整页，
   /// 就不会压住右侧栏。显示多久由 `receipt` 的内容自己决定。

@@ -799,9 +799,7 @@ public final class PostMeetingTaskCoordinator {
       let snapshot = try? meetingStore.readTranscriptSnapshot(at: paths), !snapshot.metadata.finalized,
       !refusesMixedMeetings(at: paths)
     else { return false }
-    if let candidate = meetingStore.pendingPostMeetingRecoveries().first(where: {
-      Self.identity(for: $0.paths.directory) == identity
-    }) {
+    if let candidate = meetingStore.pendingPostMeetingRecovery(at: paths) {
       return startRecovery(candidate)
     }
     if let binding = PostMeetingRecoveryBinding(metadata: snapshot.metadata),

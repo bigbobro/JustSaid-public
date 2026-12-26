@@ -72,8 +72,13 @@ struct MeetingDocumentView: View {
         VStack(alignment: .leading, spacing: .zero) {
           ForEach(Array(sections.enumerated()), id: \.offset) { _, section in
             VStack(alignment: .leading, spacing: .zero) {
-              ForEach(Array(section.lines.enumerated()), id: \.offset) { _, line in
-                MarkdownLineView(line: line, fontSize: textScale.size(Tokens.V1.Text.body.size))
+              ForEach(Array(MarkdownBlock.split(section.lines).enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .line(let line):
+                  MarkdownLineView(line: line, fontSize: textScale.size(Tokens.V1.Text.body.size))
+                case .table(let table):
+                  MarkdownTableView(table: table)
+                }
               }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -108,6 +113,105 @@ struct MarkdownSection {
       }
     }
     return sections
+  }
+}
+
+/// 正文里的一行，或连在一起的一张表。
+enum MarkdownBlock: Equatable {
+  struct Table: Equatable {
+    let header: [String]
+    let rows: [[String]]
+  }
+
+  case line(String)
+  case table(Table)
+
+  /// 表头下面跟着「| --- |」才算表，其余带竖线的行照原文画。
+  static func split(_ lines: [String]) -> [MarkdownBlock] {
+    var blocks: [MarkdownBlock] = []
+    var index = 0
+    while index < lines.count {
+      guard let header = cells(lines[index]), index + 1 < lines.count, let rule = cells(lines[index + 1]),
+        rule.count == header.count, rule.allSatisfy(isRule)
+      else {
+        blocks.append(.line(lines[index]))
+        index += 1
+        continue
+      }
+      index += 2
+      var rows: [[String]] = []
+      while index < lines.count, let row = cells(lines[index]) {
+        rows.append(row)
+        index += 1
+      }
+      blocks.append(.table(Table(header: header, rows: rows)))
+    }
+    return blocks
+  }
+
+  private static func isRule(_ cell: String) -> Bool {
+    cell.contains("-") && cell.allSatisfy { $0 == "-" || $0 == ":" }
+  }
+
+  /// 一行表格的各格。`\|` 是格子里的竖线，`<br>` 是格内换行，和写出时的转义对应。
+  private static func cells(_ line: String) -> [String]? {
+    let trimmed = line.trimmingCharacters(in: .whitespaces)
+    guard trimmed.hasPrefix("|") else { return nil }
+    var cells: [String] = []
+    var current = ""
+    var isEscaped = false
+    for character in trimmed.dropFirst() {
+      if isEscaped {
+        current += character == "|" ? "|" : "\\" + String(character)
+        isEscaped = false
+      } else if character == "\\" {
+        isEscaped = true
+      } else if character == "|" {
+        cells.append(current)
+        current = ""
+      } else {
+        current.append(character)
+      }
+    }
+    if isEscaped { current += "\\" }
+    // 行尾的竖线可以省略。
+    if !current.trimmingCharacters(in: .whitespaces).isEmpty { cells.append(current) }
+    return cells.isEmpty ? nil : cells.map {
+      $0.replacingOccurrences(of: "<br>", with: "\n").trimmingCharacters(in: .whitespaces)
+    }
+  }
+}
+
+/// 只有 Markdown 的正文里的表：各列等宽，格内折行，不横向滚。字和线照图里的表格。
+struct MarkdownTableView: View {
+  let table: MarkdownBlock.Table
+
+  @Environment(\.textScale) private var textScale
+
+  private var columns: Int { max(table.header.count, table.rows.map(\.count).max() ?? 0) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: .zero) {
+      row(table.header, style: Tokens.V1.Text.strong).padding(.bottom, Tokens.V1.Space.xs)
+      ForEach(Array(table.rows.enumerated()), id: \.offset) { _, cells in
+        Rectangle().fill(Tokens.V1.Color.figureRule).frame(height: Tokens.V1.Size.controlRuleWidth)
+        row(cells, style: Tokens.V1.Text.body).padding(.vertical, Tokens.V1.Space.xs)
+      }
+    }
+    .padding(.vertical, Tokens.V1.Space.xs)
+    .runtimeAccessibilityIdentifier("meeting.document.table")
+  }
+
+  private func row(_ cells: [String], style: Tokens.V1.TextStyle) -> some View {
+    HStack(alignment: .top, spacing: Tokens.V1.Space.md) {
+      ForEach(0..<columns, id: \.self) { index in
+        Text(MarkdownLineView.inlineText(index < cells.count ? cells[index] : ""))
+          .readingText(style, size: textScale.size(style.size))
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .fixedSize(horizontal: false, vertical: true)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
   }
 }
 
@@ -330,7 +434,7 @@ struct MarkdownLineView: View {
         }
         .padding(.vertical, Tokens.V1.Space.s3xs)
     } else if trimmed.hasPrefix("|") {
-      // 表格行按原文折行，不横向滚。
+      // 不成表的竖线行按原文折行，不横向滚；成表的由 `MarkdownTableView` 画。
       Text(trimmed)
         .font(.system(size: Tokens.V1.Text.action.size * scale, design: .monospaced))
         .foregroundStyle(Tokens.V1.Color.ink2)

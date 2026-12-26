@@ -366,12 +366,12 @@ extension MeetingLibraryView {
     }
   }
 
-  /// 读的不是最新中文版时说清楚:这里只有这一版的正文,行动和待办在最新中文版。
+  /// 读的不是最新中文版时说清楚:这里的行动只读,加入待办要回最新中文版。
   /// 警示级 `NoticeShell`(ui-polish E-05)。没有中文版时没处可去,后半句和按钮都不出。
   private func selectedVersionNote(_ item: MeetingLibraryItem) -> some View {
     NoticeShell(
       level: .warn, systemImage: "exclamationmark.triangle",
-      text: "正在看\(model.selectedMinutesVersionLabel)。" + (item.hasChineseMinutes ? "行动和待办在最新中文版。" : "")
+      text: "正在看\(model.selectedMinutesVersionLabel)。" + (item.hasChineseMinutes ? "要把行动加入待办，请回最新中文版。" : "")
     ) {
       if item.hasChineseMinutes {
         Button("回到最新中文版") { model.returnToLatestChineseMinutes() }

@@ -131,7 +131,7 @@ struct LocalModelAssetOperations: Sendable {
     asset: LocalModelAsset,
     receipt: LocalModelReceipt?,
     cachedFingerprints: [String: LocalModelFileFingerprint]
-  ) throws -> LocalModelAssetInspection {
+  ) -> LocalModelAssetInspection {
     var fingerprints: [String: LocalModelFileFingerprint] = [:]
     var missing: [String] = []
     var mismatched: [String] = []
@@ -668,7 +668,8 @@ struct LocalModelInstallEngine: Sendable {
   ///   正在写的分片也不去清。
   func refresh(
     cachedFingerprints: [String: LocalModelFileFingerprint],
-    reconcilingJournals: Bool = true
+    reconcilingJournals: Bool = true,
+    parallelInspection: Bool = false
   ) throws -> (
     snapshots: [String: LocalModelCapabilitySnapshot],
     fingerprints: [String: LocalModelFileFingerprint]
@@ -680,13 +681,22 @@ struct LocalModelInstallEngine: Sendable {
     let receipt = try? operations.loadReceipt()
     var fingerprints = cachedFingerprints
     var assetOutcomes: [String: LocalModelAssetInspection] = [:]
-    for asset in catalog.assets {
-      let inspection = try operations.inspect(
-        asset: asset,
-        receipt: receipt,
-        cachedFingerprints: cachedFingerprints
-      )
-      assetOutcomes[asset.id] = inspection
+    // 目录互不重叠。把最大的资产与其余资产分成两组，最多同时读两个文件。
+    // 首次检查只并行读文件。先恢复事务，等全部检查结束再认领收据、发布能力。
+    let inspect: @Sendable (LocalModelAsset) -> LocalModelAssetInspection = { asset in
+      operations.inspect(asset: asset, receipt: receipt, cachedFingerprints: cachedFingerprints)
+    }
+    let inspections: [LocalModelAssetInspection]
+    if parallelInspection,
+      let largest = catalog.assets.max(by: { $0.installedBytes < $1.installedBytes })
+    {
+      let groups = Dictionary(grouping: catalog.assets) { $0.id == largest.id }
+      inspections = Array(groups.values).concurrentMap { $0.map(inspect) }.flatMap { $0 }
+    } else {
+      inspections = catalog.assets.map(inspect)
+    }
+    for inspection in inspections {
+      assetOutcomes[inspection.assetID] = inspection
       fingerprints.merge(inspection.fingerprints) { _, new in new }
     }
 

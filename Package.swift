@@ -94,7 +94,9 @@ let package = Package(
       dependencies: ["JustSaidCore"],
       swiftSettings: [.swiftLanguageMode(.v6)],
       linkerSettings: [
-        .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"])
+        .unsafeFlags(["-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
+        // 命令没有插件。只改它的链接设置，和主程序共用 Core 的编译产物。
+        .unsafeFlags(["-Xlinker", "-no_exported_symbols"], .when(configuration: .release))
       ]
     ),
   ],

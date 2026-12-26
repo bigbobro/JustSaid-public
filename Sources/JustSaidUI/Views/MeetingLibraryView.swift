@@ -215,7 +215,9 @@ public struct MeetingLibraryView: View {
   }
 
   public var body: some View {
-    meetingActionDialogs(tagFills(tagRenameDialogs(libraryBody)))
+    meetingActionDialogs(
+      libraryBody.modifier(LibraryTags(model: model, tagRename: tagRename, tagInbox: tagInbox))
+    )
       .onReceive(NotificationCenter.default.publisher(for: .voiceprintDisplayChanged)) { _ in
         if let id = model.selectedID { model.invalidateTranscriptPresentation(forMeetingID: id) }
         model.reload()
@@ -228,20 +230,30 @@ public struct MeetingLibraryView: View {
       }
   }
 
-  @ViewBuilder
-  private func tagRenameDialogs<Content: View>(_ content: Content) -> some View {
-    if let tagRename {
-      content
-        .modifier(MeetingTagRenameDialogs(session: tagRename))
-        .onReceive(tagRename.swaps) { model.follow($0) }
-    } else {
-      content
-    }
-  }
+  private struct LibraryTags: ViewModifier {
+    let model: MeetingLibraryModel
+    let tagRename: MeetingTagRenameSession?
+    let tagInbox: MeetingTagInbox?
 
-  @ViewBuilder
-  private func tagFills<Content: View>(_ content: Content) -> some View {
-    if let tagInbox { content.onReceive(tagInbox.fills) { model.apply($0) } } else { content }
+    func body(content: Content) -> some View {
+      let renamed = tagRenameDialogs(content)
+      if let tagInbox {
+        renamed.onReceive(tagInbox.fills) { model.apply($0) }
+      } else {
+        renamed
+      }
+    }
+
+    @ViewBuilder
+    private func tagRenameDialogs(_ content: Content) -> some View {
+      if let tagRename {
+        content
+          .modifier(MeetingTagRenameDialogs(session: tagRename))
+          .onReceive(tagRename.swaps) { model.follow($0) }
+      } else {
+        content
+      }
+    }
   }
 
   // 修饰链按原顺序拆成几段，各段分别类型检查：托管 macOS runner 的工具链对整条约 30 个
@@ -271,22 +283,26 @@ public struct MeetingLibraryView: View {
       // 先画在顶上再跳一下,被锚住的那一行上面还留着半截日期节头(「空栏间隔」)。
       // 不拆它,ScrollView 自己的偏移就在那儿,返回即原位,不需要任何恢复动作。
       ZStack {
-        // 空库时整栏不画(ui-polish B-06):一列全是 0 的灰复选框什么都做不了。
-        // 还没读完、没读出来时先画标题行占位，读完首行不会横着跳。
-        let showsPanel = showsFilterPanel && !isEmptyLibrary
-        HStack(spacing: .zero) {
-          if showsPanel { libraryFilterPanel }
-          meetingList(
-            netWidth: geometry.size.width - (showsPanel ? Tokens.V1.Size.panelWidth : 0)
-              - Tokens.V1.Size.pagePad * 2)
+        // 首页直达的会议页返回时直接回首页，没有要保留位置的列表。
+        // 从库里点进去仍让列表留在原位，避免返回时重建并跳到顶部。
+        if !showsMeetingPage || returnTarget != .home {
+          // 空库时整栏不画(ui-polish B-06):一列全是 0 的灰复选框什么都做不了。
+          // 还没读完、没读出来时先画标题行占位，读完首行不会横着跳。
+          let showsPanel = showsFilterPanel && !isEmptyLibrary
+          HStack(spacing: .zero) {
+            if showsPanel { libraryFilterPanel }
+            meetingList(
+              netWidth: geometry.size.width - (showsPanel ? Tokens.V1.Size.panelWidth : 0)
+                - Tokens.V1.Size.pagePad * 2)
+          }
+          // 页名不写在页面里，读屏仍读得到。
+          .accessibilityElement(children: .contain)
+          .accessibilityLabel("会议库")
+          // 推入时保留底下的列表，整页不透明的详情负责遮挡。
+          .disabled(showsMeetingPage)
+          .allowsHitTesting(!showsMeetingPage)
+          .accessibilityHidden(showsMeetingPage)
         }
-        // 页名不写在页面里，读屏仍读得到。
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("会议库")
-        // 推入时保留底下的列表，整页不透明的详情负责遮挡。
-        .disabled(showsMeetingPage)
-        .allowsHitTesting(!showsMeetingPage)
-        .accessibilityHidden(showsMeetingPage)
         if showsMeetingPage {
           // 从右推入、返回时推出。原来是瞬间硬切,人不知道自己往哪走了
           // (owner 2026-09-20「感觉跟整个 app 不自然」)。

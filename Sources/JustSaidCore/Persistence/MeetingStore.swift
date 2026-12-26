@@ -184,6 +184,8 @@ public struct MeetingTranscriptSnapshot: Sendable {
   /// 编号到从名册选的人。
   package var pickedLabels: [String: UUID] = [:]
   package var recognizedSpeakers: [String: [RecognizedSpeaker]] = [:]
+  /// 目录里有本机转写或会中分人的文件。来源记录丢了时，说不清正文是不是云端稿。
+  fileprivate var hasLocalTraces = false
   public var metadata: MeetingMetadata
   public let transcript: String?
   public let transcriptFingerprint: String?
@@ -207,6 +209,26 @@ public struct MeetingTranscriptSnapshot: Sendable {
     case TranscriptSource.cloudBatch: return .cloudBatch
     default: return .uncertain
     }
+  }
+
+  /// 「这是我」能不能标在这个编号上，界面和写入都问这里。本机稿和云端稿的「发言人 N」可以，会中速记稿不行。
+  package func canMarkSelf(_ label: String) -> Bool {
+    guard TranscriptSpeakerNaming.isNumbered(label) else { return false }
+    switch verifiedSource {
+    case .localOffline, .cloudBatch: return true
+    case .uncertain: return isOldCloudNumber(label)
+    case .noTranscript, .liveTranscript: return false
+    }
+  }
+
+  /// 从来没有来源记录的旧会。1.2.1 以前两路录音里同号的两个人会并成一个编号，标了就把别人的话算成「我」，
+  /// 所以还要这个编号只来自一路。没记来自哪一路的，判断不了，不给标。
+  private func isOldCloudNumber(_ label: String) -> Bool {
+    guard transcript != nil, metadata.transcriptSource == nil, !hasLocalTraces,
+      metadata.cloudUsage.contains(where: { $0.role == .batchASR }),
+      let share = metadata.speakerChannelStats?[label]?.microphoneShare
+    else { return false }
+    return share == 0 || share == 1
   }
 
   /// A matching fingerprint alone cannot establish which ASR run produced it.
@@ -588,9 +610,25 @@ public final class MeetingStore: @unchecked Sendable {
   /// 启动恢复扫描：只挑「已有 request_id、尚未完成、未定稿、且供应商没有返回终态失败」
   /// 的会议。F 单正常只有 system job；历史双单声道兜底可有两条，调用方逐条续查即可。
   public func pendingPostMeetingRecoveries() -> [PostMeetingRecoveryCandidate] {
-    listMeetings().compactMap { record in
-      guard let binding = PostMeetingRecoveryBinding(metadata: record.metadata), !binding.jobs.isEmpty
-      else { return nil }
+    listMeetings().compactMap { pendingPostMeetingRecovery(for: $0) }
+  }
+
+  /// 散会和手动重转只查当前目录。沿用启动扫描的范围：库根下直接可见的会议目录。
+  func pendingPostMeetingRecovery(at paths: MeetingPaths) -> PostMeetingRecoveryCandidate? {
+    let directory = paths.directory.standardizedFileURL
+    let root = Self.physicalDirectory(rootDirectory).standardizedFileURL
+    guard directory.deletingLastPathComponent().path == root.path,
+      let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isHiddenKey, .nameKey]),
+      values.isDirectory == true, values.isHidden != true, values.name == directory.lastPathComponent
+    else { return nil }
+    return synchronized {
+      guard let metadata = try? read(from: paths) else { return nil }
+      return pendingPostMeetingRecovery(for: MeetingRecord(paths: paths, metadata: metadata))
+    }
+  }
+
+  private func pendingPostMeetingRecovery(for record: MeetingRecord) -> PostMeetingRecoveryCandidate? {
+    if let binding = PostMeetingRecoveryBinding(metadata: record.metadata), !binding.jobs.isEmpty {
       if record.metadata.status == .failed, record.metadata.hasAttemptedAutomaticMinutes,
         let snapshot = try? readTranscriptSnapshot(at: record.paths),
         snapshot.hasPublishedCloudRunWithFailedMinutes
@@ -599,6 +637,7 @@ public final class MeetingStore: @unchecked Sendable {
       }
       return PostMeetingRecoveryCandidate(paths: record.paths, binding: binding)
     }
+    return nil
   }
 
   package func acquireAudioReadLease(
@@ -919,11 +958,16 @@ public final class MeetingStore: @unchecked Sendable {
     let data = fileManager.fileExists(atPath: paths.transcript.path)
       ? try Data(contentsOf: paths.transcript) : nil
     let text = data.flatMap { String(data: $0, encoding: .utf8) }
-    return MeetingTranscriptSnapshot(
+    var snapshot = MeetingTranscriptSnapshot(
       metadata: metadata,
       transcript: text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? text : nil,
       transcriptFingerprint: data.map(MinutesFingerprint.hex)
     )
+    if metadata.transcriptSource == nil {
+      snapshot.hasLocalTraces = [paths.localTranscript, paths.localSpeakers, paths.liveSpeakers]
+        .contains { fileManager.fileExists(atPath: $0.path) }
+    }
+    return snapshot
   }
 
   public func verifiedTranscriptSource(at paths: MeetingPaths) throws -> VerifiedTranscriptSource {
@@ -1119,7 +1163,7 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
-  /// 「这是我」和「不是我」。只认本机稿里的编号，只存在这份稿子的本机昵称里，不碰登记过的声音。
+  /// 「这是我」和「不是我」。能标哪些见 `canMarkSelf`，只存在这份稿子的本机昵称里，不碰登记过的声音。
   @discardableResult
   package func setSpeakerIsMe(
     _ isMe: Bool, for label: String, at paths: MeetingPaths, meetingID: UUID, expectedTranscriptFingerprint: String
@@ -1127,7 +1171,7 @@ public final class MeetingStore: @unchecked Sendable {
     try synchronized {
       let raw = try readTranscriptSnapshot(at: paths)
       guard raw.metadata.id == meetingID, raw.transcriptFingerprint == expectedTranscriptFingerprint,
-        raw.verifiedSource == .localOffline, TranscriptSpeakerNaming.isNumbered(label)
+        raw.canMarkSelf(label)
       else { throw MeetingStoreError.transcriptChanged }
       let lines = TranscriptSpeakerNaming.rows(in: raw.transcript ?? "").compactMap { row -> String? in
         if case .speech(let line) = row, line.originalSpeaker == label { return line.overrideKey }

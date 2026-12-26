@@ -1673,7 +1673,7 @@ public final class MeetingLibraryModel: ObservableObject {
   }
 
   /// 「这场会」正在读最新中文版。只有这时最新结构、行动和待办候选才属于眼前的正文;
-  /// 英文版与中文历史版本只读所选正文(meeting-recap 票 02)。
+  /// 英文版与中文历史版本只读所选那一版(meeting-recap 票 02、10)。
   var isReadingLatestChinese: Bool {
     minutesVariant == .chinese && minutesRevisionID == nil
   }
@@ -1786,17 +1786,33 @@ public final class MeetingLibraryModel: ObservableObject {
   /// 只有 sidecar、没有正文的旧档没有可冲突的正文,照读结构。
   func recapReading(for item: MeetingLibraryItem) -> MeetingRecapReading? {
     guard let detail = currentActionDetail(item), let raw = acceptedStructure(detail.artifacts) else { return nil }
-    let artifacts = detail.artifacts
     // 结构所依据的转写不是当前这份时,不拿当前的名字套到旧稿上。
-    let names = ActionNameSource(detail).references
+    return reading(raw, markdown: detail.artifacts.minutes, names: ActionNameSource(detail).references, in: detail)
+  }
+
+  /// 正在看的中文历史版本有自己的结构、且和它的正文是同一版时,用同一套页面读。只读:行动和待办候选
+  /// 仍只认 `recapReading`。历史版本没有记它依据哪份转写,名字照文字页的口径保留编号。
+  func historyReading(for item: MeetingLibraryItem) -> MeetingRecapReading? {
+    guard selectedID == item.id, minutesVariant == .chinese, let minutesRevisionID,
+      let detail = artifactCache[item.id], detail.transcript.metadata.id == item.meetingID,
+      let revision = detail.artifacts.minutesRevisions.first(where: { $0.id == minutesRevisionID }),
+      let raw = revision.structuredMinutes,
+      MinutesStructuredView.canRender(document: raw, minutesMarkdown: revision.content)
+    else { return nil }
+    return reading(raw, markdown: revision.content, names: [:], in: detail)
+  }
+
+  private func reading(
+    _ raw: MeetingMinutesDocument, markdown: String?, names: [String: String], in detail: MeetingDetailSnapshot
+  ) -> MeetingRecapReading {
     let display = raw.renderingSpeakerReferences(names)
     return MeetingRecapReading(
       recap: MeetingRecap(document: raw),
       display: display,
-      chapterMarkdown: artifacts.minutes.flatMap(MinutesStructuredView.chapterMarkdown(in:)).map {
+      chapterMarkdown: markdown.flatMap(MinutesStructuredView.chapterMarkdown(in:)).map {
         MeetingTranscriptSnapshot.renderSpeakerReferences($0, names: detail.transcript.liveReferenceNames(names))
       },
-      preambleLines: artifacts.minutes.map(MinutesStructuredView.preambleMarkdownLines(in:)) ?? [],
+      preambleLines: markdown.map(MinutesStructuredView.preambleMarkdownLines(in:)) ?? [],
       quoteRecap: MeetingRecap(document: display), references: names)
   }
 

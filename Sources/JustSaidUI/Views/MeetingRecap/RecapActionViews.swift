@@ -547,8 +547,9 @@ private struct RecapActionRows: View {
       ForEach(board.entries) { entry in
         let candidateID = entry.state.candidateID
         RecapActionListRow(
-          entry: entry, number: board.number(of: entry), input: input, style: style, processing: processing,
-          interactive: board.interactive, locked: board.locked, todos: todos, focus: focus, onJump: onJump,
+          entry: entry, number: board.number(of: entry), input: input, style: style,
+          drawsRule: style != .page || !board.records.isEmpty || entry.id != board.entries.last?.id,
+          processing: processing, interactive: board.interactive, locked: board.locked, todos: todos, focus: focus, onJump: onJump,
           onOpenSection: onOpenSection,
           onReveal: candidateID.flatMap { id in
             editing.contains(id) ? { todos?.revealInCandidateEditor(id) } : nil
@@ -590,7 +591,8 @@ private struct RecapActionRows: View {
       if showsRecords {
         ForEach(board.records) { stored in
           RecapRecordRow(
-            record: stored.rendered(input.references), processing: processing, locked: board.locked, todos: todos,
+            record: stored.rendered(input.references),
+            drawsRule: style != .page || stored.id != board.records.last?.id, processing: processing, locked: board.locked, todos: todos,
             onJump: onJump)
         }
       }
@@ -861,6 +863,8 @@ private struct RecapActionListRow: View {
   let number: Int
   let input: RecapActionInput
   let style: RecapActionRowStyle
+  /// 正文清单的末行不画底线：下一节自己带一条。
+  let drawsRule: Bool
   let processing: Bool
   let interactive: Bool
   let locked: Bool
@@ -914,7 +918,9 @@ private struct RecapActionListRow: View {
     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { rowWidth = $0 }
     .background { highlight }
     .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      if drawsRule {
+        Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      }
     }
     .contentShape(Rectangle())
     .onHover { isHovering = $0 }
@@ -1092,6 +1098,7 @@ private struct RecapActionListRow: View {
 /// 「其他候选」里的一条。
 private struct RecapRecordRow: View {
   let record: RecapActionRecord
+  let drawsRule: Bool
   let processing: Bool
   let locked: Bool
   let todos: TodoPageModel?
@@ -1131,7 +1138,9 @@ private struct RecapRecordRow: View {
     }
     .padding(.vertical, Tokens.V1.Space.xs)
     .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      if drawsRule {
+        Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      }
     }
     .runtimeAccessibilityIdentifier(rowID)
   }

@@ -284,9 +284,6 @@ private final class ListScrollAnchorView: NSView {
         if let found = findTable(in: view), let scroll = found.enclosingScrollView {
           table = found
           self.scroll = scroll
-          // macOS 的 List 会忽略滚动内容的底边距，直接给底下的表格留出回执高度。
-          scroll.automaticallyAdjustsContentInsets = false
-          scroll.contentInsets.bottom = V1ReceiptMetrics.listBottomRoom
           let center = NotificationCenter.default
           scroll.contentView.postsBoundsChangedNotifications = true
           center.addObserver(
@@ -303,7 +300,7 @@ private final class ListScrollAnchorView: NSView {
         ancestor = view.superview
       }
     }
-    guard needsRestore, let table, let scroll, table.numberOfRows == rowIDs.count else { return }
+    guard needsRestore, let table, let scroll, listsAllRows(table) else { return }
     needsRestore = false
     if let requestedID,
       let meetingRow = rowIDs.firstIndex(where: { $0 == LibraryListAnchor.meetingID(requestedID) })
@@ -317,7 +314,7 @@ private final class ListScrollAnchorView: NSView {
       let top = rect.minY - (showTarget ? Tokens.V1.Size.libraryRow : 0)
       let visible = scroll.contentView.bounds
       // 回执的留白可以手动滚出来。会议行全放得下时，定位到末行也不应把开头推出去。
-      let lastRow = table.convert(table.rect(ofRow: table.numberOfRows - 1), to: scroll.documentView)
+      let lastRow = table.convert(table.rect(ofRow: rowIDs.count - 1), to: scroll.documentView)
       let target = !reveals || top < visible.minY ? top : max(visible.minY, rect.maxY - visible.height)
       let isThere = scrollList(to: lastRow.maxY <= visible.height ? 0 : target)
       // 到了就换回视口锚点，没滚也换：留着这一场，下次再选到它不当成新的请求，行一变又会照它再定位一次，
@@ -325,6 +322,11 @@ private final class ListScrollAnchorView: NSView {
       if isThere { scheduleIdleCommit() }
     }
     trackPosition()
+  }
+
+  /// `rowIDs` 只有组头和会议，表格里还有末尾的空行。
+  private func listsAllRows(_ table: NSTableView) -> Bool {
+    table.numberOfRows == rowIDs.count + LibraryListTail.rows
   }
 
   /// 只滚到列表自己滚得到的地方，返回到没到 `y`。`scroll(to:)` 不管这个，列表短时会把前几场顶到上面，下面空一片。
@@ -380,7 +382,7 @@ private final class ListScrollAnchorView: NSView {
   }
 
   private func trackPosition() {
-    guard let table, let scroll, table.numberOfRows == rowIDs.count else { return }
+    guard let table, let scroll, listsAllRows(table) else { return }
     let visible = table.convert(scroll.contentView.bounds, from: scroll.contentView)
     let row = table.row(at: NSPoint(x: visible.midX, y: visible.minY + 1))
     guard row >= 0, row < rowIDs.count else { return }

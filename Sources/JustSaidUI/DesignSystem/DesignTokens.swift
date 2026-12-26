@@ -113,11 +113,6 @@ enum Tokens {
 
     /// 主窗工具栏高度。
     static let toolbarHeight: CGFloat = 42
-    /// 文档区内容限宽:阅读舒适行长,超过后回扫成本陡增。
-    static let typedSummaryContentWidth: CGFloat = 780
-    /// 阅读面正文限宽(2026-08-20 批1 收编五处 760 直写后与 typedSummaryContentWidth
-    /// 并档到 780——详情页各页签行长自此同宽;对行长敏感可单独 revert 本行回 760)。
-    static let readingContentWidth: CGFloat = typedSummaryContentWidth
     /// 会中悬浮纵向卡片(C)与独立强提醒卡宽度。高度按内容:名字区/暂停条出现才增高,
     /// 动态总结只在固定行数内更新,不改变面板几何。
     static let compactOverlayWidth: CGFloat = 408

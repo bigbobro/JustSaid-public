@@ -674,7 +674,7 @@ public struct ExclusionPolicy: Equatable, Sendable {
 
   private func excludes(_ item: SummaryBlock) -> Bool {
     if let source = item.source {
-      let times = source.lines.isEmpty ? [source.transcriptAnchor].compactMap { $0 } : source.lines.map(\.timestamp)
+      let times = source.lines.isEmpty ? [source.transcriptAnchor] : source.lines.map(\.timestamp)
       if times.contains(where: isExcluded(quoted:)) { return true }
     }
     return item.visualization.map(excludes) ?? false
@@ -686,8 +686,7 @@ public struct ExclusionPolicy: Equatable, Sendable {
   }
 
   private static func hasSource(_ item: SummaryBlock) -> Bool {
-    if let source = item.source, !source.lines.isEmpty || source.transcriptAnchor != nil { return true }
-    return item.visualization?.flowSourceStarts.isEmpty == false
+    item.source != nil || item.visualization?.flowSourceStarts.isEmpty == false
   }
 
   private static func merged(

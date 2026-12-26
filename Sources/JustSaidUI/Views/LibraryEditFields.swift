@@ -104,13 +104,6 @@ extension MeetingTagKind {
     }
   }
 
-  fileprivate var symbolName: String {
-    switch self {
-    case .client: return "building.2"
-    case .project: return "folder"
-    }
-  }
-
   fileprivate var chipIdentifier: String {
     switch self {
     case .client: return "library.detail.tag.client"

@@ -33,19 +33,25 @@ public struct MinutesHistoryRevision: Identifiable, Equatable, Sendable {
   public let content: String
   package let contentDigest: String
   public let source: MinutesHistorySource?
+  /// 同名 sidecar 里这一版自己的结构；没有 sidecar、读不了或是手工编辑归档时为 nil。
+  public let structuredMinutes: MeetingMinutesDocument?
 
   public init(
     id: String,
     sequence: Int,
     label: String,
     content: String,
-    source: MinutesHistorySource? = nil
+    source: MinutesHistorySource? = nil,
+    structuredMinutes: MeetingMinutesDocument? = nil
   ) {
-    self.init(id: id, sequence: sequence, label: label, content: content, source: source, bytes: Data(content.utf8))
+    self.init(
+      id: id, sequence: sequence, label: label, content: content, source: source,
+      structuredMinutes: structuredMinutes, bytes: Data(content.utf8))
   }
 
   fileprivate init(
-    id: String, sequence: Int, label: String, content: String, source: MinutesHistorySource?, bytes: Data
+    id: String, sequence: Int, label: String, content: String, source: MinutesHistorySource?,
+    structuredMinutes: MeetingMinutesDocument?, bytes: Data
   ) {
     self.id = id
     self.sequence = sequence
@@ -53,6 +59,7 @@ public struct MinutesHistoryRevision: Identifiable, Equatable, Sendable {
     self.content = content
     self.contentDigest = MinutesFingerprint.hex(of: bytes)
     self.source = source
+    self.structuredMinutes = structuredMinutes
   }
 }
 
@@ -248,23 +255,20 @@ public struct MinutesHistoryWriter {
         let sidecarURL =
           url.deletingPathExtension()
           .appendingPathExtension("json")
-        let source: MinutesHistorySource? = {
-          guard let data = try? Data(contentsOf: sidecarURL) else { return nil }
-          return try? StructuredArtifactCodec.decode(
-            MinutesHistorySidecar.self,
-            from: data
-          ).source
-        }()
+        let sidecar = (try? Data(contentsOf: sidecarURL)).flatMap {
+          try? StructuredArtifactCodec.decode(MinutesHistorySidecar.self, from: $0)
+        }
         return MinutesHistoryRevision(
           id: url.lastPathComponent,
           sequence: sequence,
           label: revisionLabel(
             sequence: sequence,
             timeToken: timeToken,
-            source: source
+            source: sidecar?.source
           ),
           content: content,
-          source: source,
+          source: sidecar?.source,
+          structuredMinutes: sidecar?.document,
           bytes: data
         )
       }

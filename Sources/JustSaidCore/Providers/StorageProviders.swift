@@ -154,12 +154,6 @@ public struct AzureBlobStorageConfiguration: Equatable, Sendable {
     self.readSASAccountKey = accountSharedKey
     self.apiVersion = apiVersion
   }
-
-  /// 未配置管理 SAS 且持有账户密钥时,管理操作改由账户密钥派生。
-  var derivesManagementSASFromAccountKey: Bool {
-    managementSASToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && (readSASAccountKey?.isEmpty == false)
-  }
 }
 
 public struct AzureBlobStorageProvider: StorageProvider {

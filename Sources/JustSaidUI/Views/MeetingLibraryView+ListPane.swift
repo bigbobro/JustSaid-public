@@ -114,7 +114,8 @@ extension MeetingLibraryView {
   /// 会话级提示在前，会议库自己的失败和导入进度在后，都和列表同宽。
   private var listNotices: some View {
     VStack(spacing: 0) {
-      if !showsMeetingPage { notices(at: .list) }
+      // 会议页盖在上面时也留着：撤下再放回，列表高度会跟着推入动画一路变，停的位置越漂越远。
+      notices(at: .list)
       NoticeStack {
         if let failure = model.deletionFailure {
           NoticeShell(level: .warn, systemImage: "exclamationmark.triangle.fill", text: failure.text) {
@@ -249,6 +250,9 @@ extension MeetingLibraryView {
             meetingRow(item, columns).v1LibraryListRow()
           }
         }
+      }
+      ForEach(0..<LibraryListTail.rows, id: \.self) { _ in
+        Color.clear.frame(height: Tokens.V1.Size.libraryRow).accessibilityHidden(true).v1LibraryListRow()
       }
     }
     .modifier(
@@ -951,7 +955,9 @@ extension View {
 
   /// List 的行:内边距、分隔线、底色全部交还给行自己画,和 LazyVStack 时代一致。
   fileprivate func v1LibraryListRow() -> some View {
-    listRowInsets(EdgeInsets())
+    // 让 List 不执行行的 body 就能确认每个元素只有一行，保留行内的身份和选中观察。
+    VStack(spacing: 0) { self }
+      .listRowInsets(EdgeInsets())
       .listRowSeparator(.hidden)
       .listRowBackground(Color.clear)
   }
