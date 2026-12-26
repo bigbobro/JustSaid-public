@@ -34,11 +34,11 @@
     },
     {
       "path": "README.en.md",
-      "sha256": "fdaeabe396c840deee66dc2bff7ce6f1d6816880dc9bb41e6440ff0e3baaf96f"
+      "sha256": "a15520b1d390a5752c8505c7d37f75d627f3632438becf20d6cf2812defb5fa1"
     },
     {
       "path": "README.md",
-      "sha256": "1d2a9ccb8f93f1ca99ef8f2cdebe558866904f63c02d80a5b71691f65d4fa5f9"
+      "sha256": "ecc29579fdebba1a7f999b4b4fbb90f80284942df2b9689fc8b23009eca2213a"
     },
     {
       "path": "Scripts/ci/pr-hygiene.sh",
@@ -1974,11 +1974,11 @@
     },
     {
       "path": "docs/publication/README.en.public.md",
-      "sha256": "fdaeabe396c840deee66dc2bff7ce6f1d6816880dc9bb41e6440ff0e3baaf96f"
+      "sha256": "a15520b1d390a5752c8505c7d37f75d627f3632438becf20d6cf2812defb5fa1"
     },
     {
       "path": "docs/publication/README.public.md",
-      "sha256": "1d2a9ccb8f93f1ca99ef8f2cdebe558866904f63c02d80a5b71691f65d4fa5f9"
+      "sha256": "ecc29579fdebba1a7f999b4b4fbb90f80284942df2b9689fc8b23009eca2213a"
     }
   ],
   "format": 2,
@@ -2068,6 +2068,6 @@
   },
   "policy_revision": "2026-12-24.1",
   "source_mode": "private_canonical",
-  "source_sha": "c87bfae058500a0a8e5932859956644a66bd5751",
+  "source_sha": "eb60e778e7abd4ced35de2c0b713d5943da02ea4",
   "source_status": "clean"
 }

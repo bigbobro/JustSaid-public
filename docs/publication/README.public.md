@@ -18,7 +18,7 @@
 
 <div align="center">
 
-https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
+https://github.com/user-attachments/assets/43599ee6-7ab4-457b-9f45-4de8ee55e6f6
 
 </div>
 
@@ -37,12 +37,12 @@ https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
 
 <table>
   <tr>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/e5447013-99ed-4c5f-a126-6bb4acee4cea" alt="会中页：分段小结里已经整理出表格和步骤，右边是补充记录和替你记下的事"><br><sub>会还没开完，表先出来了</sub></td>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/bb81e76a-7f3e-40df-8f40-217c5c846bd5" alt="首页：选好客户、项目和麦克风，打开点名提醒，点开始记录；下面是最近的会议"><br><sub>填好客户和项目就能开始，点名提醒也在这里开</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/605c71da-051a-4d21-85a5-f228c4dbf678" alt="会中页：分段小结里已经整理出表格和步骤，右边是补充记录和替你记下的事"><br><sub>会还没开完，表先出来了</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/b8653608-f707-4c7f-b781-27af32dcf92c" alt="首页：选好客户、项目和麦克风，打开点名提醒，点开始记录；下面是最近的会议"><br><sub>填好客户和项目就能开始，点名提醒也在这里开</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/191ced50-d5c6-46a9-b642-519bdb726f04" alt="会议页：关键结论、待确认事项和行动清单"><br><sub>结论、没定的事和行动清单，一页看完</sub></td>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/ba2d15c2-5e52-49d8-b802-4599ff6758ec" alt="会议库：按天排列的会议，左边可以按状态、客户、项目和时间筛选"><br><sub>开过的会，按客户、项目或时间找</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/14d8347d-dd1c-4708-a2d6-c91ea6ef04a8" alt="会议页：关键结论、待确认事项和行动清单"><br><sub>结论、没定的事和行动清单，一页看完</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/73a139e6-d351-483f-915a-cf859348235d" alt="会议库：按天排列的会议，左边可以按状态、客户、项目和时间筛选"><br><sub>开过的会，按客户、项目或时间找</sub></td>
   </tr>
 </table>
 

@@ -18,7 +18,7 @@ An open-source meeting notes app for macOS. It transcribes on your Mac as people
 
 <div align="center">
 
-https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
+https://github.com/user-attachments/assets/43599ee6-7ab4-457b-9f45-4de8ee55e6f6
 
 </div>
 
@@ -39,12 +39,12 @@ https://github.com/user-attachments/assets/727ede23-8b84-4038-97d8-15843f28d2a2
 
 <table>
   <tr>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/e5447013-99ed-4c5f-a126-6bb4acee4cea" alt="Live meeting page: segment summaries already contain a table and steps, with your notes and captured commitments on the right"><br><sub>The table is ready before the meeting ends</sub></td>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/bb81e76a-7f3e-40df-8f40-217c5c846bd5" alt="Home page: choose a client, project and microphone, turn on name-call alerts and start recording; recent meetings are listed below"><br><sub>Pick a client and project, then start. Name-call alerts are here too</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/605c71da-051a-4d21-85a5-f228c4dbf678" alt="Live meeting page: segment summaries already contain a table and steps, with your notes and captured commitments on the right"><br><sub>The table is ready before the meeting ends</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/b8653608-f707-4c7f-b781-27af32dcf92c" alt="Home page: choose a client, project and microphone, turn on name-call alerts and start recording; recent meetings are listed below"><br><sub>Pick a client and project, then start. Name-call alerts are here too</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/191ced50-d5c6-46a9-b642-519bdb726f04" alt="Meeting page: key conclusions, open questions and action items"><br><sub>Conclusions, open questions and actions on one page</sub></td>
-    <td width="50%"><img src="https://github.com/user-attachments/assets/ba2d15c2-5e52-49d8-b802-4599ff6758ec" alt="Meeting library: meetings listed by day, with filters for status, client, project and time"><br><sub>Find past meetings by client, project or time</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/14d8347d-dd1c-4708-a2d6-c91ea6ef04a8" alt="Meeting page: key conclusions, open questions and action items"><br><sub>Conclusions, open questions and actions on one page</sub></td>
+    <td width="50%"><img src="https://github.com/user-attachments/assets/73a139e6-d351-483f-915a-cf859348235d" alt="Meeting library: meetings listed by day, with filters for status, client, project and time"><br><sub>Find past meetings by client, project or time</sub></td>
   </tr>
 </table>
 
