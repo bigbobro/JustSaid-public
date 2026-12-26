@@ -457,6 +457,7 @@ struct MeetingRecapPage: View {
         // 没有可画的议题时整场按类别读；只剩无题撤回时撤回证据照样在概要里可展开（不计现行）。
         if visibleTopics.isEmpty && (!lanes.isEmpty || !unassignedWithdrawn.isEmpty || !recap.unassignedCharts.isEmpty) {
           itemLanes(lanes, charts: recap.unassignedCharts, withdrawn: unassignedWithdrawn, showsResults: false, place: "overview")
+            .environment(\.recapLaneInset, 0)
         }
         if let actionInput {
           RecapActionSummary(
@@ -741,10 +742,13 @@ struct MeetingRecapPage: View {
   private func section<Content: View>(
     _ id: RecapSectionID, title: String?, @ViewBuilder content: () -> Content
   ) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+    let number = topicNumber(for: id)
+    let isTopic = if case .topic = id { true } else { false }
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       if let title {
         RecapSectionHeader(
-          title: title, number: topicNumber(for: id), phase: topicPhase(for: id), textStyle: Tokens.V1.Text.chapter
+          title: title, number: number, phase: topicPhase(for: id),
+          textStyle: isTopic ? Tokens.V1.Text.topic : Tokens.V1.Text.chapter
         )
         .onGeometryChange(for: CGFloat.self) {
           $0.frame(in: .named(Self.coordinateSpace)).maxY
@@ -756,6 +760,8 @@ struct MeetingRecapPage: View {
         .padding(.trailing, recapQuoteGutter)
       }
       content()
+        .environment(
+          \.recapLaneInset, number == nil ? nil : Tokens.V1.Size.meetingTopicNumber + Tokens.V1.Space.sm)
     }
     .padding(.top, id == .overview ? Tokens.V1.Space.lg : Tokens.V1.Space.xl)
     .padding(.bottom, Tokens.V1.Space.md)
@@ -975,15 +981,14 @@ private struct RecapWithdrawnEvidence: View {
           .toggle("已撤回的说法 · \(rows.count) 条", isOn: $isExpanded, probe: "meeting.recap.withdrawn.toggle")
         ])
         .padding(.top, Tokens.V1.Space.xs)
-        .padding(.leading, Tokens.V1.Size.meetingRecapTagWidth + Tokens.V1.Space.sm)
+        .bodyColumnLead()
         if isExpanded {
           VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
               RecapEvidenceLine(text: Text(row.content.text).strikethrough(true, color: Tokens.V1.Color.ink4), quote: quote(row))
             }
           }
-          .frame(maxWidth: Tokens.V1.Size.readingMeasure(at: textScale), alignment: .leading)
-          .padding(.leading, Tokens.V1.Size.meetingRecapTagWidth + Tokens.V1.Space.sm)
+          .bodyColumnIndent(textScale)
           .runtimeAccessibilityIdentifier("meeting.recap.withdrawn.rows")
         }
       }
@@ -995,7 +1000,18 @@ private extension View {
   /// 没有类型标签的成段文字（引言行、章节视图）：缩进到正文列，宽度封顶 `reading-measure`，左缘和条目正文对齐。
   func bodyColumnIndent(_ scale: TextScale) -> some View {
     frame(maxWidth: Tokens.V1.Size.readingMeasure(at: scale), alignment: .leading)
-      .padding(.leading, Tokens.V1.Size.meetingRecapTagWidth + Tokens.V1.Space.sm)
+      .bodyColumnLead()
+  }
+
+  func bodyColumnLead() -> some View { modifier(BodyColumnLead()) }
+}
+
+/// 没有类型标签的文字从哪起排：议题里和议题名称对齐，别处和条目正文对齐。
+private struct BodyColumnLead: ViewModifier {
+  @Environment(\.recapLaneInset) private var laneInset
+
+  func body(content: Content) -> some View {
+    content.padding(.leading, laneInset ?? Tokens.V1.Size.meetingRecapTagWidth + Tokens.V1.Space.sm)
   }
 }
 

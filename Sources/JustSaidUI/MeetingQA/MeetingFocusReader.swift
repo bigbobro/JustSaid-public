@@ -85,7 +85,8 @@ struct MeetingFocusReader: View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
       if archived {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-          Text(item.title).font(Tokens.V1.Text.title.font)
+          Text(item.title)
+            .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
           if let time = item.pausedAt {
             Text("已暂停于 " + MeetingClock.label(seconds: time, usesHours: usesHours))
               .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)

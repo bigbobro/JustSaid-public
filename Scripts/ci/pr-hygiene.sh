@@ -16,8 +16,8 @@
 #                          a non-canonical repository id fails instead of
 #                          printing SKIP and exiting 0 (local runs)
 #   JUSTSAID_REQUIRE_SWIFT=1
-#                          a missing swift fails the manifest step instead of
-#                          printing "skipped" (local runs)
+#                          require swift for the manifest and swiftc for the
+#                          compiler probe (local runs)
 set -euo pipefail
 
 readonly CANONICAL_REPOSITORY_ID="1347255780"
@@ -29,9 +29,19 @@ step_whitespace() {
 }
 
 step_merge_markers() {
-  if git grep -n -E '^(<<<<<<<|>>>>>>>)' -- .; then
+  local rc output
+  # An unreadable tracked file can also make git grep exit 1, with a diagnostic.
+  if output=$(git grep -n -E '^(<<<<<<<|>>>>>>>)' -- . 2>&1); then
+    printf '%s\n' "$output"
     echo "Unresolved merge markers found." >&2
     exit 1
+  else
+    rc=$?
+    if [[ "$rc" != 1 || -n "$output" ]]; then
+      [[ -z "$output" ]] || printf '%s\n' "$output" >&2
+      echo "MERGE_MARKERS_ERROR: git grep failed (exit $rc)" >&2
+      exit "$rc"
+    fi
   fi
 }
 
@@ -163,10 +173,12 @@ step_core_gate_counts() {
 
 step_shell_syntax() {
   local script
+  # pipefail propagates find errors, including after partial output.
+  find Scripts -type f -name '*.sh' -print0 |
   while IFS= read -r -d '' script; do
     echo "checking $script"
     bash -n "$script"
-  done < <(find Scripts -type f -name '*.sh' -print0)
+  done
 }
 
 step_shellcheck() {

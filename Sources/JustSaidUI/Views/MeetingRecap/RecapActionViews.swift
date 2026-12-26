@@ -490,7 +490,7 @@ enum RecapActionRowStyle {
 }
 
 /// 各列的宽。行、表头用同一份。
-private enum RecapActionColumns {
+enum RecapActionColumns {
   static let number: CGFloat = 20
   /// 刚好放下「负责人待确认」「时限未提及」。
   static let owner: CGFloat = 80

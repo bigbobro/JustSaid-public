@@ -2,7 +2,7 @@ import JustSaidCore
 import SwiftUI
 
 /// 会中慢路话题和个人视角共用的有序块列表。一句话沿用要点行，图形沿用七种表达，
-/// 组标题用段落小标题。见设计系统 README「会中原生块」。
+/// 组名管下面一组块，字号跟正文同倍率。见设计系统 README「会中原生块」。
 struct SummaryBlocksView: View {
   @Environment(\.figureReading) private var reading
   @Environment(\.liveReferenceNames) private var names
@@ -21,8 +21,14 @@ struct SummaryBlocksView: View {
   /// 这一块存进补充记录写成什么。只有个人视角给，话题里不能存。
   var note: ((SummaryBlock) -> SavedNote?)? = nil
 
-  private func chartSpacing(_ index: Int) -> CGFloat {
-    guard index > 0 else { return 0 }
+  /// 这一块前面要不要写组名：和上一块不同组才写。
+  private func startsGroup(_ index: Int, in blocks: [SummaryBlock]) -> Bool {
+    guard let group = blocks[index].group else { return false }
+    return index == 0 || blocks[index - 1].group != group
+  }
+
+  private func chartSpacing(_ index: Int, in blocks: [SummaryBlock]) -> CGFloat {
+    guard index > 0, !startsGroup(index, in: blocks) else { return 0 }
     let previous = blocks[index - 1]
     if previous.visualization != nil, previous.group == blocks[index].group,
       let reading, !reading.wrappedValue.expanded(previous.id), !reading.wrappedValue.expanded(blocks[index].id) {
@@ -34,14 +40,19 @@ struct SummaryBlocksView: View {
   var body: some View {
     let charts = Dictionary(
       uniqueKeysWithValues: blocks.filter { $0.visualization != nil }.enumerated().map { ($1.id, $0) })
+    // 移到别处的图不参与分组：组里只剩它时，组名也不留。
+    let shown = blocks.filter { charts[$0.id] == nil || charts[$0.id] != hiddenChart }
+    let groupStyle = Tokens.V1.Text.strong
     VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-      ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
-        if let group = block.group, index == 0 || blocks[index - 1].group != group {
+      ForEach(Array(shown.enumerated()), id: \.element.id) { index, block in
+        if let group = block.group, startsGroup(index, in: shown) {
           Text(MeetingTranscriptSnapshot.renderSpeakerReferences(group, names: names))
-            .font(Tokens.V1.Text.micro.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
+            .readingText(groupStyle, size: fontSize * groupStyle.size / Tokens.V1.Text.body.size)
+            .foregroundStyle(Tokens.V1.Color.content)
             .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: textMeasure, alignment: .leading)
             .padding(.top, index == 0 ? 0 : Tokens.V1.Space.md - Tokens.V1.Space.sm)
+            .padding(.bottom, Tokens.V1.Space.xs - Tokens.V1.Space.sm)
             .runtimeAccessibilityIdentifier("summary.block.group.\(block.id)")
         }
         if let bullet = block.bullet {
@@ -55,7 +66,7 @@ struct SummaryBlocksView: View {
             .runtimeAccessibilityIdentifier("summary.block.\(block.id)")
             .readingRow(block.id, enabled: reading != nil)
             .savableAsNote(note?(block), in: savedNotes, identifier: "focus.save.\(block.id)")
-        } else if let chart = block.visualization, charts[block.id] != hiddenChart {
+        } else if let chart = block.visualization {
           chart.makeView(onJumpToTranscript: onJumpToTranscript)
             .environment(\.figureSource, block.source.map { source in
               AnyView(ChartSourceLine(
@@ -67,8 +78,11 @@ struct SummaryBlocksView: View {
             })
             .liveChart(block.id, reading: reading)
             .runtimeAccessibilityIdentifier("summary.block.\(block.id)")
-            .padding(.top, chartSpacing(index))
-            .padding(.bottom, index + 1 < blocks.count && blocks[index + 1].visualization == nil ? Tokens.V1.Space.s2xs : 0)
+            .padding(.top, chartSpacing(index, in: shown))
+            .padding(
+              .bottom,
+              index + 1 < shown.count && shown[index + 1].visualization == nil && !startsGroup(index + 1, in: shown)
+                ? Tokens.V1.Space.s2xs : 0)
             .savableAsNote(note?(block), in: savedNotes, identifier: "focus.save.\(block.id)")
         }
       }

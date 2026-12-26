@@ -66,10 +66,10 @@ struct TodoListView: View {
   {
     HStack(spacing: Tokens.V1.Space.xs) {
       if pinned { Image(systemName: "pin.fill").foregroundStyle(Tokens.V1.Color.accent) }
-      Text(title)
-      Text("\(count)").monospacedDigit().fontWeight(Tokens.V1.Text.meta.weight)
+      Text(title).font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.content)
+      Text("\(count)").monospacedDigit()
     }
-    .font(Tokens.V1.Text.meta.font).fontWeight(Tokens.V1.Text.strong.weight)
+    .font(Tokens.V1.Text.meta.font)
     .foregroundStyle(Tokens.V1.Color.ink3)
     .runtimeAccessibilityIdentifier(identifier)
   }

@@ -18,7 +18,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "5cc840b50c44547707dd0788cbb5be1961a5cf3712f99f2426c01ff259a27568"
+      "sha256": "364263a9072a10fce532e342d67ab9e016cc9717a530b5b2b667375f2f7831a4"
     },
     {
       "path": "LICENSE",
@@ -42,7 +42,7 @@
     },
     {
       "path": "Scripts/ci/pr-hygiene.sh",
-      "sha256": "3a0bfa4baa1976c44e1c9d653571483c2fad518c3838289c4becd80c90588927"
+      "sha256": "5e0b3bdc46d345fde9be4dceba875fb92374c8d2adca015b7891e43f377c8a94"
     },
     {
       "path": "Scripts/ci/public-policy.sh",
@@ -1090,7 +1090,7 @@
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/DesignTokensV1.swift",
-      "sha256": "9f0e936e8f67c8a89be0dd680dd1dbacc27b797e22c50a4b8588ddbf8c251fa1"
+      "sha256": "515bb2a4d863586e39445013420287728a62ee367bf0297af108320236b48001"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/DottedFlow.swift",
@@ -1222,7 +1222,7 @@
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingFocusReader.swift",
-      "sha256": "dcf223ad65782b4a3fa8b9d27b8280277ac306842d9387cfd27bbed373837af7"
+      "sha256": "6d2ea9926e396c42c21f0efe0367f7fcbe54a936b35903d0e0ff89d6467c5b71"
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingQACitedText.swift",
@@ -1550,11 +1550,11 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRecap/RecapActionViews.swift",
-      "sha256": "ede101f4548d43c0615c96978ab7f2004665e4f87b94b64a5bc11a6eb09c02f4"
+      "sha256": "3cf03098b36e782924e67b2d8ab94df4eb9913dda7441f53b52cf6e4c1c4def0"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRecap/RecapReadingComponents.swift",
-      "sha256": "aaf7d4d6f9caace35d4fff9ff336c47df20234db6b391c6f5b2c2c6a28c79da7"
+      "sha256": "493197f1814943dbdf9d309701307cd24fc75cb75748b8977fb30ab3357b9bb7"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRecapOutput.swift",
@@ -1562,7 +1562,7 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRecapPage.swift",
-      "sha256": "897b067d574ef83852bc34c6908cdb934117361717a1640042536c695c239c51"
+      "sha256": "e5862ed103d6f47adee19a989f0db565b6c2f78d0625c8da26637edf42429648"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRowStep.swift",
@@ -1730,7 +1730,7 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/SummaryBlocksView.swift",
-      "sha256": "855b72f70638cc5575b6e14a32feea9745738a12be92ae189fd8bba823ec6d62"
+      "sha256": "d393ab2b6f45076a040aca30e3caa955fa87cb33d11f428701ee166098873971"
     },
     {
       "path": "Sources/JustSaidUI/Views/SummaryPaneView.swift",
@@ -1794,7 +1794,7 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoListView.swift",
-      "sha256": "4230380a5e5a561527dad47a3afcdfd81abdccd360cc4fbebc4a230003775250"
+      "sha256": "b7bd6446295ef19abde4edaf16f881e8982199039b73424a6762802385169077"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoMatrixView.swift",
@@ -1962,7 +1962,7 @@
     },
     {
       "path": "docs/publication/CHANGELOG.public.md",
-      "sha256": "5cc840b50c44547707dd0788cbb5be1961a5cf3712f99f2426c01ff259a27568"
+      "sha256": "364263a9072a10fce532e342d67ab9e016cc9717a530b5b2b667375f2f7831a4"
     },
     {
       "path": "docs/publication/PUBLIC_SCOPE.md",
@@ -2068,6 +2068,6 @@
   },
   "policy_revision": "2026-12-24.1",
   "source_mode": "private_canonical",
-  "source_sha": "f4ce6f70f489a1786f8235f69c21f8794de29b9e",
+  "source_sha": "d1948d36b6d7563dfda3029ed3281a052b386a9d",
   "source_status": "clean"
 }

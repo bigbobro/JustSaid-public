@@ -132,6 +132,9 @@ extension Tokens {
       /// 会后章题和节题，独立正文的一级标题。
       static let chapter = TextStyle(
         size: 22, lineHeight: 30, weight: .semibold, family: .display, tracking: -0.012 * 22)
+      /// 「这场会」正文里的议题标题。
+      static let topic = TextStyle(
+        size: 20, lineHeight: 28, weight: .semibold, family: .display, tracking: -0.012 * 20)
       static let title = TextStyle(
         size: 18, lineHeight: 24, weight: .semibold, family: .display, tracking: -0.012 * 18)
       static let barTitle = TextStyle(
