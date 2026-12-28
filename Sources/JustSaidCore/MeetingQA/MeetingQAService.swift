@@ -67,14 +67,6 @@ public enum MeetingQAService {
     onFallback: @escaping @Sendable (MeetingQAWebOutcome) async -> Void = { _ in },
     onPartial: @escaping @Sendable (String) -> Void
   ) async throws -> MeetingQAAnswer {
-    let context = try await Task.detached(priority: .userInitiated) {
-      if let id = input.finishedMeetingID, let paths = input.meetingPaths {
-        return try MeetingQAContextBuilder.finished(paths: paths, meetingID: id, store: store)
-      }
-      return MeetingQAContextBuilder.build(
-        segments: input.segments, topics: input.topics, meetingPaths: input.meetingPaths,
-        store: store, speakers: input.speakers)
-    }.value
     try Task.checkCancellation()
     let metadata = input.meetingPaths.flatMap { try? store.read(from: $0) }
     if let id = input.finishedMeetingID, metadata?.id != id { throw MeetingStoreError.transcriptChanged }
@@ -82,26 +74,33 @@ public enum MeetingQAService {
     let callContext = LLMCallDiagnosticContext(
       role: ProviderRole.liveSummaryLLM.rawValue, purpose: CloudUsageRecord.meetingQAPurpose,
       origin: "liveMeeting", meetingHash: meetingHash)
-    let history: [MeetingQAExchange]
-    if input.finishedMeetingID == nil {
-      // 会中按来源时间过滤提问后标成闲聊的轮次。
-      let exclusion = metadata.map(ExclusionPolicy.init(metadata:)) ?? .none
-      history = input.history.filter { !$0.citedTimes.contains(where: exclusion.isExcluded(second:)) }
-    } else {
-      history = context.history
-    }
+    let expectedID = input.finishedMeetingID ?? metadata?.id
+    // 发送任务在准入后才读盘。解析、失败留痕和后续追问都认这一份，不在收到回答后倒推来源。
+    let sent = Mutex<MeetingQAContext?>(nil)
     let policy = MeetingQAWebSearch(
       question: input.question, enabled: input.allowsWebSearch, client: client)
     var web: MeetingQAWebLog?
     var attached = policy == .attached
     if case .fallback(let reason) = policy { web = MeetingQAWebLog(outcome: reason) }
 
-    func invoke(attached: Bool) async throws -> LLMResponse {
+    @Sendable func prepare(attached: Bool) throws -> LLMRequest {
       try Task.checkCancellation()
+      let context: MeetingQAContext
+      if let id = input.finishedMeetingID, let paths = input.meetingPaths {
+        context = try MeetingQAContextBuilder.finished(paths: paths, meetingID: id, store: store)
+      } else {
+        context = MeetingQAContextBuilder.build(
+          segments: input.segments, topics: input.topics, meetingPaths: input.meetingPaths,
+          store: store, speakers: input.speakers, history: input.history)
+      }
+      if let expectedID, let paths = input.meetingPaths {
+        try MeetingIdentity.verify(directory: paths.directory, expected: expectedID)
+      }
+      sent.withLock { $0 = context }
       let request = LLMRequest(
         systemPrompt: input.finishedMeetingID == nil ? MeetingQAPrompt.system : MeetingQAPrompt.finishedSystem,
         userPrompt: MeetingQAPrompt.user(
-          context: context, history: history, question: input.question,
+          context: context, history: context.history, question: input.question,
           askedAt: input.askedAt, allowsWebSearch: attached),
         allowsWebSearch: attached)
       // 出站署名结构检查(票 01 S7):本场转写段逐段说话人等于该段应发编号;问题、历史、往期纪要等正文照发。
@@ -110,6 +109,12 @@ public enum MeetingQAService {
         transcript: context.renderedTranscript, in: request,
         expected: context.expectedSpeakers,
         context: callContext, diagnostics: diagnostics)
+      try Task.checkCancellation()
+      return request
+    }
+
+    func invoke(attached: Bool) async throws -> LLMResponse {
+      sent.withLock { $0 = nil }
       let options = LLMCallOptions(
         context: callContext, progressTimeout: progressTimeout,
         onStreamProgress: { progress in
@@ -119,13 +124,12 @@ public enum MeetingQAService {
         })
       if attached {
         return try await completeWeb(
-          request, options: options, client: client, firstBodyTimeout: webFirstBodyTimeout)
+          { try prepare(attached: true) }, options: options, client: client, firstBodyTimeout: webFirstBodyTimeout)
       }
       let admitted = try await LiveCallClient.admit(client)
-      return try await complete(request, options: options, client: admitted)
+      return try await complete({ try prepare(attached: false) }, options: options, client: admitted)
     }
 
-    let expectedID = input.finishedMeetingID ?? metadata?.id
     func logWriteFailure(_ operation: String) {
       diagnostics.append(
         event: "meetingQA.appendFailed", severity: .error, source: "MeetingQAService",
@@ -152,7 +156,8 @@ public enum MeetingQAService {
       var entry = MeetingQALogEntry.turn(
         askedAt: input.finishedMeetingID == nil ? input.askedAt : nil,
         question: input.question, answer: answer, model: client.configuration.model, web: web)
-      if input.finishedMeetingID != nil {
+      entry.pastVersions = answer?.pastVersions
+      if input.finishedMeetingID != nil, let context = sent.withLock({ $0 }) {
         entry.afterMeeting = true
         entry.transcriptFingerprint = context.fingerprint
         entry.exclusionFingerprint = context.exclusionFingerprint
@@ -182,7 +187,7 @@ public enum MeetingQAService {
         response = try await invoke(attached: false)
       }
     } catch {
-      if error is PostMeetingSettingsChanged { throw error }
+      if error is PostMeetingSettingsChanged || sent.withLock({ $0 == nil }) { throw error }
       let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
       if attached || policy != .attached {
         recordWebDiagnostic(web, attached: attached, client: client, context: callContext, in: diagnostics)
@@ -190,10 +195,13 @@ public enum MeetingQAService {
       writeTurn(nil, response: nil, charge: !cancelled && !minutesFailureIsPreSend(error))
       throw error
     }
+    guard let context = sent.withLock({ $0 }) else { throw MeetingStoreError.transcriptChanged }
     var answer = MeetingQAAnswerParser.parse(
       response.text, context: context, allowsWebSearch: attached, webCitations: response.webCitations,
       allowsUnverifiedWebSource: response.allowsUnverifiedWebSource)
     answer.transcriptFingerprint = context.fingerprint
+    // 每个入选历史的依赖都是本次集合的子集，因而也覆盖无引用的跨轮转述。
+    answer.pastVersions = context.pastVersions
     if attached {
       // 按编号排的全部网页引用(可能多于 3 条,前 3 条画成胶囊),不记角标位置。
       let citations = answer.webCitations.map {
@@ -222,7 +230,7 @@ public enum MeetingQAService {
 
   /// 与现有无进展期限并行，只等首段可显示的正文。计时器赢时任务组先取消并收完原请求，再重发。
   private static func completeWeb(
-    _ request: LLMRequest, options: LLMCallOptions, client: any LLMClient,
+    _ request: @escaping @Sendable () throws -> LLMRequest, options: LLMCallOptions, client: any LLMClient,
     firstBodyTimeout: Duration
   ) async throws -> LLMResponse {
     let clock = ContinuousClock()
@@ -315,11 +323,17 @@ public enum MeetingQAService {
   static func complete(
     _ request: LLMRequest, options: LLMCallOptions, client: any LLMClient
   ) async throws -> LLMResponse {
+    try await complete({ request }, options: options, client: client)
+  }
+
+  private static func complete(
+    _ request: @escaping @Sendable () throws -> LLMRequest, options: LLMCallOptions, client: any LLMClient
+  ) async throws -> LLMResponse {
     if client.streamsProgress {
-      return try await client.complete(request, options: options)
+      return try await client.complete(request(), options: options)
     }
     let response = try await withThrowingTaskGroup(of: LLMResponse.self) { group in
-      group.addTask { try await client.complete(request, options: options) }
+      group.addTask { try await client.complete(request(), options: options) }
       group.addTask {
         try await Task.sleep(nanoseconds: UInt64(requestTimeout * 1_000_000_000))
         throw MeetingQAServiceError.timedOut

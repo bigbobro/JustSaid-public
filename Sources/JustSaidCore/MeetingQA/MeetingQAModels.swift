@@ -55,6 +55,16 @@ public struct MeetingQAExchange: Equatable, Sendable {
   public let hasWebCitations: Bool
   /// 回答的来源点到的本场时刻，整秒。
   public let citedTimes: [TimeInterval]
+  var pastVersions: Set<String>?
+
+  package init(question: String, answer: MeetingQAAnswer) {
+    self.init(
+      question: question, answer: answer.body, hasWebCitations: !answer.webCitations.isEmpty,
+      citedTimes: answer.sources.compactMap { source in
+        if case .thisMeeting(let seconds) = source { seconds } else { nil }
+      })
+    pastVersions = answer.pastVersions
+  }
 
   public init(
     question: String, answer: String, hasWebCitations: Bool = false, citedTimes: [TimeInterval] = []
@@ -152,6 +162,8 @@ public struct MeetingQALogEntry: Codable, Equatable, Sendable {
   public var exclusionFingerprint: String?
   /// 提问时哪几句当「我」发出去，只有指纹。
   public var selfLinesFingerprint: String?
+  /// nil 表示旧行无法证明来源，空集合表示确实没带往期。与来源栏里模型引用了哪些会议无关。
+  var pastVersions: Set<String>?
 
   /// `answer` 为 nil = 没答完。
   static func turn(
@@ -188,6 +200,7 @@ extension MeetingQALogEntry {
   /// 联网结果以后可能多出这一版不认识的写法。认不出就当没有联网信息,不丢这一问。
   public init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
+    pastVersions = try? container.decode(Set<String>.self, forKey: .pastVersions)
     afterMeeting = try container.decodeIfPresent(Bool.self, forKey: .afterMeeting)
     exclusionFingerprint = try container.decodeIfPresent(String.self, forKey: .exclusionFingerprint)
     selfLinesFingerprint = try container.decodeIfPresent(String.self, forKey: .selfLinesFingerprint)
@@ -255,7 +268,8 @@ public enum MeetingQALog {
   }
 
   static func history(
-    _ paths: MeetingPaths, fingerprint: String, exclusionFingerprint: String, selfLinesFingerprint: String
+    _ paths: MeetingPaths, fingerprint: String, exclusionFingerprint: String, selfLinesFingerprint: String,
+    pastVersions: Set<String>
   ) throws -> [MeetingQAExchange] {
     guard FileManager.default.fileExists(atPath: paths.meetingQALog.path) else { return [] }
     let decoder = decoder()
@@ -267,6 +281,7 @@ public enum MeetingQALog {
       // 排除或「我」变化时略过这一轮，继续找撤销后重新匹配的历史。旧记录缺指纹，只供回看。
       guard entry.exclusionFingerprint == exclusionFingerprint,
         entry.selfLinesFingerprint == selfLinesFingerprint,
+        entry.pastVersions?.isSubset(of: pastVersions) == true,
         let record = MeetingQARecord(id: 0, entry), let answer = entry.answer else { continue }
       recent.append(MeetingQAExchange(
         question: record.question, answer: answer, hasWebCitations: entry.web?.citations.isEmpty == false))

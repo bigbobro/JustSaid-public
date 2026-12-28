@@ -3,6 +3,7 @@ import Foundation
 public struct MeetingQAAnswer: Equatable, Sendable {
   /// 去掉来源行之后的正文。
   package var transcriptFingerprint: String?
+  var pastVersions: Set<String>?
   public let body: String
   /// 校验通过的来源,按出现顺序去重。网页来源只放编号 1 到 3(胶囊最多 3 颗)。
   public let sources: [MeetingQASource]

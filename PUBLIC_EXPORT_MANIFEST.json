@@ -6,11 +6,11 @@
     },
     {
       "path": ".github/workflows/pr-validation.yml",
-      "sha256": "fc7e0622836e5e7766005ff4b9c7d6b6a0776cb10776f926b2e4e744d6969709"
+      "sha256": "641589f6807231e7fc7a81b4a9adccb431093da6cecc0fd52e9dd8e2088a56a8"
     },
     {
       "path": ".github/workflows/public-policy.yml",
-      "sha256": "3c3871db6b36a664802433a73d9b55fc15707b8c855d3dcfc1aa357b1c4e1e26"
+      "sha256": "e82c83b8ca8db3c1cfb8bfa39058a52d51ba880a0336d574fa65aba32face3c8"
     },
     {
       "path": ".gitignore",
@@ -18,7 +18,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "364263a9072a10fce532e342d67ab9e016cc9717a530b5b2b667375f2f7831a4"
+      "sha256": "274d47d379bb168e20b73cbc182628687881c7ccce3283985f83bd711468f1e9"
     },
     {
       "path": "LICENSE",
@@ -374,15 +374,15 @@
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAAnswerParser.swift",
-      "sha256": "79bd5d4829047ee58429c100173638d2a2f0e8f2f0795336b3fbea1a38db2e8a"
+      "sha256": "8f075d38efad5b8726ee3179fd57e3bf5ad41850e05f44e4e7dd7284cea24c36"
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAContext.swift",
-      "sha256": "be641918aea776961b7feea060c4478898df92894d1a34fa48421befbb61b2bd"
+      "sha256": "7bcbdf94caa44a6bb803a9363839b12e17263c7da620c0de90036e286cc6269d"
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAModels.swift",
-      "sha256": "dcb79edc4599f2bc36b26643b8a12fed0510718688ac0c3666f175ac17236ca9"
+      "sha256": "2c68d3c177c0e8e291b9e0b1c969c26d4e315b87437c484386ded93bc2a6742e"
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAPrompt.swift",
@@ -390,7 +390,7 @@
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAService.swift",
-      "sha256": "996f1ef1a320a875f6aca896394d1572a9b5d180b72f611fe85b2083529d0da7"
+      "sha256": "40e93ad45f4097064ee3b01ed604fa63c7587a22dc5edf2863a2ae990e7c2464"
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQASettings.swift",
@@ -1230,7 +1230,7 @@
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingQAController.swift",
-      "sha256": "b0612d38205a08800fbe8865f3f50843063bdafdff194408f067131c638e9987"
+      "sha256": "d564d58e8d6ee42afd85e6c86c1603ff36f9d074839f9d42f6fe95ff8fc54a50"
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingQAMenuItem.swift",
@@ -1962,7 +1962,7 @@
     },
     {
       "path": "docs/publication/CHANGELOG.public.md",
-      "sha256": "364263a9072a10fce532e342d67ab9e016cc9717a530b5b2b667375f2f7831a4"
+      "sha256": "274d47d379bb168e20b73cbc182628687881c7ccce3283985f83bd711468f1e9"
     },
     {
       "path": "docs/publication/PUBLIC_SCOPE.md",
@@ -2068,6 +2068,6 @@
   },
   "policy_revision": "2026-12-24.1",
   "source_mode": "private_canonical",
-  "source_sha": "d1948d36b6d7563dfda3029ed3281a052b386a9d",
+  "source_sha": "c48bc980f54fffd6988783533aaee58fb93184e6",
   "source_status": "clean"
 }

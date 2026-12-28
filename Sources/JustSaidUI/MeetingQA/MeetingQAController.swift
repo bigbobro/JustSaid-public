@@ -212,7 +212,7 @@ final class MeetingQAController: ObservableObject {
         allowsWebSearch: MeetingQASettings.allowsWebSearch())
     } else {
       input = MeetingQAQuestion(
-        question: turn.question, askedAt: turn.askedAt, history: session.recentHistory,
+        question: turn.question, askedAt: turn.askedAt, history: session.exchangesSinceReset,
         segments: snapshot.segments, topics: snapshot.topics,
         meetingPaths: (snapshot.meetingDirectory ?? meetingDirectory).map(MeetingPaths.init(directory:)),
         allowsWebSearch: MeetingQASettings.allowsWebSearch(), speakerLabels: snapshot.speakerLabels)
@@ -295,12 +295,7 @@ final class MeetingQAController: ObservableObject {
       NotificationCenter.default.post(name: .meetingAnswerRecorded, object: finishedMeetingID)
       return
     }
-    session.record(
-      MeetingQAExchange(
-        question: question, answer: answer.body, hasWebCitations: !answer.webCitations.isEmpty,
-        citedTimes: answer.sources.compactMap { source in
-          if case .thisMeeting(let seconds) = source { seconds } else { nil }
-        }))
+    session.record(MeetingQAExchange(question: question, answer: answer))
     task = nil
   }
 

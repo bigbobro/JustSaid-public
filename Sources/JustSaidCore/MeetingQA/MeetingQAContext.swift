@@ -26,6 +26,7 @@ public struct MeetingQAContext: Sendable {
   var selfLinesFingerprint: String?
   var duration: TimeInterval?
   var history: [MeetingQAExchange] = []
+  var pastVersions: Set<String> = []
 
   var renderedTranscript: OutboundSpeakerCheck.RenderedTranscript {
     OutboundSpeakerCheck.RenderedTranscript(
@@ -71,7 +72,7 @@ public enum MeetingQAContextBuilder {
 
   static func build(
     segments: [TranscriptSegment], topics: [SummaryTopic], meetingPaths: MeetingPaths?,
-    store: MeetingStore, speakers: LivePromptSpeakers
+    store: MeetingStore, speakers: LivePromptSpeakers, history: [MeetingQAExchange] = []
   ) -> MeetingQAContext {
     let metadata = meetingPaths.flatMap { try? store.read(from: $0) }
     let exclusion = metadata.map(ExclusionPolicy.init(metadata:)) ?? .none
@@ -80,10 +81,16 @@ public enum MeetingQAContextBuilder {
       .filter { $0.isFinal && !exclusion.isExcluded(time: $0.t0) }
       .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
       .sorted { $0.t0 < $1.t0 }
-    return assemble(
+    var context = assemble(
       lines: lines.map { Line(segment: $0, speaker: speakers.speaker(for: $0)) },
       expected: lines.map { OutboundSpeakerCheck.liveSpeaker($0, number: speakers.number(for: $0)) },
       topics: exclusion.filterTopics(topics), meetingPaths: meetingPaths, store: store, metadata: metadata, exclusion: exclusion)
+    let versions = context.pastVersions
+    context.history = history.reversed().lazy.filter {
+      $0.pastVersions?.isSubset(of: versions) == true
+        && !$0.citedTimes.contains(where: exclusion.isExcluded(second:))
+    }.prefix(MeetingQASession.historyWindow).reversed()
+    return context
   }
 
   private struct Line {
@@ -136,7 +143,7 @@ public enum MeetingQAContextBuilder {
     context.selfLinesFingerprint = selfLinesFingerprint
     context.history = try MeetingQALog.history(
       paths, fingerprint: fingerprint, exclusionFingerprint: exclusionFingerprint,
-      selfLinesFingerprint: selfLinesFingerprint)
+      selfLinesFingerprint: selfLinesFingerprint, pastVersions: context.pastVersions)
     return context
   }
 
@@ -152,7 +159,7 @@ public enum MeetingQAContextBuilder {
   ) -> MeetingQAContext {
     let transcript = transcriptSection(lines, sleepPauses: metadata?.sleepPauses)
     let outline = topicsSection(topics)
-    let past = metadata.map { pastMeetings(for: $0, store: store) } ?? ([], "")
+    let past = metadata.map { pastMeetings(for: $0, store: store) } ?? ([], "", [])
     var context = MeetingQAContext(
       transcriptSection: transcript.rendered.text,
       topicsSection: stripNumbers ? outline.replacing(/\{\{发言人 [0-9]+\}\}|发言人 [0-9]+/, with: "发言人") : outline,
@@ -164,6 +171,7 @@ public enum MeetingQAContextBuilder {
       transcriptSegments: transcript.segments,
       transcriptSpeakerRanges: transcript.rendered.speakerRanges
     )
+    context.pastVersions = past.2
     context.expectedSpeakers = Array(expected.suffix(transcript.segments.count))
     return context
   }
@@ -280,11 +288,12 @@ public enum MeetingQAContextBuilder {
   /// 只取带「未注入署名」标记的纪要(local-voiceprint-naming 票 01、prd R4):旧纪要可能带着当时映射进去的
   /// 称呼,看文字分不出来,一律不发;没有「照旧」开关。
   private static func pastMeetings(for metadata: MeetingMetadata, store: MeetingStore)
-    -> ([MeetingQAPastMeeting], String)
+    -> ([MeetingQAPastMeeting], String, Set<String>)
   {
     guard let client = nonEmpty(metadata.client), let project = nonEmpty(metadata.project) else {
-      return ([], "")
+      return ([], "", [])
     }
+    var versions = Set<String>()
     var meetings: [MeetingQAPastMeeting] = []
     var blocks: [String] = []
     let dateFormatter = DateFormatter()
@@ -295,13 +304,13 @@ public enum MeetingQAContextBuilder {
       let candidate = record.metadata
       guard candidate.id != metadata.id, candidate.startedAt < metadata.startedAt,
         nonEmpty(candidate.client) == client, nonEmpty(candidate.project) == project,
-        let minutes = store.minutesWithheldSpeakerNames(at: record.paths),
-        !minutes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let (minutes, version) = currentMinutes(record, client: client, project: project, store: store)
       else { continue }
       let meeting = MeetingQAPastMeeting(
         index: meetings.count + 1, meetingID: candidate.id, directory: record.paths.directory,
         title: candidate.title, startedAt: candidate.startedAt)
       meetings.append(meeting)
+      versions.insert(version)
       // 会议标题可能是旧版从带映射的纪要回包采纳的,不能证明不含本机昵称:标题行和会议名都不发,
       // 界面上的标题照旧(local-voiceprint-naming 票 01)。
       let content = withoutTitleLine(minutes)
@@ -313,11 +322,59 @@ public enum MeetingQAContextBuilder {
         "[会议 M\(meeting.index) · \(dateFormatter.string(from: candidate.startedAt))]\n"
           + body.trimmingCharacters(in: .whitespacesAndNewlines))
     }
-    guard !meetings.isEmpty else { return ([], "") }
+    guard !meetings.isEmpty else { return ([], "", []) }
     let header =
       "【历史会议纪要】同客户「\(client)」、同项目「\(project)」之前的 \(meetings.count) 场，M1 最近；"
       + "和本场说法不一致时以本场为准"
-    return (meetings, ([header] + blocks).joined(separator: "\n\n"))
+    return (meetings, ([header] + blocks).joined(separator: "\n\n"), versions)
+  }
+
+  /// 与换稿、排除和纪要写入同锁。匿名标记只证明产物字节，不能替代对当前输入的核对。
+  private static func currentMinutes(
+    _ record: MeetingRecord, client: String, project: String, store: MeetingStore
+  ) -> (String, String)? {
+    store.synchronized {
+      let metadata = record.metadata
+      guard let mark = metadata.minutesInputFingerprints?[record.paths.minutes.lastPathComponent],
+        let minutes = store.minutesWithheldSpeakerNames(at: record.paths),
+        !minutes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        let snapshot = try? store.readNamedTranscript(at: record.paths),
+        !snapshot.localNamesUnavailable, let text = snapshot.transcript,
+        snapshot.transcriptFingerprint == mark.transcript,
+        metadata.transcriptSource == nil || metadata.transcriptSource?.transcriptFingerprint == mark.transcript,
+        let rules = try? ExclusionPolicy.rulesFingerprint(of: metadata),
+        store.fileOfAnotherMeeting(at: record.paths) == nil,
+        (try? store.read(from: record.paths)) == metadata
+      else { return nil }
+      let policy = ExclusionPolicy(metadata: metadata)
+      let excluded = policy.excludedLinesFingerprint(in: text)
+      let mine = policy.selfLinesFingerprint(in: snapshot)
+      // 旧版缺项逐个判。查原始排除列表，不能把未命中当前稿的规则当成没有排除。
+      let noExclusions = (metadata.excludedRanges ?? []).isEmpty && (metadata.excludedSpeakers ?? []).isEmpty
+      // 用户标的编号和单句都算，麦克风原稿中本来就写的「我」不算。
+      let noSelfMarks = snapshot.selfLabels.isEmpty
+        && !snapshot.modelLabelsByLine.values.contains(TranscriptSpeakerNaming.selfSpeakerLabel)
+      guard mark.exclusionRules.map({ $0 == rules }) ?? noExclusions,
+        mark.excludedLines.map({ $0 == excluded }) ?? noExclusions,
+        mark.selfLines.map({ $0 == mine }) ?? noSelfMarks
+      else { return nil }
+      if mark.exclusionRules == nil || mark.excludedLines == nil || mark.selfLines == nil {
+        // 可选字段解码时 null 和缺键都是 nil。旧版省略键，显式 null 不走兼容。
+        guard let data = try? Data(contentsOf: record.paths.metadata),
+          let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let inputs = raw["minutesInputFingerprints"] as? [String: [String: Any]],
+          let fields = inputs[record.paths.minutes.lastPathComponent],
+          !(raw["excludedRanges"] is NSNull), !(raw["excludedSpeakers"] is NSNull),
+          !(fields["exclusionRules"] is NSNull), !(fields["excludedLines"] is NSNull),
+          !(fields["selfLines"] is NSNull)
+        else { return nil }
+      }
+      // 只存摘要，不在问答行复制客户、项目、会议 ID 或正文。编号 M1 等随每问重排。
+      let fields = [metadata.id.uuidString, client, project, String(metadata.startedAt.timeIntervalSince1970),
+        mark.transcript, mark.artifact, rules, excluded, mine]
+      guard let encoded = try? JSONEncoder().encode(fields) else { return nil }
+      return (minutes, MinutesFingerprint.hex(of: encoded))
+    }
   }
 
   /// 生成纪要的第一行是「# 会议标题 · 会议纪要」,去掉它。
