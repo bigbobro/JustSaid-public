@@ -46,7 +46,7 @@ private struct DottedFlowLayout: Layout {
         let next = x + 2 * Tokens.V1.Space.s2xs + dot.width
         if next + size.width > width {
           frames.append(nil)
-          y += rowHeight + Tokens.V1.Space.s3xs
+          y += rowHeight + Tokens.V1.Space.s2xs
           x = 0
           rowHeight = 0
         } else {

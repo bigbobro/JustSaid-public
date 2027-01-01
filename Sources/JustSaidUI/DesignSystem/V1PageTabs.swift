@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 页面级分页：换整页正文时用，15 号字加下划线，压在一条通栏细线上。细线和右端的工具由所在的页给。
+/// 页面级分页：换整页正文时用，用标签字号加下划线，压在一条通栏细线上。细线和右端的工具由所在的页给。
 /// 栏内切换和取值用 `V1SegmentedPicker`。
 ///
 /// 第一格的字和所在列的左缘对齐，点击区向左多伸 `tab-pad-x`。
@@ -20,12 +20,13 @@ struct V1PageTabs<Value: Hashable>: View {
     var identifier: String?
     /// 验证探针读的状态，如 "empty"。
     var probeLabel: String?
+    var waveMeetingID: UUID?
   }
 
   let tabs: [Tab]
   @Binding var selection: Value
   /// 整行按顶带高 `bar-h` 占位，下沿就是那条细线。在页头里字按 `tab-row-h` 居中，比整行的中线低一点；
-  /// 往上收时页头把它减到 0，吸顶后和顶带同一中线。
+  /// 往上收时页头把它减到 0，吸顶后和顶带同一中线。设置页可用负值把字移到工作区首行中线。
   var labelDrop: CGFloat = 0
 
   var body: some View {
@@ -50,7 +51,7 @@ struct V1PageTabs<Value: Hashable>: View {
           label(tab.title, weight: selected ? .semibold : .regular)
             .foregroundStyle(
               selected
-                ? Tokens.V1.Color.accent : (tab.isEmpty ? Tokens.V1.Color.ink4 : Tokens.V1.Color.ink2))
+                ? Tokens.V1.Color.accent : (tab.isEmpty ? Tokens.V1.Color.tabEmpty : Tokens.V1.Color.ink2))
         }
         .overlay(alignment: .topTrailing) {
           if tab.attention != nil {
@@ -63,7 +64,12 @@ struct V1PageTabs<Value: Hashable>: View {
         .frame(maxHeight: .infinity)
         .overlay(alignment: .bottom) {
           if selected {
-            Rectangle().fill(Tokens.V1.Color.accent).frame(height: Tokens.V1.Size.tabUnderline)
+            let rule = Rectangle().fill(Tokens.V1.Color.accent).frame(height: Tokens.V1.Size.tabUnderline)
+            if let id = tab.waveMeetingID {
+              rule
+                .modifier(WaveUnderline(meetingID: id))
+                .anchorPreference(key: LaunchAnchors.self, value: .bounds) { [.onePage: $0] }
+            } else { rule }
           }
         }
         .padding(.horizontal, Tokens.V1.Size.tabPadX)
@@ -83,6 +89,6 @@ struct V1PageTabs<Value: Hashable>: View {
   }
 
   private func label(_ title: String, weight: Font.Weight) -> some View {
-    Text(title).font(.system(size: Tokens.V1.Text.barTitle.size, weight: weight)).lineLimit(1)
+    Text(title).font(.system(size: Tokens.V1.Text.label.size, weight: weight)).lineLimit(1)
   }
 }

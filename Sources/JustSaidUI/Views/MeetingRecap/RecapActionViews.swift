@@ -60,17 +60,23 @@ public struct RecapActionInput: Equatable {
     MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: references)
   }
 
+  private var displayedTopicTitles: [Int: String] {
+    MeetingTopicTitles.resolve(topicTitles.mapValues(render))
+  }
+
   /// 这一行所在的议题；没归到议题的是「其他行动」。这份纪要没有可靠分题时为空。
   func topics(of entry: RecapActionEntry) -> [(section: RecapSectionID, title: String)] {
     if topicTitles.isEmpty { return [] }
     if entry.topicIDs.isEmpty { return [(.other, "其他行动")] }
-    return entry.topicIDs.compactMap { id in topicTitles[id].map { (.topic(id), render($0)) } }
+    let titles = displayedTopicTitles
+    return entry.topicIDs.compactMap { id in titles[id].map { (.topic(id), $0) } }
   }
 
   /// 候选对应的那条行动属于哪个议题，给补全表单写在原句下面。对不上行动或没归题时为 nil。
   func topicTitle(ofCandidate id: UUID, in snapshot: RecapCandidateSnapshot) -> String? {
     guard let entry = board(snapshot).entries.first(where: { $0.state.candidateID == id }) else { return nil }
-    let titles = entry.topicIDs.compactMap { topicTitles[$0] }.map(render)
+    let resolved = displayedTopicTitles
+    let titles = entry.topicIDs.compactMap { resolved[$0] }
     return titles.isEmpty ? nil : titles.joined(separator: "、")
   }
 }
@@ -373,12 +379,7 @@ public struct RecapOtherActions: View {
       let entries = board.unassigned
       if !entries.isEmpty {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-            RecapLaneTitle(title: "其他行动")
-            Text("纪要没写属于哪个议题")
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
-          }
+          RecapLaneTitle(title: "其他行动")
           ForEach(entries) { entry in
             RecapActionRow(
               entry: entry, number: board.number(of: entry), input: input, place: "other", onJump: onJump,
@@ -418,25 +419,28 @@ public struct RecapActionSummary: View {
         let counts = board.counts
         let handled = counts.added + counts.ignored
         let unowned = board.unownedCount
-        RecapFlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s2xs) {
-          (Text("\(board.entries.count) 项行动").foregroundStyle(Tokens.V1.Color.ink)
-            + Text(unowned > 0 ? "，" : "").foregroundStyle(Tokens.V1.Color.ink)
-            + Text(unowned > 0 ? "\(unowned) 项负责人待确认" : "").foregroundStyle(Tokens.V1.Color.warn))
-            .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
-          if handled > 0 {
-            Text("你已处理 \(handled) 项")
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
+        if onOpenList != nil || unowned > 0 || handled > 0 {
+          V1FlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s2xs) {
+            if onOpenList != nil {
+              Text("\(board.entries.count) 项行动").foregroundStyle(Tokens.V1.Color.ink)
+            }
+            if unowned > 0 {
+              Text("\(unowned) 项负责人待确认").foregroundStyle(Tokens.V1.Color.warn)
+            }
+            if handled > 0 {
+              Text("你已处理 \(handled) 项").foregroundStyle(Tokens.V1.Color.ink3)
+            }
+            if let onOpenList {
+              Button("看行动清单 ›", action: onOpenList)
+                .buttonStyle(.textAction)
+                .foregroundStyle(Tokens.V1.Color.accent)
+                .runtimeAccessibilityIdentifier("recap.actions.summary.open")
+            }
           }
-          if let onOpenList {
-            Button("看行动清单 ›", action: onOpenList)
-              .buttonStyle(.textAction)
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.accent)
-              .runtimeAccessibilityIdentifier("recap.actions.summary.open")
-          }
+          .font(Tokens.V1.Text.meta.font(at: textScale.size(Tokens.V1.Text.meta.size)))
+          .padding(.top, Tokens.V1.Space.md)
+          .runtimeAccessibilityIdentifier("recap.actions.summary")
         }
-        .runtimeAccessibilityIdentifier("recap.actions.summary")
       }
     }
   }
@@ -491,21 +495,16 @@ enum RecapActionRowStyle {
 
 /// 各列的宽。行、表头用同一份。
 enum RecapActionColumns {
-  static let number: CGFloat = 20
-  /// 刚好放下「负责人待确认」「时限未提及」。
-  static let owner: CGFloat = 80
-  static let deadline: CGFloat = 68
-  /// 「原话」和「⋯」。
-  static let actions: CGFloat = 62
-  /// 栏里行尾给「原话」和「⋯」留的宽。
-  static let reveal: CGFloat = 84
-  /// 事项剩得比这还窄，就把处理按钮放到下面一行。
-  static let titleMinWidth: CGFloat = 200
+  static let owner = Tokens.V1.Size.actionOwnerWidth
+  static let deadline = Tokens.V1.Size.actionDeadlineWidth
+  static let actions = Tokens.V1.Size.actionToolsWidth
+  static let reveal = Tokens.V1.Size.actionRevealWidth
+  static let titleMinWidth = Tokens.V1.Size.actionTitleMinWidth
 
   /// 事项是主内容，要占到六成，不然退回两行式。
   static func fitTable(in panelWidth: CGFloat) -> Bool {
     let content = panelWidth - 2 * Tokens.V1.Space.md
-    return content - number - owner - deadline - actions - 4 * Tokens.V1.Space.xs >= content * 0.6
+    return content - owner - deadline - actions - 3 * Tokens.V1.Space.xs >= content * 0.6
   }
 }
 
@@ -576,7 +575,6 @@ private struct RecapActionRows: View {
           Image(systemName: showsRecords ? "chevron.down" : "chevron.right")
             .font(Tokens.V1.Text.micro.font)
             .foregroundStyle(Tokens.V1.Color.ink3)
-            .frame(width: RecapActionColumns.number)
           Text("其他候选")
             .font(Tokens.V1.Text.label.font)
             .foregroundStyle(Tokens.V1.Color.ink)
@@ -622,7 +620,7 @@ private struct RecapActionOwnerCell: View {
 
   var body: some View {
     let names = fact.text.split(separator: "、")
-    RecapFlowLayout(spacing: .zero, lineSpacing: .zero) {
+    V1FlowLayout(spacing: .zero, lineSpacing: .zero) {
       ForEach(names.indices, id: \.self) { index in
         Text(index < names.count - 1 ? "\(names[index])、" : "\(names[index])").lineLimit(1)
       }
@@ -640,7 +638,6 @@ private struct RecapActionTableHeader: View {
   var body: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
       Text("事项")
-        .padding(.leading, RecapActionColumns.number + Tokens.V1.Space.xs)
         .frame(maxWidth: .infinity, alignment: .leading)
       Text("负责人").frame(width: RecapActionColumns.owner, alignment: .leading)
       Text("时限").frame(width: RecapActionColumns.deadline, alignment: .leading)
@@ -685,7 +682,7 @@ private struct RecapActionFacts: View {
 
   var body: some View {
     if !facts.isEmpty || quote != nil {
-      RecapFlowLayout(spacing: .zero, lineSpacing: Tokens.V1.Space.s3xs) {
+      V1FlowLayout(spacing: .zero, lineSpacing: Tokens.V1.Space.s2xs) {
         ForEach(facts, id: \.probe) { fact in
           HStack(spacing: .zero) {
             Text("·")
@@ -702,7 +699,7 @@ private struct RecapActionFacts: View {
       .font(Tokens.V1.Text.meta.font)
       .mask {
         Rectangle()
-          .padding(.leading, Self.separatorWidth - Tokens.V1.Space.s3xs)
+          .padding(.leading, Self.separatorWidth - Tokens.V1.Space.s2xs)
           .padding([.vertical, .trailing], -Tokens.V1.Space.xs)
       }
       .padding(.leading, -Self.separatorWidth)
@@ -727,10 +724,7 @@ private struct RecapActionFacts: View {
       .buttonStyle(.plain)
       .accessibilityValue(isOn.wrappedValue ? "已展开" : "已收起")
     case .link(let action):
-      Button(action: action) {
-        Text(fact.text).foregroundStyle(Tokens.V1.Color.accent).lineLimit(1).contentShape(Rectangle())
-      }
-      .buttonStyle(.textAction)
+      RecapTopicLink(title: fact.text, action: action)
     }
   }
 }
@@ -741,6 +735,10 @@ private struct RecapActionFactSource {
   let input: RecapActionInput
   let rowID: String
 
+  func index(_ number: Int) -> RecapActionFact {
+    .init(text: "#\(number)", role: .text(Tokens.V1.Color.quietInk), probe: "\(rowID).index")
+  }
+
   var owner: RecapActionFact {
     guard let owner = RecapActionBoard.ownerText(entry.item) else {
       return .init(text: "负责人待确认", role: .text(Tokens.V1.Color.warn), probe: "\(rowID).owner-pending")
@@ -749,11 +747,9 @@ private struct RecapActionFactSource {
     return .init(text: rendered, role: .text(Tokens.V1.Color.ink2), probe: "\(rowID).owner", probeLabel: rendered)
   }
 
-  var deadline: RecapActionFact {
-    let text = entry.item.deadline.map(input.render)
-    return .init(
-      text: text ?? "时限未提及", role: .text(Tokens.V1.Color.ink3),
-      probe: text == nil ? "\(rowID).deadline-missing" : "\(rowID).deadline")
+  var deadline: RecapActionFact? {
+    guard let text = entry.item.deadline.map(input.render), !text.isEmpty else { return nil }
+    return .init(text: text, role: .text(Tokens.V1.Color.ink3), probe: "\(rowID).deadline")
   }
 
   func rest(showsUpdates: Binding<Bool>) -> [RecapActionFact] {
@@ -783,10 +779,8 @@ private struct RecapActionFactSource {
   func topics(_ open: @escaping (RecapSectionID) -> Void) -> [RecapActionFact] {
     input.topics(of: entry).map { topic in
       let key = if case .topic(let id) = topic.section { "\(id)" } else { "other" }
-      let short = MeetingRecapPage.truncated(topic.title, limit: MeetingRecapPage.topicLinkTitleLimit)
       return .init(
-        text: short, role: .link { open(topic.section) }, probe: "\(rowID).topic.\(key)",
-        help: short == topic.title ? nil : topic.title)
+        text: topic.title, role: .link { open(topic.section) }, probe: "\(rowID).topic.\(key)", help: topic.title)
     }
   }
 }
@@ -829,14 +823,13 @@ private struct RecapActionRow: View {
     let rowID = "recap.actions.\(place).\(entry.id)"
     let source = RecapActionFactSource(entry: entry, input: input, rowID: rowID)
     let row = RecapLine(
-      number: number,
       text: Text(input.render(entry.item.text))
         .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
         .foregroundStyle(Tokens.V1.Color.ink2),
       quote: quote.map { AnyView($0(entry.item).runtimeAccessibilityIdentifier("\(rowID).quote")) },
       isToVerify: entry.isToVerify
     ) {
-      RecapActionFacts(facts: [source.owner, source.deadline] + source.rest(showsUpdates: $showsUpdates))
+      RecapActionFacts(facts: [source.index(number), source.owner, source.deadline].compactMap { $0 } + source.rest(showsUpdates: $showsUpdates))
       if quote == nil {
         TranscriptAnchorButton(anchor: entry.item.recordedAt, onJump: onJump).font(Tokens.V1.Text.meta.font)
       }
@@ -885,6 +878,7 @@ private struct RecapActionListRow: View {
   @State private var quoteRequest = 0
   @State private var rowWidth: CGFloat = 0
   @State private var sideWidth: CGFloat = 0
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var item: SummaryActionItem { entry.item }
   private var rowID: String { "recap.actions.list.\(entry.id)" }
@@ -895,7 +889,7 @@ private struct RecapActionListRow: View {
   private var isLarge: Bool { textScale.percentage >= TextScale.percent130.percentage }
 
   private var lead: CGFloat {
-    (processing ? Tokens.V1.Size.checkBox + Tokens.V1.Space.sm : 0) + RecapActionColumns.number + Tokens.V1.Space.xs
+    processing ? Tokens.V1.Size.checkBox + Tokens.V1.Space.sm : 0
   }
 
   private var sideBelow: Bool {
@@ -906,12 +900,6 @@ private struct RecapActionListRow: View {
   var body: some View {
     HStack(alignment: .firstTextBaseline, spacing: .zero) {
       if processing { selection }
-      Text("\(number)")
-        .font(Tokens.V1.Text.meta.font.monospacedDigit())
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize()
-        .frame(width: RecapActionColumns.number, alignment: .trailing)
-        .padding(.trailing, Tokens.V1.Space.xs)
       if style == .table { tableContent } else { stackedContent }
     }
     .padding(.vertical, style == .table ? Tokens.V1.Space.xs : Tokens.V1.Space.sm)
@@ -927,6 +915,7 @@ private struct RecapActionListRow: View {
     .onTapGesture { onReveal?() }
     .focusable()
     .focused($part, equals: .row)
+    .revealRecapFocus(isFocusedByKeyboard)
     .focusEffectDisabled()
     .onChange(of: part) { _, part in
       let event = NSApplication.shared.currentEvent?.type
@@ -946,6 +935,14 @@ private struct RecapActionListRow: View {
       .fill(
         isActive ? Tokens.V1.Color.accentSoft
           : isHovering ? (style == .page ? Tokens.V1.Color.rowHover : Tokens.V1.Color.scrim) : .clear)
+      .overlay(alignment: .leading) {
+        Capsule().fill(Tokens.V1.Color.accent)
+          .frame(width: Tokens.V1.Size.selectionEdge)
+          .padding(.vertical, Tokens.V1.Space.s2xs)
+          .scaleEffect(x: 1, y: isSelected ? 1 : 0, anchor: .bottom)
+          .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base), value: isSelected)
+          .allowsHitTesting(false)
+      }
       .padding(.horizontal, -Tokens.V1.Space.xs)
       .background {
         if isSelected { OutsideClickReader { focus.selected = nil } }
@@ -956,7 +953,7 @@ private struct RecapActionListRow: View {
   private var title: some View {
     let isIgnored = if case .ignored = entry.state { true } else { false }
     return Text(input.render(item.text))
-      .readingText(Tokens.V1.Text.action, size: textScale.size(Tokens.V1.Text.action.size))
+      .readingText(Tokens.V1.Text.body, size: textScale.size(Tokens.V1.Text.body.size))
       .foregroundStyle(isIgnored ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
       .fixedSize(horizontal: false, vertical: true)
       .modifier(SelectableText(isOn: onReveal == nil))
@@ -966,12 +963,12 @@ private struct RecapActionListRow: View {
   private var source: RecapActionFactSource { .init(entry: entry, input: input, rowID: rowID) }
 
   private var stackedContent: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
         title
         if processing, !sideBelow { side }
       }
-      let facts = [source.owner, source.deadline] + source.rest(showsUpdates: $showsUpdates)
+      let facts = [source.index(number), source.owner, source.deadline].compactMap { $0 } + source.rest(showsUpdates: $showsUpdates)
       if style == .page || processing {
         RecapActionFacts(facts: facts + source.topics(onOpenSection), quote: quoteButton(revealed: true))
       } else {
@@ -991,20 +988,23 @@ private struct RecapActionListRow: View {
 
   private var tableContent: some View {
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         title
-        RecapActionFacts(facts: source.rest(showsUpdates: $showsUpdates))
+        RecapActionFacts(facts: [source.index(number)] + source.rest(showsUpdates: $showsUpdates))
         details
       }
       RecapActionOwnerCell(fact: source.owner).frame(width: RecapActionColumns.owner, alignment: .leading)
-      let deadline = source.deadline
-      Text(deadline.text)
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(deadline.color)
-        .lineLimit(2)
-        .help(deadline.text)
-        .recapProbe(deadline.probe)
-        .frame(width: RecapActionColumns.deadline, alignment: .leading)
+      if let deadline = source.deadline {
+        Text(deadline.text)
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(deadline.color)
+          .lineLimit(2)
+          .help(deadline.text)
+          .recapProbe(deadline.probe)
+          .frame(width: RecapActionColumns.deadline, alignment: .leading)
+      } else {
+        Spacer(minLength: 0).frame(width: RecapActionColumns.deadline)
+      }
       revealedControls.frame(width: RecapActionColumns.actions, alignment: .trailing)
     }
   }
@@ -1037,7 +1037,7 @@ private struct RecapActionListRow: View {
 
   /// 平时占着位子、看不见（待核的行露出「原话」）；不撑高这一行。
   private var revealedControls: some View {
-    HStack(spacing: Tokens.V1.Space.s3xs) {
+    HStack(spacing: Tokens.V1.Space.s2xs) {
       quoteButton(revealed: isRevealed || entry.isToVerify)
       menu
     }
@@ -1110,12 +1110,12 @@ private struct RecapRecordRow: View {
       if processing, let todos, case .pending(let pending) = record.state {
         RecapSelection(todos: todos, id: pending.id, title: record.title)
       }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         Text(record.title)
           .font(Tokens.V1.Text.action.font)
           .foregroundStyle(Tokens.V1.Color.ink2)
           .fixedSize(horizontal: false, vertical: true)
-        RecapFlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s3xs) {
+        V1FlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s2xs) {
           if let owner = record.owner { Text(owner) }
           if let deadline = record.deadline { Text(deadline) }
           if let state = record.state.text {

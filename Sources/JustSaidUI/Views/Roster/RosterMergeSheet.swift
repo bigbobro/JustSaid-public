@@ -4,15 +4,13 @@ import SwiftUI
 struct RosterMergeSheet<Middle: View>: View {
   let first: String
   let second: String
-  let additionalNames: [String]
   var summary: ((String) -> String)? = nil
   var canMerge = true
   var reason: String? = nil
   var retry: (() -> Void)? = nil
   var identifier = "roster.merge"
   let cancel: () -> Void
-  /// 参数依次为是否选第一项、是否选择「都不发」。
-  let merge: (Bool, Bool) -> Void
+  let merge: (Bool) -> Void
   @ViewBuilder let middle: () -> Middle
   @State private var useFirst = true
   @FocusState private var cancelFocused: Bool
@@ -33,20 +31,12 @@ struct RosterMergeSheet<Middle: View>: View {
             }
             .pickerStyle(.radioGroup)
           }
-          Text("另一个变成别的叫法。以后的纪要和自动认出来的，都写选中的这个。")
+          Text("另一个变成别的叫法")
             .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.ink2)
         }
       }
       middle()
-      if !additionalNames.isEmpty {
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-          Image(systemName: "exclamationmark.triangle").accessibilityHidden(true)
-          Text("「\(additionalNames.joined(separator: "」「"))」现在不会发出去。合成以后，\(additionalNames.count == 1 ? "它" : "它们")会和名字一起发给云端精转、会中整理和纪要用的服务。")
-        }
-        .foregroundStyle(Tokens.V1.Color.warn)
-        .font(Tokens.V1.Text.meta.font)
-      }
       if canMerge || summary != nil {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
           if let summary { Text(summary(useFirst ? first : second)) }
@@ -67,17 +57,7 @@ struct RosterMergeSheet<Middle: View>: View {
           .focused($cancelFocused)
           .runtimeAccessibilityIdentifier("\(identifier).cancel")
         if retry == nil {
-          Group {
-            if additionalNames.isEmpty {
-              confirm.buttonStyle(.v1Primary)
-            } else {
-              Button("合成一条，都不发") { merge(useFirst, true) }
-                .buttonStyle(.v1Outline)
-                .runtimeAccessibilityIdentifier("\(identifier).off")
-              confirm.buttonStyle(.v1Outline)
-            }
-          }
-          .disabled(!canMerge)
+          confirm.buttonStyle(.v1Primary).disabled(!canMerge)
         }
       }
     }
@@ -90,7 +70,7 @@ struct RosterMergeSheet<Middle: View>: View {
   }
 
   private var confirm: some View {
-    Button("合成一条") { merge(useFirst, false) }
+    Button("合成一条") { merge(useFirst) }
       .runtimeAccessibilityIdentifier("\(identifier).confirm")
   }
 }

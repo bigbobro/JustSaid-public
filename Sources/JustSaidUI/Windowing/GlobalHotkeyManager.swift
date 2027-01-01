@@ -182,7 +182,7 @@ final class GlobalHotkeyManager: ObservableObject {
       guard chord.isEnabled else {
         setStatus(
           action,
-          "全局热键已停用。主窗前台仍可用 \(action.defaultLabel)。",
+          "全局热键已停用",
           error: false
         )
         continue
@@ -293,7 +293,7 @@ final class GlobalHotkeyManager: ObservableObject {
 
   static func registrationErrorMessage(_ status: OSStatus, inApp: String) -> String {
     if status == eventHotKeyExistsErr {
-      return "无法注册：该组合键已被系统或其他应用占用。全局热键当前未生效，主窗前台仍可用 \(inApp)。"
+      return "快捷键已被占用"
     }
     return "无法注册全局热键（错误码 \(status)）。主窗前台仍可用 \(inApp)。"
   }
@@ -482,23 +482,23 @@ public struct MarkHotkeyChord: Equatable, Codable, Sendable {
     if action != .pauseMicrophone,
       keyCode == UInt32(kVK_ANSI_P), carbonModifiers == optionCommand
     {
-      return "与应用内「暂停麦克风」⌥⌘P 相同，主窗前台可能两动作一起触发"
+      return "和「暂停麦克风」重复"
     }
     if action != .chat,
       keyCode == UInt32(kVK_ANSI_X), carbonModifiers == optionCommand
     {
-      return "与应用内「闲聊」⌥⌘X 相同，主窗前台可能两动作一起触发"
+      return "和「闲聊」重复"
     }
     if action != .mark,
       keyCode == UInt32(kVK_ANSI_M), carbonModifiers == optionCommand
     {
-      return "与应用内「标记重点」⌥⌘M 相同，主窗前台可能两动作一起触发"
+      return "和「标记重点」重复"
     }
     if keyCode == UInt32(kVK_ANSI_L), carbonModifiers == UInt32(cmdKey) {
-      return "与应用内「会议库」⌘L 相同，主窗前台可能两动作一起触发"
+      return "和「会议库」重复"
     }
     if keyCode == UInt32(kVK_ANSI_Comma), carbonModifiers == UInt32(cmdKey) {
-      return "与应用内「设置」⌘, 相同（app 菜单命令），应用前台可能两动作一起触发"
+      return "和「设置」重复"
     }
     return nil
   }

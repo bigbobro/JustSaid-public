@@ -2,6 +2,7 @@ import SwiftUI
 
 struct TodoSidebarView: View {
   @ObservedObject var model: TodoPageModel
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -30,8 +31,8 @@ struct TodoSidebarView: View {
           }
           // 一个客户都没有时组名也不画：只剩一个标题等于一块空栏（README「第二面板」）。
           if !model.clients.isEmpty {
-            HStack {
-              Text("客户").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+            HStack(spacing: Tokens.V1.Space.xs) {
+              Text("客户").font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.quietInk)
               Spacer()
               if model.selectedClient != nil {
                 Button("全部") { model.chooseClient(nil) }
@@ -39,23 +40,22 @@ struct TodoSidebarView: View {
                   .runtimeAccessibilityIdentifier("todos.client.clear")
               }
             }
-            .padding(.horizontal, Tokens.V1.Space.sm)
-            .padding(.top, Tokens.V1.Space.md)
-            .padding(.bottom, Tokens.V1.Space.s2xs)
+            .padding(.horizontal, Tokens.V1.Space.xs)
+            .padding(.top, Tokens.V1.Space.lg)
+            .padding(.bottom, Tokens.V1.Space.xs)
           }
           ForEach(model.clients, id: \.self) { client in
             VStack(alignment: .leading, spacing: 0) {
               HStack(spacing: 0) {
+                let expanded = model.expandedClients.contains(client)
                 Button {
-                  if !model.expandedClients.insert(client).inserted {
-                    model.expandedClients.remove(client)
+                  V1Disclosure.change(expanding: !expanded, reduceMotion: reduceMotion) {
+                    if !model.expandedClients.insert(client).inserted {
+                      model.expandedClients.remove(client)
+                    }
                   }
                 } label: {
-                  Image(
-                    systemName: model.expandedClients.contains(client)
-                      ? "chevron.down" : "chevron.right"
-                  )
-                  .font(Tokens.V1.Text.micro.font)
+                  V1Disclosure.chevron(isExpanded: expanded)
                 }
                 .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
                 .accessibilityLabel("展开或收起\(client)")
@@ -88,6 +88,7 @@ struct TodoSidebarView: View {
                   .padding(.leading, Tokens.V1.Size.control)
                   .runtimeAccessibilityIdentifier("todos.project.\(client).\(project)")
                 }
+                .transition(V1Disclosure.transition)
               }
             }
           }
@@ -102,7 +103,7 @@ struct TodoSidebarView: View {
         .runtimeAccessibilityIdentifier("todos.trash")
       }
     }
-    .padding(.horizontal, Tokens.V1.Space.sm)
+    .padding(.horizontal, Tokens.V1.Space.xs)
     .padding(.bottom, Tokens.V1.Space.md)
     .modifier(V1SecondaryPanelSurface())
     .runtimeAccessibilityIdentifier("todos.sidebar")

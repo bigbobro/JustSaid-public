@@ -46,7 +46,7 @@ extension MeetingLibraryView {
     // 键用先后序号：旧留痕每次读都换话题 ID。也不和完整转写的章共用键，那边另有自己的当前章。
     contents.entries = topicEntries(topics).enumerated().map { index, entry in
       .init(
-        id: Self.topicSection(index), number: entry.number, title: entry.title, help: entry.help,
+        id: Self.topicSection(index), isTopic: entry.isTopic, title: entry.title, help: entry.help,
         identifier: entry.identifier)
     }
     let topicCount = contents.entries.count
@@ -105,7 +105,8 @@ extension MeetingLibraryView {
         }
         if let notes {
           inMeetingSection("补充记录", key: Self.notesSection) {
-            if notes.isEmpty {
+            failedImageRow(item)
+            if notes.isEmpty && notesController?.failedImage(for: item.imageOwner) == nil {
               inMeetingEmptyLine(model.inMeetingNotesEmptyHint())
             } else {
               MeetingNotesDocumentView(
@@ -121,7 +122,8 @@ extension MeetingLibraryView {
           inMeetingSection("我的视角", key: Self.focusSection) { focusReaders(item) }
         }
       }
-      .padding(.vertical, Tokens.V1.Space.lg)
+      .padding(.top, Tokens.V1.Space.md)
+      .padding(.bottom, Tokens.V1.Space.lg)
       .leadingReadingColumn()
     }
     .task(id: item.id) {
@@ -171,7 +173,8 @@ extension MeetingLibraryView {
     // 细线不算在这一节里，点目录跳过来时不会和页头那条线叠成两条。
     .padding(.top, Tokens.V1.Size.controlRuleWidth)
     .overlay(alignment: .top) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      Rectangle().fill(Tokens.V1.Color.matrix).frame(height: Tokens.V1.Size.controlRuleWidth)
+        .allowsHitTesting(false)
     }
     .padding(.top, Tokens.V1.Space.xl)
   }
@@ -179,15 +182,22 @@ extension MeetingLibraryView {
   private func inMeetingEmptyLine(_ text: String) -> some View {
     Text(text)
       .readingText(size: textScale.size(Tokens.V1.Text.body.size))
-      .foregroundStyle(Tokens.V1.Color.ink3)
+      .foregroundStyle(Tokens.V1.Color.quietInk)
       .fixedSize(horizontal: false, vertical: true)
       .runtimeAccessibilityIdentifier("library.in-meeting.empty", probeLabel: text)
   }
 
   func finishedReferences(_ item: MeetingLibraryItem) -> [String: [String: String]] {
-    guard let snapshot = model.artifactCache[item.id]?.transcript,
-      let fingerprint = snapshot.transcriptFingerprint else { return [:] }
-    return [fingerprint: snapshot.referenceNames]
+    model.artifactCache[item.id]?.transcript.answerReferences ?? [:]
+  }
+
+  @ViewBuilder
+  private func failedImageRow(_ item: MeetingLibraryItem) -> some View {
+    if let notesController {
+      FailedImageRow(controller: notesController, item: item) {
+        await model.reloadNotes(for: item)
+      }
+    }
   }
 
   func openSavedNotes(_ item: MeetingLibraryItem) async {
@@ -243,8 +253,8 @@ extension MeetingLibraryView {
           if record.afterMeeting && index > 0 && !records[index - 1].afterMeeting {
             MeetingQADivider(title: "会后")
           }
-          let references = record.afterMeeting ? finishedReferences(item)[record.fingerprint ?? ""] ?? [:] : names
-          archivedTurn(record, index: index, names: references, saved: currentSavedNotes(item),
+          let references = record.afterMeeting ? finishedReferences(item)[record.referenceKey ?? ""] ?? [:] : names
+          archivedTurn(record, paths: item.paths, index: index, names: references, saved: currentSavedNotes(item),
             duration: item.endedAt.map(item.recordedDuration(until:)) ?? 0)
         }
       }
@@ -254,7 +264,7 @@ extension MeetingLibraryView {
   }
 
   private func archivedTurn(
-    _ record: MeetingQARecord, index: Int, names: [String: String], saved: SavedNotes?, duration: TimeInterval
+    _ record: MeetingQARecord, paths: MeetingPaths, index: Int, names: [String: String], saved: SavedNotes?, duration: TimeInterval
   ) -> some View {
     let answer = record.answer(pastMeeting: pastMeeting)
     let text = MeetingQAAnswerText.shown(answer, names: names)
@@ -267,11 +277,14 @@ extension MeetingLibraryView {
       if let notice = record.webOutcome.flatMap({ MeetingQAPaneView.fallbackNotice(.fallback($0)) }) {
         Text(notice)
           .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+          .foregroundStyle(Tokens.V1.Color.quietInk)
           .fixedSize(horizontal: false, vertical: true)
       }
       MeetingQAAnswerText(text: text)
         .runtimeAccessibilityIdentifier("library.qa.answer.\(index)", probeLabel: text)
+      if let reference = answer.image {
+        QAImageButton(reference: reference, paths: paths, identifier: "library.qa.image.\(index)")
+      }
       if !answer.sources.isEmpty {
         MeetingQASourceChips(
           answer: answer, identifier: { "library.qa.source.\(index).\($1)" },
@@ -337,7 +350,7 @@ extension MeetingLibraryView {
       .pickerStyle(.menu)
       // 按自己的内容取宽。原来借了会议库客户列的宽度(140),客户列收窄后跟着变形。
       .fixedSize()
-      .help("会中每隔一段会总结一次,这里能回看某一次的会中总结")
+      .help("回看会中总结")
       .runtimeAccessibilityIdentifier("library.in-meeting.history-revision-picker")
     }
   }
@@ -381,7 +394,8 @@ extension MeetingLibraryView {
       ) {
         VStack(alignment: .leading, spacing: .zero) {
           Group {
-            if notes.isEmpty {
+            failedImageRow(item)
+            if notes.isEmpty && notesController?.failedImage(for: item.imageOwner) == nil {
               V1EmptyState(inline: model.inMeetingNotesEmptyHint()).padding(.vertical, Tokens.V1.Space.xs)
                 .runtimeAccessibilityIdentifier("library.in-meeting.empty", probeLabel: model.inMeetingNotesEmptyHint())
             } else {
@@ -390,7 +404,7 @@ extension MeetingLibraryView {
                 onJumpToTranscript: model.jumpToTranscript)
             }
           }
-          .padding(.top, Tokens.V1.Space.s2xs)
+          .padding(.top, Tokens.V1.Space.xs)
           .readingSection(Self.notesSection)
           if showsQA { railSection("问答", key: Self.qaSection) { archivedQAThread(item) } }
           if showsFocus { railSection("我的视角", key: Self.focusSection) { focusReaders(item) } }
@@ -444,16 +458,19 @@ private struct SummaryUpdateHistory: View {
         Label("总结更新记录", systemImage: expanded ? "chevron.down" : "chevron.right")
       }
       .buttonStyle(.plain)
+      .font(Tokens.V1.Text.meta.font.weight(.medium))
+      .foregroundStyle(Tokens.V1.Color.accent)
       .accessibilityValue(expanded ? "已展开" : "已折叠")
       .runtimeAccessibilityIdentifier("library.summary-history.toggle")
       if expanded {
         let text = records.map(\.historyDescription).joined(separator: "；")
         Text(text)
+          .readingText(Tokens.V1.Text.meta)
           .fixedSize(horizontal: false, vertical: true)
           .runtimeAccessibilityIdentifier("library.summary-history.detail", probeLabel: text)
       }
     }
     .font(Tokens.V1.Text.meta.font)
-    .foregroundStyle(Tokens.V1.Color.ink3)
+    .foregroundStyle(Tokens.V1.Color.quietInk)
   }
 }

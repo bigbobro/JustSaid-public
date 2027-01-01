@@ -137,7 +137,7 @@ struct FigureNode: View {
   }
 
   var body: some View {
-    VStack(spacing: V1.Space.s3xs) {
+    VStack(spacing: V1.Space.s2xs) {
       FigureLabel(title: title, marks: marks, number: number)
       if let detail, !detail.isEmpty {
         Text(detail)

@@ -178,7 +178,7 @@ public enum TranscriptionActionBlock: Equatable, Sendable {
   public var text: String {
     switch self {
     case .missing(let items): return "还需配置\(items)"
-    case .credentialsUnconfirmed: return "暂时无法确认凭证"
+    case .credentialsUnconfirmed: return "读不到密钥"
     case .proRequired: return "需要打开 Pro 模式"
     case .proMissing: return "Pro 模型还没装好"
     case .audioDeleted: return "没有录音"

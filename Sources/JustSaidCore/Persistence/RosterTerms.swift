@@ -9,41 +9,18 @@ package enum TermKind: String, CaseIterable, Sendable {
   case person = "人", client = "客户", project = "项目", term = "术语"
 }
 
-/// 预览用两边当时的名字、叫法和开关构造，保留这个值直到用户选择。
-/// 合成两个人或术语并入名册时，在写入事务里用当前两边重建，再调用 validate。
-package struct RosterMergeConsent: Equatable, Sendable {
-  package typealias Side = (name: String, aliases: [String], enabled: Bool)
-  package let additionalNames: [String]
+/// 选择哪个写法时看到的目标，写入前重新核对名字和叫法。
+package struct TermDecision: Equatable, Sendable {
+  package let useDictionaryName: Bool
+  package let target: DictionaryEntry
 
-  package init(_ first: Side, _ second: Side) {
-    guard first.enabled != second.enabled else {
-      additionalNames = []
-      return
-    }
-    let (on, off) = first.enabled ? (first, second) : (second, first)
-    var seen = Set([on.name] + on.aliases)
-    additionalNames = ([off.name] + off.aliases).filter { !$0.isEmpty && seen.insert($0).inserted }
+  package init(useDictionaryName: Bool, target: DictionaryEntry) {
+    self.useDictionaryName = useDictionaryName
+    self.target = target
   }
 
   package struct Changed: LocalizedError {
     package var errorDescription: String? { "刚才有变化，请关掉重新打开。" }
-  }
-
-  package func validate(confirmed: RosterMergeConsent) throws {
-    guard self == confirmed else { throw Changed() }
-  }
-}
-
-package struct TermDecision: Equatable, Sendable {
-  package let useDictionaryName: Bool
-  package let enabled: Bool
-
-  package let consent: RosterMergeConsent
-
-  package init(useDictionaryName: Bool, enabled: Bool, consent: RosterMergeConsent) {
-    self.consent = consent
-    self.useDictionaryName = useDictionaryName
-    self.enabled = enabled
   }
 }
 
@@ -60,25 +37,24 @@ package struct TermMove: Equatable, Sendable {
     self.decision = decision
   }
 
-  package func mergeConsent(in roster: Roster) -> RosterMergeConsent? {
-    guard let owner, let record = roster.details(owner), let entry = DictionaryEntry.parse(line) else { return nil }
-    return RosterMergeConsent((entry.canonical, entry.appellations, true), record)
+  package func mergeTarget(in roster: Roster) -> DictionaryEntry? {
+    guard let owner, let record = roster.details(owner) else { return nil }
+    return DictionaryEntry(canonical: record.name, appellations: record.aliases)
   }
 
   package func needsConfirmation(in roster: Roster) -> Bool {
     guard let owner, let record = roster.details(owner), let entry = DictionaryEntry.parse(line) else { return false }
-    return !record.enabled || record.name != entry.canonical || !Set(record.aliases).isSubset(of: entry.allSpokenForms)
+    return record.name != entry.canonical || !Set(record.aliases).isSubset(of: entry.allSpokenForms)
   }
 }
 
 enum TermFailure: LocalizedError {
-  case stale, missingName, confirmation, different, duplicate
+  case stale, missingName, different, duplicate
 
   var errorDescription: String? {
     switch self {
     case .stale: "名册或词典有变化，请重新打开再试。"
     case .missingName: "请先在「我」里填好名字。"
-    case .confirmation: "请先确认合成以后要发哪些名字。"
     case .different: "要发的名字或顺序有变化，这次没有移走。"
     case .duplicate: "这个名字已经有了，请选择要并入的那一条。"
     }
@@ -98,9 +74,9 @@ extension Roster {
     }
   }
 
-  package func details(_ owner: TermOwner) -> (name: String, aliases: [String], enabled: Bool)? {
-    if let record = record(owner) { return (record.name, record.aliases, record.helpsSpelling) }
-    if case .tag(let tag) = owner { return (tag.name, [], false) }
+  package func details(_ owner: TermOwner) -> (name: String, aliases: [String])? {
+    if let record = record(owner) { return (record.name, record.aliases) }
+    if case .tag(let tag) = owner { return (tag.name, []) }
     return nil
   }
 
@@ -173,6 +149,15 @@ extension OutboundNames {
     try dictionary.transact(roster: roster, undo: receipt) { _, _, _ in }
   }
 
+  /// 合成人和撤销合成都在同一事务里核对词典、写入名单和声音档案。
+  func mergePeople(
+    undo: TermReceipt?, saveVoices: DictionaryStore.BeforeReplace, change: (inout Roster) throws -> Void
+  ) throws -> TermReceipt {
+    try dictionary.transact(roster: roster, undo: undo, beforeReplace: saveVoices) { list, _, _ in
+      try change(&list)
+    }
+  }
+
   package func resolve(_ line: String, keep: Bool) throws {
     try dictionary.transact(roster: roster) { list, lines, _ in
       guard let name = DictionaryEntry.parse(line)?.canonical, list.removedTerms.contains(name),
@@ -198,53 +183,17 @@ extension OutboundNames {
     }
   }
 
-  package func setSpelling(_ enabled: Bool, for owner: TermOwner) throws {
-    _ = try setSpelling(for: owner) { list in
-      try list.updateRecord(owner) { $0.helpsSpelling = enabled }
-    }
-  }
-
-  /// 详情开关和合成人都在名单写锁内决定外发。词典原文仅在这里读取和调整。
-  func setSpelling(
-    for owner: TermOwner, undo: TermReceipt? = nil,
-    beforeReplace: DictionaryStore.BeforeReplace = { _, _, write, _ in try write() },
-    change: (inout Roster) throws -> Void
-  ) throws -> TermReceipt {
-    try dictionary.transact(roster: roster, undo: undo, beforeReplace: beforeReplace) { list, lines, _ in
-      try change(&list)
-      try list.updateRecord(owner) { record in
-        Self.reconcile(&record.terms, enabled: record.helpsSpelling, lines: &lines)
-      }
-    }
-  }
-
-  // 同一主体可能有多行，关闭时全部留下原文；打开时保留同步过来的叫法。
-  static func reconcile(_ terms: inout [Roster.ClaimedTerm], enabled: Bool, lines: inout [String]) {
-    guard !terms.isEmpty else { return }
+  fileprivate static func removeLines(_ terms: [Roster.ClaimedTerm], from lines: inout [String]) {
     let names = Set(terms.compactMap(\.canonical))
-    if enabled {
-      let present = Set(DictionaryEntry.parseAll(lines).map(\.canonical))
-      let restore = terms.filter { !present.contains($0.canonical ?? "") }.map(\.line)
-      lines += restore
-      lines = DictionaryStore.merging(lines, terms.map(\.line))
-      return
-    }
-    let saved = terms
-    var found = Set<String>()
-    for line in lines {
-      guard let entry = DictionaryEntry.parse(line), names.contains(entry.canonical) else { continue }
-      if found.insert(entry.canonical).inserted { terms.removeAll { $0.canonical == entry.canonical } }
-      let seen = saved.first { $0.canonical == entry.canonical }?.seen ?? []
-      terms.append(.init(line: line, seen: seen))
-    }
+    guard !names.isEmpty else { return }
     lines.removeAll { names.contains(DictionaryEntry.parse($0)?.canonical ?? "") }
   }
 
   func removePerson(_ id: UUID) throws {
     try dictionary.transact(roster: roster) { list, lines, _ in
       guard let index = list.people.firstIndex(where: { $0.id == id }) else { return }
-      var terms = list.people.remove(at: index).terms
-      Self.reconcile(&terms, enabled: false, lines: &lines)
+      let terms = list.people.remove(at: index).terms
+      Self.removeLines(terms, from: &lines)
       list.markRemoved(terms)
     }
   }
@@ -260,7 +209,7 @@ extension OutboundNames {
   package func move(_ choices: [TermMove], expected: Roster) throws -> TermReceipt {
     try dictionary.transact(roster: roster) { list, lines, skipped in
       guard list == expected else {
-        if choices.contains(where: { $0.decision != nil }) { throw RosterMergeConsent.Changed() }
+        if choices.contains(where: { $0.decision != nil }) { throw TermDecision.Changed() }
         throw TermFailure.stale
       }
       let before = Self.entries(lines, roster: list)
@@ -277,7 +226,7 @@ extension OutboundNames {
         if choice.decision != nil || choice.needsConfirmation(in: expected) {
           approved.append(choice)
         } else {
-          try list.claim(choice, entry: entry, lines: &lines)
+          try list.claim(choice, entry: entry)
         }
       }
       guard Self.entries(lines, roster: list) == before else { throw TermFailure.different }
@@ -285,12 +234,12 @@ extension OutboundNames {
       for choice in approved {
         guard let owner = choice.owner, confirmed.insert(owner).inserted,
           let entry = DictionaryEntry.parse(choice.line) else { throw TermFailure.duplicate }
-        guard let decision = choice.decision else { throw TermFailure.confirmation }
-        guard let current = choice.mergeConsent(in: list) else { throw RosterMergeConsent.Changed() }
-        try current.validate(confirmed: decision.consent)
+        guard let decision = choice.decision, choice.mergeTarget(in: list) == decision.target else {
+          throw TermDecision.Changed()
+        }
         let old = Self.entries(lines, roster: list)
         let affected = Set([entry.canonical, expected.details(owner)?.name ?? ""])
-        try list.claim(choice, entry: entry, lines: &lines)
+        try list.claim(choice, entry: entry)
         guard old.filter({ !affected.contains($0.canonical) }) ==
           Self.entries(lines, roster: list).filter({ !affected.contains($0.canonical) })
         else { throw TermFailure.different }
@@ -314,7 +263,7 @@ extension OutboundNames {
           let aliases = entry.appellations + additions.filter { !entry.appellations.contains($0) }
           let line = DictionaryStore.line(name, aliases)
           record.terms[0] = .init(line: line, seen: first.seen + additions)
-          if record.helpsSpelling, let index { lines[index] = line }
+          if let index { lines[index] = line }
         }
         return
       }
@@ -334,7 +283,7 @@ extension OutboundNames {
         if existing == nil { lines.insert(word, at: 0) }
         if kind != .term {
           let line = existing ?? word
-          try list.claim(.init(line: line, kind: kind), entry: DictionaryEntry.parse(line) ?? entry, lines: &lines)
+          try list.claim(.init(line: line, kind: kind), entry: DictionaryEntry.parse(line) ?? entry)
         }
       }
     }
@@ -357,7 +306,7 @@ extension Roster {
     }
   }
 
-  fileprivate mutating func claim(_ choice: TermMove, entry: DictionaryEntry, lines: inout [String]) throws {
+  fileprivate mutating func claim(_ choice: TermMove, entry: DictionaryEntry) throws {
     let owner = try choice.owner ?? create(choice.kind, name: entry.canonical)
     let decision = choice.decision
     try updateRecord(owner) { record in
@@ -366,27 +315,25 @@ extension Roster {
       var seen: Set = [record.name]
       record.aliases = (entry.allSpokenForms + [old] + record.aliases).filter { seen.insert($0).inserted }
       record.terms.append(.init(line: choice.line, seen: entry.appellations))
-      record.helpsSpelling = decision?.enabled ?? true
-      if !record.helpsSpelling { OutboundNames.reconcile(&record.terms, enabled: false, lines: &lines) }
     }
   }
 }
 
 extension Roster {
-  /// 标签改名、合并和撤销沿用原来的批次。只动这次消失、恢复或改变开关的词典行。
+  /// 只有删除和撤销删除会移除或恢复词典行。合并只转移对应的归属。
   mutating func reconcileTags(from old: Roster, lines: inout [String]) {
-    let previous = old.clients.map { $0 as any SpelledEntry } + old.projects.map { $0 as any SpelledEntry }
-    let current = clients.map { $0 as any SpelledEntry } + projects.map { $0 as any SpelledEntry }
-    let owned = Set(current.flatMap { $0.terms.compactMap(\.canonical) })
-    let enabled = Set(current.filter(\.helpsSpelling).flatMap { $0.terms.compactMap(\.canonical) })
-    let wasEnabled = Set(previous.filter(\.helpsSpelling).flatMap { $0.terms.compactMap(\.canonical) })
-    let all = previous.flatMap(\.terms)
-    let lost = all.filter { !owned.contains($0.canonical ?? "") }
+    let previous = old.clients.flatMap(\.terms) + old.projects.flatMap(\.terms)
+    let current = clients.flatMap(\.terms) + projects.flatMap(\.terms)
+    let owned = Set(current.compactMap(\.canonical))
+    let lost = previous.filter { !owned.contains($0.canonical ?? "") }
+    let returned = current.filter { removedTerms.contains($0.canonical ?? "") }
     markRemoved(lost)
     removedTerms.removeAll { owned.contains($0) }
-    var off = lost + all.filter { wasEnabled.subtracting(enabled).contains($0.canonical ?? "") }
-    var on = current.flatMap(\.terms).filter { enabled.subtracting(wasEnabled).contains($0.canonical ?? "") }
-    OutboundNames.reconcile(&off, enabled: false, lines: &lines)
-    OutboundNames.reconcile(&on, enabled: true, lines: &lines)
+    OutboundNames.removeLines(lost, from: &lines)
+    if !returned.isEmpty {
+      let present = Set(DictionaryEntry.parseAll(lines).map(\.canonical))
+      lines += returned.filter { !present.contains($0.canonical ?? "") }.map(\.line)
+      lines = DictionaryStore.merging(lines, returned.map(\.line))
+    }
   }
 }

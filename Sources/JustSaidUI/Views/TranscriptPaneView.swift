@@ -117,7 +117,7 @@ public struct TranscriptPaneView: View {
   }
 
   /// 上下排时和上面的小结同一左缘；单独一列时离分隔线近一些。
-  private var inset: CGFloat { columns.splits ? Tokens.V1.Space.lg : Tokens.V1.Size.pagePad }
+  private var inset: CGFloat { columns.splits ? Tokens.V1.Space.lg : columns.summaryInset }
 
   private var firstVisibleRow: LiveTranscriptRowID? {
     rowIDs.first { visibleRows.contains($0) }
@@ -176,6 +176,7 @@ public struct TranscriptPaneView: View {
             let seams = seamPlacement
             ForEach(rows(seamsBefore: seams.before)) { row in
               let startsRun = row.startsSpeakerRun
+              let confirmed = row.segment.source == .me || speakerLabels[row.id]?.isProvisional == false
               VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
                 ForEach(Array((seams.before[row.index] ?? []).enumerated()), id: \.offset) {
                   SleepPauseSeamDivider(text: $0.element)
@@ -198,8 +199,8 @@ public struct TranscriptPaneView: View {
                   Color.clear.runtimeAccessibilityIdentifier("transcript.live.row.\(row.index)")
                 }
               }
-              // 换人时多空一档，同一个人连说的几句靠得近（块间大于块内）。
-              .padding(.top, startsRun && row.index > 0 ? Tokens.V1.Space.s2xs : 0)
+              // 只有已知的同人续句贴近。编号未知或还是暂定时，保留普通句间距。
+              .padding(.top, row.index > 0 && (startsRun || !confirmed) ? Tokens.V1.Space.xs : 0)
               .id(row.id)
             }
             ForEach(Array(seams.trailing.enumerated()), id: \.offset) {
@@ -210,7 +211,7 @@ public struct TranscriptPaneView: View {
         .scrollTargetLayout()
         // 行自己左右各有 12，定位时的底色伸到正文左缘外面，字仍和标题对齐。
         .padding(.horizontal, inset - Tokens.V1.Space.sm)
-        .padding(.bottom, Tokens.V1.Space.sm)
+        .padding(.bottom, columns.splits ? Tokens.V1.Space.md : columns.isCompact ? Tokens.V1.Space.xs : Tokens.V1.Space.sm)
       }
       .scrollPosition($position)
       .onScrollTargetVisibilityChange(idType: LiveTranscriptRowID.self, threshold: 0.01) {
@@ -230,7 +231,7 @@ public struct TranscriptPaneView: View {
             presentation.userScrollEnded(
               anchor: firstVisibleRow,
               atBottom: geometry.contentOffset.y + geometry.containerSize.height
-                >= geometry.contentSize.height - Tokens.Spacing.xxl
+                >= geometry.contentSize.height - Tokens.V1.Space.lg
             )
           }
         }
@@ -252,7 +253,7 @@ public struct TranscriptPaneView: View {
     }
     .onFieldEscape { presentation.close() }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(Tokens.V1.Color.paper)
+    .background(Tokens.V1.Color.warmPaper)
     .runtimeAccessibilityIdentifier("transcript.live.expanded")
   }
 
@@ -459,13 +460,13 @@ private struct TranscriptRow: View {
   private var content: some View {
     let stacked = textScale.percentage >= 130
     let arrangement = stacked
-      ? AnyLayout(VStackLayout(alignment: .leading, spacing: Tokens.V1.Space.s3xs))
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: Tokens.V1.Space.s2xs))
       : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 0))
     return arrangement {
       HStack(alignment: .firstTextBaseline, spacing: 0) {
         Text(MeetingClock.label(seconds: segment.t0, usesHours: usesHours))
-          .font(Tokens.V1.Text.timecode.font)
-          .foregroundStyle(isHighlighted || isLatest ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3)
+          .font(Tokens.V1.Text.timecode.font.weight(isLatest ? .semibold : .regular))
+          .foregroundStyle(isHighlighted || isLatest ? Tokens.V1.Color.accent : Tokens.V1.Color.quietInk)
           .fixedSize()
           .frame(width: Tokens.V1.Size.transcriptColTime, alignment: .leading)
           .runtimeAccessibilityIdentifier("transcript.live.chrome.timestamp")
@@ -484,11 +485,11 @@ private struct TranscriptRow: View {
         }
         .frame(width: stacked ? nil : Tokens.V1.Size.transcriptColName, alignment: .leading)
       }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         Text(segment.text)
           .readingText(size: fontSize)
           // 未定稿的那一句只降一档灰，不用斜体：中文没有斜体，系统是把字硬推斜的（README「字体」）。
-          .foregroundStyle(segment.isFinal ? Tokens.V1.Color.content : Tokens.V1.Color.ink3)
+          .foregroundStyle(segment.isFinal ? Tokens.V1.Color.content : Tokens.V1.Color.quietInk)
           .fixedSize(horizontal: false, vertical: true)
           .textSelection(.enabled)
           .runtimeAccessibilityIdentifier("transcript.live.body")
@@ -502,9 +503,8 @@ private struct TranscriptRow: View {
       }
       .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, minHeight: Tokens.V1.Text.body.lineHeight, alignment: .leading)
     .padding(.horizontal, Tokens.V1.Space.sm)
-    .padding(.vertical, Tokens.V1.Space.s2xs)
     .background(
       RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
         .fill(isHighlighted ? Tokens.V1.Color.rowHover : Color.clear)
@@ -569,6 +569,7 @@ struct SleepPauseSeamDivider: View {
 
 /// 展开时只有标题和箭头可点；收成细条时整行可点。
 private struct TranscriptToggleButton: View {
+  @Environment(\.liveColumns) private var columns
   @Environment(\.meetingClockUsesHours) private var usesHours
   @Environment(\.liveTranscriptListening) private var isListening
   @Binding var presentation: LiveTranscriptPresentationState
@@ -584,12 +585,10 @@ private struct TranscriptToggleButton: View {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Text("实时转写")
           .font(Tokens.V1.Text.title.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
+          .foregroundStyle(Tokens.V1.Color.readInk)
           .fixedSize()
-        Image(systemName: presentation.isExpanded ? "chevron.down" : "chevron.up")
-          .font(Tokens.V1.Text.micro.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .accessibilityHidden(true)
+        V1Disclosure.chevron(isExpanded: presentation.isExpanded)
+          .foregroundStyle(Tokens.V1.Color.quietInk)
         if !presentation.isExpanded {
           Group {
             if let preview {
@@ -619,7 +618,7 @@ private struct TranscriptToggleButton: View {
       }
       .frame(minHeight: Tokens.V1.Size.stripHeight)
       .padding(.trailing, trailingRoom > 0 ? trailingRoom + Tokens.V1.Space.sm : 0)
-      .padding(.horizontal, presentation.isExpanded ? 0 : Tokens.V1.Size.pagePad)
+      .padding(.horizontal, presentation.isExpanded ? 0 : columns.summaryInset)
       .contentShape(Rectangle())
       .modifier(StripHover(isStrip: !presentation.isExpanded))
     }
@@ -640,6 +639,7 @@ private struct StripHover: ViewModifier {
 }
 
 struct TranscriptStripView: View {
+  @Environment(\.liveColumns) private var columns
   let segments: [TranscriptSegment]
   var speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel] = [:]
   @Binding var presentation: LiveTranscriptPresentationState
@@ -657,9 +657,9 @@ struct TranscriptStripView: View {
       .overlay(alignment: .trailing) {
         actions
           .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { actionsWidth = $0 }
-          .padding(.trailing, Tokens.V1.Size.pagePad)
+          .padding(.trailing, columns.summaryInset)
       }
-      .background(Tokens.V1.Color.paper)
+      .background(Tokens.V1.Color.warmPaper)
       .runtimeAccessibilityIdentifier("cockpit.transcript-strip")
   }
 }

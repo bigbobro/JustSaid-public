@@ -3,7 +3,7 @@ import SwiftUI
 
 enum LiveReading {
   /// 句末时码离正文多远。
-  static let timeGap = Tokens.V1.Space.xs + Tokens.V1.Space.s3xs
+  static let timeGap = Tokens.V1.Space.xs
 
   @MainActor private static var rooms: [CGFloat: NSImage] = [:]
 
@@ -97,7 +97,7 @@ struct LiveMomentList: View {
     HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
       Text("小结回看")
         .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
-        .foregroundStyle(Tokens.V1.Color.ink)
+        .foregroundStyle(Tokens.V1.Color.readInk)
       if let first = previous.first?.transcriptAnchor,
          let last = previous.last?.transcriptAnchor {
         Text(first < last ? "\(clock(first)) – \(clock(last))" : clock(last))
@@ -116,6 +116,7 @@ struct LiveMomentList: View {
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
           if let end = moment.transcriptAnchor {
             Text(clock(end))
+              .underline()
               .font(Tokens.V1.Text.timecode.font)
               .foregroundStyle(Tokens.V1.Color.accent)
               .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .leading)
@@ -131,7 +132,7 @@ struct LiveMomentList: View {
                 .fixedSize(horizontal: false, vertical: true)
             }
           }
-          .foregroundStyle(Tokens.V1.Color.content)
+          .foregroundStyle(Tokens.V1.Color.readInk)
           .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(Tokens.V1.Space.sm)
@@ -255,11 +256,11 @@ struct MeetingProgressView: View {
     if !progress.isEmpty {
       // 窗口很矮时只留标题一行，要看再展开。
       let folded = columns.isShort ? 0 : 3
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
           Text("整场进展")
             .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
-            .foregroundStyle(Tokens.V1.Color.ink)
+            .foregroundStyle(Tokens.V1.Color.readInk)
           if columns.isShort {
             Text("\(progress.count)")
               .font(Tokens.V1.Text.meta.font.monospacedDigit())
@@ -274,8 +275,13 @@ struct MeetingProgressView: View {
               .runtimeAccessibilityIdentifier("cockpit.progress.toggle")
           }
         }
-        ForEach(progress.prefix(expanded ? progress.count : folded)) { entry in
-          progressLine(entry)
+        if expanded || folded > 0 {
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+            ForEach(progress.prefix(expanded ? progress.count : folded)) { entry in
+              progressLine(entry).transition(V1Disclosure.transition)
+            }
+          }
+          .transition(V1Disclosure.transition)
         }
       }
       .padding(.bottom, charts.isEmpty ? Tokens.V1.Space.lg : Tokens.V1.Space.sm)
@@ -295,7 +301,7 @@ struct MeetingProgressView: View {
               Image(systemName: "chevron.down").font(Tokens.V1.Text.micro.font)
             }
             .font(Tokens.V1.Text.meta.font.weight(.medium))
-            .foregroundStyle(Tokens.V1.Color.ink2)
+            .foregroundStyle(Tokens.V1.Color.accent)
             .frame(minHeight: Tokens.V1.Size.controlSm)
             .contentShape(Rectangle())
           }
@@ -337,7 +343,7 @@ struct MeetingProgressView: View {
       Button { showTopic(entry.id) } label: {
         text
           .readingText(size: textScale.size(Tokens.V1.Text.body.size))
-          .foregroundStyle(Tokens.V1.Color.content)
+          .foregroundStyle(Tokens.V1.Color.readInk)
           .fixedSize(horizontal: false, vertical: true)
           .multilineTextAlignment(.leading)
           .contentShape(Rectangle())
@@ -354,6 +360,7 @@ struct MeetingProgressView: View {
         }
         Button { onJump(entry.source.transcriptAnchor) } label: {
           Text(time)
+            .underline()
             .font(Tokens.V1.Text.timecode.font)
             .foregroundStyle(Tokens.V1.Color.accent)
         }
@@ -380,17 +387,18 @@ struct MeetingProgressView: View {
 
 /// 小节标题行右端的展开、收起：墨青字加箭头。
 struct LiveFoldButton: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   let title: String
   let isExpanded: Bool
   let action: () -> Void
 
   var body: some View {
-    Button(action: action) {
+    Button {
+      V1Disclosure.change(expanding: !isExpanded, reduceMotion: reduceMotion, action)
+    } label: {
       HStack(spacing: Tokens.V1.Space.s2xs) {
         Text(title)
-        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-          .font(Tokens.V1.Text.micro.font)
-          .accessibilityHidden(true)
+        V1Disclosure.chevron(isExpanded: isExpanded)
       }
       .font(Tokens.V1.Text.meta.font.weight(.medium))
       .foregroundStyle(Tokens.V1.Color.accent)

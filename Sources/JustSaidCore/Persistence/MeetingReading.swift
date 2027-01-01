@@ -27,7 +27,7 @@ package struct MeetingContent: Sendable {
   package struct Minutes: Sendable {
     package let text: String
     package let isEnglish: Bool
-    /// 「依据旧版转写」那一句，和 App 里一样。
+    /// 和现在的稿子对不上时的那一句，和 App 里一样。
     package let notice: String?
     package let fingerprint: String
   }
@@ -67,6 +67,7 @@ package struct MeetingContent: Sendable {
   private let minutes: Minutes?
   private let minutesFollowExclusions: Bool
   private let rawNotes: String?
+  private let images: [NoteImage]
   private let policy: ExclusionPolicy
 
   private enum LiveFile: Sendable {
@@ -90,6 +91,7 @@ package struct MeetingContent: Sendable {
       ((try? FileManager.default.attributesOfItem(atPath: paths.liveTranscript.path))?[.size] as? Int ?? 0) > 0
     liveFile = includingLive ? LiveFile(paths.liveTranscript) : nil
     policy = ExclusionPolicy(metadata: transcript.metadata)
+    images = store.noteImages(at: paths, meetingID: transcript.metadata.id)
     rawNotes = MeetingArtifacts.notes(at: paths)
 
     let chinese = store.formalMinutes(paths.minutesFull, at: paths) ?? store.formalMinutes(paths.minutes, at: paths)
@@ -99,16 +101,15 @@ package struct MeetingContent: Sendable {
       return
     }
     // 从这里往下只用 `file` 这一份内容：核对完、输出前 App 换了纪要，给出去的仍是核对过的。
-    let input = transcript.transcriptFingerprint.map {
-      store.minutesInput(of: file, transcriptFingerprint: $0, metadata: transcript.metadata, at: paths)
-    }
-    let notice = input?.freshness.notice
+    let input = store.minutesInput(of: file, transcript: transcript, at: paths)
+    let notice = input.freshness.notice
     minutes = Minutes(
       text: transcript.renderMinutes(
-        String(decoding: file.data, as: UTF8.self), names: notice == nil ? transcript.referenceNames : [:]),
+        String(decoding: file.data, as: UTF8.self),
+        names: notice == nil ? transcript.speakerNames(attribution: input.speakers?.recorded) : [:]),
       isEnglish: chinese == nil, notice: notice, fingerprint: MinutesFingerprint.hex(of: file.data))
-    // `current` 就是纪要文件和所依据的转写都对得上。
-    let used = input?.freshness == .current
+    // 纪要文件和所依据的转写都对得上才算。换了发言人不影响哪些句子被排除。
+    let used = input.speakers?.otherwise == .current
       ? transcript.metadata.minutesInputFingerprints?[file.url.lastPathComponent]?.exclusionRules : nil
     minutesFollowExclusions = !policy.hasExclusions
       || used != nil && used == (try? ExclusionPolicy.rulesFingerprint(of: transcript.metadata))
@@ -121,9 +122,23 @@ package struct MeetingContent: Sendable {
   }
 
   /// 和交给模型的那份同一套规则：手写的都在，碰到闲聊的标记重点不带提炼的那句。
-  package func notes(includingExcluded: Bool) -> NotesAccess {
-    guard let rawNotes else { return .missing }
-    let text = includingExcluded ? rawNotes : policy.filterNotes(rawNotes, forModel: true)
+  package func notes(includingExcluded: Bool, addressesAt paths: MeetingPaths? = nil) -> NotesAccess {
+    var rawNotes = self.rawNotes ?? ""
+    var text = includingExcluded ? rawNotes : policy.filterNotes(rawNotes, forModel: true)
+    let store = paths.map { MeetingStore(rootDirectory: $0.directory.deletingLastPathComponent()) }
+    let indexed = paths.flatMap { store?.indexedNoteImages(at: $0, meetingID: transcript.metadata.id) } ?? []
+    for image in images {
+      var line = NotesWriter.line(elapsed: image.elapsed, text: image.caption, suffix: nil)
+      if let paths, let store {
+        guard let url = try? store.imageAddress(image, at: paths) else { continue }
+        let summary = indexed
+          .first { $0.originalRecord == image.originalRecord }?.summary
+        line += "\n  截图（\(summary ?? "暂无简述")）：<\(url.absoluteString)>"
+      } else if image.caption.isEmpty { continue }
+      text += (text.isEmpty || text.hasSuffix("\n") ? "" : "\n") + line + "\n"
+      rawNotes += "\n" + line
+    }
+    guard !rawNotes.isEmpty else { return .missing }
     guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .allExcluded }
     return .given(text: text, fingerprint: MinutesFingerprint.hex(of: Data(rawNotes.utf8)))
   }
@@ -188,14 +203,22 @@ extension MeetingTranscriptSnapshot {
     guard let transcript else { return nil }
     let policy = includingExcluded ? ExclusionPolicy.none : ExclusionPolicy(metadata: metadata)
     return policy.filterTranscriptApplyingNames(
-      transcript, names: metadata.speakerNames ?? [:], overrides: metadata.speakerOverrides ?? [:])
+      transcript, names: metadata.speakerNames ?? [:], overrides: metadata.speakerOverrides ?? [:],
+      attributions: speakerAttributions)
+  }
+
+  /// 原稿逐行，套上现在的名字和局部更正。界面、检索都从这里取。
+  package var displayRows: [TranscriptDisplayRow] {
+    TranscriptSpeakerNaming.rows(
+      in: transcript ?? "", names: metadata.speakerNames ?? [:], overrides: metadata.speakerOverrides ?? [:],
+      attributions: speakerAttributions)
   }
 }
 
 extension MeetingStore {
   /// 读一批会，顺序和传进来的一样。不写盘，也不记诊断。
   /// 读的时候正在变、或转写和会议信息对不上的，隔半秒一起重读一次。
-  /// 要用的正文都在这里读进内存，返回以后不再打开会议里的正文文件。
+  /// 要用的正文都在这里读进内存，返回后仅在显式取补充记录地址时复核截图身份和原图。
   package func readings(of records: [MeetingRecord], includingLive: Bool = false) -> [MeetingReading] {
     let readOnce = { @Sendable (record: MeetingRecord) in self.readOnce(record, includingLive: includingLive) }
     var readings = records.concurrentMap(readOnce)

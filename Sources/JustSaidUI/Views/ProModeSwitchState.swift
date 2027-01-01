@@ -137,7 +137,7 @@ public struct ProModeSwitchState: Equatable, Sendable {
   }
 
   public static func memoryDetail(memoryGB: Int) -> String {
-    "建议 24 GB 内存以上开启 · 这台 Mac \(memoryGB) GB"
+    "建议 24 GB 内存"
   }
 
   /// 物理内存字节数 → 整 GB,按 1024³ 四舍五入(与 Apple 标称一致)。

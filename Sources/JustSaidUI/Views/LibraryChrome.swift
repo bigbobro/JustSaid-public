@@ -99,7 +99,7 @@ struct ImportRecordingForm: View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
       Text("导入录音")
         .font(Tokens.V1.Text.title.font)
-        .foregroundStyle(Tokens.V1.Color.ink)
+        .foregroundStyle(Tokens.V1.Color.readInk)
 
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
         formRow {
@@ -141,7 +141,7 @@ struct ImportRecordingForm: View {
             .runtimeAccessibilityIdentifier("import.transcription")
           }
           formNote {
-            VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
               ForEach(transcriptionNotes, id: \.self) { note in
                 Text(note).fixedSize(horizontal: false, vertical: true)
               }
@@ -159,8 +159,7 @@ struct ImportRecordingForm: View {
       if transcription == .cloud, probe.needsDirectUploadConfirmation {
         NoticeShell(
           level: .warn, systemImage: "exclamationmark.triangle",
-          text:
-            "文件超过 \(ExternalRecordingImport.volumeGateBytes / (1_024 * 1_024)) MB 且本机无法压缩，将直接上传原文件；确认导入后会再提示一次风险。",
+          text: "文件较大，直接上传",
           density: .compact
         ) { EmptyView() }
         .runtimeAccessibilityIdentifier("import.direct-upload-risk")
@@ -199,8 +198,8 @@ struct ImportRecordingForm: View {
     formRow {
       formLabel("")
       content()
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .readingText(Tokens.V1.Text.meta)
+        .foregroundStyle(Tokens.V1.Color.quietInk)
     }
   }
 
@@ -211,7 +210,7 @@ struct ImportRecordingForm: View {
       Text(text)
     }
     .font(Tokens.V1.Text.label.font)
-    .foregroundStyle(Tokens.V1.Color.ink2)
+    .foregroundStyle(Tokens.V1.Color.ink)
     .fixedSize()
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(text)
@@ -232,7 +231,13 @@ struct ImportRecordingForm: View {
   private var transcriptionNotes: [String] {
     var notes: [String] = []
     if isAvailable(transcription) {
-      notes.append(transcription == .localOffline ? "不上传录音。" : "上传录音，按时长计费。")
+      switch transcription {
+      case .localOffline:
+        notes.append("不上传录音。")
+      case .cloud:
+        let automatic = ExternalRecordingImport.batchLanguage(from: language) == .autoLang
+        notes.append(automatic ? "上传录音，要转两遍，按时长计费两遍。" : "上传录音，按时长计费。")
+      }
     }
     if !probe.hasReadableAudioTrack {
       notes.append("本机读不了这个文件。")

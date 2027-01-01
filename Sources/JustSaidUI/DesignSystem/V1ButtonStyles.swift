@@ -3,7 +3,7 @@ import SwiftUI
 
 /// Visual hierarchies sharing the same native Button interaction and focus behavior.
 public struct V1ButtonStyle: ButtonStyle {
-  fileprivate enum Kind: String { case primary, outline, quiet, icon, destructiveText, busy }
+  fileprivate enum Kind: String { case primary, soft, outline, quiet, icon, destructiveText, busy }
   fileprivate let kind: Kind
   /// nil 时取所在容器的 `v1ControlHeight`。
   fileprivate var controlHeight: CGFloat?
@@ -22,7 +22,7 @@ public struct V1ButtonStyle: ButtonStyle {
     return style
   }
 
-  /// 标签字号。首页那一对大按钮用 type-heading,其余按钮保持 type-label。
+  /// 标签字号。首页那一对大按钮用 type-hero,其余按钮保持 type-label。
   func labelFont(_ font: Font) -> Self {
     var style = self
     style.labelFont = font
@@ -53,23 +53,23 @@ public struct V1ButtonStyle: ButtonStyle {
     private var foreground: Color {
       if let tint { return tint }
       switch kind {
-      case .primary: return Tokens.V1.Color.onPrimary
+      case .primary: return isEntry ? Tokens.V1.Color.onStart : Tokens.V1.Color.onPrimary
+      case .soft: return Tokens.V1.Color.accent
       case .destructiveText: return Tokens.V1.Color.danger
       default: return Tokens.V1.Color.ink2
       }
     }
 
-    /// 首页 52 高的主按钮(开始记录、返回会议、下载并安装)圆角大一档,其余按钮 radius-sm
-    /// (owner 2026-09-21:「开始记录那个绿色条,圆角可以再切大一点」)。
-    private var cornerRadius: CGFloat {
-      controlHeight >= Tokens.V1.Size.homeEntryButton ? Tokens.V1.Radius.lg : Tokens.V1.Radius.sm
-    }
-
+    private var isEntry: Bool { isSolid && controlHeight >= Tokens.V1.Size.homeEntryTightHeight }
+    private var cornerRadius: CGFloat { isEntry ? controlHeight / 2 : Tokens.V1.Radius.sm }
     private var isSolid: Bool { kind == .primary }
 
     private var background: Color {
       switch kind {
-      case .primary: return isEnabled ? Tokens.V1.Color.primary : Tokens.V1.Color.disabledFill
+      case .primary:
+        guard isEnabled else { return Tokens.V1.Color.disabledFill }
+        return isEntry ? Tokens.V1.Color.start : Tokens.V1.Color.primary
+      case .soft: return Tokens.V1.Color.accentSoft
       case .outline: return Tokens.V1.Color.raised
       case .busy: return Tokens.V1.Color.paper3
       default: return .clear
@@ -79,12 +79,12 @@ public struct V1ButtonStyle: ButtonStyle {
     private var feedback: Color {
       guard isEnabled else { return .clear }
       if configuration.isPressed {
-        guard isSolid else { return Tokens.V1.Color.paper3 }
-        // 保留实底和字色，按下时底下的内容不透出来。
-        return foreground.opacity(1 - Tokens.V1.Feedback.pressedOpacity)
+        guard isSolid else { return Tokens.V1.Color.rowPressed }
+        return isEntry ? Tokens.V1.Color.startPressed : Tokens.V1.Color.primaryPressed
       }
       guard isHovering else { return .clear }
-      return isSolid ? foreground.opacity(Tokens.V1.Feedback.primaryHoverOpacity) : Tokens.V1.Color.scrim
+      guard isSolid else { return Tokens.V1.Color.scrim }
+      return isEntry ? Tokens.V1.Color.startHover : Tokens.V1.Color.primaryHover
     }
 
     var body: some View {
@@ -129,6 +129,7 @@ public struct V1ButtonStyle: ButtonStyle {
 
 extension ButtonStyle where Self == V1ButtonStyle {
   public static var v1Primary: V1ButtonStyle { V1ButtonStyle(kind: .primary) }
+  public static var v1Soft: V1ButtonStyle { V1ButtonStyle(kind: .soft) }
   public static var v1Outline: V1ButtonStyle { V1ButtonStyle(kind: .outline) }
   public static var v1Quiet: V1ButtonStyle { V1ButtonStyle(kind: .quiet) }
   public static var v1Icon: V1ButtonStyle { V1ButtonStyle(kind: .icon) }
@@ -176,7 +177,7 @@ private struct V1ControlHeightKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-  /// 按钮没有自己指定高度时用的高。提示条把它设成 26，条里的按钮不用逐颗写。
+  /// 按钮没有自己指定高度时用的高。提示条把它设成 28，条里的按钮不用逐颗写。
   var v1ControlHeight: CGFloat {
     get { self[V1ControlHeightKey.self] }
     set { self[V1ControlHeightKey.self] = newValue }

@@ -20,11 +20,14 @@ public actor LiveTranscriptWriter {
   }
 
   private let fileURL: URL
+  /// 这份速记属于哪一场。给出时每次整份重写前核对目录,换成了另一场就不写。
+  private let meetingID: UUID?
   private let encoder = makeEncoder()
   private var finalSegments: [TranscriptSegment] = []
 
-  public init(fileURL: URL) throws {
+  public init(fileURL: URL, meetingID: UUID? = nil) throws {
     self.fileURL = fileURL
+    self.meetingID = meetingID
 
     try FileManager.default.createDirectory(
       at: fileURL.deletingLastPathComponent(),
@@ -78,6 +81,9 @@ public actor LiveTranscriptWriter {
   }
 
   private func writeAllSegments() throws {
+    if let meetingID {
+      try MeetingIdentity.verify(directory: fileURL.deletingLastPathComponent(), expected: meetingID)
+    }
     try Self.writeFinals(finalSegments, to: fileURL, encoder: encoder)
   }
 

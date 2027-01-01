@@ -39,7 +39,12 @@ package enum VoiceprintRecognition {
     package let vector: [Float]?
     /// 取不到能认人的声音时，整句听着什么样，一小段一份。只当反证，不当证据。
     package let sounds: [[Float]]
-    package init(label: String, key: String, vector: [Float]?, sounds: [[Float]] = []) {
+    /// 时间上和它压着的句子。
+    let overlapping: Set<String>
+    package init(
+      label: String, key: String, vector: [Float]?, sounds: [[Float]] = [], overlapping: Set<String> = []
+    ) {
+      self.overlapping = overlapping
       self.label = label
       self.key = key
       self.vector = vector
@@ -119,13 +124,23 @@ package enum VoiceprintRecognition {
   /// 仅由本机稿发布后调用，导入的和自己录的都走这里。重放同一发布函数对齐行，不用 Markdown 秒级时间戳切音频。
   package static func imported(
     inputs: ImportInputs, paths: MeetingPaths, fingerprint: String,
-    microphone: MicrophoneSpeakers? = nil, snapshot: VoiceprintSnapshot, engine: VoiceprintExtractor
+    microphone: MicrophoneSpeakers? = nil, mixed: Set<String> = [], snapshot: VoiceprintSnapshot,
+    engine: VoiceprintExtractor
+  ) async throws -> [Evidence] {
+    try await imported(inputs: inputs, paths: paths, fingerprint: fingerprint, microphone: microphone,
+      mixed: mixed, snapshot: snapshot, listening: engine)
+  }
+
+  static func imported(
+    inputs: ImportInputs, paths: MeetingPaths, fingerprint: String,
+    microphone: MicrophoneSpeakers? = nil, mixed: Set<String> = [], snapshot: VoiceprintSnapshot,
+    listening engine: any VoiceprintListening
   ) async throws -> [Evidence] {
     guard !snapshot.active.isEmpty else { return [] }
     let (prepared, timeline) = try republished(
       inputs: inputs, paths: paths, fingerprint: fingerprint, microphone: microphone)
     return try await evidence(prepared: prepared, timeline: timeline, audio: paths.audio,
-      engine: engine, allowMultipleSpans: true)
+      engine: engine, mixed: mixed, allowMultipleSpans: true)
   }
 
   /// 重算一遍，和发布时的输入、盘上的正文都对得上才用。
@@ -184,10 +199,11 @@ package enum VoiceprintRecognition {
 
   /// 共享取段逻辑，不触发发布。调用方校验正文和来源，这里核对时间线与重放输入相同。
   /// 每句到它来的那一路取声音。选了「只有我」时麦克风里都是「我」，没有编号，不参与。
+  /// `mixed` 是有几个字改过人的句子，整句不听，时间和它压着的也不听。
   /// `listening` 是会中写着名字的编号：它们取不到声音的句子也整句听一遍，看是不是别人。
-  package static func evidence(
+  static func evidence(
     prepared: LiveTranscriptRoute.Prepared, timeline bytes: Data, audio: @Sendable (AudioSource) -> URL,
-    engine: VoiceprintExtractor, allowMultipleSpans: Bool = false, listening: Set<String> = []
+    engine: any VoiceprintListening, mixed: Set<String> = [], allowMultipleSpans: Bool = false, listening: Set<String> = []
   ) async throws -> [Evidence] {
     guard prepared.speakerFallback == nil, let speakers = prepared.speakers,
       prepared.speakerFingerprint == MinutesFingerprint.hex(of: bytes)
@@ -199,6 +215,7 @@ package enum VoiceprintRecognition {
       tracks[track.source] = Track(
         track.timeline, file: audio(track.source), reference: ForwardAudio.reference(for: track.source, in: audio))
     }
+    let overlapping = prepared.overlappingKeys
     var result: [Evidence] = []
     for (index, segment) in prepared.publication.segments.enumerated() {
       try Task.checkCancellation()
@@ -206,13 +223,14 @@ package enum VoiceprintRecognition {
         let slot = track.timeline.numbers.first(where: { segment.speaker == "发言人 \($0.number)" })?.slot
       else { continue }
       let timeline = track.timeline
-      let key = TranscriptSpeakerNaming.overrideKey(
-        timestamp: TranscriptPublisher.elapsedLabel(segment.t0), index: index)
+      let key = segment.overrideKey(at: index)
+      guard !mixed.contains(key) else { continue }
+      let neighbours = overlapping[key] ?? []
       while track.cursor < track.intervals.count, track.intervals[track.cursor].t1 <= segment.t0 { track.cursor += 1 }
       let spans = track.intervals[track.cursor...].prefix { $0.t0 < segment.t1 }.filter { $0.t1 > segment.t0 }
       var vector: [Float]?
       var sounds: [[Float]] = []
-      if segment.t1 <= timeline.coveredUntil,
+      if neighbours.isDisjoint(with: mixed), segment.t1 <= timeline.coveredUntil,
         !timeline.uncovered.contains(where: { $0.t0 < segment.t1 && $0.t1 > segment.t0 }) {
         let clip = allowMultipleSpans || spans.count == 1
           ? cleanSampleRange(spans, slot: slot, sentence: segment.t0..<segment.t1) : nil
@@ -229,7 +247,7 @@ package enum VoiceprintRecognition {
             let reference = try track.reference?.read(clip, padded: true)
             // 该对照却读不到对照的，不用这一段。
             if track.reference == nil || reference != nil {
-              do { vector = try await engine.extract(mono16k: Array(own), reference: reference) }
+              do { vector = try await engine.vector(mono16k: Array(own), reference: reference) }
               catch VoiceprintFailure.unavailable { throw VoiceprintFailure.unavailable }
               catch is VoiceprintFailure { vector = nil }
             }
@@ -238,7 +256,7 @@ package enum VoiceprintRecognition {
         }
       }
       tracks[segment.source] = track
-      result.append(Evidence(label: segment.speaker, key: key, vector: vector, sounds: sounds))
+      result.append(Evidence(label: segment.speaker, key: key, vector: vector, sounds: sounds, overlapping: neighbours))
     }
     try Task.checkCancellation()
     return result

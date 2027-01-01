@@ -92,18 +92,13 @@ struct HomeMeetingsView: View {
       }
       if visibleMeetings.isEmpty, !isRecordingFirstMeeting {
         // 上面没有首行也没有提示时，它就是第一行，不再隔开。
-        listStatus.padding(.top, isEmptyLibrary && !hasMessages ? 0 : layout.listGap + layout.dayPadTop)
+        listStatus.padding(.top, isEmptyLibrary && !hasMessages ? 0 : layout.blockGap)
       }
       LazyVStack(alignment: .leading, spacing: 0) {
         ForEach(groups.keys.sorted(by: >), id: \.self) { day in
-          Text(ChineseDateText.dayHeader(day))
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .padding(.top, layout.dayPadTop)
-            .padding(.bottom, layout.dayPadBottom)
-            .accessibilityAddTraits(.isHeader)
-          ForEach(groups[day] ?? []) { entry in
-            row(entry)
+          let rows = groups[day] ?? []
+          ForEach(rows) { entry in
+            row(entry, day: rows.first?.id == entry.id ? day : nil)
               .overlay(alignment: .bottom) {
                 Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
               }
@@ -171,7 +166,7 @@ struct HomeMeetingsView: View {
 
   /// 搜索、筛选和「全部 N 场」同一行，搜索挨着它搜的列表。
   private func toolRow(searchingInPlace: Bool) -> some View {
-    HStack(spacing: Tokens.V1.Space.md) {
+    HStack(spacing: Tokens.V1.Space.xs) {
       searchField
       HStack(spacing: Tokens.V1.Space.s2xs) {
         ForEach(HomeMeetingFilter.allCases, id: \.self, content: filterButton)
@@ -183,7 +178,7 @@ struct HomeMeetingsView: View {
       }
       if !meetings.isEmpty {
         Button { coordinator.openLibrary() } label: {
-          HStack(spacing: Tokens.V1.Space.s3xs) {
+          HStack(spacing: Tokens.V1.Space.s2xs) {
             Text("全部 \(meetings.count) 场")
             Image(systemName: "chevron.right").imageScale(.small)
           }
@@ -198,6 +193,9 @@ struct HomeMeetingsView: View {
         .help("在会议库里看全部 \(meetings.count) 场")
         .accessibilityLabel("在会议库里看全部 \(meetings.count) 场")
       }
+    }
+    .background(alignment: .bottom) {
+      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
     }
   }
 
@@ -224,10 +222,14 @@ struct HomeMeetingsView: View {
       .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
       .foregroundStyle(selected ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
       .padding(.horizontal, Tokens.V1.Space.sm)
-      .frame(height: Tokens.V1.Size.controlSm)
-      .background(
-        selected ? Tokens.V1.Color.accentSoft : .clear,
-        in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+      .frame(height: layout.short ? Tokens.V1.Size.tabRowHeight : Tokens.V1.Size.barHeight)
+      .overlay(alignment: .bottom) {
+        if selected {
+          Rectangle().fill(Tokens.V1.Color.accent)
+            .frame(height: Tokens.V1.Size.tabUnderline)
+            .padding(.horizontal, Tokens.V1.Space.sm)
+        }
+      }
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -309,10 +311,10 @@ struct HomeMeetingsView: View {
 
   /// 一行:整行是一个入口,点开这场会(ui-polish A-08)。现在就能做的下一步写成墨青文字,跟在状态后面;
   /// 做不了的不出动作,原因写在会名下一行,不藏在悬停里。看详情、看进度都是点这一行。
-  private func row(_ entry: HomeRow) -> some View {
+  private func row(_ entry: HomeRow, day: Date?) -> some View {
     let item = entry.item
     return Button { open(item) } label: {
-      rowLabel(entry)
+      rowLabel(entry, day: day)
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -326,21 +328,23 @@ struct HomeMeetingsView: View {
           entry.showsOutcome
           ? Tokens.V1.Size.listColState - Self.outcomeWidth - Tokens.V1.Space.sm
           : Tokens.V1.Size.listColState
-        Button { next(item, state: entry.state, transcription: entry.transcription) } label: {
-          Text(title)
-            .font(Tokens.V1.Text.meta.font.weight(.semibold))
-            .foregroundStyle(Tokens.V1.Color.accent)
-            .lineLimit(1)
-            .fixedSize()
-            .padding(.vertical, Tokens.V1.Space.s2xs)
-            .contentShape(Rectangle())
+        let button = Button { next(item, state: entry.state, transcription: entry.transcription) } label: {
+          nextLabel(title)
         }
         .buttonStyle(.plain)
         // 按钮名进标识:后台检查读不到文字,靠它核对缺口没有把真实下一步盖掉
         // (PR #381 评审:把「去确认」加回首页时没有检查变红)。只画可点的,所以总是 on。
         .runtimeAccessibilityIdentifier("home.meeting.\(item.id).next.\(title).on")
-        .frame(width: width, alignment: .leading)
-        .padding(.trailing, Tokens.V1.Space.sm)
+        if entry.state.hasFormalMinutes {
+          // 让出状态图标和字间距。按钮与整行各自响应，图标和「已有纪要」仍打开会议。
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+            MeetingOutcomePill(MeetingOutcomePill.outcome(for: entry.state)).hidden()
+            button.padding(.leading, Tokens.V1.Size.statusIcon + Tokens.V1.Space.s2xs)
+          }
+          .frame(width: Tokens.V1.Size.listColState, alignment: .leading)
+        } else {
+          button.frame(width: width, alignment: .leading)
+        }
       }
     }
     // 行尾原来常驻一枚「⋯」(owner 2026-09-21:「这个点有啥用呢?也没啥用啊」)。
@@ -360,16 +364,39 @@ struct HomeMeetingsView: View {
   }
 
   /// 「转写失败」这样四个字的状态占的宽，后面隔 12 接动作。
-  private static let outcomeWidth = 4 * Tokens.V1.Text.meta.size
+  private static let outcomeWidth =
+    Tokens.V1.Size.statusIcon + Tokens.V1.Space.s2xs + 4 * Tokens.V1.Text.meta.size
 
-  private func rowLabel(_ entry: HomeRow) -> some View {
+  private func nextLabel(_ title: String) -> some View {
+    Text(title)
+      .font(Tokens.V1.Text.meta.font.weight(.semibold))
+      .foregroundStyle(Tokens.V1.Color.accent)
+      .lineLimit(1)
+      .fixedSize()
+      .padding(.vertical, Tokens.V1.Space.s2xs)
+      .contentShape(Rectangle())
+  }
+
+  private func rowLabel(_ entry: HomeRow, day: Date?) -> some View {
     let item = entry.item
-    return HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
-      Text(ChineseDateText.time(item.startedAt))
-        .font(Tokens.V1.Text.timecode.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .frame(width: Tokens.V1.Size.homeColTime, alignment: .leading)
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+    return HStack(
+      alignment: .firstTextBaseline, spacing: layout.compact ? Tokens.V1.Space.sm : Tokens.V1.Space.md
+    ) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        if let day {
+          Text(ChineseDateText.dayHeader(day))
+            .font(Tokens.V1.Text.meta.font.weight(.semibold))
+            .foregroundStyle(Tokens.V1.Color.readInk)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityAddTraits(.isHeader)
+        }
+        Text(ChineseDateText.time(item.startedAt))
+          .font(Tokens.V1.Text.label.font.monospacedDigit())
+          .foregroundStyle(Tokens.V1.Color.quietInk)
+      }
+      .frame(width: layout.timeWidth, alignment: .leading)
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         titleAndTags(item)
         if case .blocked(let reason?) = entry.step {
           Text(reason)
@@ -388,7 +415,12 @@ struct HomeMeetingsView: View {
         .lineLimit(1)
         .frame(width: Tokens.V1.Size.libraryColDuration, alignment: .trailing)
       Group {
-        if entry.showsOutcome {
+        if entry.state.hasFormalMinutes, case .action(let title) = entry.step {
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+            MeetingOutcomePill(MeetingOutcomePill.outcome(for: entry.state))
+            nextLabel(title).hidden()
+          }
+        } else if entry.showsOutcome {
           MeetingOutcomePill(MeetingOutcomePill.outcome(for: entry.state))
         } else {
           Color.clear.frame(height: 0)
@@ -396,26 +428,28 @@ struct HomeMeetingsView: View {
       }
       .frame(width: Tokens.V1.Size.listColState, alignment: .leading)
     }
-    .padding(.horizontal, Tokens.V1.Space.sm)
-    .padding(.vertical, Tokens.V1.Space.xs)
+    .padding(.vertical, layout.short ? Tokens.V1.Space.s2xs : Tokens.V1.Space.xs)
     .frame(minHeight: layout.rowHeight)
+    .padding(.top, day != nil && !layout.short ? Tokens.V1.Space.sm : 0)
   }
 
-  /// 会名后面跟「客户 · 项目」。一行放不下时客户、项目折到次行，会名最多两行。
+  /// 宽窗把短标签放在会名后，其余在下一行。会名最多两行。
   private func titleAndTags(_ item: MeetingLibraryItem) -> some View {
     let tags = [item.client, item.project].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
-    let title = Text(item.title).font(Tokens.V1.Text.body.font)
+    let title = Text(item.title).font(Tokens.V1.Text.stageBody.font.weight(.medium))
       .accessibilityLabel("\(item.title)，\(item.isImportedRecording ? "导入录音" : "本机录制")")
     let tagText = Text(tags)
       .font(Tokens.V1.Text.meta.font)
       .foregroundStyle(Tokens.V1.Color.ink3)
       .lineLimit(1)
     return ViewThatFits(in: .horizontal) {
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        title.lineLimit(1)
-        if !tags.isEmpty { tagText }
+      if layout.inlineTags {
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.md) {
+          title.lineLimit(1)
+          if !tags.isEmpty { tagText }
+        }
       }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         title.lineLimit(2).multilineTextAlignment(.leading).help(item.title)
         if !tags.isEmpty { tagText.help(tags) }
       }
@@ -467,7 +501,7 @@ struct HomeMeetingsView: View {
   /// 和会议页、会议库同一个框：先说清包里有什么，再选文件夹。
   private func export(_ item: MeetingLibraryItem) {
     packageRequest = RecapOutputRequest(
-      output: .package,
+      output: .package(hasImages: item.hasNoteImages),
       onExport: {
         MeetingPackageExportFlow.run(
           item: item, preselecting: nil, chooser: exportDirectoryChooser, model: model)

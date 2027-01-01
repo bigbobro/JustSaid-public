@@ -14,7 +14,7 @@ private struct FocusSources: View {
     Button {
       presented = true
     } label: {
-      HStack(spacing: Tokens.V1.Space.s3xs) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
         Text(count ? "\(entry.quotes.count) 处原话" : MeetingClock.label(seconds: entry.time, usesHours: usesHours))
           .font(count ? Tokens.V1.Text.meta.font : Tokens.V1.Text.timecode.font)
         Image(systemName: "arrow.up.right").font(Tokens.V1.Text.micro.font)

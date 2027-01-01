@@ -367,7 +367,7 @@ public struct VerifyWorkbenchView: View {
           Text("锚点附近没有转写行")
         } else {
           ForEach(lines, id: \.overrideKey) { line in
-            Text("[\(line.timestamp)] \(line.speaker)：\(line.text)")
+            Text("[\(line.timestamp)] \(line.speakerTitle)：\(line.text)")
               .fixedSize(horizontal: false, vertical: true)
           }
         }

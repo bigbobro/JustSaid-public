@@ -81,8 +81,8 @@ extension MeetingLibraryView {
         V1EmptyState(title: model.isReloading ? "正在读取会议…" : "未能读取这场会议")
           .fixedSize(horizontal: false, vertical: true)
           .runtimeAccessibilityIdentifier("library.empty-detail.title")
-          .frame(height: Tokens.V1.Size.barHeight)
           .padding(.leading, Tokens.V1.Size.pagePad)
+          .frame(height: topHeight)
           .overlay(alignment: .leading) { backButtonInMargin }
           .frame(maxWidth: .infinity, alignment: .leading)
           .background { WindowDragArea() }
@@ -342,16 +342,17 @@ extension MeetingLibraryView {
     let onePager = model.canProcessActions(item)
       || (model.isReadingLatestChinese && model.activeLiveMinutesDraft(for: item) == nil
         && model.isQuickDraftOnePager(item))
-    let stale = onePager
-      ? model.onePagerFreshnessNotice(for: item).map { ($0, "library.one-pager.freshness") }
-      : model.minutesFreshnessNotice(for: item).map {
-        ($0, "library.minutes.freshness.\(model.minutesVariant == .english ? "en" : "zh")")
-      }
-    return stale ?? model.minutesExclusionNotice(for: item, onePager: onePager).map {
+    let freshness = model.minutesFreshness(for: item, onePager: onePager)
+    let notice = freshness?.notice.map {
+      ($0, onePager ? "library.one-pager.freshness"
+        : "library.minutes.freshness.\(model.minutesVariant == .english ? "en" : "zh")")
+    }
+    if freshness != .speakersChanged, let notice { return notice }
+    return model.minutesExclusionNotice(for: item, onePager: onePager).map {
       ($0, "library.minutes.exclusions-changed")
     } ?? model.minutesSelfNotice(for: item, onePager: onePager).map {
       ($0, "library.minutes.self-changed")
-    }
+    } ?? notice
   }
 
   @ViewBuilder
@@ -521,7 +522,7 @@ extension MeetingLibraryView {
       Text("导出会议包")
     }
     .disabled(!model.canExport(item))
-    .help(model.exportDisabledReason(for: item) ?? "包含完整转写（含已排除的内容）和当前纪要等文档")
+    .help(model.exportDisabledReason(for: item) ?? "含已排除的内容")
     .runtimeAccessibilityIdentifier("library.export-package")
   }
 
@@ -532,7 +533,7 @@ extension MeetingLibraryView {
     recapOutputRequest?.cancel()
     let itemID = item.id
     recapOutputRequest = RecapOutputRequest(
-      output: .package,
+      output: .package(hasImages: item.hasNoteImages),
       onExport: {
         MeetingPackageExportFlow.run(
           item: item, preselecting: directory, chooser: exportDirectoryChooser, model: model)
@@ -583,7 +584,7 @@ extension MeetingLibraryView {
       Text("导出本场诊断包")
     }
     .disabled(model.isExporting)
-    .help(model.isExporting ? (model.exportProgressText ?? "正在导出") : "导出本场会议的脱敏诊断信息")
+    .help(model.isExporting ? (model.exportProgressText ?? "正在导出") : "导出本场诊断包")
     .runtimeAccessibilityIdentifier("library.export-meeting-diagnostics")
   }
 
@@ -667,6 +668,16 @@ extension MeetingLibraryView {
       model.cancelTranscriptBatch()
     } else if model.tab == .transcript, model.transcriptSelection != nil {
       model.clearTranscriptSelection()
+    } else if model.tab == .transcript, transcriptRail.navigation.peopleOpen {
+      transcriptRail.navigation.peopleOpen = false
+    } else if let item = model.selectedItem, model.tab == .transcript, transcriptRail.showsDetails,
+      transcriptRail.content == .speakers, !meetingPageMemory.railCollapsed {
+      let navigation = transcriptRail.navigation
+      if navigation.registration, let escape = navigation.enrollmentEscape {
+        escape.send(())
+      } else {
+        closeSpeakerDetails(item)
+      }
     } else if let item = model.selectedItem, exitsProcessing(item) {
       return
     } else if isTranscriptSearchPresented {
@@ -809,6 +820,8 @@ final class MeetingPageMemory {
   @ObservationIgnored private var generation = 0
   @ObservationIgnored private var offsets: [Key: CGFloat] = [:]
   @ObservationIgnored private var transcriptPlace: TranscriptReadingPlace?
+  /// 只有输入框随页面卸载时才暂存。查找返回时取回原页的这一份。
+  @ObservationIgnored var speakerDrafts: [UUID: (target: MeetingLibraryModel.PendingSpeakerOverride, text: String)] = [:]
   private var expanded: [Key: Set<String>] = [:]
 
   func select(_ id: String?) {

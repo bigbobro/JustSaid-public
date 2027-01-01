@@ -78,6 +78,44 @@ public struct PostMeetingRecoveryRun: Equatable, Sendable {
   }
 }
 
+/// 一轮会后任务的归属。两台电脑可能各自加到同一个代次，所以还要比手动准入和任务号。
+struct PostMeetingRunOwner: Equatable, Sendable {
+  let run: PostMeetingRecoveryRun
+  private var jobs: [AudioSource: String]
+  private let admission: UUID?
+  private let status: MeetingStatus
+  private let finalized: Bool
+
+  init(_ metadata: MeetingMetadata) {
+    run = PostMeetingRecoveryRun(metadata)
+    jobs = Self.jobs(metadata)
+    admission = metadata.cloudRerunAdmitted?.id
+    status = metadata.status
+    finalized = metadata.finalized
+  }
+
+  /// 本轮登记了自己的任务号。
+  mutating func claim(_ requestID: String, source: AudioSource) { jobs[source] = Self.primary(requestID) }
+
+  /// 写失败前核对。状态在本轮里会变，只有别处已经做完才算换了单。
+  /// `source`：等结果时只核自己那一路，另一路由它自己核。
+  func stillOwns(_ metadata: MeetingMetadata, only source: AudioSource? = nil) -> Bool {
+    isSameTask(metadata, only: source) && (metadata.status != .completed || status == .completed)
+  }
+
+  func isSameTask(_ metadata: MeetingMetadata, only source: AudioSource? = nil) -> Bool {
+    let current = Self.jobs(metadata)
+    return run == PostMeetingRecoveryRun(metadata) && admission == metadata.cloudRerunAdmitted?.id
+      && (source.map { jobs[$0] == current[$0] } ?? (jobs == current))
+  }
+
+  /// 日语、韩语会议比主稿那一段。
+  private static func primary(_ id: String) -> String { BatchCompositeJobID.parse(id)?.primary ?? id }
+  private static func jobs(_ metadata: MeetingMetadata) -> [AudioSource: String] {
+    Dictionary(metadata.postMeetingRecoveryJobs.map { ($0.source, primary($0.requestID)) }, uniquingKeysWith: { first, _ in first })
+  }
+}
+
 /// Snapshot carried by a recovery action from display to admission.
 public struct PostMeetingRecoveryBinding: Equatable, Sendable {
   public enum Action: Equatable, Sendable {
@@ -90,11 +128,14 @@ public struct PostMeetingRecoveryBinding: Equatable, Sendable {
   public let jobs: [PostMeetingRecoveryJob]
   let run: PostMeetingRecoveryRun
   private let cloudRerunAdmissionID: UUID?
+  /// 确认到开工之间，同一个号可能在别处又交过一次，所以模型和时间也要比。
+  private let pending: [PostMeetingPendingSubmission]?
 
   public init?(metadata: MeetingMetadata) {
     guard !metadata.finalized, metadata.status != .recording else { return nil }
     run = PostMeetingRecoveryRun(metadata)
     cloudRerunAdmissionID = metadata.cloudRerunAdmitted?.id
+    pending = metadata.postMeetingPendingSubmissions
     if cloudRerunAdmissionID != nil {
       // Any request IDs still on disk belong to the preceding run.
       jobs = []
@@ -172,10 +213,11 @@ public struct MeetingRecord: Sendable {
 public struct MeetingTranscriptSnapshot: Sendable {
   package var localSuggestions: SpeakerSuggestionsSidecar?
   package var localNamesUnavailable = false
-  /// 发给模型的说话人，和原文不同的才有：匿名编号，和属于「我」的句子。
-  package var modelLabelsByLine: [String: String] = [:]
-  /// 库里找得到依据、可以当「我」发出去的句子。和上面分开算，出站时拿来核对。
-  var recordedLinesOfMe: Set<String> = []
+  /// 发给模型时每句话算谁说的，和它的摘要。
+  package var modelAttribution: ModelAttribution
+  /// 昵称库里的原始记录，出站时拿来核对上面那份。
+  var speakerRecords = SpeakerRecords()
+  /// 会中写下的原编号对应的昵称。纪要和会后问答用 `speakerNames`。
   package var referenceNames: [String: String] = [:]
   /// 用户点过「这是我」的编号。自动写上的「我」不在里面。
   package var selfLabels: Set<String> = []
@@ -183,7 +225,19 @@ public struct MeetingTranscriptSnapshot: Sendable {
   package var selfQuestion: String?
   /// 编号到从名册选的人。
   package var pickedLabels: [String: UUID] = [:]
+  /// 本稿有过逐句手改的原编号。含撤销记录，不含自动署名和别号指入。
+  package var correctedSpeakerLabels: Set<String> = []
   package var recognizedSpeakers: [String: [RecognizedSpeaker]] = [:]
+  /// 手改过的句子各段归谁，键是原行键。没有的整句跟随原编号。各出口都从这里读，不从排好的文字反推。
+  package var speakerAttributions: [String: LineAttribution] = [:]
+  /// 存着局部更正、但对不上原话的句子。这些句子按整句归属显示，记录留在库里不动。
+  package var unusableSpanLines: Set<String> = []
+  /// 其中整句都找不到的，一共几处。
+  package var unmatchedSpanCount = 0
+  /// 换过别的稿又换回来，还没告诉过用户。
+  package var needsSpanReview = false
+  /// 打开编辑时留着，写入时原样交回去核对。
+  package var handEdits: SpeakerHandEdits?
   /// 目录里有本机转写或会中分人的文件。来源记录丢了时，说不清正文是不是云端稿。
   fileprivate var hasLocalTraces = false
   public var metadata: MeetingMetadata
@@ -194,6 +248,7 @@ public struct MeetingTranscriptSnapshot: Sendable {
     self.metadata = metadata
     self.transcript = transcript
     self.transcriptFingerprint = transcriptFingerprint
+    modelAttribution = .init(fingerprint: transcriptFingerprint)
   }
 
   public var verifiedSource: VerifiedTranscriptSource {
@@ -282,6 +337,7 @@ extension MinutesInputFreshness {
     switch self {
     case .stale: return "这份纪要依据旧版转写。"
     case .possiblyStale: return "这份纪要可能依据旧版转写。"
+    case .speakersChanged: return "有些话改了发言人，这份纪要没跟着变。"
     case .current, .unmarked: return nil
     }
   }
@@ -297,23 +353,34 @@ package struct MinutesLinesSnapshot: Equatable, Sendable {
   fileprivate var isEmpty: Bool { displayedChinese == nil && english == nil && onePager == nil }
 }
 
+/// 各份纪要的发言人怎么判断。没有纪要、转写换过的是 nil。
+package struct MinutesSpeakersSnapshot: Sendable {
+  package let displayedChinese: MinutesSpeakers?
+  package let english: MinutesSpeakers?
+  package let onePager: MinutesSpeakers?
+  let exportedChinese: MinutesSpeakers?
+}
+
 public struct MeetingDetailSnapshot: Sendable {
+  package var noteImages: [NoteImage] = []
   public private(set) var artifacts: MeetingArtifacts
   public var transcript: MeetingTranscriptSnapshot {
     didSet {
       let (old, new) = (oldValue.metadata, transcript.metadata)
       if old.excludedRanges != new.excludedRanges || old.excludedSpeakers != new.excludedSpeakers
         || oldValue.transcriptFingerprint != transcript.transcriptFingerprint
-        || oldValue.modelLabelsByLine != transcript.modelLabelsByLine
+        || oldValue.modelAttribution != transcript.modelAttribution
       {
         excludedLines = currentExcludedLines()
         selfLines = currentSelfLines()
       }
+      if oldValue.modelAttribution != transcript.modelAttribution { followSpeakers() }
     }
   }
   public var minutesFreshness: MinutesFreshnessSnapshot
   private let minutesExclusions: MinutesLinesSnapshot
   private let minutesSelfLines: MinutesLinesSnapshot
+  private let minutesSpeakers: MinutesSpeakersSnapshot
   /// 现在排除的是哪几句。没有一份纪要要比时不算。
   private var excludedLines: String?
   /// 现在当「我」发的是哪几句，同上。
@@ -324,13 +391,15 @@ public struct MeetingDetailSnapshot: Sendable {
   init(
     artifacts: MeetingArtifacts, transcript: MeetingTranscriptSnapshot,
     minutesFreshness: MinutesFreshnessSnapshot, minutesExclusions: MinutesLinesSnapshot,
-    minutesSelfLines: MinutesLinesSnapshot, speakersExcludedBefore: Int
+    minutesSelfLines: MinutesLinesSnapshot, minutesSpeakers: MinutesSpeakersSnapshot,
+    speakersExcludedBefore: Int
   ) {
     self.artifacts = artifacts
     self.transcript = transcript
     self.minutesFreshness = minutesFreshness
     self.minutesExclusions = minutesExclusions
     self.minutesSelfLines = minutesSelfLines
+    self.minutesSpeakers = minutesSpeakers
     self.speakersExcludedBefore = speakersExcludedBefore
     excludedLines = currentExcludedLines()
     selfLines = currentSelfLines()
@@ -348,6 +417,11 @@ public struct MeetingDetailSnapshot: Sendable {
   /// 会后存进一条补充记录时只换这一样，别的都不重读。
   package mutating func replaceNotes(_ notes: String?) { artifacts.notes = notes }
 
+  /// 这份纪要里编号对应的本机名字。要提示的那些由调用方留着编号。
+  package func speakerNames(in minutes: KeyPath<MinutesSpeakersSnapshot, MinutesSpeakers?>) -> [String: String] {
+    transcript.speakerNames(attribution: minutesSpeakers[keyPath: minutes]?.recorded)
+  }
+
   /// 这份纪要写好以后，排除的句子变了。
   package func exclusionsChanged(since minutes: KeyPath<MinutesLinesSnapshot, String?>) -> Bool {
     guard let used = minutesExclusions[keyPath: minutes], let excludedLines else { return false }
@@ -364,6 +438,22 @@ public struct MeetingDetailSnapshot: Sendable {
   package var needsSelfMarked: Bool {
     transcript.metadata.distrustsLiveOwnership && transcript.verifiedSource == .localOffline
       && !transcript.localNamesUnavailable && ExclusionPolicy.none.selfLines(in: transcript).isEmpty
+  }
+
+  /// 页面开着时改了发言人，各份纪要还跟不跟得上。
+  private mutating func followSpeakers() {
+    func follow(
+      _ freshness: WritableKeyPath<MinutesFreshnessSnapshot, MinutesInputFreshness>,
+      _ speakers: KeyPath<MinutesSpeakersSnapshot, MinutesSpeakers?>
+    ) {
+      if let speakers = minutesSpeakers[keyPath: speakers] {
+        minutesFreshness[keyPath: freshness] = speakers.freshness(in: transcript)
+      }
+    }
+    follow(\.displayedChinese, \.displayedChinese)
+    follow(\.english, \.english)
+    follow(\.onePager, \.onePager)
+    follow(\.exportedChinese, \.exportedChinese)
   }
 
   private func currentSelfLines() -> String? {
@@ -387,6 +477,8 @@ private final class MeetingStoreRootState: @unchecked Sendable {
   let metadataLock = NSRecursiveLock()
   // Each reader releases its own token.
   var audioReaders: [UUID: Set<UUID>] = [:]
+  let imageReads = NoteVision.Reads()
+  let summaries = SummaryFlights()
 }
 
 package final class MeetingAudioReadLease: Sendable {
@@ -420,6 +512,8 @@ private final class MeetingStoreMetadataLockRegistry: @unchecked Sendable {
 
 public final class MeetingStore: @unchecked Sendable {
   public let rootDirectory: URL
+  var summaryFlights: SummaryFlights { rootState.summaries }
+  var imageReads: NoteVision.Reads { rootState.imageReads }
 
   private let fileManager: FileManager
   private let rootState: MeetingStoreRootState
@@ -851,13 +945,38 @@ public final class MeetingStore: @unchecked Sendable {
       .max()
   }
 
+  private enum DeletionError: Error { case identityChanged }
+
   /// 整场删除(拍板 T6「支持整会删除」;T15 的废弃动作用它收尾)。
   /// **不可逆**:调用方必须先向用户确认。
-  public func deleteMeeting(at paths: MeetingPaths, lastKnownCopyOf id: UUID? = nil) throws {
+  /// 已知目标传 expectedID，只有核对相符且实际移除才正常返回。最后副本只决定附属清理。
+  public func deleteMeeting(at paths: MeetingPaths, expectedID: UUID? = nil, lastKnownCopyOf id: UUID? = nil) throws {
     try synchronized {
-      guard fileManager.fileExists(atPath: paths.directory.path) else { return }
+      guard fileManager.fileExists(atPath: paths.directory.path) else {
+        if expectedID != nil || id != nil { throw CocoaError(.fileNoSuchFile) }
+        return
+      }
       try requireSingleMeeting(at: paths)
-      let confirmedID = id.flatMap { (try? read(from: paths).id) == $0 ? $0 : nil }
+      let confirmedID: UUID?
+      if let expected = expectedID ?? id {
+        let actual: UUID?
+        do {
+          actual = try read(from: paths).id
+        } catch is DecodingError where expectedID == nil {
+          // 旧清理入口允许移除坏元数据目录。能单读出另一场的编号时仍要挡住。
+          struct Owner: Decodable { let id: UUID }
+          let data = try Data(contentsOf: paths.metadata)
+          if let owner = try? JSONDecoder().decode(Owner.self, from: data), owner.id != expected {
+            throw DeletionError.identityChanged
+          }
+          actual = nil
+        }
+        if let actual, actual != expected { throw DeletionError.identityChanged }
+        confirmedID = actual == id ? actual : nil
+      } else {
+        confirmedID = nil
+      }
+      imageReads.invalidate(paths)
       try fileManager.removeItem(at: paths.directory)
       if let confirmedID {
         try? removeLocalNames(for: confirmedID)
@@ -923,8 +1042,17 @@ public final class MeetingStore: @unchecked Sendable {
     try synchronized {
       let data = try Self.encode(metadata)
       // 内容没变就不写：修改时间变新，同步时会盖掉另一台电脑真正改过的那份。
-      guard (try? Data(contentsOf: paths.metadata)) != data else { return }
+      guard (try? Data(contentsOf: paths.metadata)) != data else {
+        PostMeetingRunClaim.writing?.wrote(metadata)
+        return
+      }
+      if imageReads.hasReaders, let old = try? read(from: paths),
+        old.id != metadata.id || old.finalized != metadata.finalized
+          || old.transcriptSource != metadata.transcriptSource {
+        imageReads.invalidate(paths)
+      }
       try data.write(to: paths.metadata, options: .atomic)
+      PostMeetingRunClaim.writing?.wrote(metadata)
     }
   }
 
@@ -977,40 +1105,43 @@ public final class MeetingStore: @unchecked Sendable {
   public func minutesInputFreshness(for artifact: MinutesArtifact, at paths: MeetingPaths) throws
     -> MinutesInputFreshness
   {
-    try minutesInput(for: artifact, at: paths).freshness
+    try synchronized { try minutesInput(for: artifact, transcript: readNamedTranscript(at: paths), at: paths).freshness }
   }
 
-  /// 后两样只在这份纪要依据的就是当前转写时给出。
-  private func minutesInput(for artifact: MinutesArtifact, at paths: MeetingPaths) throws
-    -> (freshness: MinutesInputFreshness, excludedLines: String?, selfLines: String?)
-  {
-    try synchronized {
-      let metadata = try read(from: paths)
-      guard let transcript = try? Data(contentsOf: paths.transcript), !transcript.isEmpty else {
-        return (.unmarked, nil, nil)
-      }
-      let minutes: (url: URL, data: Data)?
-      switch artifact {
-      case .chinese: minutes = formalMinutes(paths.minutes, at: paths)
-      case .chineseFull: minutes = formalMinutes(paths.minutesFull, at: paths)
-      case .english: minutes = formalMinutes(paths.minutesEnglish, at: paths)
-      case .displayedChinese:
+  /// 一份纪要和现在的稿子对得上哪些。哪些话被排除、哪些是「我」，只在它依据的就是当前转写时给出。
+  struct MinutesInput {
+    var freshness = MinutesInputFreshness.unmarked
+    var excludedLines: String?
+    var selfLines: String?
+    var speakers: MinutesSpeakers?
+  }
+
+  func minutesInput(
+    for artifact: MinutesArtifact, transcript: MeetingTranscriptSnapshot, at paths: MeetingPaths
+  ) -> MinutesInput {
+    guard let data = try? Data(contentsOf: paths.transcript), !data.isEmpty,
+      transcript.transcriptFingerprint == MinutesFingerprint.hex(of: data)
+    else { return .init() }
+    let minutes: (url: URL, data: Data)?
+    switch artifact {
+    case .chinese: minutes = formalMinutes(paths.minutes, at: paths)
+    case .chineseFull: minutes = formalMinutes(paths.minutesFull, at: paths)
+    case .english: minutes = formalMinutes(paths.minutesEnglish, at: paths)
+    case .displayedChinese:
+      minutes = formalMinutes(paths.minutesFull, at: paths) ?? formalMinutes(paths.minutes, at: paths)
+    case .exportedChinese:
+      minutes = MeetingPackageExporter.activeChineseMinutes(at: paths, fileManager: fileManager)
+    case .onePager:
+      if let data = try? Data(contentsOf: paths.minutesStructured),
+        (try? StructuredArtifactCodec.decode(MeetingMinutesDocument.self, from: data)) != nil
+      {
+        minutes = (paths.minutesStructured, data)
+      } else {
         minutes = formalMinutes(paths.minutesFull, at: paths) ?? formalMinutes(paths.minutes, at: paths)
-      case .exportedChinese:
-        minutes = MeetingPackageExporter.activeChineseMinutes(at: paths, fileManager: fileManager)
-      case .onePager:
-        if let data = try? Data(contentsOf: paths.minutesStructured),
-          (try? StructuredArtifactCodec.decode(MeetingMinutesDocument.self, from: data)) != nil
-        {
-          minutes = (paths.minutesStructured, data)
-        } else {
-          minutes = formalMinutes(paths.minutesFull, at: paths) ?? formalMinutes(paths.minutes, at: paths)
-        }
       }
-      guard let minutes else { return (.unmarked, nil, nil) }
-      return minutesInput(
-        of: minutes, transcriptFingerprint: MinutesFingerprint.hex(of: transcript), metadata: metadata, at: paths)
     }
+    guard let minutes else { return .init() }
+    return minutesInput(of: minutes, transcript: transcript, at: paths)
   }
 
   /// 一份正式纪要。空的、会中速记拼的占位稿都不算。
@@ -1025,18 +1156,25 @@ public final class MeetingStore: @unchecked Sendable {
 
   /// 核对的就是传进来的这份内容，不再另开文件。
   func minutesInput(
-    of minutes: (url: URL, data: Data), transcriptFingerprint: String, metadata: MeetingMetadata,
-    at paths: MeetingPaths
-  ) -> (freshness: MinutesInputFreshness, excludedLines: String?, selfLines: String?) {
-    if let fingerprint = metadata.minutesInputFingerprints?[minutes.url.lastPathComponent],
-      fingerprint.artifact == MinutesFingerprint.hex(of: minutes.data)
+    of minutes: (url: URL, data: Data), transcript: MeetingTranscriptSnapshot, at paths: MeetingPaths
+  ) -> MinutesInput {
+    guard let current = transcript.transcriptFingerprint else { return .init() }
+    if let input = transcript.metadata.minutesInputFingerprints?[minutes.url.lastPathComponent],
+      input.artifact == MinutesFingerprint.hex(of: minutes.data)
     {
-      return fingerprint.transcript == transcriptFingerprint
-        ? (.current, fingerprint.excludedLines, fingerprint.selfLines) : (.stale, nil, nil)
+      guard input.transcript == current else { return .init(freshness: .stale) }
+      let speakers = MinutesSpeakers(otherwise: .current, recorded: input.attribution)
+      return .init(
+        freshness: speakers.freshness(in: transcript),
+        excludedLines: input.excludedLines, selfLines: input.selfLines, speakers: speakers)
     }
-    return TranscriptHistoryWriter.hasReplacedTranscript(
-      at: paths, transcriptFingerprint: transcriptFingerprint, requirePreviousTranscript: true)
-      ? (.possiblyStale, nil, nil) : (.unmarked, nil, nil)
+    if TranscriptHistoryWriter.hasReplacedTranscript(
+      at: paths, transcriptFingerprint: current, requirePreviousTranscript: true)
+    {
+      return .init(freshness: .possiblyStale)
+    }
+    let speakers = MinutesSpeakers(otherwise: .unmarked)
+    return .init(freshness: speakers.freshness(in: transcript), speakers: speakers)
   }
 
   /// 会中问答可引用的往期纪要(local-voiceprint-naming 票 01):`minutes.md` 带「未注入署名」标记,
@@ -1061,26 +1199,30 @@ public final class MeetingStore: @unchecked Sendable {
   public func readDetailSnapshot(at paths: MeetingPaths) throws -> MeetingDetailSnapshot {
     try synchronized {
       let transcript = try readNamedTranscript(at: paths)
-      func input(_ artifact: MinutesArtifact)
-        -> (freshness: MinutesInputFreshness, excludedLines: String?, selfLines: String?)
-      {
-        (try? minutesInput(for: artifact, at: paths)) ?? (.unmarked, nil, nil)
+      func input(_ artifact: MinutesArtifact) -> MinutesInput {
+        minutesInput(for: artifact, transcript: transcript, at: paths)
       }
       let (chinese, english, onePager) = (input(.displayedChinese), input(.english), input(.onePager))
-      return MeetingDetailSnapshot(
+      let exported = input(.exportedChinese)
+      var detail = MeetingDetailSnapshot(
         artifacts: MeetingArtifacts.read(from: paths, fileManager: fileManager),
         transcript: transcript,
         minutesFreshness: MinutesFreshnessSnapshot(
           displayedChinese: chinese.freshness, english: english.freshness,
-          onePager: onePager.freshness, exportedChinese: input(.exportedChinese).freshness),
+          onePager: onePager.freshness, exportedChinese: exported.freshness),
         minutesExclusions: MinutesLinesSnapshot(
           displayedChinese: chinese.excludedLines, english: english.excludedLines,
           onePager: onePager.excludedLines),
         minutesSelfLines: MinutesLinesSnapshot(
           displayedChinese: chinese.selfLines, english: english.selfLines, onePager: onePager.selfLines),
+        minutesSpeakers: MinutesSpeakersSnapshot(
+          displayedChinese: chinese.speakers, english: english.speakers,
+          onePager: onePager.speakers, exportedChinese: exported.speakers),
         speakersExcludedBefore: transcript.transcriptFingerprint.map {
           TranscriptHistoryWriter.speakersExcludedBeforeReplacement(at: paths, current: $0)
         } ?? 0)
+      detail.noteImages = noteImages(at: paths, meetingID: transcript.metadata.id)
+      return detail
     }
   }
 
@@ -1264,8 +1406,24 @@ public final class MeetingStore: @unchecked Sendable {
       let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
       guard !key.isEmpty else { return }
       let value = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      $0.setCorrection(
-        value.isEmpty ? .cleared : (selectedLabel ? .label(value) : .text(value)), for: key, person: person)
+      var correction: LocalSpeakerNames.Correction =
+        value.isEmpty ? .cleared : (selectedLabel ? .label(value) : .text(value))
+      if $0.mixedLines.contains(key) || (selectedLabel && !value.isEmpty) {
+        let raw = try readTranscriptSnapshot(at: paths)
+        let lines = TranscriptSpeakerNaming.rows(in: raw.transcript ?? "").compactMap { row -> TranscriptSpeechLine? in
+          if case .speech(let line) = row { return line }
+          return nil
+        }
+        if let line = lines.first(where: { $0.overrideKey == key }) {
+          $0.dropUnusableSpans(of: line)
+          if correction == .label(line.originalSpeaker) {
+            let now = $0.correction(
+              for: line, legacy: raw.metadata.speakerOverrides ?? [:], labels: Set(lines.map(\.originalSpeaker)))
+            correction = $0.correctionToOriginal(of: line, from: now)
+          }
+        }
+      }
+      $0.setCorrection(correction, for: key, person: person)
     }
   }
 
@@ -1440,8 +1598,12 @@ public final class MeetingStore: @unchecked Sendable {
   }
 
   @discardableResult
-  public func clearPostMeetingDiagnostics(at paths: MeetingPaths) throws -> MeetingMetadata {
+  public func clearPostMeetingDiagnostics(
+    at paths: MeetingPaths, expecting run: PostMeetingRecoveryRun? = nil
+  ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
+      if let run, PostMeetingRecoveryRun($0) != run { throw PostMeetingRecoveryError.superseded }
+      try Self.requireCompositionRestartAllowed($0, admission: nil)
       guard !$0.hasCloudRunAwaitingFirstRequest,
         PostMeetingRecoveryBinding(metadata: $0)?.action != .resubmit
       else { return }
@@ -1449,14 +1611,28 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
+  /// 散会清诊断和延后开工都要在锁内检查。旧的收费确认不能代替本次手动准入。
+  private static func requireCompositionRestartAllowed(_ metadata: MeetingMetadata, admission: UUID?) throws {
+    guard metadata.postMeetingStageHistory?.contains(where: { $0.stage == "compositionStopped" }) == true
+    else { return }
+    guard let admission, metadata.cloudRerunAdmitted?.id == admission
+    else { throw PostMeetingRecoveryError.superseded }
+  }
+
   /// Persist the new admission while the preceding run still owns its metadata and output files.
   func admitCloudRerun(
-    at paths: MeetingPaths, expecting binding: PostMeetingRecoveryBinding? = nil, intent: String? = nil
+    at paths: MeetingPaths, expecting binding: PostMeetingRecoveryBinding? = nil, intent: String? = nil,
+    approval: CloudTranscriptionApproval? = nil
   ) throws -> UUID? {
     try synchronized {
       var metadata = try read(from: paths)
+      try approval?.requireOriginal(in: metadata)
       try Self.requireRecoveryBinding(binding, in: metadata)
       guard !metadata.finalized else { throw MeetingStoreError.finalized }
+      // 导入链式重转不能替已经终止的合成领新准入。无编号继续仍须在开工锁内复核。
+      if approval == nil && binding == nil {
+        try Self.requireCompositionRestartAllowed(metadata, admission: nil)
+      }
       // D3 already has durable protection. This attempt does not own that protection.
       guard !metadata.hasCloudRunAwaitingFirstRequest,
         PostMeetingRecoveryBinding(metadata: metadata)?.action != .resubmit
@@ -1469,19 +1645,23 @@ public final class MeetingStore: @unchecked Sendable {
   }
 
   /// After the new generation begins, the pipeline owns settlement.
+  ///
+  /// Returns false when the claim is no longer on disk.
+  @discardableResult
   func settleCloudRerunAdmission(
     _ claim: UUID, at paths: MeetingPaths,
     failure: (reason: String, cause: PostMeetingFailureCause?)? = nil
-  ) throws {
+  ) throws -> Bool {
     try synchronized {
       var metadata = try read(from: paths)
-      guard metadata.cloudRerunAdmitted?.id == claim else { return }
+      guard metadata.cloudRerunAdmitted?.id == claim else { return false }
       metadata.cloudRerunAdmitted = nil
       // A preceding run with recorded jobs still owns the persisted result and diagnostics.
       if let failure, metadata.postMeetingRecoveryJobs.isEmpty {
         Self.markPostMeetingFailed(&metadata, reason: failure.reason, cause: failure.cause, at: Date())
       }
       try write(metadata, to: paths)
+      return true
     }
   }
 
@@ -1492,30 +1672,115 @@ public final class MeetingStore: @unchecked Sendable {
     replacingRecovery binding: PostMeetingRecoveryBinding? = nil, cloudRerunAdmission: UUID? = nil,
     keepingRequestIDs: [AudioSource: String] = [:]
   ) throws -> MeetingMetadata {
-    try mutateMetadata(at: paths) {
-      guard !$0.finalized else {
-        throw MeetingStoreError.finalized
+    try beginPostMeetingProcessing(
+      at: paths, startingCloudTranscription: startingCloudTranscription, runIntent: runIntent, language: language,
+      replacingRecovery: binding, cloudRerunAdmission: cloudRerunAdmission,
+      keepingRequestIDs: keepingRequestIDs, approval: nil)
+  }
+
+  func beginPostMeetingProcessing(
+    at paths: MeetingPaths, startingCloudTranscription: Bool,
+    runIntent: String?, language: BatchLanguageDecision?,
+    replacingRecovery binding: PostMeetingRecoveryBinding?, cloudRerunAdmission: UUID?,
+    keepingRequestIDs: [AudioSource: String], approval: CloudTranscriptionApproval?,
+    confirmationSource: CloudConfirmation.Source? = nil, requiresNoCloudJob: Bool = false,
+    service: String? = nil, claim: PostMeetingRunClaim? = nil, probe: PostMeetingRunClaim? = nil
+  ) throws -> MeetingMetadata {
+    try synchronized {
+      var file = CloudConfirmation.File.undecidable
+      var kept: [PostMeetingPendingSubmission] = []
+      var submittedService: String?
+      var origin = approval == nil ? confirmationSource : .manual
+      var decision = language
+      // 开工前只列这一次目录：判断能不能开工和本轮的基准用同一份，判完才到的副本不会被收进基准。
+      let copies = SyncConflict.copies(at: paths)
+      let started = try rewrite(at: paths) {
+        guard !$0.finalized else {
+          throw MeetingStoreError.finalized
+        }
+        try Self.requireRecoveryBinding(binding, in: $0)
+        // 散会新任务碰到同步来的原单，不能清掉它另建一单。
+        if requiresNoCloudJob, !isFirstStop($0, at: paths) { throw PostMeetingRecoveryError.superseded }
+        // 散会新单也是自动的：六类冲突副本有任意一份，或目录列不出来，都不收费。
+        if requiresNoCloudJob, copies?.isEmpty != true { throw PostMeetingRecoveryError.superseded }
+        if let cloudRerunAdmission, $0.cloudRerunAdmitted?.id != cloudRerunAdmission {
+          throw PostMeetingRecoveryError.superseded
+        }
+        let admitted = $0.cloudRerunAdmitted
+        let current = $0
+        // 批准算谁的按写盘前的任务判，只扣除本次自己的准入。
+        var previous = $0
+        if cloudRerunAdmission != nil { previous.cloudRerunAdmitted = nil }
+        file = CloudConfirmation.file(for: previous, at: paths)
+        // 第 4 行优先于批准和本次确认（转写方式票 22）。别处已准入的是另一单，留下的旧记录不作数。
+        if let binding, admitted == nil,
+          hasDisputedRecord($0, copies: copies, at: paths) || $0.hasPendingSubmissionWithReceipt
+            || (approval == nil && $0.hasUnknownPostMeetingStage)
+            || probe.map({ !isUnchanged(since: $0, current, copies: copies, at: paths) }) == true
+        {
+          awaitConfirmation(at: paths, for: binding)
+          throw CloudConfirmationRequired()
+        }
+        var continuingAdmission = false
+        let recorded = CloudConfirmation.current(for: $0, copies: copies, at: paths)
+        submittedService = recorded?.service
+        if let approval {
+          // 在清旧代次之前，以提交要用的语种和锁内的原单核对。
+          try approval.requireOriginal(in: previous)
+          guard let language else { throw PostMeetingRecoveryError.superseded }
+          try approval.requireUpload(language: language)
+          if binding == nil {
+            let source = try transcriptSnapshot(at: paths, metadata: previous).verifiedSource
+            guard approval.action == .forSource(source) else { throw PostMeetingRecoveryError.superseded }
+          } else if case let .recovery(confirmed) = approval.action {
+            // 交接前退出留下的准入仍属原绑定。只认本次确认，不把旧准入当成新申请。
+            continuingAdmission = cloudRerunAdmission == nil && admitted != nil
+              && confirmed == binding && confirmed.action == .resubmit && confirmed.jobs.isEmpty
+              && $0.postMeetingMicrophoneRequestID == nil && $0.postMeetingSystemRequestID == nil
+          }
+        } else if let binding, confirmationSource != nil {
+          // 解析配置、查原单期间可能有同步。用开始这次提交的同一份元数据再验，不能拿新速记改写原决定。
+          guard let language, let record = recorded, record.allows(language),
+            // 「查无」只对提交时那个服务和应用算数。证明不了是同一个，就不补交。
+            !$0.hasUncertainPostMeetingSubmission || (service != nil && record.service == service)
+          else {
+            awaitConfirmation(at: paths, for: binding)
+            throw CloudConfirmationRequired()
+          }
+          origin = record.source
+          decision = record.decision
+        }
+        if startingCloudTranscription && !continuingAdmission {
+          try Self.requireCompositionRestartAllowed($0, admission: approval == nil ? nil : cloudRerunAdmission)
+        }
+        kept = ($0.postMeetingPendingSubmissions ?? []).filter { keepingRequestIDs[$0.source] == $0.requestID }
+        $0.clearPostMeetingDiagnostics()
+        // 待核带着原模型和日语会议各段的号，留到新的提交登记。停在上传途中再重启，还要按它先查。
+        $0.postMeetingPendingSubmissions = kept.isEmpty ? nil : kept
+        // 沿用的任务号和清理同一笔写回：停在合成、上传之前退出也不丢，下次仍用它。
+        $0.postMeetingMicrophoneRequestID = keepingRequestIDs[.me]
+        $0.postMeetingSystemRequestID = keepingRequestIDs[.others]
+        let highestGeneration = max(
+          $0.postMeetingRunGeneration ?? 0,
+          ($0.postMeetingRemoteObjects ?? []).compactMap(\.runGeneration).max() ?? 0
+        )
+        $0.cloudRerunAdmitted = nil
+        $0.postMeetingRunGeneration = highestGeneration + 1
+        $0.postMeetingRunIntent = admitted == nil ? runIntent : admitted?.intent
+        if let decision { $0.batchLanguageDecision = decision }
+        $0.status = .processing
+        // 云端管线用首条阶段接替准入标记，与新代次一起落盘。
+        if startingCloudTranscription { $0.appendPostMeetingStage("processingStarted") }
       }
-      try Self.requireRecoveryBinding(binding, in: $0)
-      if let cloudRerunAdmission, $0.cloudRerunAdmitted?.id != cloudRerunAdmission {
-        throw PostMeetingRecoveryError.superseded
+      let record = origin.flatMap { origin in
+        decision.flatMap {
+          CloudConfirmation(
+            started, at: paths, source: origin, decision: $0, service: kept.isEmpty ? nil : submittedService)
+        }
       }
-      let admitted = $0.cloudRerunAdmitted
-      $0.clearPostMeetingDiagnostics()
-      // 沿用的任务号和清理同一笔写回：停在合成、上传之前退出也不丢，下次仍用它。
-      $0.postMeetingMicrophoneRequestID = keepingRequestIDs[.me]
-      $0.postMeetingSystemRequestID = keepingRequestIDs[.others]
-      let highestGeneration = max(
-        $0.postMeetingRunGeneration ?? 0,
-        ($0.postMeetingRemoteObjects ?? []).compactMap(\.runGeneration).max() ?? 0
-      )
-      $0.cloudRerunAdmitted = nil
-      $0.postMeetingRunGeneration = highestGeneration + 1
-      $0.postMeetingRunIntent = admitted == nil ? runIntent : admitted?.intent
-      if let language { $0.batchLanguageDecision = language }
-      $0.status = .processing
-      // 云端管线用首条阶段接替准入标记，与新代次一起落盘。
-      if startingCloudTranscription { $0.appendPostMeetingStage("processingStarted") }
+      let saved = CloudConfirmation.replace(file, with: record, at: paths)
+      if let claim { try beginRun(claim, started, approval: saved, copies: copies, since: probe, at: paths) }
+      return started
     }
   }
 
@@ -1572,12 +1837,17 @@ public final class MeetingStore: @unchecked Sendable {
   public func recordPostMeetingRequestID(
     _ requestID: String,
     source: AudioSource,
-    at paths: MeetingPaths
+    at paths: MeetingPaths,
+    ifCurrentRun run: PostMeetingRecoveryRun? = nil,
+    replacing current: String? = nil
   ) throws -> MeetingMetadata {
-    try mutateMetadata(at: paths) {
+    try updateCloudJob(at: paths) {
       guard !$0.finalized else {
         throw MeetingStoreError.finalized
       }
+      try Self.requireCurrentJob(current, source: source, run: run, in: $0)
+      // 换成新号以后，旧号的待核已经不说明这一路。
+      if !$0.isCurrentJob(requestID, source: source) { Self.removePendingSubmission(for: source, in: &$0) }
       switch source {
       case .me:
         $0.postMeetingMicrophoneRequestID = requestID
@@ -1595,12 +1865,15 @@ public final class MeetingStore: @unchecked Sendable {
     requestID: String,
     source: AudioSource,
     submittedAt: Date = Date(),
-    at paths: MeetingPaths
+    at paths: MeetingPaths,
+    ifCurrentRun run: PostMeetingRecoveryRun? = nil,
+    replacing current: String? = nil
   ) throws -> MeetingMetadata {
-    try mutateMetadata(at: paths) {
+    try updateCloudJob(at: paths) {
       guard !$0.finalized else {
         throw MeetingStoreError.finalized
       }
+      try Self.requireCurrentJob(current, source: source, run: run, in: $0)
       switch source {
       case .me:
         $0.postMeetingMicrophoneRequestID = requestID
@@ -1619,15 +1892,19 @@ public final class MeetingStore: @unchecked Sendable {
 
   /// 票 27:提交请求发出**之前**一笔写入任务身份、「未确认提交」记录与 `submitting` 阶段。
   /// 写不进去就不提交(调用方按提交前失败处理)。此后进程死掉、超时或断线,启动时都按原 ID 去查。
+  /// `service`：这次提交用的服务和应用，记进批准。证明不了时为 nil。
   @discardableResult
   public func recordPostMeetingSubmissionAttempt(
     _ attempt: PostMeetingPendingSubmission,
-    at paths: MeetingPaths
+    at paths: MeetingPaths,
+    ifCurrentRun run: PostMeetingRecoveryRun? = nil,
+    service: String? = nil
   ) throws -> MeetingMetadata {
-    try mutateMetadata(at: paths) {
+    try updateCloudJob(at: paths, service: .some(service)) {
       guard !$0.finalized else {
         throw MeetingStoreError.finalized
       }
+      try Self.requireCurrentJob(attempt.requestID, source: attempt.source, run: run, in: $0)
       switch attempt.source {
       case .me:
         $0.postMeetingMicrophoneRequestID = attempt.requestID
@@ -1645,9 +1922,12 @@ public final class MeetingStore: @unchecked Sendable {
   public func clearPostMeetingSubmissionAttempt(
     source: AudioSource,
     detail: String,
-    at paths: MeetingPaths
+    at paths: MeetingPaths,
+    ifCurrentRun run: PostMeetingRecoveryRun? = nil,
+    requestID: String? = nil
   ) throws -> MeetingMetadata {
-    try mutateMetadata(at: paths) {
+    try updateCloudJob(at: paths) {
+      try Self.requireCurrentJob(requestID, source: source, run: run, in: $0)
       Self.removePendingSubmission(for: source, in: &$0)
       $0.appendPostMeetingStage("submitRejected", detail: detail)
     }
@@ -1683,7 +1963,7 @@ public final class MeetingStore: @unchecked Sendable {
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate
   ) throws -> MeetingMetadata {
-    try mutateMetadata(at: paths) {
+    try updateCloudJob(at: paths) {
       try Self.requireCurrentRecovery(expected, in: $0)
       for item in confirmed {
         switch item.source {
@@ -1712,18 +1992,7 @@ public final class MeetingStore: @unchecked Sendable {
   ) throws -> MeetingMetadata {
     try mutateMetadata(at: paths) {
       try Self.requireCurrentRecovery(expected, in: $0)
-      if let requestID = usage.requestID,
-        $0.cloudUsage.contains(where: { $0.role == .batchASR && $0.requestID == requestID })
-      {
-        return
-      }
-      for _ in 0..<max(1, passes) {
-        var record = CloudUsageRecord(
-          role: usage.role, provider: usage.provider, model: usage.model,
-          audioDurationSeconds: usage.audioDurationSeconds)
-        record.requestID = usage.requestID
-        $0.cloudUsage.append(record)
-      }
+      $0.appendBatchUsageIfAbsent(usage, passes: passes)
     }
   }
 
@@ -1800,10 +2069,13 @@ public final class MeetingStore: @unchecked Sendable {
     _ objects: [StoredObject],
     runGeneration: Int?,
     signedAt: Date = Date(),
-    at paths: MeetingPaths
+    at paths: MeetingPaths,
+    ifCurrentRun run: PostMeetingRecoveryRun? = nil,
+    job: PostMeetingRecoveryJob? = nil
   ) throws -> MeetingMetadata {
     let stamp = Self.ledgerTimestamp(signedAt)
     return try mutateMetadata(at: paths) {
+      if let job { try Self.requireCurrentJob(job.requestID, source: job.source, run: run, in: $0) }
       guard var ledger = $0.postMeetingRemoteObjects else { return }
       for index in ledger.indices {
         let entry = ledger[index]
@@ -2075,6 +2347,32 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
+  /// 预写号只属于本次合成。单清编号仍会成为「待首次提交」，故同笔记录本地终止。
+  func stopUnsubmittedComposition(
+    at paths: MeetingPaths, claim: PostMeetingRunClaim, requestID: String, failure: any Error
+  ) throws {
+    try synchronized {
+      try requireRun(claim, at: paths)
+      let stopped = try writeRun(claim, at: paths) {
+        try mutateMetadata(at: paths) {
+          guard claim.owner?.stillOwns($0) == true, !$0.finalized, $0.status == .processing,
+            $0.cloudRerunAdmitted == nil, $0.postMeetingPendingSubmissions?.isEmpty != false,
+            $0.postMeetingSystemRequestID == requestID, $0.postMeetingMicrophoneRequestID == nil,
+            $0.hasNeverSubmittedPostMeetingJob
+          else { throw PostMeetingRecoveryError.superseded }
+          $0.postMeetingSystemRequestID = nil
+          $0.postMeetingRunIntent = nil
+          $0.appendPostMeetingStage("compositionStopped")
+          Self.markPostMeetingFailed(
+            &$0, reason: failure.localizedDescription,
+            cause: PostMeetingFailureAdvice.classify(failure, step: nil), at: Date())
+        }
+      }
+      // 外层失败处理仍要核对归属。清掉本次预写号也要同步更新本轮自己的身份。
+      claim.didStopComposition(stopped)
+    }
+  }
+
   /// `cause` 跟着它被记下时的那句 `reason` 走:管线带着失败步骤先写一次精确原因,
   /// 协调者随后用同一句 reason 兜底再写时不得把它覆盖成不分步骤的结果。
   @discardableResult
@@ -2123,10 +2421,37 @@ public final class MeetingStore: @unchecked Sendable {
     }
   }
 
+  /// 录制和收尾按开录时的目录写。目录可能已被移走、换成另一场，核对编号和写入在同一把锁里，不符就抛错不写。
+  package func writeIfSameMeeting<T>(_ id: UUID, at paths: MeetingPaths, _ body: () throws -> T) throws -> T {
+    try synchronized {
+      try MeetingIdentity.verify(directory: paths.directory, expected: id)
+      return try body()
+    }
+  }
+
   @discardableResult
   public func mutateMetadata(
     at paths: MeetingPaths,
     _ mutation: (inout MeetingMetadata) throws -> Void
+  ) throws -> MeetingMetadata {
+    try synchronized {
+      var previous: MeetingMetadata?
+      let metadata = try rewrite(at: paths) {
+        previous = $0
+        try mutation(&$0)
+      }
+      if let previous,
+        PostMeetingRecoveryRun(previous) != PostMeetingRecoveryRun(metadata)
+          || (PostMeetingRecoveryBinding(metadata: previous) != nil && PostMeetingRecoveryBinding(metadata: metadata) == nil)
+      {
+        endCloudConfirmation(of: previous, at: paths)
+      }
+      return metadata
+    }
+  }
+
+  private func rewrite(
+    at paths: MeetingPaths, _ mutation: (inout MeetingMetadata) throws -> Void
   ) throws -> MeetingMetadata {
     try synchronized {
       var metadata = try read(from: paths)
@@ -2186,6 +2511,7 @@ public final class MeetingStore: @unchecked Sendable {
     inputExcludedLines: String? = nil,
     inputExclusionRules: String? = nil,
     inputSelfLines: String? = nil,
+    inputAttribution: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
@@ -2199,7 +2525,8 @@ public final class MeetingStore: @unchecked Sendable {
       try recordMinutesInputs(
         content: content, target: paths.minutesEnglish,
         transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
-        exclusionRules: inputExclusionRules, selfLines: inputSelfLines, metadata: metadata, at: paths)
+        exclusionRules: inputExclusionRules, selfLines: inputSelfLines, attribution: inputAttribution,
+        metadata: metadata, at: paths)
       try? fileManager.removeItem(at: partialURL)
     }
   }
@@ -2215,6 +2542,7 @@ public final class MeetingStore: @unchecked Sendable {
     inputExcludedLines: String? = nil,
     inputExclusionRules: String? = nil,
     inputSelfLines: String? = nil,
+    inputAttribution: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
     now: Date = Date()
@@ -2249,7 +2577,8 @@ public final class MeetingStore: @unchecked Sendable {
       try recordMinutesInputs(
         content: content, target: paths.minutes, structuredSidecar: structuredSidecar,
         transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
-        exclusionRules: inputExclusionRules, selfLines: inputSelfLines, metadata: metadata, at: paths)
+        exclusionRules: inputExclusionRules, selfLines: inputSelfLines, attribution: inputAttribution,
+        metadata: metadata, at: paths)
     }
   }
 
@@ -2299,6 +2628,7 @@ public final class MeetingStore: @unchecked Sendable {
     inputExcludedLines: String? = nil,
     inputExclusionRules: String? = nil,
     inputSelfLines: String? = nil,
+    inputAttribution: String? = nil,
     at paths: MeetingPaths,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws {
@@ -2325,14 +2655,15 @@ public final class MeetingStore: @unchecked Sendable {
       try recordMinutesInputs(
         content: content, target: paths.minutes, structuredSidecar: structuredSidecar,
         transcriptFingerprint: inputTranscriptFingerprint, excludedLines: inputExcludedLines,
-        exclusionRules: inputExclusionRules, selfLines: inputSelfLines, metadata: metadata, at: paths)
+        exclusionRules: inputExclusionRules, selfLines: inputSelfLines, attribution: inputAttribution,
+        metadata: metadata, at: paths)
     }
   }
 
   private func recordMinutesInputs(
     content: String, target: URL, structuredSidecar: Data? = nil,
     transcriptFingerprint: String?, excludedLines: String?, exclusionRules: String?, selfLines: String?,
-    metadata: MeetingMetadata, at paths: MeetingPaths
+    attribution: String?, metadata: MeetingMetadata, at paths: MeetingPaths
   ) throws {
     var updated = metadata
     // 写纪要的路径都经过这里：有纪要可看了，上次为什么没成就不再说。
@@ -2343,7 +2674,8 @@ public final class MeetingStore: @unchecked Sendable {
       inputs[url.lastPathComponent] = transcriptFingerprint.map {
         MinutesInputFingerprint(
           transcript: $0, artifact: MinutesFingerprint.hex(of: data), speakerNamesWithheld: true,
-          excludedLines: excludedLines, exclusionRules: exclusionRules, selfLines: selfLines)
+          excludedLines: excludedLines, exclusionRules: exclusionRules, selfLines: selfLines,
+          attribution: attribution)
       }
     }
     record(Data(content.utf8), for: target)
@@ -2487,6 +2819,7 @@ public final class MeetingStore: @unchecked Sendable {
       guard let oldMetadata else { throw CocoaError(.fileReadNoSuchFile) }
       let previous = try history.readRegularIfPresent(paths.transcript)
       let replacement = Data(content.utf8)
+      if previous != replacement { imageReads.invalidate(paths) }
       var publication = source
       publication?.transcriptFingerprint = MinutesFingerprint.hex(of: replacement)
       // 与新稿或新来源一起写入。相同作业重放仍零写入，由本机任务完成时清除。
@@ -2497,10 +2830,14 @@ public final class MeetingStore: @unchecked Sendable {
         // 本机昵称库故障不能阻止正文发布。读取时合并待处理值，下次编辑时完成交接。
         try? bindLiveCorrections(meetingID: metadata.id, fingerprint: fingerprint)
       }
+      func finish() {
+        PostMeetingRunClaim.writing?.published(MinutesFingerprint.hex(of: replacement), metadata.transcriptSource)
+        bindCorrections()
+      }
       if previous == replacement {
         let replayed = publication?.isReplay(of: metadata.transcriptSource) == true
         guard let publication, !replayed || local != nil else {
-          bindCorrections()
+          finish()
           return
         }
         guard try history.readRegularIfPresent(paths.metadata) == oldMetadata,
@@ -2515,7 +2852,7 @@ public final class MeetingStore: @unchecked Sendable {
             transcript: MinutesFingerprint.hex(of: replacement)))
         }
         try write(metadata, to: paths)
-        bindCorrections()
+        finish()
         return
       }
       let suggestions = try history.readRegularIfPresent(paths.speakerSuggestionsSidecar)
@@ -2552,6 +2889,7 @@ public final class MeetingStore: @unchecked Sendable {
         archive: archive, metadataBefore: MinutesFingerprint.hex(of: oldMetadata),
         metadataAfter: MinutesFingerprint.hex(of: updatedMetadata),
         transcript: MinutesFingerprint.hex(of: replacement)))
+      noteReturnedEdits(meetingID: metadata.id, fingerprint: MinutesFingerprint.hex(of: replacement))
       do {
         // Recheck before each replacement. Never follow an output symlink or overwrite a
         // concurrent external edit observed after the archive was prepared.
@@ -2594,7 +2932,7 @@ public final class MeetingStore: @unchecked Sendable {
         }
         throw publicationError
       }
-      bindCorrections()
+      finish()
     }
   }
 
@@ -2607,6 +2945,16 @@ public final class MeetingStore: @unchecked Sendable {
     try publishTranscript(content, source: source, at: candidate.paths, ifCurrentRecovery: candidate)
   }
 
+  /// 停录时盘上可能已同步来原单（转写方式票 22）。它的状态不改；盘上还写着「录制中」、靠任务号还能接续的，
+  /// 写成已中断才接得上。其余照正常停录写，没有任务号的写成已中断会被误说成上次没提交成功。
+  private static func endingStatus(_ status: MeetingStatus, for metadata: MeetingMetadata) -> MeetingStatus {
+    guard metadata.hasPostMeetingTrace else { return status }
+    guard metadata.status == .recording else { return metadata.status }
+    var stopped = metadata
+    stopped.status = .interrupted
+    return PostMeetingRecoveryBinding(metadata: stopped)?.jobs.isEmpty == false ? .interrupted : status
+  }
+
   @discardableResult
   public func updateStatus(
     _ status: MeetingStatus,
@@ -2617,10 +2965,11 @@ public final class MeetingStore: @unchecked Sendable {
     captureInterruptions: [CaptureInterruption]? = nil,
     liveTranscriber: LiveTranscriberRecord? = nil,
     speakerDiarization: SpeakerDiarizationSummary? = nil,
+    keepingOriginalTask: Bool = false,
     for record: MeetingRecord
   ) throws -> MeetingRecord {
     let metadata = try mutateMetadata(at: record.paths) {
-      $0.status = status
+      $0.status = keepingOriginalTask ? Self.endingStatus(status, for: $0) : status
       $0.endedAt = endedAt
       if let captureLossStats {
         $0.captureLossStats = captureLossStats
@@ -2724,6 +3073,17 @@ public final class MeetingStore: @unchecked Sendable {
     if let expected, PostMeetingRecoveryRun(metadata) != expected {
       throw PostMeetingRecoveryError.superseded
     }
+  }
+
+  /// 新一轮云端任务每次写任务身份前，在同一把锁内核对盘上仍是这一单。
+  /// 两台电脑可能各自加到同一个代次，所以还要比任务号。日语、韩语会议比主稿那一段。
+  private static func requireCurrentJob(
+    _ requestID: String?, source: AudioSource, run: PostMeetingRecoveryRun?, in metadata: MeetingMetadata
+  ) throws {
+    guard let run else { return }
+    guard metadata.status != .completed, metadata.cloudRerunAdmitted == nil,
+      run == PostMeetingRecoveryRun(metadata), metadata.isCurrentJob(requestID, source: source)
+    else { throw PostMeetingRecoveryError.superseded }
   }
 
   private static func requireRecoveryBinding(

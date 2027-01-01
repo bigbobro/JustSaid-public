@@ -157,6 +157,9 @@ public final class TodoPageModel: ObservableObject {
   private var establishedInitialSelection = false
   @Published public var selectedID: UUID?
   public var scrollOffset: CGFloat
+  /// 只在从全局查找进入列表、返回原列表时换一份滚动位置。
+  @Published private(set) var findListGeneration = 0
+  var findScrollTarget: UUID?
   @Published public var layer: TodoPageLayer
   @Published public var editor: TodoEditorDraft?
   @Published public var move: TodoQuadrantMove?
@@ -354,6 +357,87 @@ public final class TodoPageModel: ObservableObject {
   public func chooseLayout(_ layout: TodoLayout) {
     guard scope != .done, !isSearching, submitCurrentEditor() else { return }
     self.layout = layout
+  }
+
+  struct FindPlace {
+    let scope: TodoScope
+    let layout: TodoLayout
+    let searchText: String
+    let client: String?
+    let project: String?
+    let recycleBin: Bool
+    let selectedID: UUID?
+    let inspector: Bool
+    let scrollOffset: CGFloat
+  }
+
+  var findPlace: FindPlace {
+    FindPlace(
+      scope: scope, layout: layout, searchText: searchText, client: selectedClient, project: selectedProject,
+      recycleBin: showingRecycleBin, selectedID: selectedID, inspector: inspectorVisible, scrollOffset: scrollOffset)
+  }
+
+  /// 查找不替用户新增待办，也不覆盖未保存或保存失败的草稿。
+  var localFindBlocker: String? {
+    if isCreating { return "请先完成或取消新增待办" }
+    if move != nil || trashConfirmation != nil || sourceChoice != nil || popoverID != nil {
+      return "请先处理待办里的确认"
+    }
+    if let editor {
+      guard let id = editor.itemID, let current = item(id), editor.error == nil,
+        editable(current) == TodoEditable(
+          title: editor.title.trimmingCharacters(in: .whitespacesAndNewlines),
+          note: editor.note.trimmingCharacters(in: .whitespacesAndNewlines),
+          assignee: assignee(from: editor), due: due(from: editor), priority: editor.priority,
+          client: editor.client.nilIfBlank, project: editor.project.nilIfBlank)
+      else { return "请先保存正在编辑的待办" }
+    }
+    return nil
+  }
+
+  /// 由校验过的快照打开，继续共用原来的存储和自动保存路径。
+  func openFindItem(_ item: TodoItem, snapshot: TodoSnapshot) {
+    editor = nil
+    apply(snapshot)
+    showingRecycleBin = false
+    selectedClient = nil
+    selectedProject = nil
+    searchText = ""
+    scope = item.status == .done ? .done : .open
+    if layout != .list { layout = .list }
+    scrollOffset = 0
+    findScrollTarget = item.id
+    findListGeneration &+= 1
+    showDetail(item.id)
+  }
+
+  func openFindSearch(_ query: String) {
+    closeLayer()
+    searchText = query
+    scrollOffset = 0
+    findScrollTarget = nil
+    findListGeneration &+= 1
+  }
+
+  func restoreFindPlace(_ place: FindPlace) {
+    editor = nil
+    editorFocus = nil
+    inspectorVisible = false
+    if layout != place.layout { layout = place.layout }
+    scope = place.scope
+    searchText = place.searchText
+    selectedClient = place.client
+    selectedProject = place.project
+    showingRecycleBin = place.recycleBin
+    layer = place.recycleBin ? .removed : .browse
+    selectedID = place.selectedID
+    scrollOffset = place.scrollOffset
+    findScrollTarget = nil
+    findListGeneration &+= 1
+    // 只恢复呈现，不把出发时那份旧数据写回，期间改过的内容以最新快照为准。
+    if place.inspector, let id = selectedID, let current = item(id), (current.removedAt != nil) == place.recycleBin {
+      showDetail(id)
+    }
   }
 
   public static func sidebarVisibilityKey(for layout: TodoLayout) -> String {

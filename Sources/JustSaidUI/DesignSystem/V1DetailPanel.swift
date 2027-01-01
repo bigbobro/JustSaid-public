@@ -1,8 +1,9 @@
 import SwiftUI
 
-/// 右侧栏外壳：贴边通高的平底，左缘一条细线。标题行钉住，和窗口顶带同高；内容自己滚，
+/// 右侧栏外壳：贴边通高的平底，左缘一条细线。标题行钉住，和工作区首行同高；内容自己滚，
 /// 左右内距也由内容给（`space-md`）。
 struct V1DetailPanel<Accessory: View, Content: View>: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   let title: String
   /// 标题后的条数，如「行动清单 20」。
   var count: Int?
@@ -61,9 +62,9 @@ struct V1DetailPanel<Accessory: View, Content: View>: View {
             .runtimeAccessibilityIdentifier(collapseIdentifier)
         }
       }
-      .frame(height: Tokens.V1.Size.barHeight)
+      .frame(height: topHeight)
       if let subheader {
-        // 52 高的标题行加这一行，分隔线落在 80。
+        // 副标题贴在工作区首行下方，分隔线随两行总高度移动。
         Text(subheader)
           .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
           .lineLimit(1)

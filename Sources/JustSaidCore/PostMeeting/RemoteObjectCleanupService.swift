@@ -100,17 +100,28 @@ struct RemoteObjectCleanupService: Sendable {
   let meetingStore: MeetingStore
   let paths: MeetingPaths
   let expectedRecovery: PostMeetingRecoveryCandidate?
+  /// 普通任务的归属。每次发删除前和记回执时在会议库锁内核，网络等待在锁外。
+  let claim: PostMeetingRunClaim?
 
   init(
     storage: any StorageProvider,
     meetingStore: MeetingStore,
     paths: MeetingPaths,
-    expectedRecovery: PostMeetingRecoveryCandidate? = nil
+    expectedRecovery: PostMeetingRecoveryCandidate? = nil,
+    claim: PostMeetingRunClaim? = nil
   ) {
+    self.claim = claim
     self.storage = storage
     self.meetingStore = meetingStore
     self.paths = paths
     self.expectedRecovery = expectedRecovery
+  }
+
+  private func mayDelete(_ target: PostMeetingRemoteCleanupTarget) -> Bool {
+    meetingStore.synchronized {
+      if let claim, !meetingStore.mayDeleteAudio(claim, at: paths) { return false }
+      return meetingStore.canDeleteRemoteObject(target, at: paths, ifCurrentRecovery: expectedRecovery)
+    }
   }
 
   private func attemptDelete(
@@ -118,12 +129,7 @@ struct RemoteObjectCleanupService: Sendable {
   ) async -> DeleteAttemptOutcome {
     do {
       return try await RemoteObjectAddressGate.shared.withLock(for: target.object.objectURL) {
-        guard
-          meetingStore.canDeleteRemoteObject(
-            target, at: paths, ifCurrentRecovery: expectedRecovery)
-        else {
-          return .skipped
-        }
+        guard mayDelete(target) else { return .skipped }
         try await storage.delete(target.object)
         // 释放同地址闸门前先把本条目划为已删除(核对代次与续查快照),
         // 防止排在闸门后的并发清理读到仍为 .pending 而重复发删。
@@ -132,7 +138,8 @@ struct RemoteObjectCleanupService: Sendable {
             deleted: [target],
             failed: [],
             at: paths,
-            ifCurrentRecovery: expectedRecovery
+            ifCurrentRecovery: expectedRecovery,
+            claim: claim
           )
         } catch {
           Self.logger.error(

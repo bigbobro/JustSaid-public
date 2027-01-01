@@ -3,7 +3,7 @@ import SwiftUI
 
 // MARK: - 名字区
 
-/// 悬浮内容卡、舞台、会议库共用这一个名字区:`color-call` 名字,圆形勾确认,悬停提示「知道了」。
+/// 悬浮内容卡、会议库共用这一个名字区:`color-call` 名字,圆形勾确认,悬停提示「知道了」。
 /// 「被点名」全应用只用 `color-call` 一种颜色(ui-polish A-09;原先主窗另有一套
 /// 绿底名字条加文字确认)。确认闭包按值捕获当前事件,不会误确认后来到达的点名。
 struct NameAlertNameZone: View {
@@ -17,7 +17,7 @@ struct NameAlertNameZone: View {
         .font(.system(size: Tokens.V1.Size.railIcon))
         .foregroundStyle(Tokens.V1.Color.call)
         .accessibilityHidden(true)
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         Text("有人叫你")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink2)
@@ -70,9 +70,9 @@ private struct AcknowledgeButtonStyle: ButtonStyle {
             : (isHovering ? Tokens.V1.Color.paper2 : Tokens.V1.Color.raised), in: Circle()
         )
         .overlay {
-          Circle().strokeBorder(
-            strong ? Color.clear : Tokens.V1.Color.controlRule,
-            lineWidth: Tokens.V1.Size.controlRuleWidth)
+          if !strong {
+            Circle().strokeBorder(Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
+          }
         }
         .opacity(configuration.isPressed ? Tokens.V1.Feedback.pressedOpacity : 1)
         .onHover { isHovering = $0 }
@@ -110,8 +110,7 @@ struct PresenceCapsule<Label: View, Actions: View>: View {
 
     if showsShadow {
       shell
-        .tokenShadow(Tokens.V1.Shadow.floatNear)
-        .tokenShadow(Tokens.V1.Shadow.floatFar)
+        .tokenShadow(Tokens.V1.Shadow.floating)
     } else {
       shell
     }
@@ -174,9 +173,9 @@ enum MeetingPresenceMetrics {
   static let strongPillHeight = Tokens.V1.Size.chipsRowHeight
   // Keep the capsule's visible top 16pt below the menu bar, independent of shadow padding.
   static let strongTopGap = Tokens.V1.Space.md
-  static let strongShadowSide = Tokens.V1.Shadow.floatFar.radius
-  static let strongShadowTop = Tokens.V1.Shadow.floatFar.radius - Tokens.V1.Shadow.floatFar.y
-  static let strongShadowBottom = Tokens.V1.Shadow.floatFar.radius + Tokens.V1.Shadow.floatFar.y
+  static let strongShadowSide = Tokens.V1.Shadow.floating.radius
+  static let strongShadowTop = Tokens.V1.Shadow.floating.radius - Tokens.V1.Shadow.floating.y
+  static let strongShadowBottom = Tokens.V1.Shadow.floating.radius + Tokens.V1.Shadow.floating.y
 }
 
 // MARK: - 点名亮边与慢速高光
@@ -205,11 +204,11 @@ enum PresenceHighlight {
   static func fade(reduceMotion: Bool) -> Animation {
     .easeInOut(
       duration: reduceMotion
-        ? Tokens.Motion.presenceReducedFade : Tokens.Motion.presenceTransition)
+        ? Tokens.V1.Motion.presenceReducedFade : Tokens.V1.Motion.presenceTransition)
   }
 
   static func phase(at date: Date) -> CGFloat {
-    let period = Tokens.Motion.presenceHighlight
+    let period = Tokens.V1.Motion.presenceHighlight
     return CGFloat(
       date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period)
   }
@@ -261,9 +260,9 @@ struct PresenceCardRim: View {
     let length = PresenceHighlight.segment
     return ZStack {
       wrappedTrim(outline, from: phase, length: length)
-        .stroke(PresenceHighlight.glow.opacity(0.45), lineWidth: 2)
+        .stroke(PresenceHighlight.glow.opacity(0.45), lineWidth: Tokens.V1.Size.overlayHighlightWidth)
       wrappedTrim(outline, from: phase + length * 0.55, length: length * 0.45)
-        .stroke(PresenceHighlight.head, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+        .stroke(PresenceHighlight.head, style: StrokeStyle(lineWidth: Tokens.V1.Size.overlayHighlightWidth, lineCap: .round))
     }
     .shadow(
       color: colorScheme == .dark ? .clear : PresenceHighlight.glow.opacity(0.6),
@@ -365,7 +364,7 @@ struct DockHandleVisual: View {
     )
     // 拉出/收回与亮度各自过渡;可中断,从当前呈现值转向新目标。减少动态效果时不移动,只短淡入淡出。
     .animation(
-      reduceMotion ? nil : .easeInOut(duration: Tokens.Motion.presenceTransition), value: isPulled
+      reduceMotion ? nil : .easeInOut(duration: Tokens.V1.Motion.presenceTransition), value: isPulled
     )
     .animation(PresenceHighlight.fade(reduceMotion: reduceMotion), value: isPending)
     .accessibilityElement(children: .ignore)
@@ -400,7 +399,10 @@ private struct DockHandleBody: View, Animatable {
 
   private static let waveColor = Tokens.V1.Color.handleAccent
   private static let dotColor = Tokens.V1.Color.handleRec
-  private static let barLengths: [CGFloat] = [3.5, 7.5, 7.5, 3.5]
+  private static let barLengths: [CGFloat] = [
+    Tokens.V1.Size.handleWaveShort, Tokens.V1.Size.handleWaveLong,
+    Tokens.V1.Size.handleWaveLong, Tokens.V1.Size.handleWaveShort,
+  ]
 
   var body: some View {
     let fillShape = DockNotchShape(edge: edge, depth: depth, closed: true)
@@ -456,12 +458,14 @@ private struct DockHandleBody: View, Animatable {
       let wave = sin(time * 2 * .pi / 1.1 + Double(index) * 0.9)
       return CGFloat(0.45 + 0.55 * (0.5 + 0.5 * wave))
     }
+    let stroke = Tokens.V1.Size.handleWaveWidth
+    let strokeGap = Tokens.V1.Size.handleWavePitch - stroke
     let bars = ForEach(Self.barLengths.indices, id: \.self) { index in
-      RoundedRectangle(cornerRadius: 0.8)
+      RoundedRectangle(cornerRadius: stroke / 2)
         .fill(Self.waveColor)
         .frame(
-          width: edge.isVertical ? Self.barLengths[index] * scales[index] : 1.6,
-          height: edge.isVertical ? 1.6 : Self.barLengths[index] * scales[index]
+          width: edge.isVertical ? Self.barLengths[index] * scales[index] : stroke,
+          height: edge.isVertical ? stroke : Self.barLengths[index] * scales[index]
         )
     }
     // 红点只表示在录;整场暂停中换成同尺寸的琥珀暂停字形。把手是固定深色玻璃,
@@ -486,18 +490,18 @@ private struct DockHandleBody: View, Animatable {
           .runtimeAccessibilityIdentifier("dock.handle.dot")
       }
     }
-    .frame(width: 4.2, height: 4.2)
+    .frame(width: Tokens.V1.Size.handleIndicator, height: Tokens.V1.Size.handleIndicator)
     let group =
       edge.isVertical
       ? AnyView(
-        VStack(spacing: 3.4) {
+        VStack(spacing: Tokens.V1.Space.s2xs) {
           dot
-          VStack(spacing: 1.4) { bars }.frame(width: 7.5)
+          VStack(spacing: strokeGap) { bars }.frame(width: Tokens.V1.Size.handleWaveLong)
         })
       : AnyView(
-        HStack(spacing: 3.4) {
+        HStack(spacing: Tokens.V1.Space.s2xs) {
           dot
-          HStack(spacing: 1.4) { bars }.frame(height: 7.5)
+          HStack(spacing: strokeGap) { bars }.frame(height: Tokens.V1.Size.handleWaveLong)
         })
     // 面板深度固定为拉出深度;组中心离屏幕边 depth/2,沿边比中点偏 2pt(红点在前)。
     let inward = DockGeometry.pulledDepth / 2 - depth / 2
@@ -513,23 +517,6 @@ private struct DockHandleBody: View, Animatable {
 }
 
 // MARK: - 主窗内联提醒
-
-/// 会中的「有人叫你」:主列提示条区的最后一条,和提示条同宽,点了勾才消失。左右边距由提示条区给。
-struct NameAlertStageOverlay: View {
-  @ObservedObject var session: NameAlertSession
-
-  var body: some View {
-    if let event = session.pendingEvent {
-      NameAlertNameZone(event: event) { session.acknowledge(eventID: $0) }
-        .padding(.horizontal, Tokens.V1.Space.sm)
-        .padding(.vertical, Tokens.V1.Space.xs)
-        .background(
-          Tokens.V1.Color.callSoft, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-        )
-        .runtimeAccessibilityIdentifier("cockpit.name-alert")
-    }
-  }
-}
 
 /// 录制中浏览会议库时的点名接续,与驾驶舱共享同一个未确认事件。左右边距由放它的页面给。
 struct NameAlertLibraryStrip: View {
@@ -554,16 +541,35 @@ struct NameAlertLibraryStrip: View {
 struct NameAlertToolbarMenu: View {
   @ObservedObject var preferences: NameAlertPreferencesStore
   let session: NameAlertSession?
+  var onShowCall: ((TimeInterval) -> Void)?
   /// 整场暂停中(主动或合盖):「提醒中」画成没在录那一态(manual-pause 票 06)。
   var isMeetingPaused = false
   let onOpenSettings: () -> Void
 
   var body: some View {
     if let session {
-      NameAlertReminderStateReader(session: session) { state in
-        NameAlertToolbarMenuContent(
-          preferences: preferences, reminderState: state,
-          isMeetingPaused: isMeetingPaused, onOpenSettings: onOpenSettings)
+      NameAlertReminderStateReader(session: session) { state, pending in
+        if let event = pending, let onShowCall {
+          Button {
+            // 鼠标按下到松开之间可能又来了一次。旧按钮不能确认新事件，也不能跳到旧时间。
+            guard session.pendingEvent?.id == event.id else { return }
+            session.acknowledge(eventID: event.id)
+            onShowCall(event.decodedRange.lowerBound)
+          } label: {
+            RailControlLabel(symbol: "bell.fill", title: Text("叫你"))
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(AppRailButtonStyle(selected: true))
+          .help("确认这次点名，查看附近的原话")
+          .accessibilityLabel("有人叫你：\(event.aliasText)")
+          .accessibilityHint("确认这次点名，查看附近的原话")
+          .runtimeAccessibilityIdentifier("cockpit.rail.name-alerts.answer")
+          .id(event.id)
+        } else {
+          NameAlertToolbarMenuContent(
+            preferences: preferences, reminderState: state,
+            isMeetingPaused: isMeetingPaused, onOpenSettings: onOpenSettings)
+        }
       }
     } else {
       NameAlertToolbarMenuContent(
@@ -575,10 +581,10 @@ struct NameAlertToolbarMenu: View {
 
 private struct NameAlertReminderStateReader<Content: View>: View {
   @ObservedObject var session: NameAlertSession
-  @ViewBuilder let content: (NameAlertReminderState) -> Content
+  @ViewBuilder let content: (NameAlertReminderState, NameAlertEvent?) -> Content
 
   var body: some View {
-    content(session.reminderState)
+    content(session.reminderState, session.pendingEvent)
   }
 }
 
@@ -705,7 +711,7 @@ extension NameAlertToolbarMenuContent {
     RailControlLabel(symbol: railSymbol, title: Text(railCaption))
     .foregroundStyle(railForeground)
     .background(
-      RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
         .fill(railBackground)
     )
     .overlay(alignment: .topTrailing) {
@@ -713,7 +719,7 @@ extension NameAlertToolbarMenuContent {
         Circle()
           .fill(dot)
           .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
-          .overlay(Circle().stroke(Tokens.V1.Color.railTint, lineWidth: Tokens.V1.Size.focusWidth))
+          .overlay(Circle().stroke(Tokens.V1.Color.wing, lineWidth: Tokens.V1.Size.focusWidth))
           .padding(.top, Tokens.V1.Space.s2xs)
           .padding(.trailing, Tokens.V1.Space.xs)
           .accessibilityHidden(true)
@@ -739,15 +745,15 @@ extension NameAlertToolbarMenuContent {
 
   /// 只有「提醒中」点灯(正在替你听)。缺名字由格下短字说;开关关着、已暂停都不点灯。
   fileprivate var railStatusDot: Color? {
-    status == .active ? Tokens.V1.Color.accent : nil
+    status == .active ? Tokens.V1.Color.hot : nil
   }
 
   fileprivate var railForeground: Color {
-    Tokens.V1.Color.ink2
+    Tokens.V1.Color.wingText
   }
 
   fileprivate var railBackground: Color {
     // 开着没有由右上的绿点说，不画常驻底，免得和「当前页」混淆。
-    isHovering ? Tokens.V1.Color.rowHover : .clear
+    isHovering ? Tokens.V1.Color.wingHover : .clear
   }
 }

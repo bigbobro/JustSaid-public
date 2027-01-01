@@ -95,7 +95,7 @@ public struct LanguageMismatchBanner: View {
   public var body: some View {
     HintBanner(
       systemImage: "waveform.badge.exclamationmark",
-      text: "速记听到的更像\(Self.shortName(detected))，本场语言选的是\(Self.shortName(selected))"
+      text: "听起来像\(Self.shortName(detected))，本场选的是\(Self.shortName(selected))"
     ) {
       Button(switchTitle, action: onSwitch)
         .buttonStyle(.v1Outline)
@@ -136,15 +136,11 @@ public struct LowRecognitionBanner: View {
     selected == .english ? .chinese : .english
   }
 
-  private static func shortName(_ language: MeetingLanguage) -> String {
-    language == .english ? "英语" : "中文"
-  }
-
   private var switchTitle: String {
     LiveLanguageSwitchCopy.actionTitle(to: other, switchesThisMeeting: switchesThisMeeting)
   }
 
-  /// 这条**不跟语言错配一起降中性**。文案自己写着「可能选错了,或者麦克风没有进声」——
+  /// 低产出仍是警示级。除了语言选错，也可能是麦克风没有进声。
   /// 后半句是采集问题:`legHealthBanner` 只管帧停摆,静音但有帧的数据在它眼里是 healthy,
   /// 所以低产出是「麦克风没进声」这个场景的唯一信号。一条横幅背着两种严重度,
   /// 按最重的那种归级(Fable 评审 2026-09-20)。
@@ -153,8 +149,7 @@ public struct LowRecognitionBanner: View {
     NoticeShell(
       level: .warn,
       systemImage: "waveform.badge.exclamationmark",
-      text: "速记几乎没有识别到内容：本场语言选的是\(Self.shortName(selected))，"
-        + "可能选错了，或者麦克风没有进声"
+      text: "几乎没识别到内容，检查语言或麦克风"
     ) {
       Button(switchTitle, action: onSwitch)
         .buttonStyle(.v1Outline)

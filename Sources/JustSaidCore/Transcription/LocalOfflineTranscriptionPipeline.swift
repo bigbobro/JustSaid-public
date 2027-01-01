@@ -654,14 +654,7 @@ private actor LocalOfflineSourceProcessor {
   private let loggerCategory: String
   private let observe: @Sendable (LiveDecodeObservation) -> Void
   private let vad: (any LocalOfflineVoiceActivityDetector)?
-  private let converter = PCMBufferConverter(
-    outputFormat: AVAudioFormat(
-      commonFormat: .pcmFormatFloat32,
-      sampleRate: Double(sampleRate),
-      channels: 1,
-      interleaved: false
-    )!
-  )
+  private let converter: PCMBufferConverter
 
   private var pendingSamples: [Float] = []
   private var pendingOffset = 0
@@ -689,6 +682,15 @@ private actor LocalOfflineSourceProcessor {
   ) {
     maximumSegmentSamples = Int(maximumSpeechSegmentDuration) * Self.sampleRate
     self.source = source
+    converter = PCMBufferConverter(
+      outputFormat: AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: Double(Self.sampleRate),
+        channels: 1,
+        interleaved: false
+      )!,
+      downmix: source == .me ? .firstChannel : .bothSides
+    )
     self.recognizer = recognizer
     self.stats = stats
     self.engineDisplayName = engineDisplayName

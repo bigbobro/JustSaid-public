@@ -7,7 +7,7 @@ import Foundation
 struct SelfVoiceQuestion: Sendable {
   static let v1 = SelfVoiceQuestion()
   let version = "ask-self-v1"
-  let minimumPieceSeconds = 3.0
+  var minimumPieceSeconds = 3.0
   let maximumPieceSeconds = 6.0
   let edgeSeconds = 0.25
   /// 同一个人停顿不到这么久、中间没有别人出声，算连着说。
@@ -18,7 +18,7 @@ struct SelfVoiceQuestion: Sendable {
   let minimumLead = 0.15
   let minimumSpeech = 10.0
 
-  struct Piece: Equatable, Sendable {
+  struct Piece: Hashable, Sendable {
     let slot: Int
     let seconds: Range<Double>
   }
@@ -111,14 +111,14 @@ extension VoiceprintRecognition {
   /// 电脑里的声音像你多半是回声。选了「只有我」的麦克风本来就是「我」，不用问。
   static func labelLikeMe(
     _ me: VoiceprintProfile, inputs: ImportInputs, paths: MeetingPaths, fingerprint: String,
-    microphone: MicrophoneSpeakers?, engine: VoiceprintExtractor
+    microphone: MicrophoneSpeakers?, mixed: Set<String> = [], engine: any VoiceprintListening
   ) async throws -> String? {
     guard microphone != .onlyMe else { return nil }
     let (prepared, _) = try republished(
       inputs: inputs, paths: paths, fingerprint: fingerprint, microphone: microphone)
     let source: AudioSource = microphone == nil ? .others : .me
     let tracks = prepared.speakers?.tracks ?? []
-    guard let timeline = tracks.first(where: { $0.source == source })?.timeline else { return nil }
+    guard let timeline = prepared.timeline(of: source, leavingOut: mixed) else { return nil }
     let rules = SelfVoiceQuestion.v1
     let others = tracks.filter { $0.source != source }.map(\.timeline)
     let heard = try await hear(rules.pieces(of: timeline, besides: others), in: paths.audio(of: source), engine: engine)
@@ -132,7 +132,7 @@ extension VoiceprintRecognition {
 
   /// 顺着录音把各段听一遍。人声太短的那几段不要。
   static func hear(
-    _ pieces: [SelfVoiceQuestion.Piece], in file: URL, engine: VoiceprintExtractor
+    _ pieces: [SelfVoiceQuestion.Piece], in file: URL, engine: any VoiceprintListening
   ) async throws -> [(piece: SelfVoiceQuestion.Piece, sound: SelfVoiceQuestion.Sound)] {
     var audio = ForwardAudio(file: file)
     var heard: [(piece: SelfVoiceQuestion.Piece, sound: SelfVoiceQuestion.Sound)] = []

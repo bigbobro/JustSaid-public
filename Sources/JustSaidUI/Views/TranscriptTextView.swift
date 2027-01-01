@@ -26,6 +26,24 @@ public enum TranscriptTextKitDiagnostics {
     (view as? InteractiveTranscriptTextView)?.speakerToolTipNames ?? []
   }
 
+  /// 屏幕上第一处「清除」。
+  static func clearUnusableRect(in view: NSTextView) -> NSRect? {
+    (view as? InteractiveTranscriptTextView)?.clearUnusableRect
+  }
+
+  /// 正文正在换时，点名字弹出的菜单。
+  static func pendingMenus(for line: TranscriptSpeechLine, in view: NSTextView, _ body: (NSMenu) throws -> Void) rethrows {
+    guard let view = view as? InteractiveTranscriptTextView else { return }
+    view.setDocumentPending(true)
+    defer { view.setDocumentPending(false) }
+    try body(view.speakerMenu(for: line, turn: TranscriptTurn.turns(of: line).last))
+  }
+
+  /// 屏幕上分了行的段，每行画的名字、位置和悬停写的全名。第一行的名字在正文里，不在这里。
+  static func turnNames(in view: NSTextView) -> [(text: NSAttributedString, rect: NSRect, title: String)] {
+    (view as? InteractiveTranscriptTextView)?.turnNames ?? []
+  }
+
   /// 选段条下面盖住的那半句，它的下缘。
   static func cutRowCover(in view: NSTextView) -> NSRect? {
     (view as? InteractiveTranscriptTextView)?.cutRowCoverFrame
@@ -120,32 +138,85 @@ public enum TranscriptTextKitDiagnostics {
   }
 }
 
-private struct TranscriptDocumentSnapshot: Equatable, Sendable {
-  let rows: [TranscriptDisplayRow]
-  let unfilteredRows: [TranscriptDisplayRow]
-  let usesHours: Bool
-
-  func choices(for current: TranscriptSpeechLine) -> [(label: String, title: String)] {
+enum SpeakerLineChoices {
+  /// 稿子里的各个编号，原来的编号一定在里面。
+  static func choices(
+    for current: TranscriptSpeechLine, in unfilteredRows: [TranscriptDisplayRow]
+  ) -> [(label: String, title: String, name: String)] {
     var seen = Set<String>()
-    var choices: [(String, String)] = []
+    var choices: [(String, String, String)] = []
     for case .speech(let line) in unfilteredRows {
       let label = line.originalSpeaker
-      guard seen.insert(label).inserted, label != current.originalSpeaker || current.hasOverride else { continue }
+      guard seen.insert(label).inserted else { continue }
       let name = line.speakerWithoutOverride
       let duplicate = unfilteredRows.contains { row in
         guard case .speech(let other) = row else { return false }
         return other.originalSpeaker != label && other.speakerWithoutOverride == name
       }
-      choices.append((label, duplicate ? "\(name)（\(label)）" : name))
+      choices.append((label, duplicate ? "\(name)（\(label)）" : name, name))
     }
     return choices
   }
+
+  typealias Now = (name: String, label: String?, person: UUID?)
+
+  /// 名单里该打勾的那一项：编号，或名册里那个人的 id。名单里没有他是空字串，几个人说的是 nil。
+  /// 手填的、自动写上的只能按名字找。
+  static func current(
+    _ now: Now?, labels: [(label: String, title: String, name: String)], people: [RosterCandidate]
+  ) -> String? {
+    guard let now else { return nil }
+    if let label = now.label, labels.contains(where: { $0.label == label }) { return label }
+    if let id = now.person, people.contains(where: { $0.id == id }) { return id.uuidString }
+    return labels.first { $0.name == now.name }?.label
+      ?? people.first { $0.person.name == now.name }?.id.uuidString ?? ""
+  }
+
+  /// 认得准就是他，再点一次不用写。只是名字一样的照写。
+  static func isCertain(_ now: Now?, _ key: String) -> Bool { now?.label == key || now?.person?.uuidString == key }
+}
+
+/// 列宽跟着文档用途走。开合右栏不会改动截短的名字或重建 TextKit 字符串。
+private struct TranscriptColumns: Equatable, Sendable {
+  let nameX: CGFloat
+  let bodyX: CGFloat
+  let nameLimit: CGFloat
+  let nameSize: CGFloat
+
+  init(review: Bool) {
+    if review {
+      nameX = Tokens.V1.Size.transcriptReviewTime + Tokens.V1.Space.md
+      nameLimit = Tokens.V1.Size.transcriptReviewName
+      bodyX = nameX + nameLimit + Tokens.V1.Space.md
+      nameSize = Tokens.V1.Text.label.size
+    } else {
+      nameX = Tokens.V1.Size.transcriptColTime
+      nameLimit = Tokens.V1.Size.transcriptColName - Tokens.V1.Space.xs
+      bodyX = nameX + Tokens.V1.Size.transcriptColName
+      nameSize = Tokens.V1.Text.meta.size
+    }
+  }
+}
+
+private struct TranscriptDocumentSnapshot: Equatable, Sendable {
+  let rows: [TranscriptDisplayRow]
+  let unfilteredRows: [TranscriptDisplayRow]
+  let usesHours: Bool
+
+  func choices(for current: TranscriptSpeechLine) -> [(label: String, title: String, name: String)] {
+    SpeakerLineChoices.choices(for: current, in: unfilteredRows)
+  }
   let recognitionFlagIndexes: Set<Int>
   let speakers: [String]
-  let isSpeakerFiltered: Bool
+  /// 只看这几个人。一句里有几个人时，别人的字变淡。
+  let readingSpeakers: Set<String>
+  var isSpeakerFiltered: Bool { !readingSpeakers.isEmpty }
   let bodyFontSize: CGFloat
+  let columns: TranscriptColumns
   /// 阅读字号 130% 起一句两行：时码和发言人一行，文字另起一行。
   let isStacked: Bool
+  /// 发言人记录坏了的段。
+  let unusableLines: Set<String>
   /// 发言人一列放不下的名字，截断以后的写法；放得下的不在里面。
   let shortSpeakers: [String: String]
 }
@@ -155,6 +226,10 @@ private struct TranscriptStyleSnapshot: Equatable, Sendable {
   let excludedSpeakers: Set<String>
   let highlightedSpeaker: String?
   let selectedLineIndexes: Set<Int>
+  /// 核对栏选中的那句。
+  let reviewedKey: String?
+  /// 核对时姓名旁的标记，与跟读、筛选、回听分开。
+  var inspectedSpeaker: String?
 }
 
 private struct RenderedSpeechRange: Sendable {
@@ -165,11 +240,25 @@ private struct RenderedSpeechRange: Sendable {
   let speakerRange: NSRange
   let bodyRange: NSRange
   let seconds: TimeInterval?
+  /// 发言人记录坏了，下面多一行提示。
+  let isUnusable: Bool
+  /// 一段里有几个人时按人分行，一个人的是空的。
+  let turns: [RenderedTurn]
+
+  /// 正文里写着的那个名字。
+  var firstName: String { turns.first?.turn.name ?? line.columnSpeaker }
+  var firstTitle: String { turns.first?.turn.title ?? line.columnSpeaker }
 
   /// 时码、发言人和它们后面的一个分隔符（制表符或换行）。
   var headerRange: NSRange {
     NSRange(location: timestampRange.location, length: bodyRange.location - timestampRange.location)
   }
+}
+
+private struct RenderedTurn: Sendable {
+  let turn: TranscriptTurn
+  /// 显示在这一行的字，按整份正文算。
+  let range: NSRange
 }
 
 /// Detached builder 的纯值结果。这里刻意不携带任何 AppKit 对象：`NSFont`、`NSColor`、
@@ -181,6 +270,8 @@ private struct BuiltTranscriptDocument: Sendable {
   let timeline: [(seconds: TimeInterval, index: Int)]
   /// 分隔行(睡眠暂停接缝与缺口行)的正文 range(不含换行)。
   var seamRanges: [NSRange] = []
+  /// 有分了行的段，或者有坏了的记录。
+  var hasExtras = false
   /// 其中缺口行的那几条(capture-source-exit 票 04 第二轮),只用来给标识区分。
   var captureGapSeamRanges: [NSRange] = []
 }
@@ -198,6 +289,18 @@ private struct VisibleTranscriptDecoration {
   let timestampRect: NSRect?
   /// 标记接在它后面；没有标记时不量。
   let markAnchor: NSRect?
+  let note: (layout: TranscriptUnusableNote, frame: NSRect)?
+  /// 分了行的段，第二行起画出来的名字。
+  let names: [TurnName]
+
+  struct TurnName {
+    let index: Int
+    let text: NSAttributedString
+    let rect: NSRect
+    let title: String
+    /// 这一行从哪开始。
+    let top: CGFloat
+  }
 
   /// 整行的底：上下到相邻两句中间，左边含进 ▶。
   var rowRect: NSRect {
@@ -212,8 +315,10 @@ private enum TranscriptRowMetrics {
   /// 每句上下各留的空。
   static let paddingY = Tokens.V1.Space.sm / 2
   static let leadingBleed = Tokens.V1.Size.pagePad - Tokens.V1.Space.xs
-  /// 文字列的左缘。
-  static let bodyX = Tokens.V1.Size.transcriptColTime + Tokens.V1.Size.transcriptColName
+  /// 原话和下面的提示之间。
+  static let noteGap = Tokens.V1.Space.s2xs
+  /// 两行排法里，分行的名字和上一行话之间。
+  static let turnGap = Tokens.V1.Space.xs
 }
 
 /// 发言人一列放不下时截断加「…」。制表位不会截字，名字超宽会把这一句的文字推到下一个制表位。
@@ -222,11 +327,14 @@ private struct TranscriptSpeakerColumn {
   private(set) var names: [String] = []
   private(set) var short: [String: String] = [:]
 
-  mutating func update(_ names: [String]) {
-    guard names != self.names else { return }
+  private var columns: TranscriptColumns?
+
+  mutating func update(_ names: [String], columns: TranscriptColumns) {
+    guard names != self.names || columns != self.columns else { return }
     self.names = names
-    let font = NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size)
-    let limit = Tokens.V1.Size.transcriptColName - Tokens.V1.Space.xs
+    self.columns = columns
+    let font = NSFont.systemFont(ofSize: columns.nameSize)
+    let limit = columns.nameLimit
     func fits(_ text: String) -> Bool { (text as NSString).size(withAttributes: [.font: font]).width <= limit }
     short = [:]
     for name in names where !fits(name) {
@@ -258,6 +366,8 @@ private struct TranscriptTextActions {
   var onRequestNamingLine: ((TranscriptSpeechLine) -> Void)?
   var onSelectBatchEndpoint: ((Int) -> Void)?
   var onCancelBatch: (() -> Void)?
+  /// 选中几个字改人。没给的地方没有这件事，选着字右键还是没选字的菜单。
+  var words: TranscriptWordsEditing?
   var beginProgrammaticScroll: () -> Void = {}
 }
 
@@ -294,12 +404,17 @@ struct TranscriptTextView: NSViewRepresentable {
   var recognitionFlagIndexes: Set<Int> = []
   let speakers: [String]
   var nameableLabels: [String]? = nil
-  let isSpeakerFiltered: Bool
+  var unusableLines: Set<String> = []
+  var words: TranscriptWordsEditing?
+  let readingSpeakers: Set<String>
   let bodyFontSize: CGFloat
+  var hasReview = false
+  var inspectedSpeaker: String?
   let excludedRanges: [ExcludedRange]
   let excludedSpeakers: Set<String>
   let highlightedSpeaker: String?
   let selectedLineIndexes: Set<Int>
+  var reviewedKey: String?
   let selectionAnchorIndex: Int?
   let selectionEnabled: Bool
   let reduceMotion: Bool
@@ -339,7 +454,7 @@ struct TranscriptTextView: NSViewRepresentable {
 
   func makeNSView(context: Context) -> NSScrollView {
     let contentStorage = NSTextContentStorage()
-    let layoutManager = NSTextLayoutManager()
+    let layoutManager = TranscriptLayoutManager()
     let textContainer = NSTextContainer(size: .zero)
     contentStorage.addTextLayoutManager(layoutManager)
     layoutManager.textContainer = textContainer
@@ -349,6 +464,7 @@ struct TranscriptTextView: NSViewRepresentable {
       layoutManager: layoutManager,
       textContainer: textContainer
     )
+    layoutManager.selectionFrame = { [weak textView] in textView?.selectionFrame($0) ?? $0 }
     textContainer.widthTracksTextView = false
     textContainer.heightTracksTextView = false
 
@@ -405,6 +521,7 @@ struct TranscriptTextView: NSViewRepresentable {
       onRequestNamingLine: onRequestNamingLine,
       onSelectBatchEndpoint: onSelectBatchEndpoint,
       onCancelBatch: onCancelBatch,
+      words: words,
       beginProgrammaticScroll: { [weak coordinator] in
         coordinator?.beginProgrammaticScroll()
       }
@@ -417,23 +534,28 @@ struct TranscriptTextView: NSViewRepresentable {
     textView.bindPlayback(playbackContext)
 
     let isStacked = textScale.percentage >= TextScale.percent130.percentage
-    coordinator.speakerColumn.update(speakers)
+    let columns = TranscriptColumns(review: hasReview)
+    coordinator.speakerColumn.update(speakers, columns: columns)
     let documentSnapshot = TranscriptDocumentSnapshot(
       rows: rows,
       unfilteredRows: unfilteredRows.isEmpty ? rows : unfilteredRows,
       usesHours: usesHours,
       recognitionFlagIndexes: recognitionFlagIndexes,
       speakers: speakers,
-      isSpeakerFiltered: isSpeakerFiltered,
+      readingSpeakers: readingSpeakers,
       bodyFontSize: bodyFontSize,
+      columns: columns,
       isStacked: isStacked,
+      unusableLines: unusableLines,
       shortSpeakers: isStacked ? [:] : coordinator.speakerColumn.short
     )
     let styleSnapshot = TranscriptStyleSnapshot(
       excludedRanges: excludedRanges,
       excludedSpeakers: excludedSpeakers,
       highlightedSpeaker: highlightedSpeaker,
-      selectedLineIndexes: selectedLineIndexes
+      selectedLineIndexes: selectedLineIndexes,
+      reviewedKey: reviewedKey,
+      inspectedSpeaker: inspectedSpeaker
     )
     coordinator.updateDocument(
       snapshot: documentSnapshot,
@@ -644,7 +766,7 @@ struct TranscriptTextView: NSViewRepresentable {
       let generation = programmaticScrollGeneration
       readerScrolled = false
       invalidateIdleCommit()
-      let suppressionDuration = Tokens.Motion.scroll + Tokens.Motion.listShift
+      let suppressionDuration = Tokens.V1.Motion.base + Tokens.V1.Motion.listShift
       textView?.header?.hold(for: suppressionDuration)
       DispatchQueue.main.asyncAfter(deadline: .now() + suppressionDuration) { [weak self] in
         MainActor.assumeIsolated {
@@ -689,12 +811,14 @@ struct TranscriptTextView: NSViewRepresentable {
       if let newer = textView.lastFollowRequest, newer > request.requestedAt { return }
       guard
         let target = textView.speechRange(matching: request.lineKey)
-          ?? textView.nearestSpeechRange(to: request.seconds)
+          ?? (request.requiresExactLine ? nil : textView.nearestSpeechRange(to: request.seconds))
       else { return }
       // 回程显式跳转优先于旧回听位置，首次布局完成后再核对落点。
       let overridesPlayback = textView.overridesFollow(for: request, target: target.line.overrideKey)
-      if overridesPlayback { textView.stopFollowingPlayback() }
-      textView.setJumpLine(target.line.index)
+      if overridesPlayback || request.isReview { textView.stopFollowingPlayback() }
+      textView.setJumpLine(request.isReview ? nil : target.line.index)
+      // 上一次滚动还没停时，现在看得到的过一会儿不一定看得到。
+      if request.isReview, !isProgrammaticScrolling, textView.showsWhole(target) { return }
       textView.pendingJumpCheck = (target.line.index, request)
       textView.scrollToCenter(target, animated: !reduceMotion)
     }
@@ -720,7 +844,7 @@ struct TranscriptTextView: NSViewRepresentable {
         }
       }
       idleCommit = work
-      DispatchQueue.main.asyncAfter(deadline: .now() + Tokens.Motion.listShift, execute: work)
+      DispatchQueue.main.asyncAfter(deadline: .now() + Tokens.V1.Motion.listShift, execute: work)
     }
 
     /// Bounds notifications can arrive many times per display frame.  Refresh decoration
@@ -767,6 +891,7 @@ private enum TranscriptDocumentBuilder {
     var speechRanges: [RenderedSpeechRange] = []
     var seamRanges: [NSRange] = []
     var captureGapSeamRanges: [NSRange] = []
+    var hasExtras = false
 
     // AppKit's character ranges are UTF-16 based. Track that offset explicitly while building a
     // Swift String so this detached phase stays Foundation-value-only and does not repeatedly walk
@@ -807,7 +932,9 @@ private enum TranscriptDocumentBuilder {
         let timestamp = MeetingClock.label(timecode: line.timestamp, usesHours: usesHours)
         let timestampRange = NSRange(location: append(timestamp), length: timestamp.utf16.count)
         _ = append("\t")
-        let speaker = snapshot.shortSpeakers[line.speaker] ?? line.speaker
+        let turns = TranscriptTurn.turns(of: line)
+        let title = turns.first?.name ?? line.columnSpeaker
+        let speaker = snapshot.shortSpeakers[title] ?? title
         let speakerRange = NSRange(location: append(speaker), length: speaker.utf16.count)
         _ = append(snapshot.isStacked ? "\n" : "\t")
         let bodyStart = append(line.text)
@@ -816,6 +943,8 @@ private enum TranscriptDocumentBuilder {
           location: bodyStart,
           length: line.text.utf16.count + 1
         )
+        let isUnusable = snapshot.unusableLines.contains(line.overrideKey)
+        if isUnusable || !turns.isEmpty { hasExtras = true }
         speechRanges.append(
           RenderedSpeechRange(
             line: line,
@@ -826,7 +955,13 @@ private enum TranscriptDocumentBuilder {
             timestampRange: timestampRange,
             speakerRange: speakerRange,
             bodyRange: bodyRange,
-            seconds: TranscriptAnchor(timecode: line.timestamp).seconds
+            seconds: TranscriptAnchor(timecode: line.timestamp).seconds,
+            isUnusable: isUnusable,
+            turns: turns.map { turn in
+              let start = line.text.utf8.index(line.text.startIndex, offsetBy: turn.shown.lowerBound)
+              let end = line.text.utf8.index(line.text.startIndex, offsetBy: turn.shown.upperBound)
+              return RenderedTurn(turn: turn, range: NSRange(start..<end, in: line.text).shifted(by: bodyStart))
+            }
           )
         )
       }
@@ -846,6 +981,7 @@ private enum TranscriptDocumentBuilder {
         speechRanges: speechRanges,
         timeline: timeline,
         seamRanges: seamRanges,
+        hasExtras: hasExtras,
         captureGapSeamRanges: captureGapSeamRanges
       )
     )
@@ -894,14 +1030,27 @@ private final class TranscriptScrollView: NSScrollView {
   }
 }
 
-/// 有标记的那一段。每行照常占满；最后一行后面放不下标记时，这一段多出一行给它。
+/// 有标记或提示的那一段。每行照常占满；最后一行后面放不下标记时，这一段多出一行给它；提示排在最下面。
 private final class TranscriptMarkedFragment: NSTextLayoutFragment {
   /// 标记连同和文字之间的空。
   var marksWidth: CGFloat = 0
   var marksLineHeight: CGFloat = 0
+  var note: TranscriptUnusableNote?
+  /// 提示的左缘，从文字列的左缘算。
+  var noteIndent: CGFloat = 0
+
+  var noteWidth: CGFloat {
+    guard let container = textLayoutManager?.textContainer else { return 0 }
+    return container.size.width - container.lineFragmentPadding * 2 - noteIndent
+  }
+
+  /// 提示连同和上面的空，没有就是 0。
+  var noteHeight: CGFloat {
+    note.map { $0.height(in: noteWidth) + TranscriptRowMetrics.noteGap } ?? 0
+  }
 
   var wrapsMarks: Bool {
-    guard let container = textLayoutManager?.textContainer,
+    guard marksWidth > 0, let container = textLayoutManager?.textContainer,
       let last = textLineFragments.last(where: { $0.characterRange.length > 0 })
     else { return false }
     return last.typographicBounds.maxX + marksWidth > container.size.width - container.lineFragmentPadding * 2
@@ -910,7 +1059,28 @@ private final class TranscriptMarkedFragment: NSTextLayoutFragment {
   override var layoutFragmentFrame: CGRect {
     var frame = super.layoutFragmentFrame
     if wrapsMarks { frame.size.height += marksLineHeight }
+    frame.size.height += noteHeight
     return frame
+  }
+}
+
+/// 选中的底色从这里取。分了行的段只铺在话上，不铺进画名字的地方。
+private final class TranscriptLayoutManager: NSTextLayoutManager {
+  var selectionFrame: @MainActor (CGRect) -> CGRect = { $0 }
+
+  override func enumerateTextSegments(
+    in textRange: NSTextRange, type: NSTextLayoutManager.SegmentType, options: NSTextLayoutManager.SegmentOptions = [],
+    using block: (NSTextRange?, CGRect, CGFloat, NSTextContainer) -> Bool
+  ) {
+    guard type == .selection else {
+      return super.enumerateTextSegments(in: textRange, type: type, options: options, using: block)
+    }
+    let selectionFrame = selectionFrame
+    super.enumerateTextSegments(in: textRange, type: type, options: options) { range, frame, baseline, container in
+      // Safety invariant：选区只在主线程排和画。
+      let shown = MainActor.assumeIsolated { selectionFrame(frame) }
+      return shown.isEmpty && !frame.isEmpty ? true : block(range, shown, baseline, container)
+    }
   }
 }
 
@@ -945,7 +1115,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   private let batchAccessibilityElement = TranscriptAccessibilityActionElement()
   private(set) var jumpLineIndex: Int?
   var jumpGeometry: (key: String, row: NSRect, viewport: NSRect)? {
-    guard let jumpLineIndex, let range = speechRangeByLineIndex[jumpLineIndex],
+    guard let range = jumpLineIndex.flatMap({ speechRangeByLineIndex[$0] }) ?? speechRange(matching: styleSnapshot.reviewedKey),
       let row = localRect(for: range.paragraphRange), let clip = enclosingScrollView?.contentView
     else { return nil }
     return (range.line.overrideKey, convert(row, to: nil), clip.convert(clip.bounds, to: nil))
@@ -956,7 +1126,8 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     excludedRanges: [],
     excludedSpeakers: [],
     highlightedSpeaker: nil,
-    selectedLineIndexes: []
+    selectedLineIndexes: [],
+    reviewedKey: nil
   )
   private var speechRanges: [RenderedSpeechRange] = []
   private var timeline: [(seconds: TimeInterval, index: Int)] = []
@@ -966,7 +1137,6 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   private var visibleSeamRects: [NSRect] = []
   private var speechRangeByLineIndex: [Int: RenderedSpeechRange] = [:]
   private var lineSelectionAnchor: Int?
-  private var menuActions: [() -> Void] = []
   private var markerViews: [NSView] = []
   private var visibleDecorations: [VisibleTranscriptDecoration] = []
   private var recognitionFlagLabels: [TranscriptRecognitionFlagLabel] = []
@@ -1053,20 +1223,31 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     }
     let isHeader = range.location == rendered.timestampRange.location
     let excluded = isExcluded(rendered)
-    guard isHeader || excluded else { return nil }
+    let isMixed = !rendered.turns.isEmpty
+    guard isHeader || excluded || isMixed else { return nil }
     return paragraph(range, in: storage) { text, whole in
       let alpha: CGFloat = excluded ? 0.45 : 1
       if excluded {
-        text.addAttribute(
-          .foregroundColor, value: NSColor(Tokens.V1.Color.ink2).withAlphaComponent(alpha), range: whole)
+        text.addAttribute(.foregroundColor, value: NSColor.excludedTranscript, range: whole)
+      } else if isMixed {
+        for turn in rendered.turns {
+          guard let isRead = isRead(turn.turn.name, in: snapshot) else { break }
+          let part = turn.range
+          let shown = NSIntersectionRange(part, range)
+          guard shown.length > 0 else { continue }
+          text.addAttribute(
+            .foregroundColor, value: NSColor(isRead ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3),
+            range: shown.shifted(by: -range.location))
+        }
       }
+      breakTurns(of: rendered, in: text, at: range, snapshot)
       guard isHeader else { return }
       if snapshot.isStacked {
-        text.addAttribute(.paragraphStyle, value: headerStyle(), range: whole)
+        text.addAttribute(.paragraphStyle, value: headerStyle(for: snapshot), range: whole)
         // 制表符和换行符留着正文字号，会把这一行撑高。
         text.addAttribute(.font, value: NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size), range: whole)
       }
-      let timeColor = isLit(rendered) ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3
+      let timeColor = isLit(rendered) ? Tokens.V1.Color.accent : Tokens.V1.Color.quietInk
       text.addAttributes(
         [
           .font: NSFont.monospacedSystemFont(ofSize: Tokens.V1.Text.timecode.size, weight: .regular),
@@ -1079,25 +1260,219 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       }
       text.addAttributes(
         [
-          .font: NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size),
-          .foregroundColor: NSColor(SpeakerAccents.color(for: rendered.line.speaker, in: snapshot.speakers))
+          .font: NSFont.systemFont(ofSize: snapshot.columns.nameSize),
+          .foregroundColor: NSColor(
+            nameColor(rendered.firstName, in: rendered, snapshot: snapshot))
             .withAlphaComponent(alpha),
         ], range: rendered.speakerRange.shifted(by: -range.location))
     }
   }
 
-  /// 有标记的那一段换成会给标记留一行的片段。
+  /// 只看或跟读时，这是不是正在看的人；一句里有几个人时，别人的字变淡。没在看谁是 nil。
+  private func isRead(_ speaker: String, in snapshot: TranscriptDocumentSnapshot) -> Bool? {
+    let reading = styleSnapshot.highlightedSpeaker.map { [$0] } ?? snapshot.readingSpeakers
+    return reading.isEmpty ? nil : reading.contains(speaker)
+  }
+
+  /// 跟读和只看时保留多人段的深浅。核对栏选中的那句才换姓名字色，避免选人时让长稿整篇重排。
+  private func nameColor(
+    _ name: String, in range: RenderedSpeechRange, snapshot: TranscriptDocumentSnapshot
+  ) -> Color {
+    if !range.turns.isEmpty, let isRead = isRead(name, in: snapshot) {
+      return isRead ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3
+    }
+    if isReviewed(range), !isExcluded(range), name != TranscriptSpeakerNaming.selfSpeakerLabel,
+      name == styleSnapshot.inspectedSpeaker {
+      return Tokens.V1.Color.accent
+    }
+    return SpeakerAccents.color(for: name, in: snapshot.speakers)
+  }
+
+  // MARK: - 按说话人分行
+
+  private var bodyWidth: CGFloat {
+    let width = transcriptTextContainer.containerSize.width - transcriptTextContainer.lineFragmentPadding * 2
+    guard let snapshot = documentSnapshot, !snapshot.isStacked else { return width }
+    return width - snapshot.columns.bodyX
+  }
+
+  /// 一个字不加，让每个人的话各起一行：把上一行最后一个字的字距撑到列宽，系统就从下一个字起换行。
+  /// 换行点有的在英文词中间或左括号后面，按词折行断不开，所以整段按字折行，每一处该折在哪都先按词折行算好。
+  /// 两行排法里名字写在话的上面：那一行的字一起往下移，上面空出来的画名字。
+  private func breakTurns(
+    of rendered: RenderedSpeechRange, in text: NSMutableAttributedString, at range: NSRange,
+    _ snapshot: TranscriptDocumentSnapshot
+  ) {
+    let width = bodyWidth
+    guard !rendered.turns.isEmpty, NSIntersectionRange(range, rendered.bodyRange).length > 0,
+      width > snapshot.bodyFontSize * 2, let turnStart = rendered.turns.first?.range.location
+    else { return }
+    var lines: [NSRange] = []
+    var cursor = turnStart - range.location
+    let natural = CTTypesetterCreateWithAttributedString(text)
+    for turn in rendered.turns {
+      let end = NSMaxRange(turn.range) - range.location
+      while cursor < end {
+        let count = min(max(1, CTTypesetterSuggestLineBreak(natural, cursor, Double(width - 1))), end - cursor)
+        lines.append(NSRange(location: cursor, length: count))
+        cursor += count
+      }
+    }
+    if let style = (text.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)?.mutableCopy()
+      as? NSMutableParagraphStyle
+    {
+      style.lineBreakMode = .byCharWrapping
+      text.addAttribute(.paragraphStyle, value: style, range: NSRange(location: 0, length: text.length))
+    }
+    fill(Array(lines.dropLast()), to: width - 0.5, in: text)
+    guard snapshot.isStacked else { return }
+    let starts = Set(rendered.turns.dropFirst().map { $0.range.location - range.location })
+    let font = NSFont.systemFont(ofSize: snapshot.bodyFontSize)
+    let drop = turnHeaderHeight + bodyLineHeight(snapshot) - (font.ascender - font.descender)
+    for line in lines where starts.contains(line.location) { text.addAttribute(.baselineOffset, value: -drop, range: line) }
+  }
+
+  /// 两行排法里，第二行起每行话上面给名字留的高度。
+  private var turnHeaderHeight: CGFloat { TranscriptRowMetrics.turnGap + Tokens.V1.Text.meta.lineHeight }
+
+  /// 给每行最后一个字加字距，这一行正好这么宽。加了字距，字自己的宽也会变一点，所以量过再校。
+  private func fill(_ lines: [NSRange], to width: CGFloat, in text: NSMutableAttributedString) {
+    var tried: [(kern: CGFloat, width: CGFloat)?] = Array(repeating: nil, count: lines.count)
+    for _ in 0..<4 {
+      let typesetter = CTTypesetterCreateWithAttributedString(text)
+      var isSettled = true
+      for (index, line) in lines.enumerated() {
+        let now = CTLineGetTypographicBounds(
+          CTTypesetterCreateLine(typesetter, CFRange(location: line.location, length: line.length)), nil, nil, nil)
+        let last = (text.string as NSString).rangeOfComposedCharacterSequence(at: NSMaxRange(line) - 1)
+        let kern = text.attribute(.kern, at: last.location, effectiveRange: nil) as? CGFloat ?? 0
+        guard tried[index] == nil || abs(width - now) > 0.1 else { continue }
+        isSettled = false
+        // 几个字符拼成的一个字，字距可能算了几份，按前后两次量到的斜率算。
+        var slope: CGFloat = 1
+        if let previous = tried[index], kern != previous.kern {
+          slope = (now - previous.width) / (kern - previous.kern)
+        }
+        tried[index] = (kern, now)
+        text.addAttribute(.kern, value: kern + (width - now) / (slope > 0.5 ? slope : 1), range: last)
+      }
+      if isSettled { return }
+    }
+  }
+
+  /// 第二行起每行的名字画在哪。三列时在名字那一列、和话同一条基线；两行时在话的上面、和话左对齐。
+  private func turnNames(for range: RenderedSpeechRange) -> [VisibleTranscriptDecoration.TurnName] {
+    guard let snapshot = documentSnapshot, !range.turns.isEmpty else { return [] }
+    let font = NSFont.systemFont(ofSize: snapshot.columns.nameSize)
+    let alpha: CGFloat = isExcluded(range) ? 0.45 : 1
+    return range.turns.enumerated().dropFirst().compactMap { index, rendered in
+      let turn = rendered.turn
+      var first: (frame: NSRect, baseline: CGFloat)?
+      // 开头可能是几个字符拼成的一个表情。
+      let head = (string as NSString).rangeOfComposedCharacterSequence(at: rendered.range.location)
+      enumerateSegments(of: head) { frame, baseline in
+        if first == nil { first = (frame, baseline) }
+      }
+      guard let first else { return nil }
+      let text = NSAttributedString(
+        string: snapshot.shortSpeakers[turn.name] ?? turn.name,
+        attributes: [
+          .font: font,
+          .foregroundColor: NSColor(nameColor(turn.name, in: range, snapshot: snapshot)).withAlphaComponent(alpha),
+        ])
+      let size = text.size()
+      let baseline = snapshot.isStacked
+        ? first.frame.minY + turnHeaderHeight + font.descender : first.frame.minY + first.baseline
+      let x = textColumn.lowerBound + (snapshot.isStacked ? 0 : snapshot.columns.nameX)
+      return .init(
+        index: index, text: text, rect: NSRect(x: x, y: (baseline - font.ascender).rounded(.down), width: size.width, height: size.height),
+        title: turn.title, top: first.frame.minY)
+    }
+  }
+
+  var turnNames: [(text: NSAttributedString, rect: NSRect, title: String)] {
+    visibleDecorations.flatMap(\.names).map { ($0.text, $0.rect, $0.title) }
+  }
+
+  /// 选中的底色去掉名字那一列、名字那一行，和撑到列宽的字距右边剩的一条细缝。坐标是排版容器的。
+  func selectionFrame(_ frame: CGRect) -> CGRect {
+    guard hasExtras, let snapshot = documentSnapshot,
+      let fragment = transcriptLayoutManager.textLayoutFragment(for: CGPoint(x: 0, y: frame.midY))
+    else { return frame }
+    let offset = transcriptContentStorage.offset(
+      from: transcriptContentStorage.documentRange.location, to: fragment.rangeInElement.location)
+    guard let range = speechRange(at: offset), !range.turns.isEmpty else { return frame }
+    var frame = frame
+    if snapshot.isStacked {
+      let extra = frame.height - bodyLineHeight(snapshot)
+      if offset == range.bodyRange.location, extra >= turnHeaderHeight - 1 {
+        frame.origin.y += turnHeaderHeight
+        frame.size.height -= turnHeaderHeight
+      }
+    } else if frame.minY > fragment.layoutFragmentFrame.minY + 1 {
+      let left = transcriptTextContainer.lineFragmentPadding + snapshot.columns.bodyX
+      if frame.minX < left { frame = CGRect(x: left, y: frame.minY, width: max(0, frame.maxX - left), height: frame.height) }
+    }
+    return frame.width <= 1 && frame.width > 0 && frame.minX > bodyWidth ? .zero : frame
+  }
+
+  /// 点在分了行的段的哪一行。
+  private func turn(at point: NSPoint, in range: RenderedSpeechRange) -> TranscriptTurn? {
+    guard !range.turns.isEmpty else { return nil }
+    let names = visibleDecorations.first { $0.rendered.line.index == range.line.index }?.names ?? []
+    return range.turns[names.last { $0.top <= point.y }?.index ?? 0].turn
+  }
+
+  /// 标记、提示排在哪一段的哪几个字后面。两行排法里标记在名字后面，分了行的在最后一行话后面。
+  private func marksHost(of range: RenderedSpeechRange, in snapshot: TranscriptDocumentSnapshot) -> NSRange {
+    snapshot.isStacked && range.turns.isEmpty ? range.speakerRange : range.bodyRange.dropping(last: 1)
+  }
+
+  /// 有标记、提示的那一段换成会给它们留位置的片段。
   func textLayoutManager(
     _ textLayoutManager: NSTextLayoutManager, textLayoutFragmentFor location: any NSTextLocation, in textElement: NSTextElement
   ) -> NSTextLayoutFragment {
     let offset = transcriptContentStorage.offset(from: transcriptContentStorage.documentRange.location, to: location)
-    guard let snapshot = documentSnapshot, let range = speechRange(at: offset), range.paragraphRange.location == offset,
-      case let width = marksWidth(for: range), width > 0
-    else { return NSTextLayoutFragment(textElement: textElement, range: textElement.elementRange) }
+    guard let snapshot = documentSnapshot, let range = speechRange(at: offset) else {
+      return NSTextLayoutFragment(textElement: textElement, range: textElement.elementRange)
+    }
+    let isBody = !snapshot.isStacked || range.bodyRange.location == offset
+    let hostsMarks = !snapshot.isStacked || isBody == !range.turns.isEmpty
+    let width = hostsMarks ? marksWidth(for: range) : 0
+    let note = isBody && range.isUnusable ? unusableNote : nil
+    guard width > 0 || note != nil else { return NSTextLayoutFragment(textElement: textElement, range: textElement.elementRange) }
     let fragment = TranscriptMarkedFragment(textElement: textElement, range: textElement.elementRange)
     fragment.marksWidth = width
     fragment.marksLineHeight = marksLineHeight(snapshot)
+    fragment.note = note
+    fragment.noteIndent = snapshot.isStacked ? 0 : snapshot.columns.bodyX
     return fragment
+  }
+
+  private var savedNote: TranscriptUnusableNote?
+
+  /// 各段的提示都一样，只有一份。
+  private var unusableNote: TranscriptUnusableNote? {
+    guard let snapshot = documentSnapshot else { return nil }
+    if savedNote == nil { savedNote = .init(scale: snapshot.bodyFontSize / Tokens.V1.Text.stageBody.size) }
+    return savedNote
+  }
+
+  /// 提示画在哪。片段里最后一行字的下面，标记另起一行时再往下。
+  private func placedNote(for range: RenderedSpeechRange) -> (layout: TranscriptUnusableNote, frame: NSRect)? {
+    guard range.isUnusable, let layout = unusableNote, let snapshot = documentSnapshot,
+      let start = textRange(for: snapshot.isStacked ? range.bodyRange : range.paragraphRange)?.location,
+      let fragment = transcriptLayoutManager.textLayoutFragment(for: start) as? TranscriptMarkedFragment,
+      let text = localRect(for: snapshot.isStacked ? range.bodyRange : range.paragraphRange)
+    else { return nil }
+    let width = fragment.noteWidth
+    let marks = fragment.wrapsMarks ? marksLineHeight(snapshot) : 0
+    return (
+      layout,
+      NSRect(
+        x: textColumn.lowerBound + fragment.noteIndent, y: text.maxY + textDrop.body + marks + TranscriptRowMetrics.noteGap,
+        width: width, height: layout.height(in: width))
+    )
   }
 
   private func paragraph(
@@ -1108,7 +1483,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     return NSTextParagraph(attributedString: text)
   }
 
-  /// 正文的段落样式。三列时文字从 136 起，折行也对齐这一列；不是发言的行不缩进。
+  /// 三列折行对齐文字列；不是发言的行不缩进。
   private func bodyStyle(for snapshot: TranscriptDocumentSnapshot, hangs: Bool = true) -> NSMutableParagraphStyle {
     let style = NSMutableParagraphStyle()
     // 只设最小值：表情和少见字比一行高时撑开，不切掉。
@@ -1116,17 +1491,17 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     let drop = textDrop(in: snapshot)
     style.paragraphSpacing = TranscriptRowMetrics.paddingY * 2 + drop.body - drop.firstLine
     if !snapshot.isStacked, hangs {
-      style.tabStops = [Tokens.V1.Size.transcriptColTime, TranscriptRowMetrics.bodyX]
+      style.tabStops = [snapshot.columns.nameX, snapshot.columns.bodyX]
         .map { NSTextTab(textAlignment: .left, location: $0) }
       // 没截断的长名字顶过文字列时，文字紧跟在后面，不丢出这一行。
       style.defaultTabInterval = Tokens.V1.Space.xs
-      style.headIndent = TranscriptRowMetrics.bodyX
+      style.headIndent = snapshot.columns.bodyX
     }
     return style
   }
 
   private func bodyLineHeight(_ snapshot: TranscriptDocumentSnapshot) -> CGFloat {
-    let body = Tokens.V1.Text.body
+    let body = Tokens.V1.Text.stageBody
     return (snapshot.bodyFontSize * body.lineHeight / body.size).rounded()
   }
 
@@ -1147,11 +1522,11 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   }
 
   /// 两行排法里时码和发言人那一行。和原话之间的空已经在原话那一行的字上面。
-  private func headerStyle() -> NSMutableParagraphStyle {
+  private func headerStyle(for snapshot: TranscriptDocumentSnapshot) -> NSMutableParagraphStyle {
     let style = NSMutableParagraphStyle()
     style.minimumLineHeight = Tokens.V1.Text.meta.lineHeight
-    style.tabStops = [NSTextTab(textAlignment: .left, location: Tokens.V1.Size.transcriptColTime)]
-    style.headIndent = Tokens.V1.Size.transcriptColTime
+    style.tabStops = [NSTextTab(textAlignment: .left, location: snapshot.columns.nameX)]
+    style.headIndent = snapshot.columns.nameX
     return style
   }
 
@@ -1248,7 +1623,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     let needed = room.viewport.height + headerInset
     var isShort = false
     // 一句至少占一行，句数够多就一定比一屏长，不用排。
-    if room.isCollapsed, CGFloat(speechRanges.count) * Tokens.V1.Text.body.lineHeight < needed {
+    if room.isCollapsed, CGFloat(speechRanges.count) * Tokens.V1.Text.stageBody.lineHeight < needed {
       transcriptLayoutManager.ensureLayout(for: transcriptContentStorage.documentRange)
       isShort = laidOutHeight < needed
     }
@@ -1459,6 +1834,12 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     else { return }
     selectionBarToggled = false
     coversCutRow = showsSelectionBar
+    var seen = clip.bounds
+    seen.size.height += change
+    let reviewed = speechRange(matching: styleSnapshot.reviewedKey)
+      .flatMap { range in localRect(for: range.paragraphRange).map { seen.contains($0) } == true ? range : nil }
+    // 右栏一播，回听条就出来，不能把正在核对的那段盖住。
+    defer { if let reviewed, !showsWhole(reviewed) { scrollToCenter(reviewed, animated: false) } }
     holdReadingPlace()
     if readingPlace != nil {
       readingPlace?.offset -= change
@@ -1531,8 +1912,11 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       needsViewportRefresh = true
     }
     if transcriptTextContainer.containerSize != containerSize {
+      let reflows = hasExtras && transcriptTextContainer.containerSize.width != containerSize.width
       transcriptTextContainer.containerSize = containerSize
       needsViewportRefresh = true
+      // 分行是按列宽撑出来的，列宽变了要重算。
+      if reflows { restyle(speechRanges.filter { !$0.turns.isEmpty }) }
     }
     if needsViewportRefresh {
       if widthChanges {
@@ -1557,7 +1941,10 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     )
     let installStart = ProcessInfo.processInfo.systemUptime
     // 存储事务里 TextKit 就会按段问代理要段落：句子的位置和状态要先换成这份文档的。
+    let words = selectedWords?.words
     documentSnapshot = snapshot
+    savedNote = nil
+    hasExtras = document.hasExtras
     speechRanges = document.speechRanges
     timeline = document.timeline
     styleSnapshot = style
@@ -1570,6 +1957,13 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     transcriptContentStorage.performEditingTransaction {
       guard let storage = transcriptContentStorage.textStorage else { return }
       storage.setAttributedString(attributedString)
+    }
+    // 改完人选区还在原来的字上，接着能撤销或再改。
+    if let words, let range = speechRange(matching: words.line.overrideKey), range.line.text == words.line.text {
+      let text = words.line.text
+      let start = text.utf8.index(text.startIndex, offsetBy: words.range.lowerBound)
+      let end = text.utf8.index(text.startIndex, offsetBy: words.range.upperBound)
+      setSelectedRange(NSRange(start..<end, in: text).shifted(by: range.bodyRange.location))
     }
     TranscriptTextKitDiagnostics.recordTextStorageInstall(
       duration: ProcessInfo.processInfo.systemUptime - installStart
@@ -1603,7 +1997,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
         .paragraphStyle: bodyStyle(for: snapshot),
       ]
     )
-    // 接缝分隔行:居中一行 `type-meta` `color-ink-3`,两侧细线在 draw 里画
+    // 接缝分隔行用次要文字居中，两侧细线在 draw 里画
     // (与会中问答「新问题」分隔线同一写法,设计系统「电脑睡眠暂停」)。
     let seamStyle = NSMutableParagraphStyle()
     seamStyle.alignment = .center
@@ -1613,7 +2007,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       attributedString.addAttributes(
         [
           .font: NSFont.systemFont(ofSize: Tokens.V1.Text.meta.size),
-          .foregroundColor: NSColor(Tokens.V1.Color.ink3),
+          .foregroundColor: NSColor(Tokens.V1.Color.quietInk),
           .paragraphStyle: seamStyle,
         ],
         range: NSRange(location: range.location, length: range.length + 1)
@@ -1640,6 +2034,12 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       }
     }
     styleSnapshot = new
+    if old?.highlightedSpeaker != new.highlightedSpeaker {
+      restyle(speechRanges.filter { !$0.turns.isEmpty })
+    }
+    if old?.reviewedKey != new.reviewedKey || old?.inspectedSpeaker != new.inspectedSpeaker {
+      restyle([old?.reviewedKey, new.reviewedKey].compactMap { speechRange(matching: $0) })
+    }
     scheduleMarkerRefresh()
     scheduleViewportRefresh()
   }
@@ -1662,6 +2062,13 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     cutRowCover.removeFromSuperview()
     readerLeftJump = true
     centeredLineIndex = nil
+    // 两行排法里，顶部可能只露出半句。先排好视口和上下各一屏，连同上面的姓名一起排。
+    // 否则下一帧量整句时才补排姓名，会把正在读的字往下推。
+    guard documentSnapshot?.isStacked == true, window != nil else { return }
+    let visible = visibleRect
+    guard !visible.isInfinite, !visible.isEmpty else { return }
+    let viewport = visible.offsetBy(dx: -textContainerOrigin.x, dy: -textContainerOrigin.y)
+    transcriptLayoutManager.ensureLayout(for: viewport.insetBy(dx: 0, dy: -viewport.height))
   }
 
   // MARK: - 正在读哪一章
@@ -1738,7 +2145,9 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     guard isBatchSelecting != enabled else { return }
     isBatchSelecting = enabled
     // 选段中不标正在播的和刚跳到的，时码的颜色跟着换。
-    restyle([jumpLineIndex.flatMap { speechRangeByLineIndex[$0] }, speechRange(matching: playbackKey)].compactMap { $0 })
+    restyle(
+      [jumpLineIndex.flatMap { speechRangeByLineIndex[$0] }, speechRange(matching: playbackKey),
+        speechRange(matching: styleSnapshot.reviewedKey)].compactMap { $0 })
     lineSelectionAnchor = nil
     batchCandidateIndex = nil
     DispatchQueue.main.async { [weak self] in
@@ -1887,7 +2296,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     if animated && onScreen {
       let targetY = min(max(0, bounds.height - clipView.bounds.height), max(0, desiredY))
       NSAnimationContext.runAnimationGroup { context in
-        context.duration = Tokens.Motion.scroll
+        context.duration = Tokens.V1.Motion.base
         context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         clipView.animator().setBoundsOrigin(NSPoint(x: 0, y: targetY))
       }
@@ -1906,8 +2315,8 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   private func moveHeader(toStart: Bool, animated: Bool) {
     header?.move(
-      toStart: toStart, animation: animated ? .easeInOut(duration: Tokens.Motion.scroll) : nil,
-      lasting: Tokens.Motion.scroll, isUpdatingView: true)
+      toStart: toStart, animation: animated ? .easeInOut(duration: Tokens.V1.Motion.base) : nil,
+      lasting: Tokens.V1.Motion.base, isUpdatingView: true)
     updateHeaderRoom()
   }
 
@@ -1949,6 +2358,17 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       onRemoveExclusion(covering.id)
       return
     }
+    if let words = actions.words, words.isEnabled, !documentPending,
+      let hit = visibleDecorations.first(where: { clearRect(in: $0)?.contains(point) == true })
+    {
+      words.onClearUnusable(hit.rendered.line)
+      return
+    }
+    for decoration in visibleDecorations {
+      guard let name = decoration.names.first(where: { $0.rect.contains(point) }) else { continue }
+      clickName(decoration.rendered.turns[name.index].turn, of: decoration.rendered.line, at: event)
+      return
+    }
     let characterIndex = characterIndex(at: event)
     if let range = speechRange(at: characterIndex) {
       if selectionEnabled, isOn(range.timestampRange, point) {
@@ -1965,20 +2385,23 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
         // Let NSTextView own double-click and drag selection starting on the speaker name.  A
         // simple click still selects the speaker once the native gesture has completed.
         super.mouseDown(with: event)
-        if selectedRange().length == 0 {
-          // 名字就是这个人的入口。原来单击直接「只看此人」——一个没有任何提示的
-          // 隐藏行为,还占掉了最自然的手势(owner 2026-09-20)。现在弹这个人的菜单,
-          // 「只看」是其中一项;⌥点保留为快捷路径,菜单里印着这个快捷键。
-          if event.modifierFlags.contains(.option) {
-            actions.onSelectSpeaker(range.line.speaker)
-          } else {
-            popUpSpeakerMenu(for: range.line, at: event)
-          }
-        }
+        if selectedRange().length == 0 { clickName(range.turns.first?.turn, of: range.line, at: event) }
         return
       }
     }
     super.mouseDown(with: event)
+  }
+
+  /// 名字就是这个人的入口。原来单击直接「只看此人」——一个没有任何提示的
+  /// 隐藏行为,还占掉了最自然的手势(owner 2026-09-20)。现在弹这个人的菜单,
+  /// 「只看」是其中一项;⌥点保留为快捷路径,菜单里印着这个快捷键。
+  private func clickName(_ turn: TranscriptTurn?, of line: TranscriptSpeechLine, at event: NSEvent) {
+    if event.modifierFlags.contains(.option) {
+      actions.onSelectSpeaker(turn?.name ?? line.columnSpeaker)
+    } else {
+      speakerMenu(for: line, turn: turn)
+        .popUp(positioning: nil, at: convert(event.locationInWindow, from: nil), in: self)
+    }
   }
 
   /// 三列之间空得宽，插入点会落到最近的字上；按字的外框判，空白处不算点中。
@@ -2055,150 +2478,151 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   override func menu(for event: NSEvent) -> NSMenu? {
     if isBatchSelecting { return nil }
+    // 正文正在换时，屏幕上的字和新的手改对不上。
+    if documentPending { return copyMenu() }
+    if let editing = actions.words, isOnSelection(event), let selected = selectedWords {
+      guard editing.isEnabled else { return copyMenu() }
+      if let words = selected.words { return menu(for: words, editing) }
+      let menu = NSMenu()
+      menu.addInformation("一次只能改一段里的字")
+      menu.addItem(.separator())
+      addCopyItem(to: menu)
+      return menu
+    }
     let characterIndex = characterIndex(at: event)
     guard let rendered = speechRange(at: characterIndex) else {
       return copyMenu()
     }
-    menuActions.removeAll(keepingCapacity: true)
     let menu = NSMenu()
     let line = rendered.line
-    let coveringRange = rendered.seconds.flatMap {
-      ExclusionUI.coveringRange(
-        at: $0, in: styleSnapshot.excludedRanges, transcriptLineKey: line.overrideKey
-      )
+    let content = lineMenu(for: line)
+    let selected = styleSnapshot.selectedLineIndexes
+    let selection = actions.onExcludeSelection.flatMap { exclude in
+      selected.count > 1 && selected.contains(line.index) ? (count: selected.count, exclude: exclude) : nil
     }
-    let isSpeakerExcluded = styleSnapshot.excludedSpeakers.contains(line.originalSpeaker)
+    content.addExclusion(selection: selection, to: menu)
 
-    if let coveringRange, let onRemoveExclusion = actions.onRemoveExclusion {
-      addInformation("这段已被排除，不进纪要", to: menu)
-      addAction("撤销这段的排除", to: menu) { onRemoveExclusion(coveringRange.id) }
-      menu.addItem(.separator())
-    } else if isSpeakerExcluded,
-      let onSetSpeakerExcluded = actions.onSetSpeakerExcluded
-    {
-      addInformation("「\(line.originalSpeaker)」已整体排除，不进纪要", to: menu)
-      addAction("恢复此人的纪要参与", to: menu) {
-        onSetSpeakerExcluded(line.originalSpeaker, false)
-      }
-      menu.addItem(.separator())
-    } else if let onExcludeSelection = actions.onExcludeSelection,
-      styleSnapshot.selectedLineIndexes.count > 1,
-      styleSnapshot.selectedLineIndexes.contains(line.index)
-    {
-      // 右键落在选区里就按整个选区标(与底部动作条同一条记录、同一个计数);
-      // 落在选区外仍旧只标这一段——不把无关的选区拖下水。
-      addAction(
-        "所选 \(styleSnapshot.selectedLineIndexes.count) 段不进纪要（排除）",
-        to: menu
-      ) { onExcludeSelection() }
-      menu.addItem(.separator())
-    } else if let onExcludeLine = actions.onExcludeLine {
-      addAction("这段不进纪要", to: menu) { onExcludeLine(line) }
-      menu.addItem(.separator())
-    }
-
-    if coveringRange == nil, let onRemoveExclusion = actions.onRemoveExclusion, let seconds = rendered.seconds {
-      let entries = ExclusionUI.restorable(quoting: seconds, in: styleSnapshot.excludedRanges)
-      for entry in entries { addAction(entry.title, to: menu) { onRemoveExclusion(entry.id) } }
-      if !entries.isEmpty { menu.addItem(.separator()) }
-    }
-
-    addInformation("这段现在记在「\(line.speaker)」名下", to: menu)
-    menu.addItem(.separator())
-    if let snapshot = documentSnapshot {
-      for candidate in snapshot.choices(for: line) {
-        addAction("改成「\(candidate.title)」", to: menu) { [actions] in
-          actions.onOverride(line, candidate.label)
-        }
-      }
-    }
-    addRosterChoices(for: line, to: menu) { "改成「\($0)」" }
-    addAction("新昵称…", to: menu) { [actions] in actions.onRequestNewName(line) }
-    if line.hasOverride {
-      menu.addItem(.separator())
-      addAction("撤销这段的更正（回到「\(line.speakerWithoutOverride)」）", to: menu) { [actions] in
-        actions.onOverride(line, nil)
-      }
-    }
+    let fromPointer = [.rightMouseDown, .leftMouseDown, .otherMouseDown].contains(event.type)
+    let point = fromPointer ? convert(event.locationInWindow, from: nil) : nil
+    content.addQuestion(turn: point.flatMap { turn(at: $0, in: rendered) } ?? rendered.turns.first?.turn, to: menu)
+    content.addClearUnusable(to: menu)
     menu.addItem(.separator())
     addCopyItem(to: menu)
     return menu
   }
 
-  /// 名册里的人排在本场的编号后面。人多时只直接列最近选过的 8 个，其余收进子菜单；只多出一两个就都列出来。
-  private func addRosterChoices(
-    for line: TranscriptSpeechLine, to menu: NSMenu, title: (String) -> String
-  ) {
-    let people = actions.rosterChoices
-    guard !people.isEmpty else { return }
-    let shown = people.count <= 10 ? people.count : 8
-    func add(_ candidate: RosterCandidate, to menu: NSMenu) {
-      addAction(title(candidate.menuTitle(among: people)), to: menu) { [actions] in
-        actions.onChoosePerson(line, candidate.person)
-      }
+  // MARK: - 选中几个字
+
+  private enum SelectedWords {
+    case one(TranscriptWords)
+    case acrossLines
+
+    var words: TranscriptWords? {
+      if case .one(let words) = self { return words }
+      return nil
     }
-    menu.addItem(.separator())
-    for candidate in people.prefix(shown) { add(candidate, to: menu) }
-    if people.count > shown {
-      let more = NSMenuItem(title: "名册里的其他人", action: nil, keyEquivalent: "")
-      let submenu = NSMenu()
-      for candidate in people.dropFirst(shown) { add(candidate, to: submenu) }
-      more.submenu = submenu
-      menu.addItem(more)
-    }
-    menu.addItem(.separator())
   }
 
-  /// 说话人菜单。按作用域分两区:上半管这个人(全部 N 段),下半管这一段。
+  /// 选中的字碰到一段还是几段原话，带到的名字、时间不算。没选到完整的字是 nil。
+  private var selectedWords: SelectedWords? {
+    let selections = selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
+    var touched: [RenderedSpeechRange] = []
+    for selection in selections {
+      for range in speechRanges[firstSpeechIndex(endingAfter: selection.location)...] {
+        guard range.paragraphRange.location < NSMaxRange(selection), touched.count < 2 else { break }
+        let covered = NSIntersectionRange(range.bodyRange.dropping(last: 1), selection)
+        if covered.length > 0, touched.last?.line.index != range.line.index { touched.append(range) }
+      }
+    }
+    guard let range = touched.first else { return nil }
+    guard touched.count == 1, selections.count == 1 else { return .acrossLines }
+    return TranscriptWords(line: range.line, selection: selections[0].shifted(by: -range.bodyRange.location)).map { .one($0) }
+  }
+
+  /// 右键点在选中的字上。按字的外框算；键盘打开的菜单没有位置，算点在选区里。
+  private func isOnSelection(_ event: NSEvent) -> Bool {
+    let ranges = selectedRanges.map(\.rangeValue).filter { $0.length > 0 }
+    guard !ranges.isEmpty else { return false }
+    guard [.rightMouseDown, .leftMouseDown, .otherMouseDown].contains(event.type) else { return true }
+    let point = convert(event.locationInWindow, from: nil)
+    // 只看屏幕上的句子：选了全文时不把整篇排一遍。
+    for visible in visibleDecorations {
+      for range in ranges {
+        let shown = NSIntersectionRange(range, visible.rendered.paragraphRange)
+        guard shown.length > 0 else { continue }
+        var hit = false
+        enumerateSegments(of: shown) { hit = hit || $0.contains(point) }
+        if hit { return true }
+      }
+    }
+    return false
+  }
+
+  private func menu(for words: TranscriptWords, _ editing: TranscriptWordsEditing) -> NSMenu {
+    let menu = NSMenu()
+    let content = lineMenu(for: words.line)
+    content.addQuestion(about: words, to: menu)
+    menu.addItem(.separator())
+    content.addExclusionChoice(to: menu)
+    addCopyItem(to: menu)
+    return menu
+  }
+
+  private func lineMenu(for line: TranscriptSpeechLine) -> TranscriptLineMenu {
+    TranscriptLineMenu(
+      line: line, labels: documentSnapshot?.choices(for: line) ?? [],
+      isUnusable: documentSnapshot?.unusableLines.contains(line.overrideKey) == true,
+      excludedRanges: styleSnapshot.excludedRanges, excludedSpeakers: styleSnapshot.excludedSpeakers,
+      actions: .init(
+        onOverride: actions.onOverride, onChoosePerson: actions.onChoosePerson, onRequestNewName: actions.onRequestNewName,
+        rosterChoices: actions.rosterChoices, onExcludeLine: actions.onExcludeLine,
+        onRemoveExclusion: actions.onRemoveExclusion, onSetSpeakerExcluded: actions.onSetSpeakerExcluded,
+        words: actions.words))
+  }
+
+  var clearUnusableRect: NSRect? { visibleDecorations.lazy.compactMap { self.clearRect(in: $0) }.first }
+
+  private func clearRect(in decoration: VisibleTranscriptDecoration) -> NSRect? {
+    decoration.note.map { $0.layout.clearRect(in: $0.frame) }
+  }
+
+  /// 说话人菜单。按作用域分两区:上半管这个人(全部 N 段),下半管这一段或这一行。
   /// 不分区会把「这段说错人了」误操作成「全体改名」(Fable 评审 2026-09-20)。
-  private func popUpSpeakerMenu(for line: TranscriptSpeechLine, at event: NSEvent) {
-    let speaker = line.speaker
+  func speakerMenu(for line: TranscriptSpeechLine, turn: TranscriptTurn?) -> NSMenu {
+    let speaker = turn?.name ?? line.columnSpeaker
     let total =
       documentSnapshot?.rows.reduce(into: 0) { count, row in
-        if case .speech(let other) = row, other.speaker == speaker { count += 1 }
+        if case .speech(let other) = row, other.isSpoken(by: speaker) { count += 1 }
       } ?? 0
-    menuActions.removeAll(keepingCapacity: true)
     let menu = NSMenu()
-    addInformation("「\(speaker)」· 全部 \(total) 段", to: menu)
+    menu.addInformation("「\(speaker)」· 全部 \(total) 段")
     let isSelf = line.originalSpeaker == TranscriptSpeakerNaming.selfSpeakerLabel
     let inRoster = actions.nameableLabels?.contains(line.originalSpeaker) != false
     if !isSelf && inRoster {
       if let onRequestNamingLine = actions.onRequestNamingLine {
-        addAction("给「\(speaker)」填昵称…", to: menu) { onRequestNamingLine(line) }
+        menu.addAction("给「\(line.speaker)」填昵称…") { onRequestNamingLine(line) }
       } else if let onRequestNaming = actions.onRequestNaming {
-        addAction("给「\(speaker)」填昵称…", to: menu) { onRequestNaming(line.originalSpeaker) }
+        menu.addAction("给「\(line.speaker)」填昵称…") { onRequestNaming(line.originalSpeaker) }
       }
     }
     if let onToggleSpeakerHighlight = actions.onToggleSpeakerHighlight {
-      addAction("跟读「\(speaker)」的发言", to: menu) { onToggleSpeakerHighlight(speaker) }
+      menu.addAction("跟读「\(speaker)」的发言") { onToggleSpeakerHighlight(speaker) }
     }
-    addAction("只看「\(speaker)」的发言　⌥点", to: menu) { [actions] in
+    menu.addAction("只看「\(speaker)」的发言　⌥点") { [actions] in
       actions.onSelectSpeaker(speaker)
     }
     // 有编号速记稿的「其他人」是未归属的散句，不能一起排除。「我」和已有排除的恢复入口照旧。
     let excluded = styleSnapshot.excludedSpeakers.contains(line.originalSpeaker)
     if let onSetSpeakerExcluded = actions.onSetSpeakerExcluded, inRoster || isSelf || excluded {
-      addAction(excluded ? "恢复「\(speaker)」的纪要参与" : "「\(speaker)」不参会", to: menu) {
+      menu.addAction(excluded ? "恢复「\(line.speaker)」的纪要参与" : "「\(line.speaker)」不参会") {
         onSetSpeakerExcluded(line.originalSpeaker, !excluded)
       }
     }
-    menu.addItem(.separator())
-    addInformation("这一段", to: menu)
-    if let snapshot = documentSnapshot {
-      for candidate in snapshot.choices(for: line) {
-        addAction("其实是「\(candidate.title)」说的", to: menu) { [actions] in
-          actions.onOverride(line, candidate.label)
-        }
-      }
+    if !documentPending {
+      menu.addItem(.separator())
+      lineMenu(for: line).addQuestion(turn: turn, to: menu)
     }
-    addRosterChoices(for: line, to: menu) { "其实是「\($0)」说的" }
-    addAction("其实是别人说的…", to: menu) { [actions] in actions.onRequestNewName(line) }
-    if line.hasOverride {
-      addAction("撤销这段的更正（回到「\(line.speakerWithoutOverride)」）", to: menu) { [actions] in
-        actions.onOverride(line, nil)
-      }
-    }
-    menu.popUp(positioning: nil, at: convert(event.locationInWindow, from: nil), in: self)
+    return menu
   }
 
   /// 「不进纪要」标签的命中区,draw 时记下。
@@ -2206,7 +2630,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   private lazy var exclusionBadgeText = NSAttributedString(
     string: "不进纪要",
     attributes: [
-      .font: NSFont.systemFont(ofSize: Tokens.FontSize.micro, weight: .semibold),
+      .font: NSFont.systemFont(ofSize: Tokens.V1.Text.micro.size, weight: .semibold),
       .foregroundColor: NSColor(Tokens.V1.Color.ink2),
     ]
   )
@@ -2237,7 +2661,8 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   /// 最后一行放不下，标记另起了一行。
   private func wrapsMarks(_ range: RenderedSpeechRange) -> Bool {
-    guard let start = textRange(for: range.paragraphRange)?.location else { return false }
+    guard let snapshot = documentSnapshot, let start = textRange(for: marksHost(of: range, in: snapshot))?.location
+    else { return false }
     return (transcriptLayoutManager.textLayoutFragment(for: start) as? TranscriptMarkedFragment)?.wrapsMarks == true
   }
 
@@ -2247,12 +2672,13 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   private func markAnchor(for range: RenderedSpeechRange) -> NSRect? {
     guard let snapshot = documentSnapshot, hasRecognitionFlag(range) || isExcluded(range) else { return nil }
-    let host = snapshot.isStacked ? range.speakerRange : range.bodyRange.dropping(last: 1)
+    let host = marksHost(of: range, in: snapshot)
     var last: NSRect?
     enumerateSegments(of: host) { last = $0 }
     guard let last, wrapsMarks(range) else { return last }
     // 另起一行时和文字列对齐；标记总是排在它后面隔 8，所以往左退 8。
-    let indent = snapshot.isStacked ? Tokens.V1.Size.transcriptColTime : TranscriptRowMetrics.bodyX
+    let indent = !snapshot.isStacked ? snapshot.columns.bodyX
+      : range.turns.isEmpty ? snapshot.columns.nameX : 0
     return NSRect(
       x: textColumn.lowerBound + indent - Tokens.V1.Space.xs, y: last.maxY, width: 0, height: marksLineHeight(snapshot))
   }
@@ -2263,13 +2689,14 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       if let speakerRect = decoration.speakerRect {
         addCursorRect(speakerRect, cursor: .pointingHand)
       }
+      for name in decoration.names { addCursorRect(name.rect, cursor: .pointingHand) }
       // 时间戳本来就是「选中这一段」的手势(Shift 可扩选),但看不出能点。
       // 给一个手型光标,不另加把手——少一个常驻元素。
       if let timestampRect = decoration.timestampRect, selectionEnabled {
         addCursorRect(timestampRect, cursor: .pointingHand)
       }
     }
-    for rect in badgeRects.values {
+    for rect in badgeRects.values + visibleDecorations.compactMap({ clearRect(in: $0) }) {
       addCursorRect(rect, cursor: .pointingHand)
     }
   }
@@ -2296,8 +2723,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     }
 
     super.draw(dirtyRect)
-    // 接缝分隔行两侧的细线:`color-rule`、`control-rule-width`,与文字隔 `space-xs`。
-    NSColor(Tokens.V1.Color.rule).setFill()
+    NSColor(Tokens.V1.Color.matrix).setFill()
     // 两侧细线随阅读列：只画到正文列的左右缘。
     let (lineMinX, lineMaxX) = (textColumn.lowerBound, textColumn.upperBound)
     for rect in visibleSeamRects {
@@ -2316,6 +2742,11 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     }
     for decoration in decorations {
       let range = decoration.rendered
+      if let speaker = snapshot.inspectedSpeaker, !isExcluded(range) {
+        drawReviewEdges(for: speaker, in: decoration)
+      }
+      for name in decoration.names { name.text.draw(at: name.rect.origin) }
+      if let note = decoration.note { note.layout.draw(in: note.frame) }
       if isExcluded(range), let anchor = decoration.markAnchor {
         // 标签画成一枚实心胶囊,不再是半透明的字。它同时是撤销入口,点一下就恢复,
         // 半透明的东西看着像装饰,没人会去点。
@@ -2328,30 +2759,24 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     }
   }
 
-  @objc private func performMenuAction(_ sender: NSMenuItem) {
-    guard let index = sender.representedObject as? Int, menuActions.indices.contains(index) else {
-      return
+  /// 逐句核对按显示名找原话。只画屏幕上的姓名侧线，不改文字、跟读底或命中区。
+  private func drawReviewEdges(for speaker: String, in decoration: VisibleTranscriptDecoration) {
+    let range = decoration.rendered
+    guard let snapshot = documentSnapshot,
+      !snapshot.isSpeakerFiltered || snapshot.readingSpeakers.contains(speaker) else { return }
+    func drawEdge(x: CGFloat, y: CGFloat) {
+      NSColor(Tokens.V1.Color.accent).setFill()
+      NSRect(
+        x: x - Tokens.V1.Space.xs - Tokens.V1.Size.selectionEdge, y: y.rounded(),
+        width: Tokens.V1.Size.selectionEdge, height: Tokens.V1.Text.meta.lineHeight
+      ).fill()
     }
-    menuActions[index]()
-  }
-
-  private func addAction(_ title: String, to menu: NSMenu, action: @escaping () -> Void) {
-    let index = menuActions.count
-    menuActions.append(action)
-    let item = NSMenuItem(
-      title: title,
-      action: #selector(performMenuAction(_:)),
-      keyEquivalent: ""
-    )
-    item.target = self
-    item.representedObject = index
-    menu.addItem(item)
-  }
-
-  private func addInformation(_ title: String, to menu: NSMenu) {
-    let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-    item.isEnabled = false
-    menu.addItem(item)
+    if range.firstName == speaker, let rect = decoration.speakerRect {
+      drawEdge(x: rect.minX, y: decoration.textRect.minY)
+    }
+    for name in decoration.names where range.turns[name.index].turn.name == speaker {
+      drawEdge(x: name.rect.minX, y: name.rect.minY)
+    }
   }
 
   /// 现在不进纪要的句子。状态一变整篇只算一遍，画的时候只查这里：逐句去翻所有排除段，
@@ -2410,6 +2835,13 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     return NSTextRange(location: start, end: end)
   }
 
+  /// 整段都露在外面，没被页头盖住。
+  func showsWhole(_ range: RenderedSpeechRange) -> Bool {
+    guard let row = localRect(for: range.paragraphRange) else { return false }
+    let shown = visibleRect
+    return row.minY >= shown.minY + header.coveredHeight && row.maxY <= shown.maxY
+  }
+
   func bodyIsVisible(_ key: String) -> Bool {
     guard let range = speechRange(matching: key), let row = localRect(for: range.paragraphRange) else { return false }
     return row.intersects(visibleRect)
@@ -2428,13 +2860,13 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     if isBatchSelecting, batchCandidateIndex == range.line.index {
       return NSColor(Tokens.V1.Color.accentSoft)
     }
-    if isJumpTarget(range) { return NSColor(Tokens.V1.Color.accentSoft) }
+    if isJumpTarget(range) || isReviewed(range) { return NSColor(Tokens.V1.Color.accentSoft) }
     if snapshot.selectedLineIndexes.contains(range.line.index) {
-      return NSColor(Tokens.Color.me).withAlphaComponent(0.10)
+      return NSColor(Tokens.V1.Color.me).withAlphaComponent(0.10)
     }
-    if snapshot.highlightedSpeaker == range.line.speaker {
+    if let speaker = snapshot.highlightedSpeaker, range.line.isSpoken(by: speaker) {
       return NSColor(
-        SpeakerAccents.color(for: range.line.speaker, in: documentSnapshot?.speakers ?? [])
+        SpeakerAccents.color(for: speaker, in: documentSnapshot?.speakers ?? [])
       ).withAlphaComponent(0.12)
     }
     return nil
@@ -2449,9 +2881,14 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     !isBatchSelecting && jumpLineIndex == range.line.index
   }
 
-  /// 正在播的和刚跳到的：选中底，时码墨青。
+  /// 核对栏选中的，一直亮到那边换一段。
+  private func isReviewed(_ range: RenderedSpeechRange) -> Bool {
+    !isBatchSelecting && styleSnapshot.reviewedKey == range.line.overrideKey
+  }
+
+  /// 正在播的、刚跳到的、正在核对的：选中底，时码墨青。
   private func isLit(_ range: RenderedSpeechRange) -> Bool {
-    isPlaying(range) || isJumpTarget(range)
+    isPlaying(range) || isJumpTarget(range) || isReviewed(range)
   }
 
   // MARK: - 复制
@@ -2478,10 +2915,31 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       let covered = NSIntersectionRange(range.headerRange, selection)
       guard covered.length > 0 else { continue }
       output += source.substring(with: NSRange(location: cursor, length: covered.location - cursor))
+      if let mixed = copiedSegments(of: range, selection: selection, source: source) {
+        output += mixed.text
+        cursor = mixed.end
+        continue
+      }
       output += copiedHeader(of: range, covered: covered, source: source)
       cursor = NSMaxRange(covered)
     }
     return output + source.substring(with: NSRange(location: cursor, length: end - cursor))
+  }
+
+  /// 几个人说的一句，从头选进正文时逐段写名字和原来的时间，每段只带选中的字。
+  private func copiedSegments(
+    of range: RenderedSpeechRange, selection: NSRange, source: NSString
+  ) -> (text: String, end: Int)? {
+    guard range.line.attribution != nil, NSIntersectionRange(range.headerRange, selection) == range.headerRange
+    else { return nil }
+    let time = source.substring(with: range.timestampRange)
+    let parts = range.line.segments.compactMap { segment -> (text: String, end: Int)? in
+      let part = NSIntersectionRange(NSRange(segment.utf16Range).shifted(by: range.bodyRange.location), selection)
+      guard part.length > 0 else { return nil }
+      return ("\(segment.speaker)  \(time)  \n\(source.substring(with: part))", NSMaxRange(part))
+    }
+    guard let last = parts.last else { return nil }
+    return (parts.map(\.text).joined(separator: "\n"), last.end)
   }
 
   /// 时码和名字都选全了：「名字、两个空格、时码、两个空格、换行」，名字写全名。只选到一部分时选到什么
@@ -2490,14 +2948,14 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     let includesSeparator = NSMaxRange(covered) == NSMaxRange(range.headerRange)
     let hasWholeName = NSIntersectionRange(covered, range.speakerRange) == range.speakerRange
     if covered.location == range.headerRange.location, hasWholeName {
-      return "\(range.line.speaker)  \(source.substring(with: range.timestampRange))" + (includesSeparator ? "  \n" : "")
+      return "\(range.firstName)  \(source.substring(with: range.timestampRange))" + (includesSeparator ? "  \n" : "")
     }
     var text = source.substring(with: covered)
     if hasWholeName {
       let beforeName = NSRange(location: covered.location, length: range.speakerRange.location - covered.location)
       let afterName = NSRange(
         location: NSMaxRange(range.speakerRange), length: NSMaxRange(covered) - NSMaxRange(range.speakerRange))
-      text = source.substring(with: beforeName) + range.line.speaker + source.substring(with: afterName)
+      text = source.substring(with: beforeName) + range.firstName + source.substring(with: afterName)
     }
     return text.replacingOccurrences(of: "\t", with: "  ")
   }
@@ -2511,21 +2969,33 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   override func accessibilityAttributedString(for range: NSRange) -> NSAttributedString? {
     guard let text = super.accessibilityAttributedString(for: range), text.length == range.length,
-      let short = documentSnapshot?.shortSpeakers, !short.isEmpty
+      let short = documentSnapshot?.shortSpeakers, !short.isEmpty || hasExtras
     else { return super.accessibilityAttributedString(for: range) }
     let spoken = NSMutableAttributedString(attributedString: text)
-    var names: [RenderedSpeechRange] = []
+    var edits: [(range: NSRange, text: String)] = []
     for speech in speechRanges[firstSpeechIndex(endingAfter: range.location)...] {
-      guard speech.speakerRange.location < NSMaxRange(range) else { break }
-      if short[speech.line.speaker] != nil, NSIntersectionRange(speech.speakerRange, range) == speech.speakerRange {
-        names.append(speech)
+      guard speech.timestampRange.location < NSMaxRange(range) else { break }
+      let written = short[speech.firstName] ?? speech.firstName
+      if written != speech.firstTitle, NSIntersectionRange(speech.speakerRange, range) == speech.speakerRange {
+        edits.append((speech.speakerRange, speech.firstTitle))
+      }
+      // 每行先念名字再念话。
+      for turn in speech.turns.dropFirst() where NSLocationInRange(turn.range.location, range) {
+        edits.append((NSRange(location: turn.range.location, length: 0), " \(turn.turn.title)："))
+      }
+      // 提示跟在原话后面念。
+      let end = NSMaxRange(speech.bodyRange) - 1
+      if speech.isUnusable, range.location < end, end <= NSMaxRange(range) {
+        edits.append((NSRange(location: end, length: 0), " " + TranscriptUnusableNote.message))
       }
     }
-    for speech in names.reversed() {
-      spoken.replaceCharacters(in: speech.speakerRange.shifted(by: -range.location), with: speech.line.speaker)
+    for edit in edits.reversed() {
+      spoken.replaceCharacters(in: edit.range.shifted(by: -range.location), with: edit.text)
     }
     return spoken
   }
+
+  private var hasExtras = false
 
   private func copyMenu() -> NSMenu {
     let menu = NSMenu()
@@ -2628,6 +3098,11 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   /// 逐行给出这段文字的外框，坐标是正文视图的。
   private func enumerateSegments(of range: NSRange, _ body: (NSRect) -> Void) {
+    enumerateSegments(of: range) { frame, _ in body(frame) }
+  }
+
+  /// 基线从外框的上缘算。
+  private func enumerateSegments(of range: NSRange, _ body: (NSRect, _ baseline: CGFloat) -> Void) {
     guard
       let start = transcriptContentStorage.location(
         transcriptContentStorage.documentRange.location,
@@ -2642,8 +3117,8 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       in: textRange,
       type: .standard,
       options: [.rangeNotRequired]
-    ) { _, segmentFrame, _, _ in
-      body(segmentFrame.offsetBy(dx: origin.x, dy: origin.y))
+    ) { _, segmentFrame, baseline, _ in
+      body(segmentFrame.offsetBy(dx: origin.x, dy: origin.y), baseline)
       return true
     }
   }
@@ -2691,9 +3166,11 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     let drop = textDrop
     visibleDecorations = visibleRanges.compactMap { range in
       guard var text = localRect(for: range.paragraphRange) else { return nil }
-      if let documentSnapshot, !documentSnapshot.isStacked, wrapsMarks(range) {
+      if let documentSnapshot, !documentSnapshot.isStacked || !range.turns.isEmpty, wrapsMarks(range) {
         text.size.height += marksLineHeight(documentSnapshot)
       }
+      let note = placedNote(for: range)
+      if let note { text.size.height = note.frame.maxY - drop.body - text.minY }
       return VisibleTranscriptDecoration(
         rendered: range,
         textRect: NSRect(
@@ -2701,7 +3178,9 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
           height: text.height - drop.firstLine + drop.body),
         speakerRect: localRect(for: range.speakerRange),
         timestampRect: localRect(for: range.timestampRange),
-        markAnchor: markAnchor(for: range)?.offsetBy(dx: 0, dy: drop.firstLine)
+        markAnchor: markAnchor(for: range)?.offsetBy(dx: 0, dy: drop.firstLine),
+        note: note,
+        names: turnNames(for: range)
       )
     }
     if readerLeftJump, !isBatchSelecting, let jumpLineIndex,
@@ -2729,18 +3208,23 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     needsDisplay = true
   }
 
-  /// 截断的名字悬停出全名。提示不留住拥有者，字串由这里留着。
+  /// 截断的名字悬停出全名，同一段里同名的再写上编号。提示不留住拥有者，字串由这里留着。
   private var speakerToolTips: [(tag: NSView.ToolTipTag, name: NSString)] = []
 
   var speakerToolTipNames: [String] { speakerToolTips.map { $0.name as String } }
 
   private func refreshSpeakerToolTips() {
     for tip in speakerToolTips { removeToolTip(tip.tag) }
-    speakerToolTips = visibleDecorations.compactMap { decoration in
-      let name = decoration.rendered.line.speaker
-      guard documentSnapshot?.shortSpeakers[name] != nil, let rect = decoration.speakerRect else { return nil }
-      let text = name as NSString
-      return (addToolTip(rect, owner: text, userData: nil), text)
+    speakerToolTips = visibleDecorations.flatMap { decoration in
+      let range = decoration.rendered
+      let first = decoration.speakerRect.map { (rect: $0, name: range.firstName, title: range.firstTitle) }
+      let others = decoration.names.map { (rect: $0.rect, name: range.turns[$0.index].turn.name, title: $0.title) }
+      return ((first.map { [$0] } ?? []) + others)
+        .filter { documentSnapshot?.shortSpeakers[$0.name] != nil || $0.title != $0.name }
+        .map { name in
+          let text = name.title as NSString
+          return (addToolTip(name.rect, owner: text, userData: nil), text)
+        }
     }
   }
 
@@ -2820,8 +3304,8 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     scheduleViewportRefresh()
     guard let player = context?.playback else { return }
     playbackObservation = player.$currentLineKey
-      .combineLatest(player.$followsPlayback)
-      .sink { [weak self] _, _ in
+      .combineLatest(player.$followsPlayback, player.$clipLineKey)
+      .sink { [weak self] _, _, _ in
         // Published 在赋值前通知，下一轮读取最新行，忽略已经被快跳替换的位置。
         DispatchQueue.main.async { self?.syncPlayback() }
       }
@@ -2834,10 +3318,12 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     defer { pendingJumpCheck = nil }
     guard let (index, request) = pendingJumpCheck else { return }
     if let lastFollowRequest, lastFollowRequest > request.requestedAt { return }
-    guard !isBatchSelecting, jumpLineIndex == index,
-      request.isLibrarySearchHit || !isFollowingPlayback,
+    let needsWhole = request.isLibrarySearchHit || request.isReview
+    guard !isBatchSelecting,
+      request.isReview ? styleSnapshot.reviewedKey == request.lineKey : jumpLineIndex == index,
+      needsWhole || !isFollowingPlayback,
       let range = speechRangeByLineIndex[index], let row = localRect(for: range.paragraphRange),
-      request.isLibrarySearchHit ? !visibleRect.contains(row) : !visibleRect.intersects(row) else { return }
+      needsWhole ? !visibleRect.contains(row) : !visibleRect.intersects(row) else { return }
     // TextKit 初次估算的文档高度可能偏小，首次滚动后才能量到远处段落。
     scrollToCenter(range, animated: false)
   }
@@ -2869,7 +3355,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
 
   func syncPlayback() {
     let player = playbackContext?.playback
-    setPlaybackKey(player?.currentLineKey)
+    setPlaybackKey(player?.currentLineKey ?? player?.clipLineKey)
     if !isBatchSelecting, player?.followsPlayback == true,
       let range = speechRange(matching: playbackKey) {
       if jumpLineIndex != range.line.index { setJumpLine(nil) }
@@ -2892,7 +3378,8 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
           let timestamp = decoration.timestampRect, let seconds = range.seconds, canPlay(at: seconds),
           !isExcluded(range) else { continue }
         let size = Tokens.V1.Size.controlSm
-        let frame = NSRect(x: timestamp.minX - Tokens.V1.Space.xs - size,
+        // 页边距 32 = 播放键 28 + 间隔 4。保留整个原生命中区。
+        let frame = NSRect(x: timestamp.minX - Tokens.V1.Space.s2xs - size,
           y: timestamp.midY + drop - size / 2, width: size, height: size)
         guard frame.intersects(visibleRect) else { continue }
         if isBatchSelecting {
@@ -2914,7 +3401,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
         button.tag = range.line.index
         button.identifier = NSUserInterfaceItemIdentifier("playback.line.\(range.line.index)")
         button.frame = frame
-        button.contentTintColor = NSColor(current ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3)
+        button.contentTintColor = NSColor(current ? Tokens.V1.Color.accent : Tokens.V1.Color.quietInk)
         button.image = NSImage(systemSymbolName: current ? "waveform" : "play", accessibilityDescription: nil)
         button.setAccessibilityLabel("从 \(range.line.timestamp) 播放")
         button.toolTip = "从这句播放"
@@ -3002,10 +3489,10 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
     speakerAccessibilityElement.setAccessibilityFrameInParentSpace(speakerRect)
     speakerAccessibilityElement.setAccessibilityLabel(
       documentSnapshot?.isSpeakerFiltered == true
-        ? "取消只看「\(range.line.speaker)」"
-        : "只看「\(range.line.speaker)」的发言"
+        ? "取消只看「\(range.firstName)」"
+        : "只看「\(range.firstName)」的发言"
     )
-    speakerAccessibilityElement.setAccessibilityValue(range.line.speaker)
+    speakerAccessibilityElement.setAccessibilityValue(range.firstName)
     let speakerHelp =
       documentSnapshot?.isSpeakerFiltered == true
       ? "按下以查看全部发言"
@@ -3014,7 +3501,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       [speakerHelp, stateHelp].compactMap { $0 }.joined(separator: "；")
     )
     speakerAccessibilityElement.onPress = { [weak self] in
-      self?.actions.onSelectSpeaker(range.line.speaker)
+      self?.actions.onSelectSpeaker(range.firstName)
     }
 
     timestampAccessibilityElement.setAccessibilityFrameInParentSpace(timestampRect)
@@ -3038,12 +3525,13 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
   private func accessibilityStateHelp(for range: RenderedSpeechRange) -> String? {
     var states: [String] = []
     if isExcluded(range) { states.append("不进纪要") }
-    if styleSnapshot.highlightedSpeaker == range.line.speaker { states.append("正在高亮通读") }
+    if let speaker = styleSnapshot.highlightedSpeaker, range.line.isSpoken(by: speaker) { states.append("正在高亮通读") }
     if styleSnapshot.selectedLineIndexes.contains(range.line.index) { states.append("已选中，将不进纪要") }
     if let playbackKey, playbackKey == range.line.overrideKey {
       states.append("当前回听位置")
     }
     if (isBatchSelecting ? batchCandidateIndex : jumpLineIndex) == range.line.index { states.append("当前跳转位置") }
+    if isReviewed(range) { states.append("正在核对") }
     return states.isEmpty ? nil : states.joined(separator: "，")
   }
 
@@ -3064,7 +3552,7 @@ private final class InteractiveTranscriptTextView: NSTextView, @MainActor NSText
       addMarker("transcript.document.excluded")
     }
     if let highlightedSpeaker = styleSnapshot.highlightedSpeaker,
-      speechRanges.contains(where: { $0.line.speaker == highlightedSpeaker })
+      speechRanges.contains(where: { $0.line.isSpoken(by: highlightedSpeaker) })
     {
       addMarker("transcript.document.highlighted")
     }

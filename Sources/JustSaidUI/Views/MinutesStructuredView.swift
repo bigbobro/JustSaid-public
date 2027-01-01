@@ -354,7 +354,7 @@ private struct MinutesTextRow: View {
         .fixedSize(horizontal: false, vertical: true)
     }
     .padding(.leading, isNested ? Tokens.V1.Space.sm : 0)
-    .padding(.vertical, Tokens.V1.Space.s3xs)
+    .padding(.vertical, Tokens.V1.Space.s2xs)
   }
 }
 
@@ -460,7 +460,7 @@ struct MinutesTraceableTextRow: View {
         .runtimeAccessibilityIdentifier("library.minutes.disagreement")
       }
     }
-    .padding(.vertical, Tokens.V1.Space.s3xs)
+    .padding(.vertical, Tokens.V1.Space.s2xs)
   }
 }
 

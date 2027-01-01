@@ -2,15 +2,17 @@ import JustSaidCore
 import SwiftUI
 
 struct TodoEditorView: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   @ObservedObject var model: TodoPageModel
   /// 行旁弹层里四边同距；右侧栏里第一行对齐窗口顶带的中线。
   var inPopover = false
   var onOpenSource: (URL, TimeInterval?) -> Void = { _, _ in }
   @FocusState private var focused: Field?
+  @State private var hoveringTitle = false
   private enum Field: Hashable { case title, client, project, note }
 
-  /// 右侧栏内容离窗口顶的距离：第一行按钮 26 高，中线和顶带一致。
-  static let panelTopInset = (Tokens.V1.Size.barHeight - Tokens.V1.Size.controlSm) / 2
+  /// 右侧栏内容离窗口顶的距离：首行按钮与标题行居中。
+  private var panelTopInset: CGFloat { (topHeight - Tokens.V1.Size.controlSm) / 2 }
 
   private var size: V1FormSize { model.isCreating ? .regular : .compact }
 
@@ -38,8 +40,7 @@ struct TodoEditorView: View {
         .allowsHitTesting(false)
         .padding(.horizontal, Tokens.V1.Space.md)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(height: Tokens.V1.Size.barHeight)
-        .background { WindowDragArea() }
+        .modifier(WorkspaceFirstRowSurface())
       .overlay(alignment: .bottom) {
         Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
       }
@@ -95,7 +96,7 @@ struct TodoEditorView: View {
       }
       .font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink)
       .padding([.horizontal, .bottom], Tokens.V1.Space.md)
-      .padding(.top, inPopover ? Tokens.V1.Space.md : Self.panelTopInset)
+      .padding(.top, inPopover ? Tokens.V1.Space.md : panelTopInset)
       .blocksWindowDrag()
     }
   }
@@ -142,27 +143,53 @@ struct TodoEditorView: View {
   }
 
   private var titleHeader: some View {
-    HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      titleActions
+      TextField("写下要跟进的事", text: text(\.title), axis: .vertical)
+        .textFieldStyle(.plain)
+        .readingText().fontWeight(Tokens.V1.Text.strong.weight)
+        .lineLimit(1...).focused($focused, equals: .title)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, minHeight: Tokens.V1.Text.body.lineHeight, alignment: .leading)
+        .padding(.vertical, Tokens.V1.Space.s2xs)
+        .background {
+          let shape = RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+          shape.fill(hoveringTitle && focused != .title ? Tokens.V1.Color.panelHover : Color.clear)
+            .overlay {
+              if focused == .title {
+                shape.strokeBorder(Tokens.V1.Color.focus, lineWidth: Tokens.V1.Size.focusWidth)
+              }
+            }
+            .padding(.horizontal, -Tokens.V1.Space.xs)
+        }
+        .onHover { hoveringTitle = $0 }
+        .help("点击编辑事项标题")
+        .accessibilityLabel("事项标题")
+        .runtimeAccessibilityIdentifier("todos.editor.title")
+    }
+    .runtimeAccessibilityIdentifier("todos.editor.header")
+  }
+
+  private var titleActions: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
       if let item = model.editor?.itemID.flatMap(model.item) {
         Button {
           model.toggleComplete(item.id)
         } label: {
-          Image(systemName: item.status == .done ? "checkmark.circle.fill" : "circle")
-            .foregroundStyle(
-              item.status == .done ? Tokens.V1.Color.accent : Tokens.V1.Color.controlRule)
+          HStack(spacing: Tokens.V1.Space.xs) {
+            Image(systemName: item.status == .done ? "checkmark.circle.fill" : "circle")
+              .font(Tokens.V1.Text.title.font)
+              .frame(width: Tokens.V1.Text.title.size)
+              .foregroundStyle(item.status == .done ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
+            Text(item.status == .done ? "已完成" : "标记完成")
+          }
         }
-        .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
+        .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+        .padding(.leading, -Tokens.V1.Space.sm)
         .accessibilityLabel(item.status == .done ? "标为未完成" : "标记为完成")
         .runtimeAccessibilityIdentifier("todos.editor.complete")
       }
-      TextField("写下要跟进的事", text: text(\.title), axis: .vertical)
-        .textFieldStyle(.plain).font(Tokens.V1.Text.title.font)
-        .lineLimit(1...).focused($focused, equals: .title)
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .help("点击编辑事项标题")
-        .accessibilityLabel("事项标题")
-        .runtimeAccessibilityIdentifier("todos.editor.title")
+      Spacer(minLength: 0)
       // 图钉在两种布局里都只表示钉住待办（ui-polish C-06）。
       if let item = model.editor?.itemID.flatMap(model.item), item.status == .open {
         Button {
@@ -185,7 +212,7 @@ struct TodoEditorView: View {
       .help("关闭").accessibilityLabel("关闭")
       .runtimeAccessibilityIdentifier("todos.inspector.close")
     }
-    .runtimeAccessibilityIdentifier("todos.editor.header")
+    .frame(height: Tokens.V1.Size.controlSm)
   }
 
   private var assignee: some View {

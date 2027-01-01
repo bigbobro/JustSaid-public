@@ -10,7 +10,7 @@ struct WorkspaceSearchField: ViewModifier {
       .foregroundStyle(Tokens.V1.Color.ink3)
       .padding(.horizontal, Tokens.V1.Space.sm)
       .frame(maxWidth: Tokens.V1.Size.searchFieldWidth)
-      .frame(height: Tokens.V1.Size.control)
+      .frame(height: Tokens.V1.Size.controlLg)
       .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
       .overlay {
         RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)

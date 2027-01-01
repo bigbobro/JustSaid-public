@@ -20,7 +20,9 @@ public struct MeetingLibraryView: View {
 
   func listHeader<Header: View>(@ViewBuilder _ header: () -> Header) -> Self {
     var page = self
-    page.listHeader = AnyView(HStack(spacing: Tokens.V1.Space.xs, content: header))
+    page.listHeader = AnyView(
+      HStack(spacing: Tokens.V1.Space.xs, content: header)
+        .environment(\.v1ControlHeight, Tokens.V1.Size.controlLg))
     return page
   }
 
@@ -69,6 +71,8 @@ public struct MeetingLibraryView: View {
   let onMeetingsCountChange: ((Int) -> Void)?
   /// 首行「导入录音」和「文件」菜单的导入、重扫都走这里登记的动作。
   let onChromeActionsReady: ((@escaping () -> Void, @escaping () -> Void) -> Void)?
+  @Environment(\.workspaceTopHeight) var topHeight
+  @Environment(\.isCoveredByRail) private var isCovered
   @Environment(\.textScale) var textScale
   @Environment(\.accessibilityReduceMotion) var reduceMotion
   @Environment(\.openStorageSettings) var openStorageSettings
@@ -172,7 +176,8 @@ public struct MeetingLibraryView: View {
     self.onChromeActionsReady = onChromeActionsReady
     _retainedSelectedMeetingID = selectedMeetingID
     _retainedSelectedTab = selectedTab
-    _retainedListScrollPosition = listScrollPosition
+    // 查找直达不挂列表，不该让选场回写顶掉原列表卸载时最后提交的视口锚点。
+    _retainedListScrollPosition = returnTarget == .localFind ? .constant(nil) : listScrollPosition
     _retainedTabScrollOffsets = tabScrollOffsets
     _retainedGlobalSearchQuery = globalSearchQuery
     _retainedGrouping = grouping
@@ -189,7 +194,7 @@ public struct MeetingLibraryView: View {
           focus: focus,
           restoredSelectedID: selectedMeetingID.wrappedValue,
           restoredTab: selectedTab.wrappedValue,
-          restoredSearchQuery: globalSearchQuery.wrappedValue,
+          restoredSearchQuery: returnTarget == .localFind ? "" : globalSearchQuery.wrappedValue,
           restoredGrouping: grouping.wrappedValue,
           restoredQueueFilter: queueFilter.wrappedValue,
           recordingSession: recordingSession,
@@ -283,9 +288,9 @@ public struct MeetingLibraryView: View {
       // 先画在顶上再跳一下,被锚住的那一行上面还留着半截日期节头(「空栏间隔」)。
       // 不拆它,ScrollView 自己的偏移就在那儿,返回即原位,不需要任何恢复动作。
       ZStack {
-        // 首页直达的会议页返回时直接回首页，没有要保留位置的列表。
+        // 首页和查找直达的会议页不经过底下这份列表。
         // 从库里点进去仍让列表留在原位，避免返回时重建并跳到顶部。
-        if !showsMeetingPage || returnTarget != .home {
+        if !showsMeetingPage || (returnTarget != .home && returnTarget != .localFind) {
           // 空库时整栏不画(ui-polish B-06):一列全是 0 的灰复选框什么都做不了。
           // 还没读完、没读出来时先画标题行占位，读完首行不会横着跳。
           let showsPanel = showsFilterPanel && !isEmptyLibrary
@@ -302,6 +307,8 @@ public struct MeetingLibraryView: View {
           .disabled(showsMeetingPage)
           .allowsHitTesting(!showsMeetingPage)
           .accessibilityHidden(showsMeetingPage)
+          // 进出会议时只让上层移动，列表及搜索命中的位置不参与推入过渡。
+          .transaction(value: showsMeetingPage) { $0.animation = nil }
         }
         if showsMeetingPage {
           // 从右推入、返回时推出。原来是瞬间硬切,人不知道自己往哪走了
@@ -328,6 +335,7 @@ public struct MeetingLibraryView: View {
   private func libraryLifecycle<Content: View>(_ content: Content) -> some View {
     content
       .onAppear {
+        model.noteDrafts = notesController
         model.readingMemory = meetingPageMemory
         meetingPageMemory.select(model.selectedID)
         model.filterSelection = retainedFilters
@@ -341,9 +349,12 @@ public struct MeetingLibraryView: View {
       .onChange(of: model.meetings.count) { _, count in
         onMeetingsCountChange?(count)
       }
-      .onAppear {
+      .onChange(of: isCovered, initial: true) { wasCovered, covered in
+        // 初次进库和遮挡解除后都要让列表接住方向键。详情页只在初次出现时设焦点。
+        guard !covered, !wasCovered || !showsMeetingPage else { return }
         focusNextTurn {
-          if focusedPane == nil { focusedPane = showsMeetingPage ? .detail : .list }
+          guard focusedPane == nil, !isLibrarySearchFocused, focusedMeetingTitleID == nil else { return }
+          focusedPane = showsMeetingPage ? .detail : .list
         }
       }
       .onDisappear {

@@ -16,13 +16,31 @@ struct MinutesInputFingerprint: Codable, Equatable, Sendable {
   /// 同一刻哪几句当「我」发出去（`ExclusionPolicy.selfLinesFingerprint`），也只有指纹。
   /// 以前生成的没有这个键，不拿来判断。
   var selfLines: String? = nil
+  /// 同一刻哪几句、哪几个字归了谁（`ModelAttribution.digest`），也只有指纹。
+  /// 以前生成的没有这个键，怎么算见 `ModelAttribution.matches`。
+  var attribution: String? = nil
 }
 
 public enum MinutesInputFreshness: Equatable, Sendable {
   case current
   case stale
   case possiblyStale
+  /// 转写没换，写好以后有些话改了发言人。
+  case speakersChanged
   case unmarked
+}
+
+/// 转写没换过的一份纪要，发言人变没变由它判断。
+package struct MinutesSpeakers: Sendable {
+  /// 没变时是 `current`；连依据哪份转写都没记的是 `unmarked`。
+  let otherwise: MinutesInputFreshness
+  /// 生成时记下的归属摘要。
+  var recorded: String? = nil
+
+  /// 昵称库一时读不出来，说不准改没改过，不提示。
+  func freshness(in transcript: MeetingTranscriptSnapshot) -> MinutesInputFreshness {
+    transcript.localNamesUnavailable || transcript.modelAttribution.matches(recorded) ? otherwise : .speakersChanged
+  }
 }
 
 public enum MinutesArtifact: Sendable {

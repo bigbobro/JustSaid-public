@@ -7,11 +7,7 @@ struct MeetingQASettingsCard: View {
 
   var body: some View {
     // 整组只有这一个开关,和组名排在一行,不再写一遍行名。
-    SettingsFormGroup(
-      oneLine: "会中问答",
-      hint: "开会时随时提问，也可以添加视角，让它从你关心的角度一直看着这场会。\n"
-        + "提问时，转写、话题、补充记录、最近几轮问答和同项目之前的纪要会发给「模型与服务」里选的问答模型。"
-    ) {
+    SettingsFormGroup(oneLine: "会中问答") {
       Toggle("会中问答", isOn: $enabled)
         .toggleStyle(.v1Switch)
         .labelsHidden()
@@ -30,7 +26,7 @@ struct MeetingQAWebSearchSettingsRow: View {
 
   var body: some View {
     let title = "允许联网搜索"
-    let detail = "问题里说「搜一下」「查一下」时才联网。"
+    let detail = "你要求时才联网"
     SettingsFormRow(title, labelDetail: detail) {
       Toggle(title, isOn: $enabled)
         .toggleStyle(.v1Switch)

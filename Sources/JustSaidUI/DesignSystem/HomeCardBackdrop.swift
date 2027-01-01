@@ -34,7 +34,7 @@ struct HomeCardBackdrop: View {
         Image(nsImage: image).resizable().interpolation(.high).scaledToFill()
       }
     }
-    .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel))
+    .clipped()
     // 只是陪衬：点击、拖窗口、拖入录音都穿过它。
     .allowsHitTesting(false)
     .accessibilityHidden(true)

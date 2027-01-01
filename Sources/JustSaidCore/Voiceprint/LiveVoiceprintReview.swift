@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import Synchronization
 
-/// 散会后还欠的那次声音核对，记在本机（`MeetingStore.voiceprintReviews`）。没有名字、档案和分数。
+/// 速记稿或本机稿发布后还欠的那次声音核对，记在本机（`MeetingStore.voiceprintReviews`）。没有名字、档案和分数。
 package struct VoiceprintReviewDebt: Codable, Equatable, Sendable {
   /// 先欠的先核，重开 App 后仍按它排。
   let order: Int64
@@ -12,20 +12,31 @@ package struct VoiceprintReviewDebt: Codable, Equatable, Sendable {
   package internal(set) var failures = 0
   /// 开核前记下，停手时撤掉。启动时还在，就是上次核到一半 App 没了，算一次失败。
   package internal(set) var hasStarted = false
+  /// 逐句的名字已经写好，只差合起来认。以前记的没有这一项。
+  package internal(set) var hasNamedSentences: Bool? = nil
 }
 
-/// 散会后从原音频重新核一次是谁。一次一场，先来先做；录音时让开，电脑忙就等。
+extension VoiceprintReviewDebt {
+  init(fingerprint: String) {
+    self.init(order: Int64(Date().timeIntervalSince1970 * 1_000_000), fingerprint: fingerprint)
+  }
+}
+
+/// 散会后从原音频重新核一次是谁。一次一场，先来先做；录音时让开，电脑忙或发烫就等。
+/// 本机重转和导入的稿子由 `VoiceprintImportQueue` 先逐句认，剩下的也在这里做。
 @MainActor @Observable
 package final class LiveVoiceprintReview {
-  package static let shared = LiveVoiceprintReview()
+  package static let shared: LiveVoiceprintReview = .init()
 
   /// 验证从这里换掉本机的档案库、模型、负载和诊断账本。
   struct Environment: Sendable {
     var store = VoiceprintStore.shared
     var isBusy: @Sendable () -> Bool = LiveVoiceprintQueue.busy
+    var isHot: @Sendable () -> Bool = VoiceprintImportQueue.isHot
     var hasModel: @Sendable () -> Bool = VoiceprintExtractor.isInstalled
-    var makeEngine: @Sendable () throws -> VoiceprintExtractor = { try .installed() }
+    var makeEngine: @Sendable () throws -> any VoiceprintListening = { try VoiceprintExtractor.installed() }
     var beforeCommit: @Sendable () async -> Void = {}
+    var importsSettled: @Sendable () async -> Void = { await VoiceprintImportQueue.shared.settled() }
     var pause: Duration = .seconds(5)
     var ledger = DiagnosticEventLedger.shared
   }
@@ -37,6 +48,9 @@ package final class LiveVoiceprintReview {
     let meetingID: UUID
     var id: String { paths.directory.standardizedFileURL.path }
   }
+
+  /// 逐句认名先写，不等后面一步。合起来认较慢，被打断了只重做这一步。
+  enum Step { case sentences, pooled }
 
   private enum Outcome { case settled, failed, yielded }
 
@@ -72,7 +86,6 @@ package final class LiveVoiceprintReview {
       let snapshot = try? await environment.store.snapshot(), !snapshot.acquaintances.isEmpty
     else { return nil }
     return VoiceprintReviewDebt(
-      order: Int64(Date().timeIntervalSince1970 * 1_000_000),
       fingerprint: MinutesFingerprint.hex(of: Data(transcript.utf8)))
   }
 
@@ -148,9 +161,10 @@ package final class LiveVoiceprintReview {
   private func pump() {
     guard !isRecording, attempt == nil, !waiting.isEmpty else { return }
     let environment = environment
-    attempt = Task.detached(priority: .background) { [self] in
-      // 忙就等，不放弃。这时还没选定哪一场，打开别的会仍能提到前面。
-      while !Task.isCancelled, environment.isBusy() { try? await Task.sleep(for: environment.pause) }
+    attempt = Task.detached(priority: .utility) { [self] in
+      // 忙或发烫就等，不放弃。这时还没选定哪一场，打开别的会仍能提到前面。
+      while !Task.isCancelled, environment.isBusy() || environment.isHot() { try? await Task.sleep(for: environment.pause) }
+      await environment.importsSettled()
       guard let job = await take() else { return }
       await finish(job, Self.run(job, environment))
     }
@@ -185,38 +199,50 @@ package final class LiveVoiceprintReview {
       transcript.metadata.status != .processing, let snapshot = try? await environment.store.snapshot()
     else { return .settled }
     // 换了稿、录音或分人记录没了、没有启用的熟人：再也核不成，清掉。
-    guard !snapshot.acquaintances.isEmpty, transcript.verifiedSource == .liveTranscript,
+    guard !snapshot.acquaintances.isEmpty, [.liveTranscript, .localOffline].contains(transcript.verifiedSource),
       transcript.transcriptFingerprint == debt.fingerprint,
       FileManager.default.fileExists(atPath: paths.systemAudio.path),
-      let live = try? Data(contentsOf: paths.liveTranscript), let speakers = try? Data(contentsOf: paths.liveSpeakers),
-      let prepared = try? LiveTranscriptRoute.prepare(.live(live, speakers: speakers)), prepared.speakerFallback == nil,
+      let source = try? LocalTranscriptInputs.load(paths, metadata: transcript.metadata),
+      let prepared = try? LiveTranscriptRoute.prepare(source), prepared.speakerFallback == nil,
+      let timeline = prepared.speakerFingerprint,
       MinutesFingerprint.hex(of: Data(prepared.publication.content.utf8)) == debt.fingerprint
     else {
       replace(debt, of: id, with: nil, in: meeting)
       return .settled
     }
+    let inputs = transcript.verifiedSource == .localOffline
+      ? VoiceprintRecognition.ImportInputs(jsonl: prepared.fingerprint, timeline: timeline) : nil
     // 固定会让 App 崩的录音不能每次启动都再崩一次。
     guard !debt.hasStarted else { return fail(debt, of: id, in: meeting, ledger: environment.ledger) }
-    guard let started = begin(debt, of: id, in: meeting) else { return .settled }
+    guard var current = begin(debt, of: id, in: meeting) else { return .settled }
     defer { progress.withLock { $0.current = nil } }
     guard let engine = try? environment.makeEngine() else {
-      replace(started, of: id, with: debt, in: meeting)
+      replace(current, of: id, with: debt, in: meeting)
       return .settled
     }
+    let roster = Set(((try? job.dictionary.loadEntries()) ?? []).flatMap(\.allSpokenForms))
     do {
-      try Task.checkCancellation()
-      try await review(prepared: prepared, meeting: meeting, paths: paths, meetingID: id,
-        snapshot: snapshot, store: environment.store, engine: engine,
-        roster: Set(((try? job.dictionary.loadEntries()) ?? []).flatMap(\.allSpokenForms)),
-        beforeCommit: environment.beforeCommit)
-      replace(started, of: id, with: nil, in: meeting)
+      for step in current.hasNamedSentences == true ? [Step.pooled] : [.sentences, .pooled] {
+        try Task.checkCancellation()
+        try await review(step, prepared: prepared, inputs: inputs, meeting: meeting, paths: paths, meetingID: id,
+          snapshot: snapshot, store: environment.store, engine: engine, roster: roster,
+          beforeCommit: environment.beforeCommit)
+        guard step == .sentences else { continue }
+        var named = current
+        named.hasNamedSentences = true
+        guard replace(current, of: id, with: named, in: meeting) else { throw VoiceprintStore.Error.stale }
+        current = named
+      }
+      replace(current, of: id, with: nil, in: meeting)
       return .settled
     } catch {
       guard !Task.isCancelled else {
-        replace(started, of: id, with: debt, in: meeting)
+        var rested = current
+        rested.hasStarted = false
+        replace(current, of: id, with: rested, in: meeting)
         return .yielded
       }
-      return fail(started, of: id, in: meeting, ledger: environment.ledger)
+      return fail(current, of: id, in: meeting, ledger: environment.ledger)
     }
   }
 
@@ -287,25 +313,42 @@ package final class LiveVoiceprintReview {
     }
   }
 
-  nonisolated static func review(prepared: LiveTranscriptRoute.Prepared, meeting: MeetingStore,
+  /// `inputs` 是本机稿发布时的输入；会中速记稿没有。
+  nonisolated static func review(_ step: Step, prepared: LiveTranscriptRoute.Prepared,
+    inputs: VoiceprintRecognition.ImportInputs? = nil, meeting: MeetingStore,
     paths: MeetingPaths, meetingID: UUID, snapshot: VoiceprintSnapshot,
-    store: VoiceprintStore, engine: VoiceprintExtractor, roster: Set<String> = [],
+    store: VoiceprintStore, engine: any VoiceprintListening, roster: Set<String> = [],
     beforeCommit: @Sendable () async -> Void = {}
   ) async throws {
     let fingerprint = MinutesFingerprint.hex(of: Data(prepared.publication.content.utf8))
     let lease = try meeting.acquireAudioReadLease(at: paths)
     defer { lease.release() }
-    guard let audio = await LocalOfflineAudio.probe(at: paths) else { throw VoiceprintFailure.unavailable }
-    let timeline = try Data(contentsOf: paths.liveSpeakers)
+    let audio = await LocalOfflineAudio.tracks(at: paths)
+    guard !audio.isEmpty else { throw VoiceprintFailure.unavailable }
+    let speakers = inputs == nil ? paths.liveSpeakers : paths.localSpeakers
+    let timeline = try Data(contentsOf: speakers)
     let names = try meeting.readLocalNames(at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint)
-    let shown = names.automaticLabels.filter { $0.value.source == LocalSpeakerNames.duringMeeting }
-    let evidence = try await VoiceprintRecognition.evidence(prepared: prepared, timeline: timeline,
-      audio: paths.audio, engine: engine, listening: Set(shown.keys))
-    try Task.checkCancellation()
-    guard audio.matches(paths), try Data(contentsOf: paths.liveSpeakers) == timeline else { throw VoiceprintStore.Error.stale }
-    await beforeCommit()
-    try await store.commit(evidence, snapshot: snapshot, meeting: meeting, paths: paths,
-      meetingID: meetingID, fingerprint: fingerprint, roster: roster)
+    func ready() async throws {
+      try Task.checkCancellation()
+      guard audio.allSatisfy({ $0.matches(paths) }), try Data(contentsOf: speakers) == timeline else { throw VoiceprintStore.Error.stale }
+      await beforeCommit()
+    }
+    switch step {
+    case .sentences:
+      let shown = names.automaticLabels.filter { $0.value.source == LocalSpeakerNames.duringMeeting }
+      let evidence = try await VoiceprintRecognition.evidence(prepared: prepared, timeline: timeline,
+        audio: paths.audio, engine: engine, mixed: names.mixedLines, allowMultipleSpans: inputs != nil, listening: Set(shown.keys))
+      try await ready()
+      try await store.commit(evidence, snapshot: snapshot, meeting: meeting, paths: paths,
+        meetingID: meetingID, fingerprint: fingerprint, inputs: inputs, roster: roster)
+    case .pooled:
+      // 本机稿里可能有本人，也参加比较，免得把他认成熟人。会中速记的本人在麦克风那一路。
+      let pooled = try await VoiceprintRecognition.pooled(prepared: prepared, source: .others,
+        audio: paths.systemAudio, profiles: inputs == nil ? snapshot.acquaintances : snapshot.active, mixed: names.mixedLines, engine: engine)
+      try await ready()
+      try await store.fill(pooled, snapshot: snapshot, meeting: meeting, paths: paths,
+        meetingID: meetingID, fingerprint: fingerprint, inputs: inputs, roster: roster)
+    }
   }
 }
 

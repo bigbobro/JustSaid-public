@@ -224,7 +224,7 @@ public struct OriginalQuoteTimeline: Sendable {
 
 /// 票 03 的句旁按钮只需判断已知起点。逆序一次读完整原稿，保留原文后继与同秒分组，
 /// 不为每个新起点生成摘录或计算截止。点击仍由最新时间轴 locate 重判并给出截止。
-package struct OriginalQuoteLinePermissions: Sendable {
+package struct OriginalQuoteLinePermissions: Equatable, Sendable {
   private let duration: TimeInterval?
   private var denied = Set<TimeInterval>()
 

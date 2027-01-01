@@ -3,6 +3,7 @@ import SwiftUI
 
 /// Removed items remain readable in the inspector, with restore as the only mutation.
 struct TodoDetailView: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   @ObservedObject var model: TodoPageModel
   let itemID: UUID
   var onOpenSource: (URL, TimeInterval?) -> Void
@@ -11,10 +12,7 @@ struct TodoDetailView: View {
     ScrollView {
       if let item = model.item(itemID) {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
-          HStack(alignment: .top) {
-            Text(model.displayTitle(item)).font(Tokens.V1.Text.title.font)
-              .fixedSize(horizontal: false, vertical: true)
-              .frame(maxWidth: .infinity, alignment: .leading)
+          VStack(alignment: .trailing, spacing: Tokens.V1.Space.xs) {
             Button {
               model.closeLayer()
             } label: {
@@ -22,6 +20,11 @@ struct TodoDetailView: View {
             }
             .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm)).accessibilityLabel("关闭")
             .runtimeAccessibilityIdentifier("todos.inspector.close")
+            Text(model.displayTitle(item))
+              .readingText().fontWeight(Tokens.V1.Text.strong.weight)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(maxWidth: .infinity, minHeight: Tokens.V1.Text.body.lineHeight, alignment: .leading)
+              .padding(.vertical, Tokens.V1.Space.s2xs)
           }
           fact("原负责人", model.displayAssignee(item))
           fact("优先级", TodoText.priority(item.priority))
@@ -36,7 +39,7 @@ struct TodoDetailView: View {
           }
         }
         .padding([.horizontal, .bottom], Tokens.V1.Space.md)
-        .padding(.top, TodoEditorView.panelTopInset)
+        .padding(.top, (topHeight - Tokens.V1.Size.controlSm) / 2)
         .blocksWindowDrag()
       }
     }
@@ -109,9 +112,6 @@ struct TodoSourceSection: View {
       if let started = source.meetingStartedAt {
         Text(ChineseDateText.dayAndTime(started, now: model.now))
           .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-      }
-      if case .unavailable = location {
-        Text("已保存的来源摘录仍可查看").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)

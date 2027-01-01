@@ -34,6 +34,7 @@ public final class RecoveryDiagnosticsModel: ObservableObject {
   public func chooseDestination(paths: MeetingPaths?, settings: String, advice: LLMRecoveryAdvice?)
   {
     guard !isExporting else { return }
+    // 选择保存位置时首行提示浮层会收起。面板保留这一次导出，取消后释放，确认后由 start 的任务接手。
     if paths != nil {
       let panel = NSOpenPanel()
       panel.canChooseFiles = false
@@ -42,10 +43,10 @@ public final class RecoveryDiagnosticsModel: ObservableObject {
       panel.prompt = "导出"
       panel.message = "选择本场诊断包的保存文件夹；不包含会议正文和密钥。"
       // NSSavePanel.h 没写完成回调在哪个线程：入口不隔离，再交给主 actor。
-      panel.begin { @Sendable [weak self] response in
+      panel.begin { @Sendable [self] response in
         MainActorDelivery.run {
           guard response == .OK, let url = panel.url else { return }
-          self?.start(to: url, paths: paths, settings: settings, advice: advice)
+          self.start(to: url, paths: paths, settings: settings, advice: advice)
         }
       }
     } else {
@@ -55,10 +56,10 @@ public final class RecoveryDiagnosticsModel: ObservableObject {
       panel.canCreateDirectories = true
       panel.prompt = "导出"
       panel.message = "诊断包不含会议正文与密钥，由你手动发送给 JustSaid 开发者。"
-      panel.begin { @Sendable [weak self] response in
+      panel.begin { @Sendable [self] response in
         MainActorDelivery.run {
           guard response == .OK, let url = panel.url else { return }
-          self?.start(to: url, paths: nil, settings: settings, advice: advice)
+          self.start(to: url, paths: nil, settings: settings, advice: advice)
         }
       }
     }
@@ -101,13 +102,40 @@ public final class RecoveryDiagnosticsModel: ObservableObject {
         let archive = try MeetingDiagnosticsPackageExporter().export(
           paths: paths, to: destination, recoveryAdvice: advice)
         // The per-meeting manifest records individual missing sources.
-        return Result(url: archive, notes: ["资料缺项见包内 manifest.json；不含会议正文。"])
+        return Result(url: archive, notes: [])
       }
       let report = try DiagnosticsPackageBuilder(
         settingsSnapshotText: settings, recoveryAdvice: advice
       )
+      #if DEBUG
+        .confinedForVerification(to: destination)
+      #endif
       .export(to: destination)
       return Result(url: destination, notes: report.notes)
     }.value
   }
 }
+
+#if DEBUG
+  import Synchronization
+
+  /// 验证进程点真实导出入口前设一次：收集器默认会读日用 App 的系统日志和诊断目录，这里在收集前改它的来源、核对目标。
+  /// 抛错就不收集。设了只能换、不能取消，免得退回默认来源。只拿得到收集器，不延长界面和模型的生命周期。
+  extension RecoveryDiagnosticsModel {
+    typealias Confinement = @Sendable (inout DiagnosticsPackageBuilder, URL) throws -> Void
+    fileprivate nonisolated static let confinement = Mutex<Confinement?>(nil)
+
+    nonisolated static func confineGlobalExports(_ confine: @escaping Confinement) {
+      confinement.withLock { $0 = confine }
+    }
+  }
+
+  extension DiagnosticsPackageBuilder {
+    fileprivate func confinedForVerification(to destination: URL) throws -> Self {
+      guard let confine = RecoveryDiagnosticsModel.confinement.withLock({ $0 }) else { return self }
+      var builder = self
+      try confine(&builder, destination)
+      return builder
+    }
+  }
+#endif

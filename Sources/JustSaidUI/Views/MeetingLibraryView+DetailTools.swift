@@ -172,6 +172,7 @@ extension MeetingLibraryView {
         ?? (tab == .transcript ? model.namingReminder(for: item) : nil) ?? "\(tab.title) \(tab.keycapLabel)",
       isEmpty: isEmpty, attention: pending > 0 ? "有 \(pending) 条认名建议未处理" : nil,
       shortcut: tab.keyboardEquivalent, accessibilityHint: tab.keycapLabel,
-      identifier: "library.tab.\(tab.rawValue)", probeLabel: isEmpty ? "empty" : nil)
+      identifier: "library.tab.\(tab.rawValue)", probeLabel: isEmpty ? "empty" : nil,
+      waveMeetingID: tab == .onePage ? item.meetingID : nil)
   }
 }

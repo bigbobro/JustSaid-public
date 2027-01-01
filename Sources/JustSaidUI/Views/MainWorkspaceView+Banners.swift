@@ -5,12 +5,6 @@ import SwiftUI
 // 2026-08-21 批0 拆分:自 MainWorkspaceView.swift 按 MARK 边界机械迁出,零行为变更.
 extension MainWorkspaceView {
 
-  /// 非打断类系统横幅。两套 chrome 各挂一份、**都无条件实例化**(红线 6)——
-  /// 显隐判断全部收在各自组件内部,调用点不加门。
-  ///
-  /// 驾驶舱里它们排在舞台之下、整理区之上(R9)。闲聊/暂停在控制轨上另有状态点 +
-  /// 悬停卡作为**首要**信号(R2),这里的状态条保留为兜底:忘封口 = 后半场不进纪要,
-  /// 是会真丢内容的一类,双通道显眼是 08-14 立的规矩,不在本轮撤销。
   /// 判定用的平铺输入。每一项取自与原组件**同一个**来源,不另算。
   var liveNoticeInputs: LiveNoticeInputs {
     LiveNoticeInputs(
@@ -21,8 +15,7 @@ extension MainWorkspaceView {
       hasIssue: recordingSession.issue != nil && !recordingSession.isIssueClosed,
       saveFailure: recordingSession.saveFailure,
       microphoneRouteNotice: recordingSession.microphoneInputStatus.notice,
-      hasLegHealthNotice: recordingSession.startedAt != nil
-        && CaptureLeg.allCases.contains { recordingSession.legHealthNotice(for: $0) != nil },
+      legHealth: recordingSession.startedAt == nil ? [:] : recordingSession.legHealth,
       openChatRangeStart: openChatRange?.start,
       // 整场暂停中(主动或合盖)两路都停了,「对方/系统声仍在录」不成立:这条收起,只留暂停那条;
       // 继续后麦克风仍停着就再出来(manual-pause 票 06)。不动 isMicrophonePaused 本身。
@@ -32,20 +25,12 @@ extension MainWorkspaceView {
       postMeetingStage: isShowingPostMeetingDetail ? .none : summaryFeed.postMeetingStage,
       hasLanguageMismatch: languageMismatch != nil,
       isShowingLowRecognition: showsLowRecognition,
-      systemScopeNotice: workspaceSystemScopeNotice,
+      systemScopeNotice: recordingSession.systemAudioScopeNotice,
       liveEngineNotice: recordingSession.liveEngineNotice,
       sleepPausedAt: appCoordinator.pausePrompt.flatMap { $0.cause == .sleep ? $0.sleptAt : nil },
       isRecordingPaused: recordingSession.phase == .recording
         && recordingSession.sleepPause?.cause == .manual
     )
-  }
-
-  private var workspaceSystemScopeNotice: SystemAudioScopeNotice? {
-    let notice = recordingSession.systemAudioScopeNotice
-    if case .rebuildFailed = notice, recordingSession.legHealthNotice(for: .systemAudio) != nil {
-      return nil
-    }
-    return notice
   }
 
   /// 本场详情已有进度卡;在仲裁前排除重复提示,不占顶部空间或折叠计数。
@@ -59,29 +44,14 @@ extension MainWorkspaceView {
     return displayedDirectory.standardizedFileURL == noticeDirectory.standardizedFileURL
   }
 
-  /// 非打断类系统横幅。
-  ///
-  /// 2026-09-20 起走仲裁(README 第 78 行):闲聊中与麦克风已暂停永远显示、不折叠;
-  /// 其余按警示 → 信息 → 中性**只露第一条**,剩下的收进「还有 N 条提示」。
-  /// 在此之前这九条是一路堆下去的,最坏六条同时压在舞台之下,整理区只剩两三行。
-  ///
-  /// 显隐判定全部搬进 `LiveNoticeRegistry`——要仲裁就必须先知道哪几条在场,
-  /// 而原来这个知识藏在各组件内部,调用点无从判断。仍然只有一个地方决定显隐。
-  ///
-  /// 驾驶舱里它们排在舞台之下、整理区之上(R9)。闲聊/暂停在控制轨上另有状态点 +
-  /// 悬停卡作为**首要**信号(R2),这里的状态条保留为兜底:忘封口 = 后半场不进纪要,
-  /// 是会真丢内容的一类,双通道显眼是 08-14 立的规矩,不在本轮撤销。
-  /// 条与条之间留缝,由外面的 `NoticeStack` 排;左右边距由放它的页面给。
-  ///
-  /// 会中页不画「录音已暂停」：首行已经写了「32:18 已暂停」，旁边就是「继续记录」。
-  /// 只滤掉画出来的这一条，登记、排序和折叠计数都不变。
+  /// 首页、会议库和会议页继续使用现有提示条和折叠规则。
   @ViewBuilder
-  func systemBanners(inCockpit: Bool = false) -> some View {
+  func systemBanners() -> some View {
     let arbitrated = LiveNoticeRegistry.arbitrate(
       LiveNoticeRegistry.notices(for: liveNoticeInputs),
       isExpanded: isShowingAllNotices
     )
-    ForEach(arbitrated.visible.filter { !inCockpit || $0.id != "recording-paused" }) { notice in
+    ForEach(arbitrated.visible) { notice in
       noticeBody(notice.id)
     }
     // 展开/收起是同一颗:点开看全部,再点收回去。刻意做成 toggle 而不是「展开后自己收掉」——
@@ -93,7 +63,7 @@ extension MainWorkspaceView {
         HStack(spacing: Tokens.V1.Space.xs) {
           Text(isShowingAllNotices ? "收起提示" : "还有 \(arbitrated.collapsedCount) 条提示")
           Image(systemName: isShowingAllNotices ? "chevron.up" : "chevron.down")
-            .font(.system(size: Tokens.FontSize.glyphTiny, weight: .semibold))
+            .font(.system(size: Tokens.V1.Size.noticeChevron, weight: .semibold))
           Spacer(minLength: .zero)
         }
         .font(Tokens.V1.Text.meta.font)
@@ -111,7 +81,7 @@ extension MainWorkspaceView {
 
   /// 一条提示画成什么。显隐已经由 registry 判完,这里只负责渲染。
   @ViewBuilder
-  private func noticeBody(_ id: String) -> some View {
+  func noticeBody(_ id: String, toolbar: ToolbarNoticeStyle? = nil) -> some View {
     switch id {
     case "save-failure":
       if let failure = recordingSession.saveFailure {
@@ -149,14 +119,17 @@ extension MainWorkspaceView {
         closeChatExclusion()
       }
     case "microphone-paused":
-      // 与「闲聊中」可同时激活、上下相邻不合并——暂停=隐私工具(本侧什么都不记),
-      // 闲聊=照录但不进纪要,两者定位不同。两条都永不折叠。
-      MicrophonePauseBanner(
+      let banner = MicrophonePauseBanner(
         isPaused: recordingSession.isMicrophonePaused,
         pausedAt: microphonePausedAt,
         sleepPausedDuration: recordingSession.sleepPausedDuration(from:to:)
       ) {
         recordingSession.resumeMicrophone()
+      }
+      if let toolbar {
+        banner.inToolbar(toolbar)
+      } else {
+        banner
       }
     case "exclusion-error":
       if let exclusionError {
@@ -194,6 +167,8 @@ extension MainWorkspaceView {
       ProModeNotice(
         fellBack: id == "pro-fell-back",
         onOpenSettings: { appCoordinator.showSettings(section: .providers) })
+    case "summary-degraded":
+      SummaryDegradedBanner(status: summaryFeed.engineStatus, onRetry: retrySummary)
     case "post-meeting":
       postMeetingStatusBanner
     case "engine-issue":
@@ -202,6 +177,20 @@ extension MainWorkspaceView {
       }
     default:
       EmptyView()
+    }
+  }
+
+  /// 散会后的重试可能要重新上传。原批准内直接接续，需要重新确认时才在会中页原处开首页那个收费框，
+  /// 不改变导航和会议库的选择。首行提示的重试只能接这里，直接接 `summaryFeed.retry` 会点了没反应。
+  private func retrySummary() {
+    guard let live = summaryFeed as? LiveSummaryFeed else { summaryFeed.retry(); return }
+    live.retry { target in
+      let model = MeetingLibraryModel(
+        meetingStore: target.store, focus: target.paths.directory, postMeetingTasks: target.tasks)
+      model.transcriptionSettings = transcriptionSettings
+      summaryRetryModel?.cancelViewScopedWork()
+      summaryRetryModel = model
+      model.requestCockpitRetry(target)
     }
   }
 
@@ -254,8 +243,7 @@ extension MainWorkspaceView {
     }
   }
 
-  /// 会中每路只显示一条停摆、已恢复或恢复失败的状态。一路一条警示级提示,和其余警示同一副长相
-  /// (ui-polish A-03:原来自己画了一条直角、整句染色的矮条)。仲裁里仍是「leg-health」一项。
+  /// 首行以外，同一条横幅列出所有异常或刚恢复的采集路。首行按路分别显示和排序。
   @ViewBuilder
   private var legHealthBanner: some View {
     if recordingSession.phase == .recording, recordingSession.startedAt != nil {

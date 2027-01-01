@@ -7,33 +7,41 @@ extension MainWorkspaceView {
 
   // MARK: - Toolbar
 
-  /// 会中首行：左边会名、录音组，右边只放管这场录音的动作：暂停、结束，字号收进「⋯」
+  /// 会中首行：左边会名、录音组和提示，右边只放管这场录音的动作：暂停、结束，字号收进「⋯」
   /// （Shaobo 2026-12-23）。本场语言在图标轨上，闲聊在实时转写的标题行里，废弃只在「结束会议」的框里。
-  /// 放不下时先截会名，按钮一颗不少。
+  /// 先减组间距，再截会名，最后才把提示操作和文字收进弹层。
   var cockpitToolbar: some View {
-    HStack(spacing: Tokens.V1.Space.xs) {
-      meetingIdentity
-        .layoutPriority(1)
-      if isCockpitSessionActive {
-        LiveRecordingStatus(session: recordingSession)
-      } else {
-        nextMeetingLanguage
+    // 右侧的安静按钮已有 12 点前内距。暂停时换成描边按钮，需从边框留足 24。
+    let quiet = isCockpitSessionActive && !showsResumeButton
+    let actionGap = Tokens.V1.Space.lg - (quiet ? Tokens.V1.Space.sm : 0)
+    // 「正在保存」和「结束会议」宽度不同。只锁定停录交接前实测的会名宽度和间隔。
+    let stoppingSlot = stoppingWave ? lastWaveSlot : nil
+    return HStack(spacing: stoppingSlot == nil ? actionGap : Tokens.V1.Space.xs) {
+      CockpitGroups(frozenGap: stoppingSlot?.gap) {
+        meetingIdentity
+          .frame(width: stoppingSlot?.width, alignment: .leading)
+          .layoutPriority(-1)
+          .anchorPreference(key: LaunchAnchors.self, value: .bounds) { [.heading: $0] }
+        if isCockpitSessionActive {
+          LiveRecordingStatus(session: recordingSession)
+            .transformAnchorPreference(key: LaunchAnchors.self, value: .bounds) { $0[.status] = $1 }
+        } else {
+          nextMeetingLanguage
+        }
+        cockpitNotices
       }
+      .frame(maxWidth: .infinity, alignment: .leading)
 
-      Spacer(minLength: Tokens.V1.Space.sm)
-
-      Group {
+      HStack(spacing: Tokens.V1.Space.xs) {
         recordingPauseToolbarButton
         primaryActionButton
         readingOptionsButton
       }
       .fixedSize()
     }
-    // 会名自带左右内距，字和下面的正文同一左缘。
-    .padding(.leading, Tokens.V1.Size.pagePad - Tokens.V1.Space.xs)
+    .modifier(CockpitTitleInset())
     .padding(.trailing, Tokens.V1.Space.md)
-    .frame(height: Tokens.V1.Size.barHeight)
-    .background { WindowDragArea() }
+    .modifier(WorkspaceFirstRowSurface())
     .surfaceBackground(Tokens.V1.Color.paper)
     .runtimeAccessibilityIdentifier("cockpit.toolbar")
   }
@@ -47,6 +55,7 @@ extension MainWorkspaceView {
         Text(languageSelection.wrappedValue.displayName)
         Image(systemName: "chevron.down").font(Tokens.V1.Text.micro.font)
       }
+      .offset(y: -Tokens.V1.Size.liveBarInkInset)
       .contentShape(Rectangle())
     }
     .menuStyle(.button)
@@ -68,7 +77,10 @@ extension MainWorkspaceView {
 
   /// 「⋯」里只有阅读字号。
   private var readingOptionsButton: some View {
-    Button { isShowingReadingOptions = true } label: { Image(systemName: "ellipsis") }
+    Button { isShowingReadingOptions = true } label: {
+      Image(systemName: "ellipsis")
+        .offset(y: -Tokens.V1.Size.liveBarInkInset)
+    }
       .buttonStyle(.v1Icon)
       .help("阅读字号")
       .accessibilityLabel("阅读字号")
@@ -88,15 +100,15 @@ extension MainWorkspaceView {
   /// 录制中没有「开始记录」：回会中点图标轨上的录制块，或按 ⌘L。
   @ViewBuilder
   func libraryToolbar(isEmptyLibrary: Bool = false) -> some View {
-    libraryPrimaryAction(isEmptyLibrary ? .v1Primary : .v1Outline)
-    Button("导入录音") { libraryImportAction?() }
-      .buttonStyle(.v1Outline)
+    libraryPrimaryAction(isEmptyLibrary ? .v1Primary : .v1Soft)
+    Button("导入录音", systemImage: "tray.and.arrow.down") { libraryImportAction?() }
+      .buttonStyle(.v1Quiet)
       .fixedSize()
       .runtimeAccessibilityIdentifier("library.toolbar.import")
   }
 
   /// 闲聊，放在实时转写的标题行里：它管的是从这一刻起的转写不进纪要。⌥⌘X 的唯一 owner 仍在 app 菜单命令。
-  /// 整场暂停中不画：这时点不了，已经开着的闲聊由「闲聊中」提示条说明，继续后回来。
+  /// 整场暂停中不画：这时点不了，已经开着的闲聊由首行提示，继续后回来。
   @ViewBuilder
   var chatButton: some View {
     if isCockpitSessionActive, recordingSession.sleepPause == nil {
@@ -121,8 +133,8 @@ extension MainWorkspaceView {
       .disabled(recordingSession.startedAt == nil || recordingSession.phase != .recording)
       .help(
         openChatRange != nil
-          ? "结束闲聊：从这里起的内容重新进纪要"
-          : "标记闲聊开始：之后的内容不进纪要，再按一次结束"
+          ? "结束闲聊"
+          : "之后的内容不进纪要"
       )
       .accessibilityLabel(openChatRange != nil ? "结束闲聊" : "标记闲聊开始")
       .runtimeAccessibilityIdentifier("toolbar.chat")
@@ -137,17 +149,22 @@ extension MainWorkspaceView {
   @ViewBuilder
   private var recordingPauseToolbarButton: some View {
     if isCockpitSessionActive {
-      let isPaused = recordingSession.phase == .recording && recordingSession.sleepPause != nil
+      let isPaused = showsResumeButton
       Button {
         appCoordinator.toggleRecordingPause(origin: .toolbar)
       } label: {
         Label(isPaused ? "继续记录" : "暂停记录", systemImage: isPaused ? "play.fill" : "pause.fill")
+          .offset(y: -Tokens.V1.Size.liveBarInkInset)
       }
       .buttonStyle(isPaused ? V1ButtonStyle.v1Outline : V1ButtonStyle.v1Quiet)
       .disabled(
         recordingSession.phase != .recording || appCoordinator.isRecordingPauseTransitioning)
       .runtimeAccessibilityIdentifier("toolbar.recording-pause")
     }
+  }
+
+  private var showsResumeButton: Bool {
+    recordingSession.phase == .recording && recordingSession.sleepPause != nil
   }
 
   /// 与轨上同一判定(recording/stopping)。
@@ -182,12 +199,15 @@ extension MainWorkspaceView {
       switch recordingSession.phase {
       case .recording, .stopping:
         CurrentMeetingTitleField(session: recordingSession, title: $meetingTitle)
+          // 悬停底和焦点框向外伸，组间距从会名文字的右缘算。
+          .padding(.trailing, -Tokens.V1.Space.xs - Tokens.V1.Size.liveBarInkInset)
           .disabled(recordingSession.phase == .stopping)
       default:
         TextField("会议名称", text: $meetingTitleDraft)
           .textFieldStyle(.plain)
           .font(Tokens.V1.Text.barTitle.font)
           .foregroundStyle(Tokens.V1.Color.ink)
+          .transformEffect(CGAffineTransform(translationX: 0, y: -Tokens.V1.Size.liveBarTitleLift))
           .frame(width: Tokens.V1.Size.meetingRecapTextMinWidth)
           .padding(.horizontal, Tokens.V1.Space.xs)
           .frame(height: Tokens.V1.Size.control)
@@ -204,8 +224,10 @@ extension MainWorkspaceView {
     case .recording:
       // 主按钮用 `color-primary`(README「按钮」：会中「结束会议」)，与会议库「开始记录」同款。
       // 点了先弹结束选择(结束会议 / 废弃并删除 / 继续录),不立刻结束。
-      Button("结束会议") {
+      Button {
         requestEndMeeting()
+      } label: {
+        Text("结束会议").offset(y: -Tokens.V1.Size.liveBarInkInset)
       }
       .buttonStyle(.v1Primary)
       .runtimeAccessibilityIdentifier("toolbar.end-meeting")
@@ -221,11 +243,74 @@ extension MainWorkspaceView {
   }
 }
 
+/// 首行只响应麦克风读数变化。无声时五点静止，时钟跳秒不重画。
+private struct FirstRowMicMeter: View, Equatable {
+  let level: Float
+  let paused: Bool
+  let failed: Bool
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.displayScale) private var scale
+
+  nonisolated static func == (a: Self, b: Self) -> Bool {
+    a.level == b.level && a.paused == b.paused && a.failed == b.failed
+  }
+
+  var body: some View {
+    if paused {
+      MicLevelBar(
+        level: level, isPaused: paused, width: Tokens.V1.Space.lg, track: Tokens.V1.Color.paper3)
+    } else if failed {
+      Color.clear.frame(width: Tokens.V1.Space.lg, height: Tokens.V1.Size.statusIcon)
+    } else {
+      MicrophoneMark(strength: CGFloat(min(1, max(0, level))), scale: scale)
+        .frame(width: Tokens.V1.Space.lg, height: Tokens.V1.Size.statusIcon)
+        .animation(reduceMotion ? nil : .linear(duration: Tokens.V1.Motion.fast), value: level)
+        .accessibilityHidden(true)
+    }
+  }
+}
+
+/// 同一读数只插值一次。五根柱共用中线，宽度、中心距和高度比例取自标志。
+private struct MicrophoneMark: View, Animatable {
+  var strength: CGFloat
+  let scale: CGFloat
+
+  // SwiftUI 插值只读写本值的标量，不访问会话或窗口。
+  nonisolated var animatableData: CGFloat {
+    get { strength }
+    set { strength = newValue }
+  }
+
+  var body: some View {
+    Canvas { context, size in
+      context.fill(path(in: CGRect(origin: .zero, size: size)), with: .color(Tokens.V1.Color.ok))
+    }
+    .allowsHitTesting(false)
+  }
+
+  private func path(in rect: CGRect) -> Path {
+    let bars = Tokens.V1.BrandMark.bars
+    let width = Tokens.V1.BrandMark.barWidth
+    let peak = bars[bars.count / 2].height
+    var path = Path()
+    for bar in bars {
+      let half = max(width / 2, (rect.height * strength * bar.height / peak / 2 * scale).rounded() / scale)
+      let box = CGRect(
+        x: rect.minX + bar.centerX - bars[0].centerX, y: rect.midY - half,
+        width: width, height: half * 2)
+      path.addRoundedRect(in: box, cornerSize: CGSize(
+        width: Tokens.V1.BrandMark.strokeRadius, height: Tokens.V1.BrandMark.strokeRadius))
+    }
+    return path
+  }
+}
+
 /// 会中首行的录音组：红点、时长、麦克风电平；整场暂停时是琥珀双杠、停住的时长、「已暂停」；
 /// 两路都没存上时是红色警示字形、停住的时长。
 /// 自己观察会话：电平一秒变约 10 次，只重画这一小块。
 /// 读数取 `meetingElapsed(at:)`，扣掉暂停，和轨上录制块同一个数。
 struct LiveRecordingStatus: View {
+  @Environment(\.launchingMark) private var launching
   @ObservedObject var session: RecordingSession
 
   private var pause: SleepPauseState? { session.phase == .recording ? session.sleepPause : nil }
@@ -242,7 +327,7 @@ struct LiveRecordingStatus: View {
   /// 没就绪时不画电平：电平是「在收音」的证据。只停麦克风照画，是琥珀短杠。
   private var showsLevel: Bool {
     if case .unready = session.microphoneInputStatus { return false }
-    return pause == nil && stoppedAt == nil
+    return (session.phase == .recording || session.phase == .stopping) && pause == nil && stoppedAt == nil
   }
 
   var body: some View {
@@ -254,22 +339,38 @@ struct LiveRecordingStatus: View {
           if stoppedAt != nil {
             Image(systemName: "exclamationmark.triangle.fill")
               .font(Tokens.V1.Text.micro.font)
+              .transformEffect(CGAffineTransform(translationX: 0, y: -Tokens.V1.Size.liveBarTitleLift))
               .runtimeAccessibilityIdentifier("cockpit.recording.stopped")
           } else if pause == nil {
             PulsingDot(color: Tokens.V1.Color.rec, size: Tokens.V1.Space.xs)
           } else {
             Image(systemName: "pause.fill")
               .font(Tokens.V1.Text.micro.font)
+              .transformEffect(CGAffineTransform(translationX: 0, y: -Tokens.V1.Size.liveBarTitleLift))
               .runtimeAccessibilityIdentifier("cockpit.recording.paused")
           }
           Text(time)
             .monospacedDigit()
             .runtimeAccessibilityIdentifier("cockpit.recording.time")
+            .transformEffect(CGAffineTransform(translationX: 0, y: -Tokens.V1.Size.liveBarTitleLift))
           if pause != nil {
             Text("已暂停")
+              .transformEffect(CGAffineTransform(translationX: 0, y: -Tokens.V1.Size.liveBarTitleLift))
           } else if showsLevel {
-            MicLevelBar(level: session.microphoneLevel, isPaused: session.isMicrophonePaused)
-              .runtimeAccessibilityIdentifier("cockpit.recording.level")
+            FirstRowMicMeter(
+              level: session.phase == .recording ? session.microphoneLevel : 0,
+              paused: session.isMicrophonePaused, failed: session.issue?.cause == .capture
+            )
+            .equatable()
+            .transaction { if session.phase != .recording { $0.disablesAnimations = true } }
+            .opacity(launching ? 0 : 1)
+            .anchorPreference(key: LaunchAnchors.self, value: .bounds) { [.meter: $0] }
+            .contentShape(Rectangle())
+            .help("麦克风音量")
+            .runtimeAccessibilityIdentifier("cockpit.recording.level")
+            // 计时末位留有一点边白。五柱比布局框窄两点，组间距按墨迹算。
+            .padding(.leading, Tokens.V1.Space.lg - Tokens.V1.Space.xs - Tokens.V1.Size.liveBarInkInset)
+            .padding(.trailing, Tokens.V1.BrandMark.line.width - Tokens.V1.Space.lg)
           }
         }
         .font(Tokens.V1.Text.barTitle.font)
@@ -279,8 +380,51 @@ struct LiveRecordingStatus: View {
         .accessibilityAddTraits(.isStaticText)
       }
       .fixedSize()
+      .frame(height: Tokens.V1.Size.control)
       .runtimeAccessibilityIdentifier("cockpit.recording")
     }
+  }
+}
+
+/// 从外壳内部读取首行高度，和实时小结用同一档内距。会名编辑框自己有 8 点内距。
+private struct CockpitTitleInset: ViewModifier {
+  @Environment(\.workspaceTopHeight) private var topHeight
+
+  func body(content: Content) -> some View {
+    let columns = LiveColumns(isCompact: topHeight == Tokens.V1.Size.barHeight)
+    content.padding(.leading, columns.summaryInset - Tokens.V1.Space.xs)
+  }
+}
+
+/// 完整内容容得下就留 40，否则收到 24。会名的压缩优先级低于录音组、警示和动作。
+/// 测量和摆放用同一份宽度提议，不从上一帧的布局反推，改宽时不会切换编辑框或弹层宿主。
+private struct CockpitGroups: Layout {
+  let frozenGap: CGFloat?
+  static var layoutProperties: LayoutProperties { HStackLayout.layoutProperties }
+
+  private func stack(spacing: CGFloat) -> some Layout {
+    HStackLayout(alignment: .center, spacing: spacing)
+  }
+
+  private func row(_ proposal: ProposedViewSize, _ subviews: Subviews) -> some Layout {
+    if let frozenGap { return stack(spacing: frozenGap) }
+    let wide = Tokens.V1.Space.xl + Tokens.V1.Space.xs
+    let ideal = subviews.reduce(wide * CGFloat(max(0, subviews.count - 1))) { width, view in
+      width + view.sizeThatFits(.unspecified).width
+    }
+    return stack(spacing: ideal <= (proposal.width ?? .infinity) ? wide : Tokens.V1.Space.lg)
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let stack = row(proposal, subviews)
+    var metrics = stack.makeCache(subviews: subviews)
+    return stack.sizeThatFits(proposal: proposal, subviews: subviews, cache: &metrics)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let stack = row(proposal, subviews)
+    var metrics = stack.makeCache(subviews: subviews)
+    stack.placeSubviews(in: bounds, proposal: proposal, subviews: subviews, cache: &metrics)
   }
 }
 
@@ -295,7 +439,10 @@ private struct HuggingWidth: Layout {
   }
 
   private func fitted(_ proposal: ProposedViewSize, _ subviews: Subviews) -> ProposedViewSize {
-    let ideal = subviews.first?.sizeThatFits(.unspecified).width ?? 0
-    return ProposedViewSize(width: min(ideal, proposal.width ?? ideal), height: proposal.height)
+    let ideal = min(
+      subviews.first?.sizeThatFits(.unspecified).width ?? 0,
+      Tokens.V1.Size.meetingTitleMaxWidth + Tokens.V1.Space.xs - Tokens.V1.Size.liveBarInkInset)
+    let available = max(Tokens.V1.Size.meetingTitleMinWidth, proposal.width ?? ideal)
+    return ProposedViewSize(width: min(ideal, available), height: proposal.height)
   }
 }

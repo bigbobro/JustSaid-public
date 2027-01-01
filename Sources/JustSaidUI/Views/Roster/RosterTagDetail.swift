@@ -22,8 +22,6 @@ struct RosterTagDetail: View {
       }
       .disabled(!model.canEdit)
       RosterDetailRule()
-      RosterSpellingSection(model: model, owner: .tag(tag))
-      RosterDetailRule()
       if row.isCounted {
         usage
         RosterDetailRule()
@@ -60,7 +58,7 @@ struct RosterTagDetail: View {
   /// 会议和待办上写着的照它们的来，只有还没用过的能在这里填。
   private var owner: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      RosterDetailLabel(text: "客户")
+      RosterDetailLabel(text: "客户", heading: true)
       if row.isCounted, !row.isUsed, row.trashedTodos == 0 {
         V1ComboBox(
           label: "客户", value: tag.owner ?? "", suggestions: model.todos.tagDirectory.clients,
@@ -73,7 +71,6 @@ struct RosterTagDetail: View {
           .foregroundStyle(tag.owner == nil ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
           .fixedSize(horizontal: false, vertical: true)
           .runtimeAccessibilityIdentifier("roster.project.owner", probeLabel: MeetingTagRenameText.owner(tag))
-        RosterDetailLabel(text: "跟着会议和待办上填的走。")
       }
     }
   }

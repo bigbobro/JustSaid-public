@@ -145,11 +145,12 @@ package enum MeetingSearch {
 
     private static func fields(of content: MeetingContent) -> [(tier: Tier, text: Field)] {
       var fields: [(Tier, Field)] = []
-      if let text = content.transcript.transcriptText(includingExcluded: false) {
-        // 只搜说的话。略去闲聊的那行占位不是会上的内容。
-        fields.append((.transcript, Field(TranscriptSpeakerNaming.rows(in: text).compactMap { row in
-          guard case .speech(let line) = row else { return nil }
-          return ("[\(line.timestamp)] ", "\(line.speaker)：\(line.text)")
+      if content.transcript.transcript != nil {
+        // 只搜说的话，去掉闲聊。几个人说的一句按原句搜，词跨过两个人也对得上。
+        let policy = ExclusionPolicy(metadata: content.transcript.metadata)
+        fields.append((.transcript, Field(content.transcript.displayRows.compactMap { row in
+          guard case .speech(let line) = row, !policy.isExcluded(line: line) else { return nil }
+          return ("[\(line.timestamp)] ", "\(line.speakerTitle)：\(line.text)")
         })))
       }
       if case .given(let text, _) = content.notes(includingExcluded: false) {

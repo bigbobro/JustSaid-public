@@ -125,7 +125,7 @@ struct MeetingDiagramLayout {
       let rail = plan.backwardEdges.map { metrics.labelWidths[$0, default: 0] + Space.md }.max() ?? 0
       height = Space.lg
       let (layers, links, held) = reserveLanes(plan, edges, leading: lanesLeading)
-      guard placeLayers(layers, links, left: rail + Space.s3xs, right: width - Space.s3xs) else { return false }
+      guard placeLayers(layers, links, left: rail + Space.s2xs, right: width - Space.s2xs) else { return false }
       if rail > 0, let left = boxes.values.map(\.minX).min(), let right = boxes.values.map(\.maxX).max() {
         let shift = (width - (left - rail) - right) / 2
         boxes = boxes.mapValues { $0.offsetBy(dx: shift, dy: 0) }
@@ -203,7 +203,9 @@ struct MeetingDiagramLayout {
       if index > 0 {
         let labeled = edges.contains { row.contains($0.to) && $0.diagramLabel != nil }
         let merge = row.map { id in edges.filter { $0.to == id }.count }.max() ?? 0
-        height += (labeled ? metrics.line + 42 : 32) + CGFloat(max(0, merge - 2)) * 8
+        // 带条件时留出转弯的 16 点，文字两侧各留 4 点断口和 8 点直线，末端才放得下箭头。
+        let interval = labeled ? Space.md + metrics.line + 2 * (Space.s2xs + Space.xs) : Space.xl
+        height += interval + CGFloat(max(0, merge - 2)) * Space.xs
       }
       let sizes = row.map { self.sizes[$0]! }
       let lineHeight = sizes.map(\.height).max() ?? 0
@@ -273,7 +275,7 @@ struct MeetingDiagramLayout {
       let maxX = ids.map { candidate[$0]!.maxX }.max()!
       guard maxX - minX <= right - left else { return }
       if needed > 0 {
-        spacing += max(needed, Space.s3xs)
+        spacing += max(needed, Space.s2xs)
         continue
       }
       // 分支直接指向共享下游时，汇合点的移动也会改变父框需要对准的中线。
@@ -395,7 +397,7 @@ struct MeetingDiagramLayout {
           width: w, height: metrics.line)
       }
       let route = Route(points: points, dashed: edge.status == .proposed,
-        gap: labels[i]?.insetBy(dx: -Space.s2xs, dy: -Space.s3xs))
+        gap: labels[i]?.insetBy(dx: -Space.s2xs, dy: -Space.s2xs))
       routes.append(route)
     }
     return true

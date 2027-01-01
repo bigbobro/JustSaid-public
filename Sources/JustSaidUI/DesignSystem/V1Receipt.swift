@@ -69,6 +69,7 @@ private struct HeldReceipt: ViewModifier {
   let source: Source
   let identifier: String
   @State private var held: Held?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   func body(content: Content) -> some View {
     content
@@ -76,10 +77,16 @@ private struct HeldReceipt: ViewModifier {
         if let held {
           V1Receipt(message: held.message) {}
             .runtimeAccessibilityIdentifier(identifier)
+            .transition(reduceMotion ? .identity : .asymmetric(
+              insertion: .offset(y: Tokens.V1.Space.s2xs), removal: .opacity))
         }
       }
       .onChange(of: source, initial: true) { _, source in
-        if let message = source.message { held = Held(message: message) }
+        if let message = source.message {
+          withAnimation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast)) {
+            held = Held(message: message)
+          }
+        }
       }
       .task(id: held?.id) {
         guard held != nil else { return }

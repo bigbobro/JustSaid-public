@@ -5,10 +5,6 @@ package enum PersonMergeFailure: Error, Equatable {
 }
 
 extension Roster.Person {
-  package func mergeConsent(with other: Self) -> RosterMergeConsent {
-    RosterMergeConsent((name, aliases, helpsSpelling), (other.name, other.aliases, other.helpsSpelling))
-  }
-
   package func mergedAliases(with other: Self, name: String) -> [String] {
     var seen: Set<String> = [name]
     return (allNames + other.allNames).filter { seen.insert($0).inserted }
@@ -57,8 +53,7 @@ extension VoiceprintStore {
 
   package func mergePeople(
     _ first: Roster.Person, _ second: Roster.Person, name: String, client: String?,
-    generation: Int, heard: Set<UUID>, sendNames: Bool? = nil,
-    confirmed: RosterMergeConsent? = nil, dictionary: DictionaryStore? = nil,
+    generation: Int, heard: Set<UUID>, dictionary: DictionaryStore? = nil,
     checkpoint: @Sendable (MergeStep) throws -> Void = { _ in }
   ) throws -> PersonMergeReceipt {
     let state = try snapshot()
@@ -74,9 +69,8 @@ extension VoiceprintStore {
     person.previousIDs += [second.id] + second.previousIDs
     person.dismissedIDs += second.dismissedIDs
     person.terms += second.terms
-    // 有开关的条目由发送确认入口决定，不能把原来没发的叫法带出去。
+    // 从术语来的名字与词典一起校验、撤销。
     guard person.terms.isEmpty || dictionary != nil else { throw PersonMergeFailure.changed }
-    person.helpsSpelling = (first.helpsSpelling || second.helpsSpelling) && sendNames != false
 
     let targets = state.profiles.filter { $0.id == first.id || $0.id == second.id }
     guard targets.allSatisfy({ !$0.isSelf && !$0.deletionPending }) else { throw PersonMergeFailure.changed }
@@ -103,14 +97,8 @@ extension VoiceprintStore {
     var next = state
     next.profiles.removeAll { $0.id == first.id || $0.id == second.id }
     if let merged { next.profiles.append(merged) }
-    let (before, terms) = try commitPeople(first.id, ids: [first.id, second.id], from: state, to: next,
+    let (before, terms) = try commitPeople(ids: [first.id, second.id], from: state, to: next,
       dictionary: person.terms.isEmpty ? nil : dictionary, checkpoint: checkpoint) { list in
-      guard let left = list.person(first.id), let right = list.person(second.id) else { throw PersonMergeFailure.changed }
-      let current = left.mergeConsent(with: right)
-      if let confirmed { try current.validate(confirmed: confirmed) }
-      guard current.additionalNames.isEmpty || (confirmed != nil && sendNames != nil) else {
-        throw RosterMergeConsent.Changed()
-      }
       guard list.duplicates(of: first).contains(second), let index = list.people.firstIndex(of: first)
       else { throw PersonMergeFailure.changed }
       list.people[index] = person
@@ -126,7 +114,7 @@ extension VoiceprintStore {
     let person = receipt.person
     let original = receipt.before.people.enumerated().filter { person.identities.contains($0.element.id) }
     guard receipt.terms == nil || dictionary != nil else { throw PersonMergeFailure.changed }
-    _ = try commitPeople(person.id, ids: Set(original.map { $0.element.id }), from: state, to: receipt.voices,
+    _ = try commitPeople(ids: Set(original.map { $0.element.id }), from: state, to: receipt.voices,
       dictionary: receipt.terms == nil ? nil : dictionary, undo: receipt.terms, checkpoint: checkpoint) { list in
       guard list.people.contains(person) else { throw PersonMergeFailure.changed }
       list.people.removeAll { $0.id == person.id }
@@ -138,7 +126,7 @@ extension VoiceprintStore {
 
   /// 持有名单写锁，先校验最终名单。暂存后只以档案里的事务号决定重开时取哪一边。
   private func commitPeople(
-    _ owner: UUID, ids: Set<UUID>, from state: VoiceprintSnapshot, to next: VoiceprintSnapshot,
+    ids: Set<UUID>, from state: VoiceprintSnapshot, to next: VoiceprintSnapshot,
     dictionary: DictionaryStore?, undo: TermReceipt? = nil,
     checkpoint: (MergeStep) throws -> Void, change: (inout Roster) throws -> Void
   ) throws -> (Roster, TermReceipt?) {
@@ -166,7 +154,7 @@ extension VoiceprintStore {
       // 词典的撤销事务先核对原回执的名单和词典字节，再整份还原。
       do {
         let names = OutboundNames(dictionary: dictionary, roster: roster)
-        let terms = try names.setSpelling(for: .person(owner), undo: undo, beforeReplace: saveVoices, change: change)
+        let terms = try names.mergePeople(undo: undo, saveVoices: saveVoices, change: change)
         return (terms.before, terms)
       } catch TermFailure.stale { throw PersonMergeFailure.changed }
     }

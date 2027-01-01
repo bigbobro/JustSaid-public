@@ -26,7 +26,7 @@ package struct AcquaintanceEnrollment: Sendable {
   /// 这个编号来自哪一路。试听、挑段和登记都到这一路取声音。
   let track: AudioSource
   package var file: URL { paths.audio(of: track) }
-  private var reference: URL? { ForwardAudio.reference(for: track, in: paths.audio) }
+  var reference: URL? { ForwardAudio.reference(for: track, in: paths.audio) }
   /// 挑段之前是候选，按先听哪段排好；挑段之后就是给用户听、也真拿来登记的那几段。
   package private(set) var ranges: [Range<Double>]
   package let date: Date
@@ -34,6 +34,10 @@ package struct AcquaintanceEnrollment: Sendable {
   let inputs: LocalTranscriptInputs.Fingerprint
   let generation: Int
   let audio: LocalOfflineAudio
+  let scope: EnrollmentScope?
+  let lineIndices: [Range<Double>: Int]
+  /// 取样时避开的混句。多一句或少一句，这一份就作废。
+  let mixed: Set<String>
 
   /// 为什么记不住这个声音。
   package enum Refusal: Error, Sendable {
@@ -51,6 +55,14 @@ package struct AcquaintanceEnrollment: Sendable {
     paths: MeetingPaths, meetingID: UUID, fingerprint: String, label: String,
     meetings: MeetingStore, snapshot: VoiceprintSnapshot
   ) async throws -> Self {
+    try await prepare(paths: paths, meetingID: meetingID, fingerprint: fingerprint, label: label,
+      meetings: meetings, snapshot: snapshot, selecting: false)
+  }
+
+  @concurrent static func prepare(
+    paths: MeetingPaths, meetingID: UUID, fingerprint: String, label: String,
+    meetings: MeetingStore, snapshot: VoiceprintSnapshot, selecting: Bool
+  ) async throws -> Self {
     try Task.checkCancellation()
     let lease = try meetings.acquireAudioReadLease(at: paths)
     defer { lease.release() }
@@ -64,13 +76,20 @@ package struct AcquaintanceEnrollment: Sendable {
     let prepared = try LiveTranscriptRoute.prepare(inputs)
     guard prepared.speakerFallback == nil, prepared.publication.content == transcript.transcript,
       let track = prepared.publication.segments.first(where: { $0.speaker == label })?.source,
-      let timeline = prepared.speakers?.timeline(of: track),
-      let number = timeline.numbers.first(where: { "发言人 \($0.number)" == label })?.number
+      let number = prepared.speakers?.timeline(of: track)?.numbers.first(where: { "发言人 \($0.number)" == label })?.number
     else { throw VoiceprintStore.Error.stale }
+    let names = try meetings.readLocalNames(
+      at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint)
+    guard let timeline = prepared.timeline(of: track, leavingOut: names.mixedLines) else { throw Refusal.noLongSpeech }
+    let scope = try selecting ? EnrollmentScope(raw: transcript, names: names, label: label,
+      reference: track == .me ? LocalOfflineAudio(paths, .others) : nil) : nil
     let rules = VoiceprintQuality.uncalibratedV1
     // 先找 6 秒的。一段都没有，才用够质检最短要求的。
-    let windows = [rules.clipSeconds, rules.minimumSeconds].lazy.map { length in
-      timeline.voiceprintWindows(edge: rules.edgeSeconds, length: length, from: 0)
+    let windows = [rules.clipSeconds, rules.minimumSeconds].lazy.map { length -> [Range<Double>] in
+      if let scope {
+        return scope.windows(prepared.publication.segments, track: track, timeline: timeline, length: length)
+      }
+      return timeline.voiceprintWindows(edge: rules.edgeSeconds, length: length, from: 0)
         .filter { $0.number == number }.map(\.seconds)
     }.first { !$0.isEmpty } ?? []
     // 排除掉的那几分钟不拿来登记。全被排除时照旧交给下面的编号状态拒绝。
@@ -81,10 +100,22 @@ package struct AcquaintanceEnrollment: Sendable {
     let ranges = Array(VoiceprintSampling.spread(open.isEmpty ? windows : open).prefix(VoiceprintSampling.limit))
     guard !ranges.isEmpty else { throw Refusal.noLongSpeech }
     guard let audio = await LocalOfflineAudio.probe(at: paths, source: track) else { throw VoiceprintFailure.unavailable }
+    var lineIndices = [Range<Double>: Int]()
+    if let scope {
+      let segments = prepared.publication.segments
+      var index = 0
+      for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+        while index < segments.count && segments[index].t1 <= range.lowerBound { index += 1 }
+        guard index < segments.count, scope.rows[index] != nil, segments[index].t0 <= range.lowerBound,
+          segments[index].t1 >= range.upperBound else { throw VoiceprintStore.Error.stale }
+        lineIndices[range] = index
+      }
+    }
     return Self(paths: paths, meetingID: meetingID, fingerprint: fingerprint, label: label, track: track,
       ranges: ranges, date: transcript.metadata.startedAt,
       timelineURL: live ? paths.liveSpeakers : paths.localSpeakers, inputs: inputs.fingerprint,
-      generation: snapshot.generation, audio: audio)
+      generation: snapshot.generation, audio: audio, scope: scope, lineIndices: lineIndices,
+      mixed: names.mixedLines)
   }
 
   /// 试听可选，用户确认是同一人后才调用。nil 明确表示新建，绝不按昵称自动追加。
@@ -108,10 +139,19 @@ package struct AcquaintanceEnrollment: Sendable {
 extension VoiceprintStore {
   func saveAcquaintance(
     _ meeting: VoiceprintMeeting, nickname: String, addingTo id: UUID?, person: UUID? = nil,
-    source: AcquaintanceEnrollment, meetings: MeetingStore
+    source: AcquaintanceEnrollment, meetings: MeetingStore, validateSelection: @Sendable () throws -> Void = {}
   ) throws -> UUID {
     let current = try namedSnapshot()
     guard current.generation == source.generation else { throw Error.stale }
+    if let scope = source.scope {
+      guard scope.person != nil || nickname == scope.nickname, meeting.ranges == source.ranges,
+        scope.person == nil || scope.person == (id ?? person) else { throw Error.stale }
+      if scope.person == nil, id == nil, silentPerson(named: nickname) != person { throw Error.stale }
+      if let person {
+        let list = try roster.load()
+        guard list.people.contains(where: { $0.id == person && $0.name == nickname }) else { throw Error.stale }
+      }
+    }
     if let id {
       guard let target = current.profiles.first(where: { $0.id == id }),
         !target.isSelf, target.nickname == nickname, target.compatible, !target.deletionPending
@@ -121,6 +161,7 @@ extension VoiceprintStore {
     }
     return try meetings.synchronized {
       try source.validateEnrollment(meetings: meetings, addingTo: id ?? person, in: current)
+      try validateSelection()
       return try register([meeting], nickname: nickname, isSelf: false, replacing: id, person: person,
         append: id != nil, generation: source.generation)
     }
@@ -129,7 +170,7 @@ extension VoiceprintStore {
 
 extension AcquaintanceEnrollment {
   // 试听、提取、提交核对同一版输入。正文相同也不代表时间戳和分人文件相同。
-  fileprivate func validateEnrollment(meetings: MeetingStore, addingTo id: UUID? = nil, in snapshot: VoiceprintSnapshot? = nil) throws {
+  func validateEnrollment(meetings: MeetingStore, addingTo id: UUID? = nil, in snapshot: VoiceprintSnapshot? = nil) throws {
     let state = try reviewState(meetings)
     guard !state.excluded, !state.boundToSelf else { throw VoiceprintStore.Error.stale }
     if let id {
@@ -167,6 +208,14 @@ extension AcquaintanceEnrollment {
       else { throw VoiceprintStore.Error.stale }
       let names = try locked ?? meetings.readLocalNames(at: paths, expectedMeetingID: meetingID,
         expectedFingerprint: fingerprint)
+      guard names.mixedLines == mixed else { throw VoiceprintStore.Error.stale }
+      if let scope {
+        guard raw.metadata.startedAt == date,
+          (try? EnrollmentScope(raw: raw, names: names, label: label,
+            reference: track == .me ? LocalOfflineAudio(paths, .others) : nil)) == scope
+        else { throw VoiceprintStore.Error.stale }
+        return ReviewState(excluded: false, boundToSelf: false, manual: true, rejected: scope.rejected)
+      }
       return Self.labelState(raw: raw, text: text, names: names, label: label, windows: ranges)
     }
   }
@@ -191,7 +240,7 @@ extension AcquaintanceEnrollment {
       found = true
       if !visible.contains(line.index) { state.excluded = true }
       let key = line.overrideKey
-      if names.corrections[key] != nil || raw.metadata.speakerOverrides?[key] != nil { state.manual = true }
+      if names.corrections[key] != nil || names.spans[key] != nil || raw.metadata.speakerOverrides?[key] != nil { state.manual = true }
       state.rejected.formUnion(names.rejectedLines[key] ?? [])
     }
     // 编号已不在这份正文里，当作已排除，什么都不写。
@@ -244,7 +293,7 @@ package func playbackLease(meetings: MeetingStore) throws -> MeetingAudioReadLea
 }
 
 /// 录音只顺着读一遍，取出全部候选。采样位置和保存时单独取那几段完全一样。
-@concurrent private func decoded(_ file: URL, padded: Bool = false) async throws -> [[Float]] {
+@concurrent func decoded(_ file: URL, padded: Bool = false) async throws -> [[Float]] {
   var audio = ForwardAudio(file: file)
   var result = [[Float]](repeating: [], count: ranges.count)
   for index in ranges.indices.sorted(by: { ranges[$0].lowerBound < ranges[$1].lowerBound }) {
@@ -262,14 +311,36 @@ package func playbackLease(meetings: MeetingStore) throws -> MeetingAudioReadLea
 private func picked(_ engine: VoiceprintExtractor) async throws
   -> (source: Self, vectors: [[Float]], usable: Int, heard: Int)
 {
+  let sampling = try await audition(engine).sampling
+  let choice = try sampling.choose()
+  return (limited(to: choice.clips.map(\.range)), choice.clips.map(\.vector), choice.usable, sampling.heard)
+}
+
+func limited(to ranges: [Range<Double>]) -> Self {
+  var copy = self
+  copy.ranges = ranges
+  return copy
+}
+
+@concurrent func audition(_ engine: any EnrollmentAudition) async throws
+  -> (sampling: VoiceprintSampling, samples: [[Float]], others: [[Float]]?)
+{
   let samples = try await decoded(file)
   let others = if let reference { try await decoded(reference, padded: true) } else { [[Float]]?.none }
+  let sampling = try await screen(engine, samples: samples, others: ranges.indices.map { others?[$0] })
+  return (sampling, samples, others)
+}
+
+@concurrent func screen(_ engine: any EnrollmentAudition, samples: [[Float]], others: [[Float]?]) async throws
+  -> VoiceprintSampling
+{
+  guard samples.count == ranges.count, others.count == ranges.count else { throw VoiceprintStore.Error.stale }
   var sampling = VoiceprintSampling()
   var overlaps = 0
   for index in ranges.indices {
     try Task.checkCancellation()
     do {
-      let (vector, passed) = try await engine.audition(mono16k: samples[index], reference: others?[index])
+      let (vector, passed) = try await engine.audition(mono16k: samples[index], reference: others[index])
       try sampling.add(ranges[index], vector: vector, passed: passed)
     } catch VoiceprintFailure.referenceOverlap {
       overlaps += 1
@@ -278,10 +349,7 @@ private func picked(_ engine: VoiceprintExtractor) async throws
     if sampling.settled { break }
   }
   if overlaps > 0 && overlaps == sampling.heard { throw Refusal.referenceOverlap }
-  let choice = try sampling.choose()
-  var source = self
-  source.ranges = choice.clips.map(\.range)
-  return (source, choice.clips.map(\.vector), choice.usable, sampling.heard)
+  return sampling
 }
 
 @concurrent package func screened(
@@ -410,19 +478,16 @@ package func adoptNamingSuggestion(
     guard !trimmed.isEmpty, raw.metadata.id == meetingID, raw.transcriptFingerprint == fingerprint,
       let text = raw.transcript, raw.metadata.speakerNames?[label] == nil
     else { throw MeetingStoreError.transcriptChanged }
-    let keys = TranscriptSpeakerNaming.rows(in: text).compactMap { row -> String? in
-      if case .speech(let line) = row, line.originalSpeaker == label { return line.overrideKey }
-      return nil
-    }
-    let legacy = raw.metadata.speakerOverrides ?? [:]
-    guard !keys.isEmpty, keys.allSatisfy({ legacy[$0] == nil })
-    else { throw MeetingStoreError.transcriptChanged }
+    guard TranscriptSpeakerNaming.rows(in: text).contains(where: { row in
+      if case .speech(let line) = row { return line.originalSpeaker == label }
+      return false
+    }) else { throw MeetingStoreError.transcriptChanged }
     return try updateLocalNames(at: paths, expected: fingerprint, meetingID: meetingID) { entry in
-      guard entry.names[label] == nil, !entry.isMe(label),
-        keys.allSatisfy({ entry.corrections[$0] == nil })
+      let presentation = entry.presentation(raw.metadata, transcript: text)
+      guard entry.names[label] == nil, !entry.isMe(label), !presentation.correctedLabels.contains(label)
       else { throw MeetingStoreError.transcriptChanged }
       // 与界面取数同源：本机库的建议优先，其余照旧回落；只读文件，不再取别的锁。
-      let display = entry.presentation(raw.metadata, transcript: text).metadata
+      let display = presentation.metadata
       let suggestions = SpeakerSuggestionsSidecar.resolvedSuggestions(paths: paths, local: entry.suggestions)
       let excluded = raw.verifiedSource == .localOffline ? raw.metadata.excludedSpeakers ?? [] : []
       let visible = ExclusionPolicy(excludedRanges: raw.metadata.excludedRanges ?? [])

@@ -19,7 +19,7 @@ struct NoteBodyText: View {
 
   var body: some View {
     if let (body, origin) = SavedNote.split(text) {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         paragraph(body)
           .lineLimit(isExpanded ? nil : Self.foldedLines)
           .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { shownHeight = $0 }
@@ -79,17 +79,23 @@ struct MeetingNotesDocumentView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: .zero) {
       ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
-        HStack(alignment: .firstTextBaseline, spacing: .zero) {
+        let hasImage = if case .image = entry.source { true } else { false }
+        HStack(alignment: hasImage ? .top : .firstTextBaseline, spacing: .zero) {
           if let seconds = entry.seconds, let timecode = entry.timecode {
             let label = MeetingClock.label(timecode: timecode, usesHours: usesHours)
             NoteTimecodeButton(label: label) { onJumpToTranscript(seconds) }
+              .frame(height: hasImage ? Tokens.V1.Size.noteImageHeight : nil)
               .accessibilityLabel("回跳转写 \(label)")
               .help("回跳到这一刻的转写")
           } else {
             // 没有时间戳的笔记也要对齐,否则整列文字会左右错开。
             Color.clear.frame(width: Tokens.V1.Size.transcriptColTime, height: 1)
           }
-          NoteBodyText(text: entry.text, color: Tokens.V1.Color.ink2, identifier: "library.note.\(index)")
+          if case .image(let image) = entry.source {
+            NoteImageBody(image: image, paths: saved?.paths, color: Tokens.V1.Color.ink2)
+          } else {
+            NoteBodyText(text: entry.text, color: Tokens.V1.Color.ink2, identifier: "library.note.\(index)")
+          }
         }
         .noteDeletion(entry, saved: saved, index: index)
         .padding(.vertical, Tokens.V1.Space.xs)

@@ -13,7 +13,7 @@ enum RosterImport {
         let me = next.me
         next.me = Roster.Person(
           id: profile.id, name: me.name, aliases: me.aliases, created: min(me.created, profile.created),
-          helpsSpelling: me.helpsSpelling, terms: me.terms)
+          terms: me.terms)
         // 只在接过编号时看一次昵称。以后改了名，不再把旧的捡回来。
         if !isSelfLabel(profile.nickname) { next.me.addName(profile.nickname) }
       } else {

@@ -290,7 +290,28 @@ public final class LiveSummaryFeed: SummaryFeed {
   private let postMeetingTasks: PostMeetingTaskCoordinator
 
   private var meetingPaths: MeetingPaths?
+  /// 接上时目录里那一场的编号。往目录里写之前再核对，换成了另一场就不写。
+  private var meetingID: UUID?
   private var meetingStartedAt: Date?
+
+  /// 一次写入的去处。请求在飞时会换场，开始时就把目录和编号一起记下。
+  private struct WriteTarget {
+    let paths: MeetingPaths
+    let meetingID: UUID?
+
+    /// 接上时没读到编号的无从核对，照写。
+    var isSameMeeting: Bool { (try? verify()) != nil }
+
+    func verify() throws {
+      guard let meetingID else { return }
+      try MeetingIdentity.verify(directory: paths.directory, expected: meetingID)
+    }
+  }
+
+  private var writeTarget: WriteTarget? {
+    meetingPaths.map { WriteTarget(paths: $0, meetingID: meetingID) }
+  }
+
   /// 本场会中总结出过的失败,散会时写进 meeting.json,会后会议页据此留一行。
   private var inMeetingFailures = InMeetingFailureLog()
   private var transcript: [TranscriptSegment] = []
@@ -417,9 +438,14 @@ public final class LiveSummaryFeed: SummaryFeed {
     switch snapshot.stage {
     case .finished, .failed, .unavailable:
       refreshStatus()
-    case .running, .none:
-      // 进度文案每帧都会来一次;`engineStatus` 只由失败态驱动,不必逐帧重算。
-      break
+    case .running:
+      // 只有真正启动才清旧横幅。取消确认或准入失败时仍可重试。
+      if postMeetingIssue != nil {
+        postMeetingIssue = nil
+        postMeetingNotice = nil
+        refreshStatus()
+      }
+    case .none: break
     }
   }
 
@@ -653,8 +679,10 @@ public final class LiveSummaryFeed: SummaryFeed {
   private func flushInMeetingFailures() {
     settleInMeetingFailures(.fast, recovered: false)
     settleInMeetingFailures(.slow, recovered: false)
-    guard let meetingPaths, !inMeetingFailures.records.isEmpty else { return }
-    _ = try? meetingStore.recordInMeetingFailures(inMeetingFailures.records, at: meetingPaths)
+    guard let target = writeTarget, !inMeetingFailures.records.isEmpty else { return }
+    if target.isSameMeeting {
+      _ = try? meetingStore.recordInMeetingFailures(inMeetingFailures.records, at: target.paths)
+    }
     inMeetingFailures.reset()
   }
 
@@ -747,7 +775,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     let startedRecovery =
       !startedPendingInput
       && meetingStore.pendingPostMeetingRecovery(at: MeetingPaths(directory: directory)).map {
-        postMeetingTasks.startRecovery($0)
+        postMeetingTasks.startRecovery($0, automatic: true)
       } == true
     guard
       startedPendingInput
@@ -793,7 +821,18 @@ public final class LiveSummaryFeed: SummaryFeed {
     return lanes.isEmpty ? nil : .lanes(lanes)
   }
 
-  public func retry() {
+  package struct CloudRetry: Sendable {
+    package let paths: MeetingPaths
+    package let meetingID: UUID?
+    package let store: MeetingStore
+    package let tasks: PostMeetingTaskCoordinator
+    package let isCurrent: @MainActor @Sendable () -> Bool
+    package let restore: @MainActor @Sendable () -> Void
+  }
+
+  public func retry() { retry(requiringConfirmation: { _ in }) }
+
+  package func retry(requiringConfirmation confirm: @escaping @MainActor @Sendable (CloudRetry) -> Void) {
     guard let action = availableRetryAction() else {
       // 被拒也要有回音。fast 是 40 秒一轮、单轮可占用很久,相当大比例的点击落在
       // "本轮正在飞"上;原来这里直接 return,界面既不变也不说话,与"什么都没发生"
@@ -803,14 +842,25 @@ public final class LiveSummaryFeed: SummaryFeed {
     }
     switch action {
     case .postMeeting:
-      // 刻意**不**走 `setPostMeetingBanner(.none,…)`:那会把 stage 一起打成 `.none`,
-      // 而 `.none` 现在是"整条横幅不存在"。`startPostMeetingPipeline` 有提前返回的分支
-      // (没有 meetingPaths / 读不到 metadata),那时用户按下重试就只剩一片空白。
-      // 保持既有行为:只清文案,stage 由下面这一轮重新推。
-      postMeetingIssue = nil
-      postMeetingNotice = nil
-      refreshStatus()
-      startPostMeetingPipeline(retrying: true)
+      guard let paths = meetingPaths, let reason = postMeetingIssue else { return }
+      let revision = attachmentRevision
+      let current: @MainActor @Sendable () -> Bool = { [weak self] in
+        guard let self else { return false }
+        return !self.isActive && self.attachmentRevision == revision
+          && self.meetingPaths?.directory == paths.directory
+      }
+      let target = CloudRetry(
+        paths: paths, meetingID: meetingID, store: meetingStore, tasks: postMeetingTasks, isCurrent: current,
+        restore: { [weak self] in
+          guard current(), let self, !self.postMeetingTasks.isRunning(directory: paths.directory) else { return }
+          self.setPostMeetingBanner(.failed(reason: reason), for: paths.directory)
+          self.refreshStatus()
+        })
+      startPostMeetingPipeline(retrying: true) {
+        guard target.isCurrent() else { return }
+        target.restore()
+        confirm(target)
+      }
     case .lanes(let lanes):
       for lane in lanes {
         scheduleManualRetry(for: lane)
@@ -853,7 +903,9 @@ public final class LiveSummaryFeed: SummaryFeed {
     if let nextDirectory {
       let paths = MeetingPaths(directory: nextDirectory)
       meetingPaths = paths
-      meetingStartedAt = try? meetingStore.read(from: paths).startedAt
+      let metadata = try? meetingStore.read(from: paths)
+      meetingID = metadata?.id
+      meetingStartedAt = metadata?.startedAt
       let files =
         (try? FileManager.default.contentsOfDirectory(
           at: paths.summaryHistory,
@@ -862,6 +914,7 @@ public final class LiveSummaryFeed: SummaryFeed {
       historySequence = files.filter { $0.pathExtension.lowercased() == "md" }.count
     } else {
       meetingPaths = nil
+      meetingID = nil
       meetingStartedAt = nil
       historySequence = 0
     }
@@ -879,11 +932,12 @@ public final class LiveSummaryFeed: SummaryFeed {
 
   public func ingest(_ segments: [TranscriptSegment], speakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel]) {
     speakers = LivePromptSpeakers(segments, labels: speakerLabels)
+    // 盘上已是另一场或读不出时，留着本场最后读到的排除，不让标过的闲聊回到取材里。
     let exclusionPolicy =
       meetingPaths
       .flatMap { try? meetingStore.read(from: $0) }
-      .map(ExclusionPolicy.init(metadata:))
-      ?? .none
+      .flatMap { meetingID == nil || $0.id == meetingID ? ExclusionPolicy(metadata: $0) : nil }
+      ?? momentPolicy
     updateMomentPolicy(exclusionPolicy)
     excludedFlowStarts.removeAll(keepingCapacity: true)
     let finalSegments = segments.filter { segment in
@@ -943,7 +997,7 @@ public final class LiveSummaryFeed: SummaryFeed {
       throw LiveSummaryFeedError.noTranscriptInRange
     }
     // 标记提炼继承快路的渠道/模型/档位,用途单独记账。
-    let usagePaths = meetingPaths
+    let usageTarget = writeTarget
     @MainActor func isCurrent() -> Bool {
       self.isActive && self.generation == expectedGeneration
         && self.attachmentRevision == expectedAttachmentRevision && !Task.isCancelled
@@ -967,7 +1021,7 @@ public final class LiveSummaryFeed: SummaryFeed {
     )
     guard isCurrent() else { throw CancellationError() }
     recordUsage(
-      response, client: client, paths: usagePaths, purpose: CloudUsageRecord.markDistillPurpose)
+      response, client: client, target: usageTarget, purpose: CloudUsageRecord.markDistillPurpose)
     guard stillIncludes(selected) else { throw CancellationError() }
     // 只处理标记提炼的模型输出，不触及用户手写的笔记。
     if let data = Self.jsonData(from: response.text),
@@ -1076,7 +1130,7 @@ public final class LiveSummaryFeed: SummaryFeed {
       let client = try await clientResolver(.fastSummary)
       guard isAttemptCurrent(token) else { return .normalCadence }
       failureContext = LLMFailureContext(feature: .liveSummary, configuration: client.configuration)
-      let usagePaths = meetingPaths
+      let usageTarget = writeTarget
       let entries = dictionaryEntries()
       let prompt = transcriptPrompt(selected)
       let response = try await completeWithTimeout(
@@ -1100,7 +1154,7 @@ public final class LiveSummaryFeed: SummaryFeed {
         )
         return .normalCadence
       }
-      recordUsage(response, client: client, paths: usagePaths)
+      recordUsage(response, client: client, target: usageTarget)
       failureStage = .parse
       let parsed: FastParseResult
       do {
@@ -1312,7 +1366,7 @@ public final class LiveSummaryFeed: SummaryFeed {
       let client = try await clientResolver(.slowSummary)
       guard isAttemptCurrent(token) else { return .normalCadence }
       failureContext = LLMFailureContext(feature: .liveSummary, configuration: client.configuration)
-      let usagePaths = meetingPaths
+      let usageTarget = writeTarget
       let entries = dictionaryEntries()
       // 编号按全份发放，藏起来的也占着自己的号，撤销后不变。
       assignTopicReferences(to: allTopics)
@@ -1396,7 +1450,7 @@ public final class LiveSummaryFeed: SummaryFeed {
         )
         return .normalCadence
       }
-      recordUsage(response, client: client, paths: usagePaths)
+      recordUsage(response, client: client, target: usageTarget)
       failureStage = .parse
       let parsed: SlowParseResult
       do {
@@ -1549,6 +1603,8 @@ public final class LiveSummaryFeed: SummaryFeed {
         self.momentPolicy.filterActionItems(sentActions, topics: self.allTopics) == sentActions else {
         throw CancellationError()
       }
+      // 对不上就读不到本场最新的排除，这一次不发。
+      try self.writeTarget?.verify()
       try prepared?.validate()
       if let token {
         guard !self.isPaused else { throw CancellationError() }
@@ -1586,7 +1642,7 @@ public final class LiveSummaryFeed: SummaryFeed {
         !minutesFailureIsPreSend(error)
       {
         recordUsage(
-          nil, client: client, paths: meetingPaths,
+          nil, client: client, target: writeTarget,
           purpose: purpose == CloudUsageRecord.markDistillPurpose ? purpose : nil)
       }
       throw error
@@ -1606,6 +1662,7 @@ public final class LiveSummaryFeed: SummaryFeed {
       logger.notice("lane=slow stage=persistence skipped: no meeting paths attached")
       return
     }
+    guard writeTarget?.isSameMeeting != false else { throw CocoaError(.fileNoSuchFile) }
     let nextSequence = historySequence + 1
     let date = (meetingStartedAt ?? Date()).addingTimeInterval(coveredUntil)
     _ = try SummaryHistoryWriter(directory: paths.summaryHistory).write(
@@ -1890,11 +1947,22 @@ public final class LiveSummaryFeed: SummaryFeed {
       && candidate.directoryIdentity == meetingPaths?.directory.standardizedFileURL
   }
 
-  private func startPostMeetingPipeline(runCloudPipeline: Bool = true, retrying: Bool = false) {
+  #if DEBUG
+    /// 只供检查在散会清理前后同步进一份原单。不改流程，发行版没有。
+    enum StopCheckpoint { case candidateRead, cleaned }
+    var onStopCheckpoint: (@MainActor (StopCheckpoint) -> Void)?
+  #endif
+
+  private func startPostMeetingPipeline(
+    runCloudPipeline: Bool = true, retrying: Bool = false,
+    onChange: @escaping @MainActor @Sendable () -> Void = {}
+  ) {
     guard
       let meetingPaths,
+      writeTarget?.isSameMeeting == true,
       let metadata = try? meetingStore.read(from: meetingPaths)
     else {
+      if retrying { onChange() }
       return
     }
     if retrying, metadata.startedFromLiveTranscript {
@@ -1910,7 +1978,18 @@ public final class LiveSummaryFeed: SummaryFeed {
       syncPostMeetingState(identity: identity)
       return
     }
-    if postMeetingTasks.usesLiveTranscriptOnStop, !retrying {
+    if retrying {
+      guard metadata.id == meetingID else { onChange(); return }
+      let start = postMeetingTasks.retryCloudTranscription(at: meetingPaths, metadata: metadata, onChange: onChange)
+      if start == .changed { onChange() }
+      if start == .started {
+        let identity = PostMeetingTaskCoordinator.identity(for: meetingPaths.directory)
+        observedPostMeetingIdentity = identity
+        syncPostMeetingState(identity: identity)
+      }
+      return
+    }
+    if postMeetingTasks.usesLiveTranscriptOnStop {
       // Keep the first pending input and the current banner if a duplicate stop runs while busy.
       guard !postMeetingTasks.isRunning(directory: meetingPaths.directory),
         !postMeetingTasks.isCleaningRemoteAudio(directory: meetingPaths.directory)
@@ -1932,13 +2011,19 @@ public final class LiveSummaryFeed: SummaryFeed {
       return
     }
     let identity = PostMeetingTaskCoordinator.identity(for: meetingPaths.directory)
-    if let candidate = meetingStore.pendingPostMeetingRecovery(at: meetingPaths) {
-      // 普通 query/网络错误不会写终态 attempt，request_id 仍是已付费任务的唯一身份。
-      // 失败横幅上的「重试」只能续查它；若这次只是在暂存散会输入，也至少不能清掉它。
-      guard runCloudPipeline else { return }
+    // 普通 query/网络错误不会写终态 attempt，request_id 仍是已付费任务的唯一身份。
+    // 散会的重复回调不是用户重新确认。本次输入作废，自动接续沿用原号。
+    func yieldToOriginal() {
+      postMeetingTasks.yieldStop(of: metadata.id, in: meetingPaths.directory)
+      guard runCloudPipeline, let candidate = meetingStore.pendingPostMeetingRecovery(at: meetingPaths) else { return }
       observedPostMeetingIdentity = identity
-      _ = postMeetingTasks.startRecovery(candidate)
+      _ = postMeetingTasks.startRecovery(candidate, automatic: true)
       syncPostMeetingState(identity: identity)
+    }
+    guard !postMeetingTasks.hasYieldedStop(of: metadata.id),
+      meetingStore.pendingPostMeetingRecovery(at: meetingPaths) == nil
+    else {
+      yieldToOriginal()
       return
     }
     let input = PostMeetingInput(
@@ -1949,29 +2034,40 @@ public final class LiveSummaryFeed: SummaryFeed {
       liveTranscript: transcript,
       batchLanguageDecision: MeetingLanguageDetector.detect(transcript)
     )
-    if retrying {
-      launchPostMeetingPipeline(input, retrying: true)
-      return
-    }
+    #if DEBUG
+      onStopCheckpoint?(.candidateRead)
+    #endif
     do {
-      _ = try meetingStore.clearPostMeetingDiagnostics(at: meetingPaths)
-      try PostMeetingPipeline.writeQuickDraft(
-        input,
-        meetingStore: meetingStore
-      )
+      let first = try meetingStore.prepareFirstStop(
+        at: meetingPaths, expecting: PostMeetingRecoveryRun(metadata)
+      ) {
+        try PostMeetingPipeline.writeQuickDraft(input, meetingStore: meetingStore)
+        postMeetingTasks.stashPendingInput(input)
+      }
+      guard first else {
+        yieldToOriginal()
+        return
+      }
+      #if DEBUG
+        onStopCheckpoint?(.cleaned)
+      #endif
     } catch {
+      do {
+        try meetingStore.failPostMeetingProcessing(
+          reason: error.localizedDescription, cause: nil, at: meetingPaths, ifOwner: PostMeetingRunOwner(metadata))
+      } catch PostMeetingRecoveryError.superseded {
+        yieldToOriginal()
+        return
+      } catch {
+        // 写不进会议文件时盘上留不下原因，提示照挂。
+      }
       setPostMeetingBanner(
         .failed(reason: error.localizedDescription),
         for: meetingPaths.directory
       )
-      _ = try? meetingStore.failPostMeetingProcessing(
-        reason: error.localizedDescription,
-        at: meetingPaths
-      )
       refreshStatus()
       return
     }
-    postMeetingTasks.stashPendingInput(input)
     guard runCloudPipeline else {
       return
     }
@@ -1982,10 +2078,10 @@ public final class LiveSummaryFeed: SummaryFeed {
   /// 任务的所有权、终态写盘与进度消费全在 `PostMeetingTaskCoordinator`;
   /// 这里只登记要观察哪一场,横幅随后由 `syncPostMeetingState` 从快照推。
   /// 凭证未配置等启动即失败的情形也走同一条快照路径,不再本地兜一份。
-  private func launchPostMeetingPipeline(_ input: PostMeetingInput, retrying: Bool = false) {
+  private func launchPostMeetingPipeline(_ input: PostMeetingInput) {
     let identity = PostMeetingTaskCoordinator.identity(for: input.paths.directory)
     observedPostMeetingIdentity = identity
-    postMeetingTasks.startCloudPostMeeting(input, retrying: retrying)
+    postMeetingTasks.startCloudPostMeeting(input)
     syncPostMeetingState(identity: identity)
   }
 
@@ -1999,13 +2095,13 @@ public final class LiveSummaryFeed: SummaryFeed {
   private func recordUsage(
     _ response: LLMResponse?,
     client: any LLMClient,
-    paths: MeetingPaths?,
+    target: WriteTarget?,
     purpose: String? = nil
   ) {
     if isReplay {
       replayResponse = response
     }
-    guard let paths else { return }
+    guard let target, target.isSameMeeting else { return }
     let configuration = client.configuration
     _ = try? meetingStore.appendUsage(
       CloudUsageRecord(
@@ -2022,7 +2118,7 @@ public final class LiveSummaryFeed: SummaryFeed {
         lane: configuration.lane?.usageLane,
         billingSource: configuration.billingSource
       ),
-      to: paths
+      to: target.paths
     )
   }
 
@@ -2034,7 +2130,8 @@ public final class LiveSummaryFeed: SummaryFeed {
     error: Error,
     responseText: String
   ) {
-    guard let paths = meetingPaths else { return }
+    guard let target = writeTarget, target.isSameMeeting else { return }
+    let paths = target.paths
     guard parseFailureDiagnosticsWritten < Self.maximumParseFailureDiagnosticsPerMeeting
     else {
       parseFailureDiagnosticsDropped += 1

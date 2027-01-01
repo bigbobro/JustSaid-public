@@ -9,11 +9,15 @@ public struct TranscriptSpeechLine: Equatable, Sendable {
   public let originalSpeaker: String
   /// 结算后的显示名:单段覆盖 > 全局映射 > 原始标签。
   public let speaker: String
-  /// 这段有没有单段覆盖。「撤销这段的更正」只对它有意义:只做过全局改名时 speaker 也不等于原始标签。
+  /// 这段有没有单段覆盖。只做过全局改名时没有，虽然 speaker 也不等于原始标签。
   public let hasOverride: Bool
   /// 去掉单段覆盖后的显示名(全局映射 > 原始标签),即撤销这段更正后会回到的名字。
   public let speakerWithoutOverride: String
   public let text: String
+  /// 只有改过其中几个字的句子才有。`speaker` 仍是没单独改过的字归谁。
+  public let attribution: LineAttribution?
+  /// 整段手动改给了谁。没手动改过、只是自动写上名字的没有。
+  public let correctedTo: LineAttribution.Target?
 
   public var isMe: Bool { speaker == TranscriptSpeakerNaming.selfSpeakerLabel }
 
@@ -39,7 +43,7 @@ public enum TranscriptDisplayRow: Equatable, Sendable {
 /// 权威转写 `transcript.md` 落盘内容永不改写——它由母带重生成,是证据。真名只在
 /// 会议库详情页的转写呈现(以及由它复制出去的全文)里生效,映射存在
 /// `meeting.json.speakerNames` / `speakerOverrides`。发给模型的那一份不套真名
-/// (local-voiceprint-naming 票 01,见 `modelOverrideLabels`)。
+/// (见 `ModelAttribution`)。
 ///
 /// 两条路必须分开、不可互相喂食:
 /// - **抽标签**永远读原始转写。若从改过名的文本里再抽一次,`发言人 2` 会变成 `张三`,
@@ -90,77 +94,16 @@ public enum TranscriptSpeakerNaming {
     value == selfSpeakerLabel || value == "其他人" || speakerNumber(value) != nil
   }
 
-  private static func speakerNumber(_ value: String) -> Int? {
+  static func speakerNumber(_ value: String) -> Int? {
     value.wholeMatch(of: /发言人 ([1-9][0-9]*)/).flatMap { Int($0.1) }
-  }
-
-  /// 发给模型的单段更正(local-voiceprint-naming 票 01):值从称呼换成会内编号,返回「覆盖键 → 编号」。
-  /// - 值与这份转写里实际出现的某个原始标签完全相同的,原样用那个标签。
-  /// - 其余一律给这一段自己的匿名编号「发言人 N」:N 从本场原始标签的最大编号往后、按行序逐段递增,
-  ///   跳过已有编号;更正里手填的数字不参与,免得发出去的编号透露手填内容,也不会因此溢出。
-  ///   只看格式不算数(「我」「发言人 9」「其他人（…）」这本场没有的,照样匿名);同名不代表同一人,
-  ///   所以不按称呼字符串合并不同段,也不把称呼对回某个编号的全局改名。
-  /// 只由转写和更正决定,同样的输入总得到同样的编号;不写盘,`transcript.md` 的原始标签与行键不动。
-  public static func modelOverrideLabels(
-    in transcript: String,
-    overrides: [String: String]
-  ) -> [String: String] {
-    modelOverrideLabels(in: transcript, overrides: overrides, corrections: [:], mine: [])
-  }
-
-  /// `mine` 是属于「我」的句子（`LocalSpeakerNames.linesOfMe`），直接写「我」，不占匿名编号。
-  static func modelOverrideLabels(
-    in transcript: String, overrides: [String: String],
-    corrections: [String: LocalSpeakerNames.Correction], mine: Set<String>
-  ) -> [String: String] {
-    guard !overrides.isEmpty || !corrections.isEmpty || !mine.isEmpty else { return [:] }
-    let lines = rows(in: transcript).compactMap { row -> TranscriptSpeechLine? in
-      if case .speech(let line) = row { return line }
-      return nil
-    }
-    let labels = Set(lines.map(\.originalSpeaker))
-    func trimmed(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines) }
-    let taken = Set(labels.compactMap(speakerNumber))
-    var candidate = taken.max() ?? 0
-    func nextNumber() -> Int {
-      repeat {
-        // 原始标签已到 Int.max 时从 1 找空号,不加溢出。
-        candidate = candidate == Int.max ? 1 : candidate + 1
-      } while taken.contains(candidate)
-      return candidate
-    }
-    var result: [String: String] = [:]
-    for line in lines {
-      if mine.contains(line.overrideKey) {
-        result[line.overrideKey] = selfSpeakerLabel
-        continue
-      }
-      let value: String
-      switch corrections[line.overrideKey] {
-      case .cleared: continue
-      case .label(let target): value = target
-      case .text, .profile:
-        // A typed label lookalike is still free text. A profile ID is local only.
-        result[line.overrideKey] = "发言人 \(nextNumber())"
-        continue
-      case nil:
-        guard let raw = overrides[line.overrideKey], !trimmed(raw).isEmpty else { continue }
-        value = raw
-      }
-      if labels.contains(value) {
-        result[line.overrideKey] = value
-      } else {
-        result[line.overrideKey] = "发言人 \(nextNumber())"
-      }
-    }
-    return result
   }
 
   /// 结算后的逐行结构:详情页渲染、筛选与配色都从这里取,不再各自去拆字符串。
   public static func rows(
     in transcript: String,
     names: [String: String] = [:],
-    overrides: [String: String] = [:]
+    overrides: [String: String] = [:],
+    attributions: [String: LineAttribution] = [:]
   ) -> [TranscriptDisplayRow] {
     transcript.components(separatedBy: "\n").enumerated().map { index, line in
       guard let parsed = parse(line, index: index) else {
@@ -185,7 +128,9 @@ public enum TranscriptSpeakerNaming {
             names: names,
             overrides: [:]
           ),
-          text: parsed.text
+          text: parsed.text,
+          attribution: attributions[key].flatMap { $0.isMixed ? $0 : nil },
+          correctedTo: attributions[key].flatMap { $0.isMixed ? nil : $0.parts.first?.target }
         )
       )
     }
@@ -214,23 +159,24 @@ public enum TranscriptSpeakerNaming {
   public static func applyingNames(
     _ names: [String: String],
     overrides: [String: String] = [:],
+    attributions: [String: LineAttribution] = [:],
     to transcript: String
   ) -> String {
-    guard !names.isEmpty || !overrides.isEmpty else { return transcript }
+    guard !names.isEmpty || !overrides.isEmpty || !attributions.isEmpty else { return transcript }
     return
-      rows(in: transcript, names: names, overrides: overrides)
+      rows(in: transcript, names: names, overrides: overrides, attributions: attributions)
       .map { row in
         switch row {
         case .plain(let line), .sleepPauseSeam(let line), .captureGapSeam(let line):
           return line
         case .speech(let line):
-          return "[\(line.timestamp)] \(line.speaker)：\(line.text)"
+          return line.rendered
         }
       }
       .joined(separator: "\n")
   }
 
-  private static func effectiveSpeaker(
+  static func effectiveSpeaker(
     original: String,
     key: String,
     names: [String: String],

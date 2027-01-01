@@ -60,8 +60,6 @@ struct MeetingRecapPage: View {
   @State private var pendingRestore: CGFloat?
 
   nonisolated static let coordinateSpace = "meeting-recap-scroll"
-  /// 吸顶条高，见设计系统 README「当前在读哪一题」。
-  private static let pinnedHeight = Tokens.V1.Size.control + Tokens.V1.Space.xs
   @Environment(\.liveReferenceNames) private var referenceNames
   /// 吸顶的议题：它的标题已滚出视口顶边时，在顶上照画一份。
   @State private var pinned: RecapSectionID?
@@ -143,13 +141,13 @@ struct MeetingRecapPage: View {
         .padding(.bottom, Tokens.V1.Space.s2xl)
       }
     }
+    // 让正文逐条核对，不在同一行的原话和题名之间跳进右栏。
+    .focusSection()
     .coordinateSpace(.named(Self.coordinateSpace))
     .overlay(alignment: .top) {
       if let pinned {
-        RecapSectionHeader(
-          title: title(for: pinned), number: topicNumber(for: pinned), phase: .current, lineLimit: 1
-        )
-        .frame(height: Self.pinnedHeight)
+        RecapSectionHeader(title: title(for: pinned), lineLimit: 1)
+        .frame(height: RecapReading.pinnedHeight)
         .recapColumn()
         .background(Tokens.V1.Color.paper)
         .overlay(alignment: .bottom) {
@@ -364,7 +362,7 @@ struct MeetingRecapPage: View {
       let grouped = if case .topic = id { true } else { id == .other }
       if !grouped, id != .overview, contents.dividerBefore == nil { contents.dividerBefore = id.probeKey }
       return .init(
-        id: id.probeKey, number: topicNumber(for: id), title: title(for: id), help: title(for: id),
+        id: id.probeKey, isTopic: grouped && id != .other, title: title(for: id), help: title(for: id),
         fadesWhenRead: grouped, identifier: "meeting.recap.toc.\(id.probeKey)")
     }
     return contents
@@ -373,31 +371,14 @@ struct MeetingRecapPage: View {
   private func title(for id: RecapSectionID) -> String {
     switch id {
     case .overview: return "概要"
-    // 题名用同一版按显示名结算后的文字，不把原始说话人标记露给人看。
     case .topic(let index):
-      return display.topicTrail.indices.contains(index)
-        ? display.topicTrail[index].trimmingCharacters(in: .whitespacesAndNewlines)
-        : recap.topics.first { $0.id == index }?.title ?? ""
+      let names = Dictionary(uniqueKeysWithValues: display.topicTrail.enumerated().map { ($0, $1) })
+      return MeetingTopicTitles.resolve(names)[index] ?? "议题 \(index + 1)"
     case .other: return "其他"
     case .actions: return "行动清单"
     case .skeleton: return skeletonBlocks.isEmpty ? "要点" : "图表"
     case .chapters: return "章节视图"
     }
-  }
-
-  /// 议题序号：按画出来的可读议题排，从 1 起。只剩撤回证据的题不编号。
-  private func topicNumber(for id: RecapSectionID) -> Int? {
-    guard case .topic = id else { return nil }
-    let topics = navigableSections.filter { if case .topic = $0 { true } else { false } }
-    return topics.firstIndex(of: id).map { $0 + 1 }
-  }
-
-  /// 本次阅读滚到哪：当前题实心，滚过去的题变浅。只看当前选中节，不存盘。
-  private func topicPhase(for id: RecapSectionID) -> RecapTopicNumber.Phase {
-    if id == focused { return .current }
-    let order = navigableSections
-    guard let here = order.firstIndex(of: id), let now = order.firstIndex(of: focused) else { return .upcoming }
-    return here < now ? .read : .upcoming
   }
 
   // MARK: - 概要
@@ -428,12 +409,12 @@ struct MeetingRecapPage: View {
         if !results.isEmpty {
           RecapSectionHeader(title: "关键结论", textStyle: Tokens.V1.Text.chapter)
           ForEach(results, id: \.self) { index in
-            resultRow(index, topicLink: topicCount >= 2)
+            resultRow(index, overview: true, firstInOverview: index == results.first)
           }
           if results.count < allResults.count {
             let more = "还有 \(allResults.count - results.count) 条在议题里"
             Text(more)
-              .font(Tokens.V1.Text.meta.font)
+              .font(Tokens.V1.Text.meta.font(at: textScale.size(Tokens.V1.Text.meta.size)))
               .foregroundStyle(Tokens.V1.Color.ink3)
               .bodyColumnIndent(textScale)
               .runtimeAccessibilityIdentifier("meeting.recap.more-results", probeLabel: more)
@@ -448,22 +429,20 @@ struct MeetingRecapPage: View {
             questionRow(index, topicLink: true)
           }
         }
-        if results.isEmpty && pending.isEmpty && readable(lanes).isEmpty && recap.unassignedCharts.isEmpty {
-          Text(visibleTopics.isEmpty ? "本版纪要未列出结论" : "见下方议题")
-            .font(Tokens.V1.Text.meta.font)
+        if visibleTopics.isEmpty && results.isEmpty && pending.isEmpty && readable(lanes).isEmpty && recap.unassignedCharts.isEmpty {
+          Text("本版纪要未列出结论")
+            .font(Tokens.V1.Text.meta.font(at: textScale.size(Tokens.V1.Text.meta.size)))
             .foregroundStyle(Tokens.V1.Color.ink3)
             .runtimeAccessibilityIdentifier("meeting.recap.overview.empty")
         }
         // 没有可画的议题时整场按类别读；只剩无题撤回时撤回证据照样在概要里可展开（不计现行）。
         if visibleTopics.isEmpty && (!lanes.isEmpty || !unassignedWithdrawn.isEmpty || !recap.unassignedCharts.isEmpty) {
           itemLanes(lanes, charts: recap.unassignedCharts, withdrawn: unassignedWithdrawn, showsResults: false, place: "overview")
-            .environment(\.recapLaneInset, 0)
         }
         if let actionInput {
           RecapActionSummary(
             input: actionInput, todos: todos, onOpenList: listBeside ? nil : { pendingJump = .actions }
           )
-          .padding(.top, Tokens.V1.Space.md)
         }
       }
     }
@@ -490,7 +469,7 @@ struct MeetingRecapPage: View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       if !results.isEmpty {
         RecapLaneTitle(title: "结论")
-        ForEach(results, id: \.self) { resultRow($0, topicLink: false) }
+        ForEach(results, id: \.self) { resultRow($0) }
       }
       ForEach(Array(charts.enumerated()), id: \.element) { position, index in
         if let entries = display.skeleton?.charts, entries.indices.contains(index) {
@@ -589,21 +568,25 @@ struct MeetingRecapPage: View {
 
   /// 证据标记与修订：已确认是状态、待核是提醒、已修正是能展开的状态。
   private func evidenceMarks(
-    _ content: AnchoredText, key: String, sources: [OriginalQuoteSource], overview: Bool = false
+    _ content: AnchoredText, key: String, sources: [OriginalQuoteSource], compact: Bool = false,
+    showConfirmation: Bool = true
   ) -> [RecapMark] {
     var marks: [RecapMark] = []
-    if overview {
-      return content.evidence == .toVerify ? [.remind("待核", probe: "library.minutes.evidence.to-verify")] : []
+    // 只有多题新稿可把完整证据留在题内。无议题时概要是唯一的修订入口。
+    if compact {
+      return content.evidence == .toVerify
+        ? [.toVerify(hasQuote: !sources.isEmpty, probe: "library.minutes.evidence.to-verify")] : []
     }
     switch content.evidence {
-    case .confirmed: marks.append(.status("✓ 已确认", probe: "library.minutes.evidence.confirmed"))
+    case .confirmed:
+      if showConfirmation { marks.append(.status("✓ 已确认", probe: "library.minutes.evidence.confirmed")) }
     case .toVerify:
       marks.append(.toVerify(hasQuote: !sources.isEmpty, probe: "library.minutes.evidence.to-verify"))
     case .corrected where content.revision == nil:
       marks.append(.status("✎ 已修正", probe: "library.minutes.evidence.corrected"))
     case .corrected, nil: break
     }
-    if let revision = content.revision {
+    if content.revision != nil {
       marks.append(.toggle(
         "✎ 已修正",
         isOn: expansion("revision.\(key)"), probe: "library.minutes.revision-toggle",
@@ -632,18 +615,39 @@ struct MeetingRecapPage: View {
     display.usesTopicLayout == true
   }
 
-  private func resultRow(_ index: Int, topicLink: Bool) -> some View {
+  /// 以完整句判断，避免窗口缩放导致同一条决定来回改变字阶。
+  private static let leadCharacterLimit = 76
+
+  private func resultRow(_ index: Int, overview: Bool = false, firstInOverview: Bool = false) -> some View {
     let conclusion = display.coreConclusions[index]
     let item = MeetingRecap.Item.conclusion(index)
+    let topicLink = overview && visibleTopics.count >= 2
     let compact = topicLink && usesBriefs
-    var marks = evidenceMarks(conclusion.content, key: itemKey(item), sources: quoteSources(item), overview: compact)
+    var marks = evidenceMarks(
+      conclusion.content, key: itemKey(item), sources: quoteSources(item), compact: compact, showConfirmation: false)
+    if let meaning = conclusion.kind.recapMeaning {
+      marks.append(.meaning(meaning, probe: "meeting.recap.meaning.\(itemKey(item))"))
+    }
     if topicLink, let link = topicLinkMark(for: item) { marks.append(link) }
+    let decision = conclusion.kind == .decision
+    let confirmed = conclusion.content.evidence == .confirmed
+    // 首条已确认决定始终读全文。长度只决定字阶，不能连带删掉句尾的条件。
+    let fullDecision = firstInOverview && decision && confirmed
+    let lead = fullDecision && conclusion.content.text.count <= Self.leadCharacterLimit
+    let sentence = compact && !fullDecision ? conclusion.brief ?? conclusion.content.text : conclusion.content.text
+    let content = lead ? Text(sentence).foregroundStyle(Tokens.V1.Color.ink) : bodyText(sentence, isResult: decision)
     return RecapLine(
-      tag: RecapTypeTag(label: conclusion.kind.recapLabel, emphasized: conclusion.kind == .decision),
-      text: bodyText(topicLink ? conclusion.brief ?? conclusion.content.text : conclusion.content.text, isResult: true), quote: AnyView(quote(item)), marks: marks,
-      inlineMarks: compact, hoverID: itemKey(item), isToVerify: conclusion.content.evidence == .toVerify
+      text: content, quote: AnyView(quote(item)), marks: marks, hoverID: itemKey(item),
+      isToVerify: conclusion.content.evidence == .toVerify, isLead: lead, speaksConfirmation: confirmed
     ) {
       if !compact { revisionDetail(conclusion.content, key: itemKey(item)) }
+    }
+    .padding(.bottom, lead ? Tokens.V1.Space.md : .zero)
+    .overlay(alignment: .bottom) {
+      if lead {
+        Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+          .padding(.trailing, recapQuoteGutter)
+      }
     }
     .runtimeAccessibilityIdentifier("meeting.recap.result")
   }
@@ -652,15 +656,17 @@ struct MeetingRecapPage: View {
     let question = display.openQuestions[index]
     let item = MeetingRecap.Item.question(index)
     let compact = topicLink && usesBriefs
-    var marks = evidenceMarks(question.content, key: itemKey(item), sources: quoteSources(item), overview: compact)
+    var marks = evidenceMarks(question.content, key: itemKey(item), sources: quoteSources(item), compact: compact)
     if topicLink, let link = topicLinkMark(for: item) { marks.append(link) }
-    // 未决分两类：等确认、尚有分歧（沿用原一页纸「遗留的活」两列的说法）。
+    if let meaning = question.disagreementMeaning {
+      marks.append(.meaning(meaning, probe: "meeting.recap.meaning.\(itemKey(item))"))
+    }
+    let sentence = compact ? question.brief ?? question.content.text : question.content.text
     return RecapLine(
-      tag: RecapTypeTag(label: question.kind == .toVerify ? "等确认" : "尚有分歧"),
+      text: bodyText(sentence, color: topicLink ? Tokens.V1.Color.ink : Tokens.V1.Color.ink2),
+      quote: AnyView(quote(item)), marks: marks, hoverID: itemKey(item),
       tagProbe: "meeting.recap.question-kind.\(question.kind.rawValue)",
-      text: bodyText(topicLink ? question.brief ?? question.content.text : question.content.text, color: topicLink ? Tokens.V1.Color.ink : Tokens.V1.Color.ink2),
-      quote: AnyView(quote(item)), marks: marks, inlineMarks: compact, hoverID: itemKey(item),
-      isToVerify: question.content.evidence == .toVerify
+      isToVerify: question.content.evidence == .toVerify, speaksConfirmation: compact && question.content.evidence == .confirmed
     ) {
       if !compact { revisionDetail(question.content, key: itemKey(item)) }
       if !topicLink, let disagreement = question.disagreement {
@@ -676,7 +682,7 @@ struct MeetingRecapPage: View {
     let decision = display.decisions[index]
     let size = textScale.size(Tokens.V1.Text.body.size)
     return RecapLine(text: bodyText(decision.issue, color: Tokens.V1.Color.ink2, isResult: true), quote: AnyView(quote(.decision(index)))) {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         ForEach(decision.options) { option in
           (Text("\(option.speaker)：").font(.system(size: size, weight: .semibold))
             + Text(option.proposal).font(.system(size: size)))
@@ -701,20 +707,7 @@ struct MeetingRecapPage: View {
     else { return nil }
     let name = title(for: .topic(topic.id))
     let action = { pendingJump = .topic(topic.id) }
-    // 题链：序号圆圈加截断题名，全名在悬停提示里（ui-polish F-13）。
-    let short = Self.truncated(name, limit: Self.topicLinkTitleLimit)
-    guard let number = topicNumber(for: .topic(topic.id)) else {
-      return .link("\(short) ›", probe: "meeting.recap.topic-link", help: "看「\(name)」", action: action)
-    }
-    return .topicLink(number: number, "\(short) ›", probe: "meeting.recap.topic-link", help: "看「\(name)」", action: action)
-  }
-
-  /// 题链里的题名最多约 12 字。
-  static let topicLinkTitleLimit = 12
-
-  /// 超过 `limit` 个字时截断加省略号。
-  static func truncated(_ text: String, limit: Int) -> String {
-    text.count > limit ? String(text.prefix(limit)) + "…" : text
+    return .link(name, probe: "meeting.recap.topic-link", action: action)
   }
 
   private func withdrawnText(_ item: MeetingRecap.Item) -> RecapWithdrawnEvidence.Row? {
@@ -742,12 +735,11 @@ struct MeetingRecapPage: View {
   private func section<Content: View>(
     _ id: RecapSectionID, title: String?, @ViewBuilder content: () -> Content
   ) -> some View {
-    let number = topicNumber(for: id)
     let isTopic = if case .topic = id { true } else { false }
     return VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       if let title {
         RecapSectionHeader(
-          title: title, number: number, phase: topicPhase(for: id),
+          title: title,
           textStyle: isTopic ? Tokens.V1.Text.topic : Tokens.V1.Text.chapter
         )
         .onGeometryChange(for: CGFloat.self) {
@@ -760,8 +752,6 @@ struct MeetingRecapPage: View {
         .padding(.trailing, recapQuoteGutter)
       }
       content()
-        .environment(
-          \.recapLaneInset, number == nil ? nil : Tokens.V1.Size.meetingTopicNumber + Tokens.V1.Space.sm)
     }
     .padding(.top, id == .overview ? Tokens.V1.Space.lg : Tokens.V1.Space.xl)
     .padding(.bottom, Tokens.V1.Space.md)
@@ -905,7 +895,7 @@ struct MeetingRecapPage: View {
     // 吸顶：当前是议题（或「其他」）且它的标题已经整个滚到吸顶条后面。
     var pin: RecapSectionID?
     switch current {
-    case .topic, .other: pin = (tracker.titleBottoms[current] ?? .infinity) <= covered + Self.pinnedHeight ? current : nil
+    case .topic, .other: pin = (tracker.titleBottoms[current] ?? .infinity) <= covered + RecapReading.pinnedHeight ? current : nil
     default: pin = nil
     }
     if pin != pinned { pinned = pin }
@@ -981,7 +971,6 @@ private struct RecapWithdrawnEvidence: View {
           .toggle("已撤回的说法 · \(rows.count) 条", isOn: $isExpanded, probe: "meeting.recap.withdrawn.toggle")
         ])
         .padding(.top, Tokens.V1.Space.xs)
-        .bodyColumnLead()
         if isExpanded {
           VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
@@ -997,36 +986,25 @@ private struct RecapWithdrawnEvidence: View {
 }
 
 private extension View {
-  /// 没有类型标签的成段文字（引言行、章节视图）：缩进到正文列，宽度封顶 `reading-measure`，左缘和条目正文对齐。
+  /// 引言和章节与正文同宽。
   func bodyColumnIndent(_ scale: TextScale) -> some View {
     frame(maxWidth: Tokens.V1.Size.readingMeasure(at: scale), alignment: .leading)
-      .bodyColumnLead()
-  }
-
-  func bodyColumnLead() -> some View { modifier(BodyColumnLead()) }
-}
-
-/// 没有类型标签的文字从哪起排：议题里和议题名称对齐，别处和条目正文对齐。
-private struct BodyColumnLead: ViewModifier {
-  @Environment(\.recapLaneInset) private var laneInset
-
-  func body(content: Content) -> some View {
-    content.padding(.leading, laneInset ?? Tokens.V1.Size.meetingRecapTagWidth + Tokens.V1.Space.sm)
   }
 }
 
-extension MeetingConclusionKind {
-  /// 结论类型的短名（行首类型标签）。
-  var recapLabel: String {
-    switch self {
-    case .decision: "拍板"
-    case .consensus: "共识"
-    case .direction: "方向"
-    }
+private extension MeetingConclusionKind {
+  var recapMeaning: String? {
+    self == .direction ? "倾向这样做，还没定" : overviewMeaning
   }
 }
 
-/// 尚有分歧时各方的说法；已收敛的加一行收敛结论。类型标签已写「尚有分歧」，框里不再重复（票 08）。
+/// 有结论的分歧在各方说法里显示解决结果，不再标成意见不一致。
+extension MeetingOpenItem {
+  var disagreementMeaning: String? {
+    kind == .disagreement && disagreement?.status != .resolved ? "会上意见不一致" : nil
+  }
+}
+
 private struct RecapDisagreementBox: View {
   let disagreement: SummaryDisagreement
   let names: [String: String]

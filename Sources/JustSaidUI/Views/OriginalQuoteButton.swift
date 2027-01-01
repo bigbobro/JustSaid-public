@@ -1,6 +1,33 @@
 import JustSaidCore
 import SwiftUI
 
+/// 「这场会」一个主句和其证据的范围。只有打开原话时才取尺寸，滚动不触发重排。
+@MainActor private final class RecapQuoteRegion {
+  var size: CGSize = .zero
+}
+
+private enum RecapQuoteRegionKey: EnvironmentKey {
+  static let defaultValue: RecapQuoteRegion? = nil
+}
+
+private extension EnvironmentValues {
+  var recapQuoteRegion: RecapQuoteRegion? {
+    get { self[RecapQuoteRegionKey.self] }
+    set { self[RecapQuoteRegionKey.self] = newValue }
+  }
+}
+
+struct RecapQuoteArea: ViewModifier {
+  @State private var region = RecapQuoteRegion()
+
+  func body(content: Content) -> some View {
+    content
+      .environment(\.recapQuoteRegion, region)
+      .coordinateSpace(name: ObjectIdentifier(region))
+      .onGeometryChange(for: CGSize.self) { $0.size } action: { region.size = $0 }
+  }
+}
+
 /// 「原话」入口（meeting-recap 票 03）。没有锚点就不出现；锚点定位不了只说明待核，不给跳转和回听。
 /// 需要详情页挂过 `.originalQuotePlayback(model:item:)`，否则不出现，免得画出点了没反应的入口。
 struct OriginalQuoteButton: View {
@@ -16,6 +43,8 @@ struct OriginalQuoteButton: View {
   @Environment(\.originalQuoteOpenRequest) private var openRequest
   @Environment(\.meetingClockUsesHours) private var usesHours
   @Environment(\.textScale) private var textScale
+  @Environment(\.recapQuoteRegion) private var region
+  @State private var inRow = CGRect.zero
   @State private var isPresented = false
   @State private var placement = OriginalQuotePlacement()
   @State private var anchor = WindowRoomReader.Anchor()
@@ -57,16 +86,23 @@ struct OriginalQuoteButton: View {
         .buttonStyle(.textAction)
         .font(
           title != nil ? Tokens.V1.Text.timecode.font
-            : inlineReveal == nil ? Tokens.V1.Text.strong.font : RecapReading.quoteFont)
+            : inlineReveal == nil ? Tokens.V1.Text.strong.font
+              : Tokens.V1.Text.meta.font(at: textScale.size(Tokens.V1.Text.meta.size)).weight(.semibold))
         .accessibilityLabel(title.map { "原话 \($0)" } ?? "原话")
-        .focused($isFocused)
+        .recapReadingAction($isFocused, inReadingRow: region != nil) { open(context) }
         .accessibilityHint("看这条在完整转写里的原话，可以回听")
         .runtimeAccessibilityIdentifier("original-quote.button")
         .background { WindowRoomReader(anchor: anchor).allowsHitTesting(false) }
+        .onGeometryChange(for: CGRect.self) { [region] proxy in
+          guard let region else { return .zero }
+          return proxy.frame(in: .named(ObjectIdentifier(region)))
+        } action: { inRow = $0 }
         .onChange(of: openRequest) { _, request in
           if request != nil { open(context) }
         }
-        .popover(isPresented: $isPresented, arrowEdge: placement.edge) {
+        .popover(
+          isPresented: $isPresented, attachmentAnchor: placement.attachment, arrowEdge: placement.edge
+        ) {
           OriginalQuotePopover(
             sources: sources, isWithdrawn: isWithdrawn, context: context,
             playback: context.playback, dismiss: { isPresented = false }, placement: placement)
@@ -75,14 +111,18 @@ struct OriginalQuoteButton: View {
   }
 
   private func open(_ context: OriginalQuoteContext) {
+    let row = region?.size ?? .zero
+    let width = row.width > 0 ? min(Tokens.V1.Size.sideWidth, max(
+      Tokens.V1.Size.meetingRecapTextMinWidth, row.width - 2 * Tokens.V1.Space.md)) : Tokens.V1.Size.sideWidth
     let content = OriginalQuoteContent(
       sources: sources, spots: OriginalQuotePopover.spots(sources, in: context), isWithdrawn: isWithdrawn,
-      context: context, playback: context.playback, dismiss: {}
+      context: context, playback: context.playback, dismiss: {}, width: width
     )
     .environment(\.meetingClockUsesHours, usesHours)
     .environment(\.textScale, textScale)
     placement = OriginalQuotePlacement(
-      contentHeight: NSHostingView(rootView: content).fittingSize.height, room: anchor.room)
+      contentHeight: NSHostingView(rootView: content).fittingSize.height, room: anchor.room,
+      width: width, row: row, button: inRow)
     isPresented = true
   }
 }
@@ -105,17 +145,40 @@ struct OriginalQuotePlacement: Equatable {
   var edge: Edge = .bottom
   var contentHeight: CGFloat = 0
   var maxHeight: CGFloat = .infinity
+  var width = Tokens.V1.Size.sideWidth
+  private var target: CGRect?
+
+  var attachment: PopoverAttachmentAnchor {
+    if let target { return .rect(.rect(target)) }
+    return .rect(.bounds)
+  }
 
   init() {}
 
-  init(contentHeight: CGFloat, room: (above: CGFloat, below: CGFloat)?) {
+  init(
+    contentHeight: CGFloat, room: (above: CGFloat, below: CGFloat)?,
+    width: CGFloat = Tokens.V1.Size.sideWidth, row: CGSize = .zero, button: CGRect = .zero
+  ) {
     self.contentHeight = contentHeight
-    guard let room else { return }
+    self.width = width
+    guard var room else { return }
+    // 用主句上下缘排除本行。箭头仍指着本行，横向让出弹窗半宽，避开行动栏。
+    if row.width >= width, row.height >= button.height, !button.isEmpty {
+      let above = room.above - button.minY
+      let below = room.below - (row.height - button.maxY)
+      if max(above, below) > Tokens.V1.Space.xl + Tokens.V1.Size.control {
+        let inset = min(row.width / 2, width / 2 + Tokens.V1.Space.md)
+        let center = min(row.width - inset, max(inset, button.midX))
+        target = CGRect(
+          x: center - button.midX, y: -button.minY, width: button.width, height: row.height)
+        room = (above, below)
+      }
+    }
     // 系统外壳连箭头上下各占 13，少留一点就会被系统翻到另一侧。
     let above = room.above - Tokens.V1.Space.xl
     let below = room.below - Tokens.V1.Space.xl
     edge = below >= contentHeight || below >= above ? .bottom : .top
-    maxHeight = edge == .bottom ? below : above
+    maxHeight = max(Tokens.V1.Size.control, edge == .bottom ? below : above)
   }
 }
 
@@ -172,6 +235,7 @@ struct OriginalQuotePopover: View {
   let dismiss: () -> Void
   private let maxHeight: CGFloat
   /// 打开那一刻定位一次，之后不跟着转写变。
+  private let width: CGFloat
   @State private var spots: [OriginalQuoteSpot]
   @State private var contentHeight: CGFloat
   @State private var escapeMonitor = EscapeKeyMonitor()
@@ -187,6 +251,7 @@ struct OriginalQuotePopover: View {
     self.playback = playback
     self.dismiss = dismiss
     maxHeight = placement.maxHeight
+    width = placement.width
     _spots = State(initialValue: Self.spots(sources, in: context))
     _contentHeight = State(initialValue: placement.contentHeight)
   }
@@ -200,7 +265,7 @@ struct OriginalQuotePopover: View {
     ScrollView {
       OriginalQuoteContent(
         sources: sources, spots: spots, isWithdrawn: isWithdrawn, context: context, playback: playback,
-        dismiss: dismiss
+        dismiss: dismiss, width: width
       )
       // 按量到的内容高收放；回听失败多出一行说明时跟着变高。
       .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
@@ -208,7 +273,7 @@ struct OriginalQuotePopover: View {
     .scrollBounceBehavior(.basedOnSize)
     // 截在一段的末尾时看不出下面还有，出现时闪一下滚动条。
     .scrollIndicatorsFlash(onAppear: contentHeight > maxHeight)
-    .frame(width: Tokens.V1.Size.sideWidth, height: min(contentHeight, maxHeight))
+    .frame(width: width, height: min(contentHeight, maxHeight))
     // 弹层四周有外壳的留边，滚动内容不画进去。
     .clipped()
     .runtimeAccessibilityIdentifier("original-quote.popover")
@@ -237,6 +302,7 @@ private struct OriginalQuoteContent: View {
   let context: OriginalQuoteContext
   @ObservedObject var playback: OriginalQuotePlayback
   let dismiss: () -> Void
+  let width: CGFloat
   @Environment(\.meetingClockUsesHours) private var usesHours
 
   var body: some View {
@@ -248,7 +314,7 @@ private struct OriginalQuoteContent: View {
     }
     .fixedSize(horizontal: false, vertical: true)
     .padding(Tokens.V1.Space.md)
-    .frame(width: Tokens.V1.Size.sideWidth, alignment: .leading)
+    .frame(width: width, alignment: .leading)
   }
 
   private func timeLabel(_ raw: String) -> String {
@@ -343,9 +409,9 @@ private struct OriginalQuoteLine: View {
   @Environment(\.textScale) private var textScale
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       HStack(spacing: Tokens.V1.Space.s2xs) {
-        Text(line.speaker)
+        Text(line.speakerTitle)
           .font(.system(size: Tokens.V1.Text.meta.size, weight: .bold))
           .foregroundStyle(line.isMe ? Tokens.V1.Color.me : Tokens.V1.Color.ink2)
         Text(timeLabel)

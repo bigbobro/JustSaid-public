@@ -120,8 +120,10 @@ extension RosterPageModel {
     MeetingTag.clean(name).map { tab == .clients ? .client($0) : .project($0, client: MeetingTag.clean(client)) }
   }
 
-  /// 同名的就是同一个，不能再建。
-  func isTaken(_ tag: MeetingTag) -> Bool { tags(isClient: tag.isClient).contains(tag) }
+  /// 只为保留旧叫法而建的记录，可以在「新增」里转成手建。
+  func isTaken(_ tag: MeetingTag) -> Bool {
+    !roster.isReferenceOnly(tag) && tags(isClient: tag.isClient).contains(tag)
+  }
 
   /// 拿它当叫法的那一个。项目只看同一个客户下的。
   func tagAlsoCalled(_ tag: MeetingTag) -> MeetingTag? {

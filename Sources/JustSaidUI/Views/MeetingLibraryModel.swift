@@ -179,6 +179,7 @@ public struct MeetingLibraryItem: Identifiable, Sendable {
   let hasSummaryHistory: Bool
   /// 人工笔记是否非空。
   var hasNotes: Bool
+  var hasNoteImages = false
   /// 会中问过、答完了的至少有一问；问答记录读不出来也算，页面会写明。
   var hasMeetingQA = false
   /// 至少一路非空音频存在(导入会议可能只有 system;丢了一路的本机录制也能重转)。
@@ -396,6 +397,9 @@ public struct TranscriptJumpRequest: Identifiable, Equatable {
   public let seconds: TimeInterval
   public let lineKey: String?
   var isLibrarySearchHit = false
+  var requiresExactLine = false
+  /// 核对栏选中了这句：整句看得到就不滚，底色由选中决定。
+  var isReview = false
 
   public init(seconds: TimeInterval, lineKey: String? = nil) {
     self.seconds = seconds
@@ -428,11 +432,34 @@ public struct TranscriptPresentation: Equatable, Sendable {
 }
 
 struct MeetingNoteEntry: Identifiable, Equatable {
-  let record: NoteRecord
-  var id: Int { record.offset }
-  var timecode: String? { record.timecode }
-  var isPending: Bool { record.isPending }
+  enum Source: Equatable {
+    case text(NoteRecord)
+    case image(NoteImage)
+  }
+  let source: Source
+  init(record: NoteRecord) { source = .text(record) }
+  init(image: NoteImage) { source = .image(image) }
+  var id: AnyHashable {
+    switch source {
+    case .text(let record): AnyHashable(record.offset)
+    case .image(let image): AnyHashable(image.id)
+    }
+  }
+  var timecode: String? {
+    switch source {
+    case .text(let record): record.timecode
+    case .image(let image): image.timestamp
+    }
+  }
+  var isPending: Bool {
+    if case .text(let record) = source { return record.isPending }
+    return false
+  }
   var text: String {
+    guard case .text(let record) = source else {
+      if case .image(let image) = source { return image.caption }
+      return ""
+    }
     let failed = "（提炼失败，可重试）"
     if record.text.hasPrefix("标记于 "), record.text.hasSuffix(failed) {
       return record.text.dropLast(failed.count) + "（提炼失败）"
@@ -485,7 +512,8 @@ struct ActionNameSource: Equatable {
     body = detail.minutesFreshness.displayedChinese
     structure = detail.minutesFreshness.onePager
     transcript = detail.transcript.transcriptFingerprint
-    names = detail.transcript.referenceNames
+    let minutes = detail.speakerNames(in: \.displayedChinese)
+    names = minutes == detail.speakerNames(in: \.onePager) ? minutes : [:]
   }
 
   private var usable: Bool { body.notice == nil && structure.notice == nil }
@@ -664,13 +692,22 @@ public final class MeetingLibraryModel: ObservableObject {
   @Published public internal(set) var speakerHighlight: String?
   /// 当前定位到第几处(0-based,展示时 +1),随「上一处/下一处」循环移动。
   @Published public internal(set) var speakerHighlightIndex = 0
-  /// 右键选了「新昵称…」的那一段:非空时转写页顶上出现一个就地输入框。
+  /// 右键选了「别人…」的那一段:非空时转写页顶上出现一个就地输入框。
   /// 刻意不用 sheet/alert——这一步只是填个名字,不值得盖住整页转写。
   struct PendingSpeakerOverride {
     let line: TranscriptSpeechLine
     let item: MeetingLibraryItem
+    /// 只改选中的字时有。
+    var words: SpeakerWordsEdit?
   }
   @Published var pendingSpeakerOverride: PendingSpeakerOverride?
+  /// 改几个字之前要问一句的那次。
+  @Published var speakerWordsConfirmation: SpeakerWordsConfirmation?
+  /// 「看下一处」刚看过的那句。
+  var speakerSpanStep: (notice: SpeakerSpanNotice.Kind, lineIndex: Int)?
+  /// 点过「知道了」的提示和稿子，这次打开 App 期间不再提。
+  @Published var dismissedSpanNotices: Set<String> = []
+  var announceSpeakerChange: @MainActor (String) -> Void = AccessibilityAnnouncement.post
   public var hasPendingSpeakerOverride: Bool { pendingSpeakerOverride != nil }
   /// 批量选段(08-14 exclusion-batch-select):非空时转写行渲染选中态、底部浮出
   /// 「标为闲聊」动作条。单击时间戳设锚、Shift+单击/拖拽推进焦点,两条路径都写这里。
@@ -789,6 +826,9 @@ public final class MeetingLibraryModel: ObservableObject {
   @Published var localPrompt: LocalTranscriptionPrompt?
   @Published var localPromptError: String?
   var loadingLocalPrompt = false
+  var cloudConfirmationTask: Task<Void, Never>?
+  var cloudConfirmationGeneration: UInt = 0
+  var cockpitRetry: LiveSummaryFeed.CloudRetry?
   @Published var pendingTranscriptionConfirmation: PendingTranscriptionConfirmation?
   private let artifactLoader: MeetingArtifactSnapshotLoader
   let exportService: MeetingLibraryExportService
@@ -848,6 +888,7 @@ public final class MeetingLibraryModel: ObservableObject {
   }
   /// 带进来的定位用掉了，或人已经看别的会：会议库再重建时不能又跳一次。
   var onTranscriptJumpSettled: (() -> Void)?
+  weak var noteDrafts: NotesController?
   var deletedMeetingLedger: TodoDeletedMeetingLedger?
   /// 会话恢复的页签,只在第一次选中时顶掉「默认落签」,用完即清。
   private var pendingRestoredTab: MeetingDetailTab?
@@ -1155,11 +1196,20 @@ public final class MeetingLibraryModel: ObservableObject {
       let isCurrent = latest?.metadata.id == item.meetingID
         && latest?.transcriptFingerprint == item.transcriptFingerprint
       snapshot.transcript.referenceNames = isCurrent ? latest?.referenceNames ?? [:] : [:]
+      if isCurrent, let latest { snapshot.transcript.correctedSpeakerLabels = latest.correctedSpeakerLabels }
       snapshot.transcript.selfLabels = isCurrent ? latest?.selfLabels ?? [] : []
-      snapshot.transcript.modelLabelsByLine = isCurrent ? latest?.modelLabelsByLine ?? [:] : [:]
+      let read = isCurrent ? latest : nil
+      snapshot.transcript.modelAttribution = read?.modelAttribution
+        ?? MeetingTranscriptSnapshot(
+          metadata: metadata, transcript: nil, transcriptFingerprint: item.transcriptFingerprint).modelAttribution
       snapshot.transcript.selfQuestion = isCurrent ? latest?.selfQuestion : nil
       snapshot.transcript.pickedLabels = isCurrent ? latest?.pickedLabels ?? [:] : [:]
       snapshot.transcript.recognizedSpeakers = isCurrent ? latest?.recognizedSpeakers ?? [:] : [:]
+      snapshot.transcript.speakerAttributions = isCurrent ? latest?.speakerAttributions ?? [:] : [:]
+      snapshot.transcript.unusableSpanLines = isCurrent ? latest?.unusableSpanLines ?? [] : []
+      snapshot.transcript.unmatchedSpanCount = isCurrent ? latest?.unmatchedSpanCount ?? 0 : 0
+      snapshot.transcript.needsSpanReview = isCurrent && latest?.needsSpanReview == true
+      snapshot.transcript.handEdits = isCurrent ? latest?.handEdits : nil
     }
     artifactCache[item.id] = snapshot
   }
@@ -1235,6 +1285,11 @@ public final class MeetingLibraryModel: ObservableObject {
     }
   }
 
+  /// 只等会议列表，不为刷新确认框装载当前页的纪要和转写。
+  func waitForCloudActionReload() async {
+    while let task = reloadTask, !Task.isCancelled { await task.value }
+  }
+
   public func waitForArtifacts(for item: MeetingLibraryItem) async {
     scheduleArtifactLoad(for: item)
     let task = artifactLoadTasks[item.id]
@@ -1242,6 +1297,8 @@ public final class MeetingLibraryModel: ObservableObject {
   }
 
   public func cancelViewScopedWork() {
+    cloudConfirmationGeneration &+= 1
+    cloudConfirmationTask?.cancel()
     activeCopy = nil
     reloadGeneration &+= 1
     reloadTask?.cancel()
@@ -1373,6 +1430,7 @@ public final class MeetingLibraryModel: ObservableObject {
     speakerHighlight = nil
     speakerHighlightIndex = 0
     pendingSpeakerOverride = nil
+    resetSpeakerWords()
     cancelTranscriptBatch()
     transcriptJumpRequest = nil
     clearActionFeedback()
@@ -1399,11 +1457,29 @@ public final class MeetingLibraryModel: ObservableObject {
 
   /// item 由对话框 presenting 按值传入,不回读 pendingDeletion——关框动作先于本
   /// Task 清空它,回读版曾静默空转(2026-08-21 终验收实测)。
-  func confirmDeletion(of item: MeetingLibraryItem, willChangeSelection: () -> Void = {}) async {
+  /// 只回传核对相符且实际删除的会议编号。刷新和提示状态不能充当删除回执。
+  @discardableResult
+  func confirmDeletion(of item: MeetingLibraryItem, willChangeSelection: () -> Void = {}) async -> UUID? {
+    let copy = NotesController.ImageOwner(item.meetingID, directory: item.paths.directory)
+    let deleted = await deleteConfirmedMeeting(item, willChangeSelection: willChangeSelection)
+    if deleted == copy.id { noteDrafts?.forgetFailedImage(copy) }
+    return deleted
+  }
+
+  private func deleteConfirmedMeeting(_ item: MeetingLibraryItem, willChangeSelection: () -> Void) async -> UUID? {
     pendingDeletion = nil
     guard isDeletable(item) else {
       deletionFailure = .init(text: "这场会议正在录制或精转中，不能删除。")
-      return
+      return nil
+    }
+    // 删除后标准化可能不再折叠 /private。等待期间同路径的暂存也可能被替换。
+    let directory = item.paths.directory.standardizedFileURL
+    let pendingID = postMeetingTasks.pendingInputID(for: directory)
+    await recordingSession?.settlePendingCompletenessScan()
+    guard isDeletable(item) else {
+      deletionFailure = .init(text: "这场会议正在录制或精转中，不能删除。")
+      reload()
+      return nil
     }
     let adjacentSelectionID: String? = {
       // 邻近 = **可视顺序**的邻居(08-17 R-b):分组开着时时间序邻居可能在另一段,
@@ -1424,20 +1500,14 @@ public final class MeetingLibraryModel: ObservableObject {
       return nil
     }()
     var didDeleteSelectedItem = false
-    // 完备度落盘收敛契约(spec):删除目录前先收敛在飞写盘。句柄属于最近一场 stop
-    // 的会议,与本次删除目标常无关,但无条件收敛最简、代价毫秒级,不留匹配漏洞。
-    await recordingSession?.settlePendingCompletenessScan()
     do {
-      postMeetingTasks.cancelLocalOffline(at: item.paths)
-      // 散会时暂存、还没启动的会后输入按路径存:同一路径以后可能属于新的一场,不能留给它(票 14)。
-      // 键是标准化路径,目录删掉以后 /private 前缀就不再被折叠,所以删前先标准化。
-      let pendingInputDirectory = item.paths.directory.standardizedFileURL
       let lastCopy = listingComplete && reloadTask == nil
         && meetings.contains { $0.id == item.id && $0.meetingID == item.meetingID }
         && !meetings.contains { $0.id != item.id && $0.meetingID == item.meetingID }
-      try meetingStore.deleteMeeting(at: item.paths, lastKnownCopyOf: lastCopy ? item.meetingID : nil)
-      FinishedMeetingQARegistry.shared.deleted(item.paths)
-      postMeetingTasks.discardPendingInput(for: pendingInputDirectory)
+      try meetingStore.deleteMeeting(at: item.paths, expectedID: item.meetingID, lastKnownCopyOf: lastCopy ? item.meetingID : nil)
+      postMeetingTasks.cancelLocalOffline(at: MeetingPaths(directory: directory), meetingID: item.meetingID)
+      FinishedMeetingQARegistry.shared.deleted(directory, meetingID: item.meetingID)
+      if let pendingID { postMeetingTasks.discardPendingInput(for: directory, ifID: pendingID) }
       deletionFailure = nil
       if selectedID == item.id {
         willChangeSelection()
@@ -1447,16 +1517,17 @@ public final class MeetingLibraryModel: ObservableObject {
       }
     } catch {
       deletionFailure = .init(error, of: item)
+      reload()
+      return nil
     }
-    if deletionError == nil {
-      try? deletedMeetingLedger?.record(item.meetingID)
-    }
+    try? deletedMeetingLedger?.record(item.meetingID)
     if didDeleteSelectedItem, let adjacentSelectionID {
       pendingFocus = URL(fileURLWithPath: adjacentSelectionID)
     }
     reload()
     // 相邻那场还没人看过，没有要恢复的核对现场。
     if didDeleteSelectedItem { suspendedTranscriptReview = nil }
+    return item.meetingID
   }
 
   /// 生效滤镜:选中 lane 的计数掉到 0(任务跑完/会议删除)即回落「全部」,
@@ -1605,6 +1676,8 @@ public final class MeetingLibraryModel: ObservableObject {
 
   /// 换会时清掉上一场的阅读和编辑状态。
   private func resetMeetingState() {
+    cloudConfirmationGeneration &+= 1
+    cloudConfirmationTask?.cancel()
     clearSpeakerReview()
     snapshotID = nil
     minutesRevisionID = nil
@@ -1618,6 +1691,7 @@ public final class MeetingLibraryModel: ObservableObject {
     speakerHighlight = nil
     speakerHighlightIndex = 0
     pendingSpeakerOverride = nil
+    resetSpeakerWords()
     cancelTranscriptBatch()
     transcriptJumpRequest = nil
     returnTrail = nil
@@ -1739,7 +1813,8 @@ public final class MeetingLibraryModel: ObservableObject {
           && model.actionText(in: detail) == frozen
       }
       let freshness = variant == .english ? detail.minutesFreshness.english : detail.minutesFreshness.displayedChinese
-      let names = revision == nil && freshness.notice == nil ? detail.transcript.referenceNames : [:]
+      let names = revision == nil && freshness.notice == nil
+        ? detail.speakerNames(in: variant == .english ? \.english : \.displayedChinese) : [:]
       let raw: String?
       if let revision { raw = detail.artifacts.minutesRevisions.first { $0.id == revision }?.content }
       else { raw = variant == .english ? detail.artifacts.minutesEnglish : detail.artifacts.minutes }
@@ -2079,18 +2154,14 @@ public final class MeetingLibraryModel: ObservableObject {
       return cached
     }
     _ = artifacts(for: item)
-    guard let snapshot = artifactCache[item.id]?.transcript, let transcript = snapshot.transcript
+    guard let snapshot = artifactCache[item.id]?.transcript, snapshot.transcript != nil
     else {
       let empty = TranscriptPresentation(
         rows: [], speakerLabels: [], displaySpeakers: [], recognitionFlagIndexes: [])
       transcriptPresentationCache[item.id] = empty
       return empty
     }
-    let rows = TranscriptSpeakerNaming.rows(
-      in: transcript,
-      names: snapshot.metadata.speakerNames ?? [:],
-      overrides: snapshot.metadata.speakerOverrides ?? [:]
-    )
+    let rows = snapshot.displayRows
     var seenLabels: Set<String> = []
     var labels: [String] = []
     var seenDisplayNames: Set<String> = []
@@ -2101,8 +2172,8 @@ public final class MeetingLibraryModel: ObservableObject {
       {
         labels.append(line.originalSpeaker)
       }
-      if seenDisplayNames.insert(line.speaker).inserted {
-        displayNames.append(line.speaker)
+      for speaker in line.speakers where seenDisplayNames.insert(speaker).inserted {
+        displayNames.append(speaker)
       }
     }
     let presentation = TranscriptPresentation(
@@ -2124,7 +2195,7 @@ public final class MeetingLibraryModel: ObservableObject {
   func speakerReferences(for item: MeetingLibraryItem) -> [String: String] {
     guard let detail = artifactCache[item.id], detail.minutesFreshness.displayedChinese.notice == nil
     else { return [:] }
-    return detail.transcript.referenceNames
+    return detail.speakerNames(in: \.displayedChinese)
   }
 
   /// 会中话题的编号对应的昵称。换过转写的会没有，照编号显示。
@@ -2210,23 +2281,36 @@ public final class MeetingLibraryModel: ObservableObject {
   /// `notes.md` 多了几条以后，只换补充记录这一样，不整场重读：转写停在哪、选着哪几句都不动。
   func reloadNotes(for item: MeetingLibraryItem) async {
     let paths = item.paths
-    let notes = await Task.detached(priority: .userInitiated) { MeetingArtifacts.notes(at: paths) }.value
+    let store = meetingStore
+    let id = item.meetingID
+    let (notes, images) = await Task.detached(priority: .userInitiated) {
+      (MeetingArtifacts.notes(at: paths), store.noteImages(at: paths, meetingID: id))
+    }.value
     guard artifactCache[item.id]?.transcript.metadata.id == item.meetingID,
       let index = meetings.firstIndex(where: { $0.id == item.id && $0.meetingID == item.meetingID })
     else { return }
     artifactCache[item.id]?.replaceNotes(notes)
-    meetings[index].hasNotes = notes != nil
+    artifactCache[item.id]?.noteImages = images
+    meetings[index].hasNotes = notes != nil || !images.isEmpty
+    meetings[index].hasNoteImages = !images.isEmpty
   }
 
   func noteEntries(for item: MeetingLibraryItem) -> [MeetingNoteEntry] {
-    guard let stored = artifacts(for: item).notes else { return [] }
+    let stored = artifacts(for: item).notes ?? ""
     let policy = exclusions(for: item)
-    return NoteRecord.records(in: stored).map(MeetingNoteEntry.init(record:))
+    let entries = NoteRecord.records(in: stored).map(MeetingNoteEntry.init(record:))
       .filter { entry in
         guard let seconds = entry.seconds, entry.text.hasSuffix("（\(NotesWriter.markSuffix)）") else { return true }
         return policy.exclusion(ofMarkPressedAt: seconds) != .full
       }
-      .sorted { ($0.seconds ?? 0, $0.id) < ($1.seconds ?? 0, $1.id) }
+    let images = images(for: item).map(MeetingNoteEntry.init(image:))
+    return (entries + images)
+      .sorted { ($0.seconds ?? 0) < ($1.seconds ?? 0) }
+  }
+
+  func images(for item: MeetingLibraryItem) -> [NoteImage] {
+    guard let detail = artifactCache[item.id], detail.transcript.metadata.id == item.meetingID else { return [] }
+    return detail.noteImages
   }
 
   private func applyPendingSourceJump() {
@@ -2274,6 +2358,7 @@ public final class MeetingLibraryModel: ObservableObject {
     // 跳过去是为了读上下文,所以把筛选全放开——只看一个人的视图里没有上下文。
     speakerFilters = []
     pendingSpeakerOverride = nil
+    resetSpeakerWords()
     tab = .transcript
     var request = TranscriptJumpRequest(seconds: seconds, lineKey: lineKey)
     request.isLibrarySearchHit = isLibrarySearchHit

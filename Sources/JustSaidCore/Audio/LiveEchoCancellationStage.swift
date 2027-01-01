@@ -235,7 +235,8 @@ public final class LiveEchoCancellationStage: @unchecked Sendable {
   private let makeCanceller: @Sendable () -> any AcousticEchoCancelling
   private let lead: Int
   private let mono = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
-  private lazy var microphoneConverter = PCMBufferConverter(outputFormat: mono, primeMethod: .none)
+  private lazy var microphoneConverter = PCMBufferConverter(
+    outputFormat: mono, primeMethod: .none, downmix: .firstChannel)
   private lazy var referenceConverter = PCMBufferConverter(outputFormat: mono, primeMethod: .none)
   private var outputConverter: PCMBufferConverter?
   private var outputRate: Double?

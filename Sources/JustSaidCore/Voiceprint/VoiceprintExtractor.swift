@@ -85,6 +85,12 @@ package actor VoiceprintExtractor {
     return .init(vector: try models.embedding(speech), speech: Double(speech.count) / 16_000)
   }
 
+  /// 去掉静音剩下的人声，不做质检。
+  func voiced(mono16k samples: [Float]) throws -> [Float] { try models.voicedSamples(samples) }
+
+  /// 已经去掉静音的声音听着什么样，不做质检。
+  func embedding(voiced samples: [Float]) throws -> [Float] { try models.embedding(samples) }
+
   private func checkedSpeech(
     _ samples: [Float], reference other: [Float]?, multipleSpeakers: Bool
   ) throws -> [Float] {

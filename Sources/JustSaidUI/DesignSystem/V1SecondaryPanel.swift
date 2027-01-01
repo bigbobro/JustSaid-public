@@ -11,7 +11,7 @@ struct V1SecondaryPanelSurface: ViewModifier {
   }
 }
 
-/// 左侧辅助栏的标题行：和窗口顶带同高，右端放收起开关（`sidebar.left`）。空白处能拖窗口。
+/// 左侧辅助栏的标题行：和工作区首行同高，右端放收起开关（`sidebar.left`）。空白处能拖窗口。
 struct V1SecondaryPanelHeader<Accessory: View>: View {
   let title: String
   var titleIdentifier = "secondary-panel.heading"
@@ -25,8 +25,7 @@ struct V1SecondaryPanelHeader<Accessory: View>: View {
       accessory()
     }
     .padding(.horizontal, Tokens.V1.Space.xs)
-    .frame(height: Tokens.V1.Size.barHeight)
-    .background { WindowDragArea() }
+    .modifier(WorkspaceFirstRowSurface())
   }
 }
 
@@ -35,7 +34,7 @@ struct V1SecondaryPanelRowSurface: ViewModifier {
   @Environment(\.isEnabled) private var enabled
   @State private var hovering = false
   /// 栏底和 `row-hover` 只差一两级，浅色下看不出，栏里的行改用 `scrim`。
-  static let hoverFill = Tokens.V1.Color.scrim
+  static let hoverFill = Tokens.V1.Color.panelHover
   func body(content: Content) -> some View {
     content
       .foregroundStyle(selected ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
@@ -52,11 +51,12 @@ struct V1SecondaryPanelRowStyle: ButtonStyle {
   var selected: Bool
   /// 一行里还有别的按钮、整行的底由外面画时传 false，悬停底才不会叠两层。
   var drawsSurface = true
+  var height = Tokens.V1.Size.chipsRowHeight
   func makeBody(configuration: Configuration) -> some View {
     let label = configuration.label
       .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
       .padding(.horizontal, Tokens.V1.Space.xs)
-      .frame(height: Tokens.V1.Size.control, alignment: .leading)
+      .frame(height: height, alignment: .leading)
       .contentShape(Rectangle())
     if drawsSurface { label.modifier(V1SecondaryPanelRowSurface(selected: selected)) } else { label }
   }

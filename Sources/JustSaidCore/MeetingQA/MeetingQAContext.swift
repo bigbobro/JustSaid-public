@@ -20,10 +20,14 @@ public struct MeetingQAContext: Sendable {
   /// 与 `transcriptSegments` 一一对应:每个实际保留段的说话人字段在 `transcriptSection` 里的区间。
   public let transcriptSpeakerRanges: [Range<String.Index>]
 
+  /// 会中问答每段应发的编号。
   var expectedSpeakers: [String] = []
+  /// 会后问答每段应发的内容，连原话一起核对。
+  var expectedSpeech: [OutboundSpeakerCheck.Speech]?
   var fingerprint: String?
   var exclusionFingerprint: String?
   var selfLinesFingerprint: String?
+  var attributionFingerprint: String?
   var duration: TimeInterval?
   var history: [MeetingQAExchange] = []
   var pastVersions: Set<String> = []
@@ -82,9 +86,11 @@ public enum MeetingQAContextBuilder {
       .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
       .sorted { $0.t0 < $1.t0 }
     var context = assemble(
-      lines: lines.map { Line(segment: $0, speaker: speakers.speaker(for: $0)) },
-      expected: lines.map { OutboundSpeakerCheck.liveSpeaker($0, number: speakers.number(for: $0)) },
+      lines: lines.enumerated().map { Line(row: $0, segment: $1, speaker: speakers.speaker(for: $1)) },
       topics: exclusion.filterTopics(topics), meetingPaths: meetingPaths, store: store, metadata: metadata, exclusion: exclusion)
+    context.expectedSpeakers = context.transcriptSegments.map {
+      OutboundSpeakerCheck.liveSpeaker($0, number: speakers.number(for: $0))
+    }
     let versions = context.pastVersions
     context.history = history.reversed().lazy.filter {
       $0.pastVersions?.isSubset(of: versions) == true
@@ -94,6 +100,8 @@ public enum MeetingQAContextBuilder {
   }
 
   private struct Line {
+    /// 第几句。一句里有几个人的，几行同一个数。
+    let row: Int
     let segment: TranscriptSegment
     let speaker: String
   }
@@ -110,13 +118,18 @@ public enum MeetingQAContextBuilder {
       !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let fingerprint = snapshot.transcriptFingerprint
     else { throw MeetingStoreError.transcriptChanged }
     let exclusion = ExclusionPolicy(metadata: snapshot.metadata)
-    let filtered = exclusion.filterTranscriptForModel(raw, labelsByLine: snapshot.modelLabelsByLine)
-    let expected = OutboundSpeakerCheck.expectedSpeakers(snapshot, exclusion: exclusion)
-    let lines = TranscriptSpeakerNaming.rows(in: filtered).compactMap { row -> Line? in
-      guard case .speech(let line) = row, let time = MeetingQATimeLabel.parse(line.timestamp) else { return nil }
+    let filtered = exclusion.filterTranscriptForModel(snapshot)
+    let expected = OutboundSpeakerCheck.expectedSpeech(snapshot, exclusion: exclusion)
+    let spoken = TranscriptSpeakerNaming.rows(in: filtered).compactMap { row -> TranscriptSpeechLine? in
+      if case .speech(let line) = row { return line }
+      return nil
+    }
+    guard spoken.count == expected.count else { throw OutboundNameGuardError() }
+    let lines = zip(spoken, expected).compactMap { line, expected -> Line? in
+      guard let time = MeetingQATimeLabel.parse(line.timestamp) else { return nil }
       let segment = TranscriptSegment(
         t0: time, t1: time, text: line.text, isFinal: true, source: line.isMe ? .me : .others)
-      return Line(segment: segment, speaker: line.originalSpeaker)
+      return Line(row: expected.row, segment: segment, speaker: line.originalSpeaker)
     }
     guard lines.count == expected.count else { throw OutboundNameGuardError() }
     // 会中声道和完整稿的发言人无法可靠对应，只有会中闲聊标记能直接过滤话题。
@@ -128,10 +141,11 @@ public enum MeetingQAContextBuilder {
       topics = exclusion.filterTopics(SummaryMarkdownRenderer.topics(fromHistorySnapshots: snapshots))
     }
     var context = assemble(
-      lines: lines, expected: expected, topics: topics,
+      lines: lines, topics: topics,
       meetingPaths: paths, store: store,
       metadata: snapshot.metadata, exclusion: exclusion,
       stripNumbers: snapshot.verifiedSource != .liveTranscript)
+    context.expectedSpeech = expected.suffix(context.transcriptSegments.count)
     context.duration = snapshot.metadata.recordedDuration ?? lines.last?.segment.t0 ?? 0
     context.fingerprint = fingerprint
     let state = ExclusionState(ranges: ranges.sorted { $0.id.uuidString < $1.id.uuidString }, speakers: speakers.sorted())
@@ -141,9 +155,10 @@ public enum MeetingQAContextBuilder {
     context.exclusionFingerprint = exclusionFingerprint
     let selfLinesFingerprint = exclusion.selfLinesFingerprint(in: snapshot)
     context.selfLinesFingerprint = selfLinesFingerprint
+    context.attributionFingerprint = snapshot.modelAttribution.digest
     context.history = try MeetingQALog.history(
       paths, fingerprint: fingerprint, exclusionFingerprint: exclusionFingerprint,
-      selfLinesFingerprint: selfLinesFingerprint, pastVersions: context.pastVersions)
+      selfLinesFingerprint: selfLinesFingerprint, attribution: snapshot.modelAttribution, pastVersions: context.pastVersions)
     return context
   }
 
@@ -153,7 +168,7 @@ public enum MeetingQAContextBuilder {
   }
 
   private static func assemble(
-    lines: [Line], expected: [String], topics: [SummaryTopic], meetingPaths: MeetingPaths?,
+    lines: [Line], topics: [SummaryTopic], meetingPaths: MeetingPaths?,
     store: MeetingStore, metadata: MeetingMetadata?, exclusion: ExclusionPolicy,
     stripNumbers: Bool = false
   ) -> MeetingQAContext {
@@ -164,7 +179,7 @@ public enum MeetingQAContextBuilder {
       transcriptSection: transcript.rendered.text,
       topicsSection: stripNumbers ? outline.replacing(/\{\{发言人 [0-9]+\}\}|发言人 [0-9]+/, with: "发言人") : outline,
       pastMeetingsSection: past.1,
-      notesSection: notesSection(meetingPaths, exclusion: exclusion),
+      notesSection: notesSection(meetingPaths, exclusion: exclusion, store: store, meetingID: metadata?.id),
       transcriptRange: transcript.range,
       pastMeetings: past.0,
       transcriptTruncated: transcript.truncated,
@@ -172,7 +187,6 @@ public enum MeetingQAContextBuilder {
       transcriptSpeakerRanges: transcript.rendered.speakerRanges
     )
     context.pastVersions = past.2
-    context.expectedSpeakers = Array(expected.suffix(transcript.segments.count))
     return context
   }
 
@@ -192,15 +206,21 @@ public enum MeetingQAContextBuilder {
     // 从最新往前取,直到上限;保留的是最近的部分。
     var kept: [(segment: TranscriptSegment, line: OutboundSpeakerCheck.RenderedTranscript.Line)] = []
     var total = 0
-    for row in segments.reversed() {
-      let segment = row.segment
-      let speaker = row.speaker
-      let prefix = "[\(MeetingQATimeLabel.format(segment.t0))] "
-      let suffix = "：\(segment.text)"
-      let lineCount = prefix.count + speaker.count + suffix.count
-      if total + lineCount > transcriptCharacterLimit, !kept.isEmpty { break }
-      kept.append((segment, .speech(prefix: prefix, speaker: speaker, suffix: suffix)))
-      total += lineCount + 1
+    var end = segments.endIndex
+    while end > segments.startIndex {
+      // 一句里有几个人的整句一起留、一起截。
+      var start = end - 1
+      while start > segments.startIndex, segments[start - 1].row == segments[start].row { start -= 1 }
+      let lines = segments[start..<end].map { line in
+        (prefix: "[\(MeetingQATimeLabel.format(line.segment.t0))] ", line: line, suffix: "：\(line.segment.text)")
+      }
+      let count = lines.reduce(lines.count) { $0 + $1.prefix.count + $1.line.speaker.count + $1.suffix.count }
+      if total + count - 1 > transcriptCharacterLimit, !kept.isEmpty { break }
+      kept += lines.reversed().map {
+        ($0.line.segment, .speech(prefix: $0.prefix, speaker: $0.line.speaker, suffix: $0.suffix))
+      }
+      total += count
+      end = start
     }
     kept.reverse()
     let truncated = kept.count < segments.count
@@ -225,8 +245,12 @@ public enum MeetingQAContextBuilder {
   /// 每问现读 `notes.md`:盘上那份就是已保存的,输入框里没保存的字不在里面。
   /// 「提炼中」「提炼失败」的占位行跳过;读不出来就不带,下一问再读。
   /// 先去掉闲聊里的标记重点再按上限截,闲聊不占别的记录的位置。
-  private static func notesSection(_ paths: MeetingPaths?, exclusion: ExclusionPolicy) -> String {
-    guard let paths, let stored = try? String(contentsOf: paths.notes, encoding: .utf8) else { return "" }
+  private static func notesSection(
+    _ paths: MeetingPaths?, exclusion: ExclusionPolicy, store: MeetingStore, meetingID: UUID?
+  ) -> String {
+    guard let paths else { return "" }
+    let images = meetingID.map { store.noteImages(at: paths, meetingID: $0) } ?? []
+    let stored = NoteImage.text(MeetingArtifacts.notes(at: paths), images: images) ?? ""
     let text = exclusion.filterNotes(stored, forModel: true)
     var entries: [(time: String?, text: String)] = []
     for raw in text.split(separator: "\n") {
@@ -353,12 +377,15 @@ public enum MeetingQAContextBuilder {
       let noExclusions = (metadata.excludedRanges ?? []).isEmpty && (metadata.excludedSpeakers ?? []).isEmpty
       // 用户标的编号和单句都算，麦克风原稿中本来就写的「我」不算。
       let noSelfMarks = snapshot.selfLabels.isEmpty
-        && !snapshot.modelLabelsByLine.values.contains(TranscriptSpeakerNaming.selfSpeakerLabel)
+        && !snapshot.modelAttribution.segments.values.joined()
+          .contains { $0.label == TranscriptSpeakerNaming.selfSpeakerLabel }
       guard mark.exclusionRules.map({ $0 == rules }) ?? noExclusions,
         mark.excludedLines.map({ $0 == excluded }) ?? noExclusions,
-        mark.selfLines.map({ $0 == mine }) ?? noSelfMarks
+        mark.selfLines.map({ $0 == mine }) ?? noSelfMarks,
+        snapshot.modelAttribution.matches(mark.attribution)
       else { return nil }
-      if mark.exclusionRules == nil || mark.excludedLines == nil || mark.selfLines == nil {
+      if mark.exclusionRules == nil || mark.excludedLines == nil || mark.selfLines == nil
+        || mark.attribution == nil {
         // 可选字段解码时 null 和缺键都是 nil。旧版省略键，显式 null 不走兼容。
         guard let data = try? Data(contentsOf: record.paths.metadata),
           let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -366,12 +393,13 @@ public enum MeetingQAContextBuilder {
           let fields = inputs[record.paths.minutes.lastPathComponent],
           !(raw["excludedRanges"] is NSNull), !(raw["excludedSpeakers"] is NSNull),
           !(fields["exclusionRules"] is NSNull), !(fields["excludedLines"] is NSNull),
-          !(fields["selfLines"] is NSNull)
+          !(fields["selfLines"] is NSNull), !(fields["attribution"] is NSNull)
         else { return nil }
       }
       // 只存摘要，不在问答行复制客户、项目、会议 ID 或正文。编号 M1 等随每问重排。
       let fields = [metadata.id.uuidString, client, project, String(metadata.startedAt.timeIntervalSince1970),
         mark.transcript, mark.artifact, rules, excluded, mine]
+        + (mark.attribution != nil && snapshot.modelAttribution.hasCorrections ? [snapshot.modelAttribution.digest] : [])
       guard let encoded = try? JSONEncoder().encode(fields) else { return nil }
       return (minutes, MinutesFingerprint.hex(of: encoded))
     }

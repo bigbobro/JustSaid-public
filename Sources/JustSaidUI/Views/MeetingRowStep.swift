@@ -11,11 +11,26 @@ enum HomeRowStep: Equatable {
 }
 
 extension MeetingLibraryModel {
+  /// 旧纪要仍可读。只有现在能做、且需要用户批准的恢复操作才另外占一行。
+  func paidRecovery(
+    for item: MeetingLibraryItem, state: MeetingPipelineState, option: TranscriptionActionOption?
+  ) -> TranscriptionActionOption? {
+    guard item.hasFormalMinutes, state.transcription != .inProgress, state.minutes != .inProgress,
+      item.pendingRecovery != nil, let option, option.needsBillingConfirmation,
+      option.action == .continueCloud || option.action == .verifyCloudTask,
+      canStart(option, for: item)
+    else { return nil }
+    return option
+  }
+
   /// 进行中、已有正式纪要时只是「看」,点行就到;转写这一步没完成时由单场投影给名字与可用态(票 07)。
   func nextStep(
     _ item: MeetingLibraryItem, state: MeetingPipelineState, transcription: TranscriptionActionOption?
   ) -> HomeRowStep {
-    if isViewing(state) { return .none }
+    if isViewing(state) {
+      guard let recovery = paidRecovery(for: item, state: state, option: transcription) else { return .none }
+      return .action(recovery.action.primaryTitle)
+    }
     // 状态那一列已经写着「没有录音」，会名下面不再说一遍。
     if state.transcription == .notStarted, state.cannotTranscribe { return .none }
     if let transcription {

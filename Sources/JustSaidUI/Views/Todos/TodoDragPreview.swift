@@ -17,17 +17,17 @@ public struct TodoDragPreview: View {
   }
 
   public var body: some View {
-    HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
+    HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
       Image(systemName: "circle")
         .font(.system(size: Tokens.V1.Text.title.size))
         .foregroundStyle(Tokens.V1.Color.controlRule)
-        .frame(width: Tokens.V1.Space.lg, height: Tokens.V1.Space.lg)
+        .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
+        HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
           TodoHighlightedText(text: item.title, query: query)
-            .font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink)
+            .todoTitle(selected: false, completed: item.status == .done)
             .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, minHeight: Tokens.V1.Space.lg, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlSm, alignment: .leading)
           if item.pinnedAt != nil {
             Image(systemName: "pin.fill").foregroundStyle(Tokens.V1.Color.accent)
               .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
@@ -38,8 +38,7 @@ public struct TodoDragPreview: View {
         metadata
       }
     }
-    .padding(.vertical, Tokens.V1.Space.xs)
-    .padding(.horizontal, Tokens.V1.Space.xs)
+    .padding(Tokens.V1.Space.sm)
     .frame(width: width, alignment: .leading)
     // 深色下纸面和拖影同色、阴影看不出，靠 raised 底加一圈细线看出浮起（ui-polish C-14）。
     .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
@@ -47,8 +46,7 @@ public struct TodoDragPreview: View {
       RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
         .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
     )
-    .tokenShadow(Tokens.V1.Shadow.popNear)
-    .tokenShadow(Tokens.V1.Shadow.popFar)
+    .tokenShadow(Tokens.V1.Shadow.pop)
     .scaleEffect(reduceMotion ? 1 : Tokens.V1.Size.dragPreviewScale)
     .allowsHitTesting(false)
     .runtimeAccessibilityIdentifier("todos.drag.preview.\(item.id.uuidString)")

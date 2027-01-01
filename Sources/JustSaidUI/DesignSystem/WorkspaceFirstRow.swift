@@ -1,7 +1,29 @@
 import AppKit
 import SwiftUI
 
-/// 每页的第一行：排在窗口顶带里，和系统窗口按钮同一中线，没有底线和底色。
+private enum WorkspaceTopHeightKey: EnvironmentKey {
+  static let defaultValue = Tokens.V1.Size.topRegularHeight
+}
+
+extension EnvironmentValues {
+  /// 只影响工作区首行。窗控热区、吸顶栏与原生弹层继续使用 barHeight。
+  var workspaceTopHeight: CGFloat {
+    get { self[WorkspaceTopHeightKey.self] }
+    set { self[WorkspaceTopHeightKey.self] = newValue }
+  }
+}
+
+/// 必须在外壳内容中读取高度。会中工具栏由外层视图构造，在外层读取只会得到默认值。
+struct WorkspaceFirstRowSurface: ViewModifier {
+  @Environment(\.workspaceTopHeight) private var topHeight
+
+  func body(content: Content) -> some View {
+    content.frame(height: topHeight)
+      .background { WindowDragArea() }
+  }
+}
+
+/// 工作区第一行。常规高 64，矮窗为 52。
 /// 左边是这一列的名称和计数，或找和排的工具；右缘是动作。没有本页工具的页不画这一行。
 /// 控件之间的空白能拖动窗口。
 struct WorkspaceFirstRow<Leading: View, Trailing: View>: View {
@@ -15,8 +37,7 @@ struct WorkspaceFirstRow<Leading: View, Trailing: View>: View {
       HStack(spacing: Tokens.V1.Space.xs) { trailing() }
     }
     .padding(.horizontal, Tokens.V1.Size.pagePad)
-    .frame(height: Tokens.V1.Size.barHeight)
-    .background { WindowDragArea() }
+    .modifier(WorkspaceFirstRowSurface())
   }
 }
 
@@ -39,13 +60,14 @@ struct V1CountText: View {
 /// 墨青底的角标：有几件等着处理。左侧栏「名册」和名册「术语」一段用同一个。
 struct V1CountBadge: View {
   let count: Int
+  var onRail = false
 
   var body: some View {
     Text(count.formatted())
       .font(Tokens.V1.Text.micro.font)
-      .foregroundStyle(Tokens.V1.Color.accentInk)
+      .foregroundStyle(onRail ? Tokens.V1.Color.onHot : Tokens.V1.Color.accentInk)
       .padding(.horizontal, Tokens.V1.Space.s2xs)
-      .background(Tokens.V1.Color.accent, in: Capsule())
+      .background(onRail ? Tokens.V1.Color.hot : Tokens.V1.Color.accent, in: Capsule())
   }
 }
 

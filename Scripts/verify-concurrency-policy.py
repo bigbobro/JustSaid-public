@@ -3422,7 +3422,7 @@ def direct_dictionary_reads(files: Mapping[str, str]) -> list[str]:
         (f"{core}/Todos/TodoStore.swift", "defaultFileURL", "DictionaryStore", "defaultFileURL"),
         (f"{core}/Persistence/MeetingTagRenamer.swift", "writeRoster", "dictionary", "transact"),
     }
-    for name in ("undo", "resolve", "editTerms", "setSpelling", "removePerson", "move", "accept"):
+    for name in ("undo", "resolve", "editTerms", "mergePeople", "removePerson", "move", "accept"):
         allowed.add((f"{core}/Persistence/RosterTerms.swift", name, "dictionary", "transact"))
     for name in ("finishLocalPublication", "runLiveTranscript"):
         allowed.add((f"{core}/PostMeeting/PostMeetingPipeline.swift", name, "outboundNames", "dictionary"))

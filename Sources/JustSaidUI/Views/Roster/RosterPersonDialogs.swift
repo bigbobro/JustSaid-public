@@ -146,7 +146,7 @@ private struct RosterNameForm: View {
       }
       if model.tab == .projects {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-          RosterDetailLabel(text: "客户")
+          RosterDetailLabel(text: "客户", heading: true)
           V1ComboBox(
             label: "客户", value: client, suggestions: model.todos.tagDirectory.clients,
             aliases: model.todos.tagDirectory.clientAliases, identifier: "roster.name.client"
@@ -182,14 +182,14 @@ private struct RosterNameForm: View {
     case .counting: note("正在数会动多少…")
     case .refused(let reason): note(reason, warns: true).runtimeAccessibilityIdentifier("roster.name.refused")
     case .counted(let meetings, let todos, let trashed):
-      if meetings != 0 {
-        note("\(meetings.map { "\($0) 场会里" } ?? "")自动认出来的、从名册选的会跟着变，手打的不变。")
-          .runtimeAccessibilityIdentifier("roster.name.meetings.\(meetings ?? -1)")
+      if let meetings, meetings > 0 {
+        note("\(meetings) 场会")
+          .runtimeAccessibilityIdentifier("roster.name.meetings.\(meetings)")
       }
       if todos > 0 {
         Button { includesTodos.toggle() } label: {
           HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-            V1CheckboxMark(isOn: includesTodos).alignmentGuide(.firstTextBaseline) { $0[.bottom] - Tokens.V1.Space.s3xs }
+            V1CheckboxMark(isOn: includesTodos).alignmentGuide(.firstTextBaseline) { $0[.bottom] - Tokens.V1.Space.s2xs }
             Text("\(todos) 条待办\(trashed > 0 ? "（其中 \(trashed) 条在回收箱）" : "")的负责人写着「\(oldName)」，\(rename?.sharesName == true ? "可能是另一个人的，" : "")一起改")
               .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink)
               .fixedSize(horizontal: false, vertical: true)

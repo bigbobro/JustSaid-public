@@ -3,6 +3,7 @@ import SwiftUI
 
 /// 名册右边的详情，三页共用的外框：贴边通高，画法同待办的详情。第一行是名字、改名和关闭。
 struct RosterDetailPanel<Content: View>: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   let name: String
   var isMe = false
   let canRename: Bool
@@ -13,17 +14,18 @@ struct RosterDetailPanel<Content: View>: View {
 
   var body: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
+      VStack(alignment: .leading, spacing: topHeight < Tokens.V1.Size.topRegularHeight
+        ? Tokens.V1.Space.md : Tokens.V1.Space.lg) {
         header
         content()
       }
-      .padding([.horizontal, .bottom], Tokens.V1.Space.md)
-      .padding(.top, TodoEditorView.panelTopInset)
+      .padding([.horizontal, .bottom], Tokens.V1.Space.lg)
+      .padding(.top, (topHeight - Tokens.V1.Size.controlSm) / 2)
       .frame(maxWidth: .infinity, alignment: .leading)
       .blocksWindowDrag()
     }
     .frame(width: Tokens.V1.Size.detailPanelWidth)
-    .surfaceBackground(Tokens.V1.Color.panel)
+    .surfaceBackground(Tokens.V1.Color.warmPaper)
     .overlay(alignment: .leading) {
       Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.controlRuleWidth).allowsHitTesting(false)
     }
@@ -36,15 +38,15 @@ struct RosterDetailPanel<Content: View>: View {
     HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
       HStack(spacing: Tokens.V1.Space.xs) {
         Text(name.isEmpty ? "还没填你的名字" : name)
-          .font(Tokens.V1.Text.title.font)
-          .foregroundStyle(name.isEmpty ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
+          .font(Tokens.V1.Text.chapter.font)
+          .foregroundStyle(name.isEmpty ? Tokens.V1.Color.quietInk : Tokens.V1.Color.accent)
           .lineLimit(2).truncationMode(.tail).help(name)
           .accessibilityAddTraits(.isHeader)
         if isMe { RecapTypeTag(label: "我") }
       }
       .frame(minHeight: Tokens.V1.Size.controlSm)
       Button(name.isEmpty ? "填名字" : "改名…", action: onRename)
-        .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
+        .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm).tint(Tokens.V1.Color.accent))
         .fixedSize()
         .disabled(!canRename)
         .runtimeAccessibilityIdentifier("roster.rename")
@@ -61,40 +63,19 @@ struct RosterDetailPanel<Content: View>: View {
 /// 详情里分块的细线、块名和小字。
 struct RosterDetailRule: View {
   var body: some View {
-    Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+    Rectangle().fill(Tokens.V1.Color.matrix).frame(height: Tokens.V1.Size.controlRuleWidth)
   }
 }
 
 struct RosterDetailLabel: View {
   let text: String
+  var heading = false
 
   var body: some View {
-    Text(text).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+    Text(text)
+      .readingText(heading ? Tokens.V1.Text.strong : Tokens.V1.Text.meta)
+      .foregroundStyle(heading ? Tokens.V1.Color.ink : Tokens.V1.Color.quietInk)
       .fixedSize(horizontal: false, vertical: true)
-  }
-}
-
-/// 人、客户和项目共用。写成功后随名单刷新，没存上时仍显示原值。
-struct RosterSpellingSection: View {
-  let model: RosterPageModel
-  let owner: TermOwner
-
-  var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      Toggle(
-        "帮它写对这个名字",
-        isOn: Binding(
-          get: { model.spelling(for: owner) },
-          set: { enabled in Task { await model.setSpelling(enabled, for: owner) } })
-      )
-      .toggleStyle(.v1Switch)
-      .font(Tokens.V1.Text.strong.font)
-      .foregroundStyle(Tokens.V1.Color.ink)
-      .disabled(!model.canEdit)
-      .runtimeAccessibilityIdentifier("roster.spelling")
-      RosterDetailLabel(text: "打开后，名字和别的叫法会发给云端精转、会中整理和纪要用的服务。")
-      RosterFailure(model: model, field: .spelling(owner))
-    }
   }
 }
 
@@ -120,10 +101,6 @@ struct RosterPersonDetail: View {
         if !row.isMe { client }
       }
       .disabled(!model.canEdit)
-      if !row.name.isEmpty {
-        RosterDetailRule()
-        RosterSpellingSection(model: model, owner: .person(row.id))
-      }
       RosterDetailRule()
       RosterVoiceSection(model: model, manager: manager, isRecording: isRecording, row: row)
         .disabled(model.phase != .ready)
@@ -140,12 +117,10 @@ struct RosterPersonDetail: View {
         model: model, aliases: row.aliases, onAdd: { await model.addAlias($0, to: row) },
         onRemove: { await model.removeAlias($0, from: row) }, onLeave: { model.select(nil) })
       if row.isMe {
-        HStack(spacing: Tokens.V1.Space.s2xs) {
-          RosterDetailLabel(text: "点名提醒听名字和这些叫法。")
-          Button("去点名提醒 ›") { model.showSettings(.nameAlert) }
-            .buttonStyle(.textAction).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.accent)
-            .runtimeAccessibilityIdentifier("roster.to-name-alerts")
-        }
+        Button("去点名提醒 ›") { model.showSettings(.nameAlert) }
+          .buttonStyle(.textAction).font(Tokens.V1.Text.meta.font.weight(.medium))
+          .foregroundStyle(Tokens.V1.Color.accent).fixedSize()
+          .runtimeAccessibilityIdentifier("roster.to-name-alerts")
       }
     }
   }
@@ -154,13 +129,12 @@ struct RosterPersonDetail: View {
 
   private var client: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      RosterDetailLabel(text: "客户")
+      RosterDetailLabel(text: "客户", heading: true)
       V1ComboBox(
         label: "客户", value: row.client ?? "", suggestions: model.todos.tagDirectory.clients,
         aliases: model.todos.tagDirectory.clientAliases, identifier: "roster.client"
       ) { value in Task { await model.setClient(value, of: row) } }
       RosterFailure(model: model, field: .client)
-      RosterDetailLabel(text: "只用来分清同名的人。")
     }
   }
 
@@ -192,7 +166,7 @@ struct RosterAliasEditor: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      RosterDetailLabel(text: "别的叫法")
+      RosterDetailLabel(text: "别的叫法", heading: true)
       if !aliases.isEmpty {
         RosterAliasFlow { ForEach(aliases, id: \.self, content: chip) }
       }
@@ -206,9 +180,9 @@ struct RosterAliasEditor: View {
   }
 
   private func chip(_ alias: String) -> some View {
-    HStack(spacing: Tokens.V1.Space.s3xs) {
+    HStack(spacing: Tokens.V1.Space.s2xs) {
       Text(alias)
-        .font(Tokens.V1.Text.label.font.weight(.regular)).foregroundStyle(Tokens.V1.Color.ink)
+        .font(Tokens.V1.Text.label.font).foregroundStyle(Tokens.V1.Color.ink2)
         .lineLimit(1).truncationMode(.tail).help(alias)
       Button { Task { await onRemove(alias) } } label: {
         Image(systemName: "xmark").font(Tokens.V1.Text.micro.font)
@@ -218,10 +192,14 @@ struct RosterAliasEditor: View {
       .runtimeAccessibilityIdentifier("roster.alias.remove.\(alias)")
     }
     .padding(.leading, Tokens.V1.Space.sm)
-    .padding(.trailing, Tokens.V1.Space.s3xs)
+    .padding(.trailing, Tokens.V1.Space.s2xs)
     .frame(height: Tokens.V1.Size.control)
-    .background(Tokens.V1.Color.raised, in: Capsule())
-    .overlay { Capsule().strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth) }
+    .background(Tokens.V1.Color.paper, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+    .overlay {
+      RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+        .strokeBorder(Tokens.V1.Color.matrix, lineWidth: Tokens.V1.Size.controlRuleWidth)
+        .allowsHitTesting(false)
+    }
     .runtimeAccessibilityIdentifier("roster.alias.\(alias)")
   }
 }

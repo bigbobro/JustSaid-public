@@ -8,7 +8,6 @@ struct FocusEditorRequest: Identifiable {
 }
 
 struct MeetingFocusPane: View {
-  @Environment(\.textScale) private var textScale
   @ObservedObject var controller: MeetingFocusController
   /// 问答那一路缺什么。缺着时不能添加,已有的照样能读。
   let missingSetup: LLMRecoveryAdvice?
@@ -63,12 +62,6 @@ struct MeetingFocusPane: View {
           stalled: missingSetup != nil || controller.message == MeetingFocusController.updateFailed,
           onJump: onJump).id(item.id)
         HStack(spacing: Tokens.V1.Space.s2xs) {
-          // 窄栏一行放不下就换行，右边两颗按钮保持原样。
-          let note = "只有存为补充记录的会随会议包导出"
-          Text(note)
-            .font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
-            .fixedSize(horizontal: false, vertical: true)
-            .runtimeAccessibilityIdentifier("focus.export-note", probeLabel: note)
           Spacer(minLength: 0)
           Button(item.pausedAt == nil ? "暂停整理" : "继续整理") { controller.toggle(item.id) }
             .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
@@ -94,8 +87,6 @@ struct MeetingFocusPane: View {
               Text("你想从什么角度看这场会？").font(Tokens.V1.Text.heading.font)
               RecapTypeTag(label: "实验")
             }
-            Text("从会议开始回看，后续有新内容时继续整理。")
-              .readingText(size: textScale.size(Tokens.V1.Text.body.size)).foregroundStyle(Tokens.V1.Color.ink2)
             Button("添加视角") { edit(FocusEditorRequest()) }
               .buttonStyle(.v1Outline)
               .disabled(missingSetup != nil)
@@ -227,7 +218,7 @@ struct MeetingFocusEditor: View {
       if let item = request.editing {
         Text(item.intent).lineLimit(3)
       } else {
-        Text("从头回看并持续整理。问题、本场转写、已有判断和要点会分批发送给会中问答模型，可能产生费用。")
+        Text("可能产生费用")
           .fixedSize(horizontal: false, vertical: true)
         if !topics.isEmpty {
           Text("本场话题").font(Tokens.V1.Text.strong.font)

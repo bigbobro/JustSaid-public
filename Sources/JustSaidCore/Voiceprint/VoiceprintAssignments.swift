@@ -14,9 +14,10 @@ extension VoiceprintStore {
   }
 
   /// 记下要问「是你吗」的编号，nil 是没有要问的。只记编号；写「我」要等用户答了「是我」。
+  /// `mixed` 是听的时候避开的混句。之后又多了一句，听到的就不能用了。
   package func ask(
     _ label: String?, snapshot: VoiceprintSnapshot, meeting: MeetingStore, paths: MeetingPaths, meetingID: UUID,
-    fingerprint: String, inputs: VoiceprintRecognition.ImportInputs, roster: Set<String> = [],
+    fingerprint: String, inputs: VoiceprintRecognition.ImportInputs, mixed: Set<String> = [], roster: Set<String> = [],
     source: StaticString = #fileID, line: UInt = #line
   ) throws {
     try Task.checkCancellation()
@@ -30,6 +31,7 @@ extension VoiceprintStore {
         raw.verifiedSource == .localOffline, let text = raw.transcript
       else { throw Error.stale }
       let before = try meeting.readLocalNames(at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint)
+      guard before.mixedLines.isSubset(of: mixed) else { throw Error.stale }
       guard label != nil || before.selfQuestion != nil else { return }
       let keys = TranscriptSpeakerNaming.rows(in: text).compactMap { row -> String? in
         if case .speech(let line) = row, line.originalSpeaker == label { return line.overrideKey }
@@ -66,17 +68,14 @@ extension VoiceprintStore {
     let list = try? self.roster.load()
     let aliases = snapshot.profileAliases
     func currentID(_ id: UUID) -> UUID { aliases[id] ?? id }
-    func rejected(_ ids: Set<UUID>?, _ id: UUID) -> Bool {
-      guard let ids else { return false }
-      return ids.contains { currentID($0) == currentID(id) }
-    }
+    func rejected(_ ids: Set<UUID>?, _ id: UUID) -> Bool { snapshot.rejects(ids, id) }
     let profiles = snapshot.named(by: list).active.filter { inputs != nil || !$0.isSelf }
     guard !profiles.isEmpty, !evidence.isEmpty else { return }
     let byID = Dictionary(uniqueKeysWithValues: profiles.map { ($0.id, $0) })
     // 手动暂停和样本不足都保留同稿署名，待删除的档案不再保留。
     // 本人不再自动写，以前写上的「我」也这样留着。他仍参与比较，只用来挡住把他认成熟人。
     let settled = Set(snapshot.profiles.filter { ($0.isSelf || !$0.enabled) && !$0.deletionPending }.map(\.id))
-    let decision = VoiceprintRecognition.decide(evidence, profiles: profiles)
+    let heard = VoiceprintRecognition.decide(evidence, profiles: profiles)
     guard try self.snapshot(source: source, line: line).generation == snapshot.generation else { throw Error.stale }
     try meeting.synchronized {
       // LocalOfflineRoute 在同一把锁下发布正文和两份旁路。跨 actor 等待后不能沿用队列的检查。
@@ -86,23 +85,17 @@ extension VoiceprintStore {
         raw.verifiedSource == (inputs != nil ? .localOffline : .liveTranscript),
         inputs != nil || raw.metadata.importedRecording != true, let text = raw.transcript
       else { throw Error.stale }
-      let policy = ExclusionPolicy(metadata: raw.metadata)
-      let visible = Set(policy.filterTranscriptWithLineIndices(text).originalLineIndices.compactMap { $0 })
-      var rows: [String: [String]] = [:]
-      var keys: [String: String] = [:]
-      var excluded = Set<String>()
-      for case .speech(let line) in TranscriptSpeakerNaming.rows(in: text) {
-        rows[line.originalSpeaker, default: []].append(line.overrideKey)
-        keys[line.overrideKey] = line.originalSpeaker
-        if !visible.contains(line.index) { excluded.insert(line.overrideKey) }
-      }
+      let sheet = NamingSheet(raw.metadata, text)
+      let (policy, rows, keys, excluded) = (sheet.policy, sheet.rows, sheet.keys, sheet.excluded)
       guard Set(evidence.map(\.key)).count == evidence.count,
         evidence.allSatisfy({ keys[$0.key] == $0.label }) else { throw Error.stale }
-      let coverage = Set(evidence.map(\.key))
       try meeting.editLocalNames(at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint) { entry in
-        let candidates = SpeakerSuggestionsSidecar.resolvedSuggestions(paths: paths, local: entry.suggestions)
-        let suggestions = policy.filterSuggestions(candidates, transcript: text)
-        let strong = suggestions.filter { $0.isStrong(in: suggestions, roster: roster) }
+        // 听的时候还不是混句，存之前改了的，也不算。
+        let mixed = entry.mixedLines
+        let evidence = VoiceprintRecognition.leavingOut(mixed, from: evidence)
+        let decision = mixed.isEmpty ? heard : VoiceprintRecognition.decide(evidence, profiles: profiles)
+        let coverage = Set(evidence.map(\.key))
+        let strong = sheet.strongSuggestions(entry, paths: paths, roster: roster)
         var labels: [String: LocalSpeakerNames.Automatic] = [:]
         var lines: [String: LocalSpeakerNames.Automatic] = [:]
         for (label, rowKeys) in rows {
@@ -136,7 +129,8 @@ extension VoiceprintStore {
               hasSettledLine = true
               continue
             }
-            guard coverage.contains(key), let id = whole ?? decision.lines[key], let profile = byID[id],
+            // 混句里没改的字跟着整号，自己不参加认人。
+            guard coverage.contains(key) || mixed.contains(key), let id = whole ?? decision.lines[key], let profile = byID[id],
               !profile.isSelf,
               !rejected(entry.rejectedLabels[label], id),
               !rejected(entry.rejectedLines[key], id),
@@ -156,6 +150,101 @@ extension VoiceprintStore {
       }
     }
     NotificationCenter.default.post(name: Self.assignmentsChanged, object: meetingID)
+  }
+}
+
+extension VoiceprintStore {
+  /// 逐句认名写完以后再写一次，只给仍没有名字的句子补上合起来认出的人，别的都不动。
+  /// 会议、档案有变化，或听过的句子又被改了几个字，这一次整个不写。
+  func fill(
+    _ pooled: VoiceprintRecognition.Pooled, snapshot: VoiceprintSnapshot, meeting: MeetingStore, paths: MeetingPaths,
+    meetingID: UUID, fingerprint: String, inputs: VoiceprintRecognition.ImportInputs? = nil, roster: Set<String> = []
+  ) throws {
+    try Task.checkCancellation()
+    guard !pooled.labels.isEmpty else { return }
+    let list = try? self.roster.load()
+    let byID = Dictionary(uniqueKeysWithValues: snapshot.named(by: list).active.filter { !$0.isSelf }.map { ($0.id, $0) })
+    guard try self.snapshot().generation == snapshot.generation else { throw Error.stale }
+    var changed = false
+    try meeting.synchronized {
+      if let inputs, !inputs.matches(paths) { throw Error.stale }
+      let raw = try meeting.readTranscriptSnapshot(at: paths)
+      guard raw.metadata.id == meetingID, raw.transcriptFingerprint == fingerprint,
+        raw.verifiedSource == (inputs != nil ? .localOffline : .liveTranscript),
+        inputs != nil || raw.metadata.importedRecording != true, let text = raw.transcript
+      else { throw Error.stale }
+      let sheet = NamingSheet(raw.metadata, text)
+      try meeting.editLocalNames(at: paths, expectedMeetingID: meetingID, expectedFingerprint: fingerprint) { entry in
+        guard entry.mixedLines.isSubset(of: pooled.mixed) else { throw Error.stale }
+        let strong = sheet.strongSuggestions(entry, paths: paths, roster: roster)
+        for (label, id) in pooled.labels {
+          guard let profile = byID[id], let keys = sheet.rows[label], entry.automaticLabels[label] == nil,
+            entry.names[label] == nil, !entry.isMe(label), raw.metadata.speakerNames?[label] == nil,
+            !sheet.policy.isExcluded(speakerLabel: label), !snapshot.rejects(entry.rejectedLabels[label], id),
+            !strong.contains(where: { $0.label == label && $0.name != profile.nickname })
+          else { continue }
+          let name = LocalSpeakerNames.Automatic(profileID: id, source: inputs != nil ? TranscriptSource.localOffline : TranscriptSource.liveTranscript,
+            generation: snapshot.generation, modelVersion: profile.modelVersion)
+          let writable = keys.filter { key in
+            !sheet.excluded.contains(key)
+              && entry.corrections[key] == nil && raw.metadata.speakerOverrides?[key] == nil
+              && !entry.mixedLines.contains(key) && !snapshot.rejects(entry.rejectedLines[key], id)
+          }
+          for key in writable where entry.automaticLines[key] == nil {
+            entry.automaticLines[key] = name
+            changed = true
+          }
+          // 每句都是他才收成整号，用户一次就能撤掉。手工改过的句子跟着整号显示，有一句就不收。
+          if writable.count == keys.count, keys.allSatisfy({ entry.automaticLines[$0]?.profileID == id }) {
+            entry.automaticLabels[label] = name
+            for key in keys { entry.automaticLines[key] = nil }
+            changed = true
+          }
+          // 认成熟人的，不再问是不是你。
+          if entry.selfQuestion == label, entry.automaticLabels[label] != nil || keys.contains(where: { entry.automaticLines[$0] != nil }) {
+            entry.selfQuestion = nil
+            changed = true
+          }
+        }
+        try Task.checkCancellation()
+      }
+    }
+    if changed { NotificationCenter.default.post(name: Self.assignmentsChanged, object: meetingID) }
+  }
+}
+
+extension VoiceprintSnapshot {
+  /// 用户说过「不是」的人里有没有他。合并过的档案按现在的编号算。
+  fileprivate func rejects(_ ids: Set<UUID>?, _ id: UUID) -> Bool {
+    guard let ids else { return false }
+    let aliases = profileAliases
+    return ids.contains { (aliases[$0] ?? $0) == (aliases[id] ?? id) }
+  }
+}
+
+/// 一份稿子里每个编号有哪几句，哪几句不进纪要。
+private struct NamingSheet {
+  let text: String
+  let policy: ExclusionPolicy
+  private(set) var rows: [String: [String]] = [:]
+  private(set) var keys: [String: String] = [:]
+  private(set) var excluded = Set<String>()
+
+  init(_ metadata: MeetingMetadata, _ text: String) {
+    self.text = text
+    policy = ExclusionPolicy(metadata: metadata)
+    let visible = Set(policy.filterTranscriptWithLineIndices(text).originalLineIndices.compactMap { $0 })
+    for case .speech(let line) in TranscriptSpeakerNaming.rows(in: text) {
+      rows[line.originalSpeaker, default: []].append(line.overrideKey)
+      keys[line.overrideKey] = line.originalSpeaker
+      if !visible.contains(line.index) { excluded.insert(line.overrideKey) }
+    }
+  }
+
+  func strongSuggestions(_ entry: LocalSpeakerNames, paths: MeetingPaths, roster: Set<String>) -> [SpeakerNameSuggestion] {
+    let candidates = SpeakerSuggestionsSidecar.resolvedSuggestions(paths: paths, local: entry.suggestions)
+    let suggestions = policy.filterSuggestions(candidates, transcript: text)
+    return suggestions.filter { $0.isStrong(in: suggestions, roster: roster) }
   }
 }
 

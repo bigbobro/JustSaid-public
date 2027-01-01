@@ -23,7 +23,7 @@ final class RosterPageModel {
   }
 
   /// 「没存上」写在哪一块下面。
-  enum Field: Equatable { case alias, client, spelling(TermOwner), voice, person, duplicate, rename }
+  enum Field: Equatable { case alias, client, voice, person, duplicate, rename }
 
   struct Rename: Identifiable {
     let id = UUID()
@@ -83,6 +83,8 @@ final class RosterPageModel {
   private(set) var intro: String?
   /// 正在录登记的声音，这时换人或收起会丢掉这段录音。
   var isReading = false
+  /// 「逐条分」有未提交的选择时，查找不能替用户放弃这次分类。
+  @ObservationIgnored var hasPendingTermMoves = false
 
   @ObservationIgnored var dependencies: VoiceprintTrialDependencies
   @ObservationIgnored let alerts: NameAlertPreferencesStore
@@ -299,18 +301,6 @@ final class RosterPageModel {
     await save(.client) { try $0.edit(row.id) { $0.client = client.isEmpty ? nil : client } }
   }
 
-  /// 只在会议和待办里出现过的客户、项目还没有名册记录，第一次打开时才写入。
-  func spelling(for owner: TermOwner) -> Bool {
-    roster.details(owner)?.enabled ?? false
-  }
-
-  func setSpelling(_ enabled: Bool, for owner: TermOwner) async {
-    guard let dictionary, enabled != spelling(for: owner) else { return }
-    await save(.spelling(owner)) { list in
-      try OutboundNames(dictionary: dictionary, roster: list).setSpelling(enabled, for: owner)
-    }
-  }
-
   /// 提醒要听的名字先改，再改名单：断在中间，下次启动会补齐，不丢名字。没存上就改回去。
   @discardableResult
   func save(
@@ -343,13 +333,12 @@ final class RosterPageModel {
     _ = await save(.duplicate) { list in try list.edit { try $0.dismissDuplicate(other, of: person) } }
   }
 
-  func merge(_ pair: PersonPair, name: String, client: String?, heard: Set<UUID>, sendNames: Bool) async throws {
+  func merge(_ pair: PersonPair, name: String, client: String?, heard: Set<UUID>) async throws {
     guard canEdit, !isReading else { throw PersonMergeFailure.changed }
     isBusy = true
     defer { isBusy = false }
     let receipt = try await store.mergePeople(pair.first, pair.second, name: name, client: client,
-      generation: pair.snapshot.generation, heard: heard, sendNames: sendNames,
-      confirmed: pair.consent, dictionary: dictionary)
+      generation: pair.snapshot.generation, heard: heard, dictionary: dictionary)
     merging = nil
     await reload()
     select(receipt.person.id)

@@ -5,76 +5,127 @@ private struct SettingsPageLayoutKey: EnvironmentKey {
   static let defaultValue = false
 }
 
+private struct SettingsGeometryKey: EnvironmentKey {
+  static let defaultValue = SettingsPageGeometry(width: Tokens.V1.Size.settingsContent)
+}
+
 extension EnvironmentValues {
+  var settingsGeometry: SettingsPageGeometry {
+    get { self[SettingsGeometryKey.self] }
+    set { self[SettingsGeometryKey.self] = newValue }
+  }
+
   var settingsCardLayout: Bool {
     get { self[SettingsPageLayoutKey.self] }
     set { self[SettingsPageLayoutKey.self] = newValue }
   }
 }
 
-/// 设置里的一组：组标题、说明和行，不套框。`tag` 是标题后的类型小标签，`accessory` 排在标题行右端：
-/// 组级动作，或者整组只有一项、行名又和组名相同时的那个控件（这时不给 `content`）。
-public struct SettingsFormGroup<Content: View, Accessory: View>: View {
+/// 设置分组。组级操作和反馈跟随说明列；单控件组始终让控件和标题同排。
+public struct SettingsFormGroup<Content: View, Accessory: View, TitleAccessory: View, Feedback: View>: View {
   let title: String
   var hint: String?
   var tag: String?
   @Environment(\.settingsCardLayout) private var cardLayout
+  @Environment(\.settingsGeometry) private var geometry
+  private var introColumn: Bool { cardLayout && geometry.hasRoomForIntro }
   @ViewBuilder var content: () -> Content
   @ViewBuilder var accessory: () -> Accessory
+  @ViewBuilder var titleAccessory: () -> TitleAccessory
+  @ViewBuilder var feedback: (_ split: Bool) -> Feedback
 
   public init(
     _ title: String, hint: String? = nil, tag: String? = nil,
     @ViewBuilder content: @escaping () -> Content,
-    @ViewBuilder accessory: @escaping () -> Accessory
+    @ViewBuilder accessory: @escaping () -> Accessory,
+    @ViewBuilder titleAccessory: @escaping () -> TitleAccessory = { EmptyView() },
+    @ViewBuilder feedback: @escaping (_ split: Bool) -> Feedback = { _ in EmptyView() }
   ) {
     self.title = title
     self.hint = hint
     self.tag = tag
     self.content = content
     self.accessory = accessory
+    self.titleAccessory = titleAccessory
+    self.feedback = feedback
   }
 
   public var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      HStack(alignment: .center, spacing: Tokens.V1.Space.xs) {
-        titleLabel
-        if let tag, !tag.isEmpty { RecapTypeTag(label: tag) }
-        Spacer(minLength: Tokens.V1.Space.xs)
-        // 控件比标题高，但不撑高这一行：说明离标题仍是 4。
-        HStack(spacing: Tokens.V1.Space.xs) { accessory() }
-          .fixedSize(horizontal: false, vertical: true)
-          .frame(height: .zero)
-      }
-      .runtimeAccessibilityIdentifier("settings.group.\(title).heading")
-      hintLabel
-      if Content.self != EmptyView.self {
-        VStack(spacing: .zero) { content() }
+    // 换列只换布局，快捷键录入、下拉框和开关仍是同一份视图。
+    let hasRows = Content.self != EmptyView.self
+    let split = introColumn && hasRows
+    let layout = split
+      ? AnyLayout(HStackLayout(alignment: .top, spacing: Tokens.V1.Space.xl))
+      : AnyLayout(VStackLayout(alignment: .leading, spacing: .zero))
+    let heading = split
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: Tokens.V1.Space.sm))
+      : AnyLayout(HStackLayout(alignment: hasRows ? .top : .center, spacing: Tokens.V1.Space.sm))
+    return layout {
+      VStack(alignment: .leading, spacing: split ? Tokens.V1.Space.xs : 0) {
+        heading {
+          VStack(alignment: .leading, spacing: cardLayout ? Tokens.V1.Space.xs : Tokens.V1.Space.s2xs) {
+            HStack(spacing: Tokens.V1.Space.xs) {
+              titleLabel
+              titleAccessory()
+              if let tag, !tag.isEmpty { RecapTypeTag(label: tag) }
+            }
+            hintLabel
+          }
           .frame(maxWidth: .infinity, alignment: .leading)
-          .runtimeAccessibilityIdentifier("settings.group.\(title).box")
+          if Accessory.self != EmptyView.self {
+            HStack(spacing: Tokens.V1.Space.xs) { accessory() }
+              .fixedSize(horizontal: true, vertical: true)
+          }
+        }
+        .runtimeAccessibilityIdentifier("settings.group.\(title).heading")
+        .padding(.bottom, !split && hasRows ? headerSpacing : 0)
+        feedback(split)
+      }
+      .frame(width: split ? Tokens.V1.Size.settingsIntroWidth : nil, alignment: .leading)
+      if hasRows {
+        VStack(alignment: .leading, spacing: .zero) {
+          content()
+            .environment(\.settingsGeometry, split ? geometry.fields : geometry)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .runtimeAccessibilityIdentifier("settings.group.\(title).box")
       }
     }
-    // 没有行时补上行的下内距，和下一组隔得一样远。
-    .padding(.bottom, Content.self == EmptyView.self ? Tokens.V1.Space.xs : .zero)
+    .padding(.vertical, cardLayout ? Tokens.V1.Space.lg : 0)
+    .padding(.bottom, !cardLayout && !hasRows ? Tokens.V1.Space.xs : 0)
     .frame(maxWidth: .infinity, alignment: .leading)
+    .overlay(alignment: .bottom) {
+      if cardLayout {
+        Rectangle().fill(Tokens.V1.Color.matrix)
+          .frame(height: Tokens.V1.Size.controlRuleWidth)
+          .allowsHitTesting(false)
+      }
+    }
     .runtimeAccessibilityIdentifier("settings.group.\(title).card")
     .modifier(SettingsContentsEntry(title: title))
   }
 
+  private var headerSpacing: CGFloat {
+    cardLayout ? Tokens.V1.Space.sm : Tokens.V1.Space.s2xs
+  }
+
   private var titleLabel: some View {
     Text(title).font(cardLayout ? Tokens.V1.Text.title.font : Tokens.V1.Text.heading.font)
-      .foregroundStyle(Tokens.V1.Color.ink)
+      .foregroundStyle(cardLayout ? Tokens.V1.Color.readInk : Tokens.V1.Color.ink)
       .accessibilityAddTraits(.isHeader)
   }
 
   @ViewBuilder private var hintLabel: some View {
     if let hint, !hint.isEmpty {
-      Text(hint).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+      Text(hint)
+        .readingText(Tokens.V1.Text.meta)
+        .foregroundStyle(cardLayout ? Tokens.V1.Color.quietInk : Tokens.V1.Color.ink3)
         .fixedSize(horizontal: false, vertical: true)
     }
   }
 }
 
-extension SettingsFormGroup where Accessory == EmptyView {
+extension SettingsFormGroup where Accessory == EmptyView, TitleAccessory == EmptyView, Feedback == EmptyView {
   public init(
     _ title: String, hint: String? = nil,
     @ViewBuilder content: @escaping () -> Content
@@ -83,7 +134,7 @@ extension SettingsFormGroup where Accessory == EmptyView {
   }
 }
 
-extension SettingsFormGroup where Content == EmptyView {
+extension SettingsFormGroup where Content == EmptyView, TitleAccessory == EmptyView, Feedback == EmptyView {
   /// 整组只有一项：控件和组标题同一行，说明在下面。
   public init(
     oneLine title: String, hint: String? = nil, tag: String? = nil,
@@ -117,7 +168,7 @@ public struct SettingsFormRow<Label: View, Content: View>: View {
   /// 控件下面的只读当前值。**只在它和你刚选的不一样时才给**——
   /// 一样的时候说一遍就够了(设计系统:没有状态就什么都不显示)。
   var value: String?
-  /// 行间细线。第一行不画。
+  /// 独立配置表单用细线分行；页面只在组间画线。第一行不留前距。
   var isFirst: Bool
   @ViewBuilder var label: () -> Label
   @ViewBuilder var content: () -> Content
@@ -140,14 +191,12 @@ public struct SettingsFormRow<Label: View, Content: View>: View {
     Group {
       if cardLayout { cardRowContent } else { rowContent }
     }
-    .padding(.vertical, cardLayout ? Tokens.V1.Space.xs : Tokens.V1.Space.s3xs)
-    .frame(
-      minHeight: cardLayout
-        ? Tokens.V1.Size.controlLg + Tokens.V1.Space.md : Tokens.V1.Size.settingsRow
-    )
+    .padding(.vertical, cardLayout ? 0 : Tokens.V1.Space.s2xs)
+    .frame(minHeight: cardLayout ? Tokens.V1.Size.controlLg : Tokens.V1.Size.settingsRow)
+    .padding(.top, cardLayout && !isFirst ? Tokens.V1.Space.sm : 0)
     .frame(maxWidth: .infinity, alignment: .leading)
     .overlay(alignment: .top) {
-      if !isFirst {
+      if !cardLayout && !isFirst {
         Rectangle()
           .fill(Tokens.V1.Color.rule)
           .frame(height: Tokens.V1.Size.controlRuleWidth)
@@ -156,16 +205,9 @@ public struct SettingsFormRow<Label: View, Content: View>: View {
   }
 
   private var cardRowContent: some View {
-    ViewThatFits(in: .horizontal) {
-      HStack(alignment: .center, spacing: Tokens.V1.Space.md) {
-        cardLabel.fixedSize(horizontal: true, vertical: false)
-        Spacer(minLength: Tokens.V1.Space.xs)
-        cardControls.fixedSize(horizontal: true, vertical: false)
-      }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-        cardLabel.fixedSize(horizontal: false, vertical: true)
-        cardControls.frame(maxWidth: .infinity, alignment: .trailing)
-      }
+    SettingsFieldLayout {
+      cardLabel.fixedSize(horizontal: false, vertical: true)
+      cardControls.fixedSize(horizontal: false, vertical: true)
     }
   }
 
@@ -191,7 +233,7 @@ public struct SettingsFormRow<Label: View, Content: View>: View {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
         label()
           .frame(width: Tokens.V1.Size.settingsLabel, alignment: .leading)
-        VStack(alignment: .trailing, spacing: Tokens.V1.Space.s3xs) {
+        VStack(alignment: .trailing, spacing: Tokens.V1.Space.s2xs) {
           HStack(spacing: Tokens.V1.Space.xs) {
             content()
           }
@@ -204,7 +246,7 @@ public struct SettingsFormRow<Label: View, Content: View>: View {
       // 右边是对它的动作,各行右端必须对齐成一列——
       // 副行一长一短就把动作推得参差,眼睛要沿着锯齿找「删除」。
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
           label()
           valueText
         }
@@ -229,33 +271,89 @@ public struct SettingsFormRow<Label: View, Content: View>: View {
   }
 }
 
+/// 标签可以换行，控件先按原宽度靠右。标签连最小一列也放不下时，整组控件移到下一行。
+/// 两个子视图各实例化一次；调整窗口宽度不会让输入框丢掉焦点。
+private struct SettingsFieldLayout: Layout {
+  private struct Row {
+    let width: CGFloat
+    let label: CGSize
+    let controls: CGSize
+    let stacked: Bool
+
+    var height: CGFloat {
+      stacked ? label.height + Tokens.V1.Space.xs + controls.height : max(label.height, controls.height)
+    }
+  }
+
+  private func row(width proposed: CGFloat?, _ subviews: Subviews) -> Row {
+    let label = subviews[0]
+    let controls = subviews[1]
+    let gap = Tokens.V1.Space.md
+    let labelWidth = label.sizeThatFits(.unspecified).width
+    let controlsWidth = controls.sizeThatFits(.unspecified).width
+    let natural = labelWidth + gap + controlsWidth
+    let width = proposed.flatMap { $0.isFinite ? $0 : nil } ?? natural
+    let room = width - gap - controlsWidth
+    let stacked = room < min(labelWidth, Tokens.V1.Size.settingsLabel)
+    let labelSize = label.sizeThatFits(ProposedViewSize(width: stacked ? width : room, height: nil))
+    let controlSize = controls.sizeThatFits(
+      ProposedViewSize(width: min(width, controlsWidth), height: nil))
+    return Row(width: width, label: labelSize, controls: controlSize, stacked: stacked)
+  }
+
+  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+    let layout = row(width: proposal.width, subviews)
+    return CGSize(width: layout.width, height: layout.height)
+  }
+
+  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+    let layout = row(width: bounds.width, subviews)
+    let labelY = layout.stacked ? bounds.minY : bounds.midY - layout.label.height / 2
+    let controlsY = layout.stacked
+      ? bounds.maxY - layout.controls.height : bounds.midY - layout.controls.height / 2
+    subviews[0].place(at: CGPoint(x: bounds.minX, y: labelY), proposal: ProposedViewSize(layout.label))
+    subviews[1].place(
+      at: CGPoint(x: bounds.maxX, y: controlsY), anchor: .topTrailing,
+      proposal: ProposedViewSize(layout.controls))
+  }
+}
+
 /// 定宽档的标签:一行标题,底下可以再挂一行小字(如「按全长计费」)。
 /// `tag` 是标题后面的类型小标签(如「实验」),画法同「这场会」的类型标签(ui-polish D-07)。
 public struct SettingsFormRowLabel: View {
+  @Environment(\.settingsCardLayout) private var cardLayout
   let label: String
   var detail: String?
   var tag: String?
 
-  public init(label: String, detail: String? = nil, tag: String? = nil) {
+  private let needsAttention: Bool
+
+  public init(label: String, detail: String? = nil, tag: String? = nil, needsAttention: Bool = false) {
     self.label = label
     self.detail = detail
     self.tag = tag
+    self.needsAttention = needsAttention
+  }
+
+  private var detailColor: Color {
+    if needsAttention { return Tokens.V1.Color.warn }
+    return cardLayout ? Tokens.V1.Color.quietInk : Tokens.V1.Color.ink3
   }
 
   public var body: some View {
-    VStack(alignment: .leading, spacing: .zero) {
+    VStack(alignment: .leading, spacing: cardLayout ? Tokens.V1.Space.s2xs : 0) {
       HStack(alignment: .center, spacing: Tokens.V1.Space.xs) {
         Text(label)
-          .font(Tokens.V1.Text.body.font)
-          .foregroundStyle(Tokens.V1.Color.ink2)
+          .font(cardLayout ? Tokens.V1.Text.body.font.weight(.medium) : Tokens.V1.Text.body.font)
+          .foregroundStyle(cardLayout ? Tokens.V1.Color.ink : Tokens.V1.Color.ink2)
         if let tag, !tag.isEmpty {
           RecapTypeTag(label: tag)
         }
       }
       if let detail, !detail.isEmpty {
         Text(detail)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+          .readingText(Tokens.V1.Text.meta)
+          .foregroundStyle(detailColor)
       }
     }
   }
@@ -287,6 +385,7 @@ extension SettingsFormRow where Label == SettingsFormRowLabel {
 /// (缺项「去配置」、凭证「重新检查」、模型需要修复「修复」、下载失败「重试」)。
 /// 它说的是上面那一行，和那一行之间不画线。
 public struct SettingsFormNote<Action: View>: View {
+  @Environment(\.settingsCardLayout) private var cardLayout
   public enum Tone { case meta, warn }
 
   let text: String
@@ -310,13 +409,15 @@ public struct SettingsFormNote<Action: View>: View {
           .foregroundStyle(Tokens.V1.Color.warn)
       }
       Text(text)
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(tone == .warn ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+        .readingText(Tokens.V1.Text.meta)
+        .foregroundStyle(tone == .warn ? Tokens.V1.Color.warn
+          : (cardLayout ? Tokens.V1.Color.quietInk : Tokens.V1.Color.ink3))
         .fixedSize(horizontal: false, vertical: true)
       Spacer(minLength: .zero)
       action()
     }
-    .padding(.bottom, Tokens.V1.Space.xs)
+    .padding(.top, cardLayout ? Tokens.V1.Space.s2xs : 0)
+    .padding(.bottom, cardLayout ? 0 : Tokens.V1.Space.xs)
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
@@ -496,7 +597,7 @@ struct SettingsSheetRow<Label: View, Actions: View, Below: View>: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       HStack(alignment: .center, spacing: Tokens.V1.Space.sm) {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) { label() }
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) { label() }
           .frame(maxWidth: .infinity, alignment: .leading)
         HStack(spacing: Tokens.V1.Space.xs) { actions() }
           .fixedSize()
@@ -546,7 +647,18 @@ extension SettingsSheetRow where Label == SettingsSheetRowLabel, Below == EmptyV
 
 /// 设置三个分区共用的横向尺寸：目录贴着图标轨，内容离它 `page-pad`、左对齐，宽窗多出来的留在右边。
 /// 分区那一行和内容都从这里取左缘，切分区时位置不动。
-enum SettingsPageGeometry {
+struct SettingsPageGeometry: Equatable {
+  let width: CGFloat
+
+  /// 表头、预览与实际字段共用这一列，不能再把左栏宽度算进去。
+  var fields: SettingsPageGeometry {
+    SettingsPageGeometry(width: width - Tokens.V1.Size.settingsIntroWidth - Tokens.V1.Space.xl)
+  }
+
+  var hasRoomForIntro: Bool {
+    width >= Tokens.V1.Size.settingsIntroWidth + Tokens.V1.Space.xl + Tokens.V1.Size.settingsForm
+  }
+
   /// 内容放得下这么宽才画目录。主窗最窄时仍有 624，只有单独渲染的窄画布会收起。
   private static let contentMinWidth: CGFloat = 600
 
@@ -560,7 +672,7 @@ enum SettingsPageGeometry {
   }
 
   static func contentWidth(for width: CGFloat) -> CGFloat {
-    max(0, min(Tokens.V1.Size.settingsContent, width - contentLeading(for: width) - Tokens.V1.Size.pagePad))
+    max(0, min(Tokens.V1.Size.settingsWideWidth, width - contentLeading(for: width) - Tokens.V1.Size.pagePad))
   }
 }
 
@@ -619,6 +731,94 @@ private struct SettingsContentsEntry: ViewModifier {
         }
     } else {
       content
+    }
+  }
+}
+
+/// 按设置输入框的外缘量可见高度，包含焦点环。正文以外的表单不参与。
+struct SettingsEditorViewport: View {
+  var body: some View {
+    GeometryReader { box in
+      if let clip = box.bounds(of: .named(SettingsPageScroll.coordinateSpace)) {
+        AnchorView(clip: clip, field: box.size)
+      }
+    }
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+
+  private struct AnchorView: NSViewRepresentable {
+    @Environment(\.isCoveredByRail) private var covered
+    let clip: CGRect
+    let field: CGSize
+
+    func makeNSView(context: Context) -> Anchor { Anchor() }
+    func updateNSView(_ view: Anchor, context: Context) {
+      view.measure(clip.intersection(CGRect(origin: .zero, size: field)).height, covered: covered)
+    }
+  }
+
+  private final class Anchor: NSView {
+    private var before: (size: CGSize, visible: CGFloat)?
+    private var visibleHeight: CGFloat = 0
+    private var covered = false
+    private var dragging = false
+    private var correction: Task<Void, Never>?
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      let center = NotificationCenter.default
+      center.removeObserver(self)
+      correction?.cancel()
+      before = nil
+      dragging = false
+      guard let window, let scroll = enclosingScrollView else { return }
+      before = (window.frame.size, visibleHeight)
+      center.addObserver(self, selector: #selector(beginResize(_:)), name: NSWindow.willStartLiveResizeNotification, object: window)
+      center.addObserver(self, selector: #selector(endResize(_:)), name: NSWindow.didEndLiveResizeNotification, object: window)
+      center.addObserver(self, selector: #selector(userScrolled(_:)), name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+    }
+
+    @objc private func beginResize(_ note: Notification) { dragging = true }
+
+    @objc private func endResize(_ note: Notification) {
+      dragging = false
+      measure(visibleHeight, covered: covered)
+    }
+
+    @objc private func userScrolled(_ note: Notification) {
+      before = nil
+      correction?.cancel()
+    }
+
+    /// AppKit 的编辑器由同一窗口内的输入框共用，焦点必须还在这一框。
+    private var editing: Bool {
+      guard let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor,
+        let field = editor.delegate as? NSTextField, field.enclosingScrollView === enclosingScrollView
+      else { return false }
+      return bounds.contains(convert(NSPoint(x: field.bounds.midX, y: field.bounds.midY), from: field))
+    }
+
+    func measure(_ height: CGFloat, covered: Bool) {
+      visibleHeight = height
+      if covered && !self.covered && !editing { before = nil }
+      self.covered = covered
+      // 拖窗和浮层遮挡期间保留改窗前的位置。只有回到同一编辑框才补滚动。
+      guard let window, !covered, !dragging else { return }
+      let size = window.frame.size
+      correction?.cancel()
+      guard let before, before.size != size, before.visible > 0, editing else {
+        self.before = (size, height)
+        return
+      }
+      // 系统缩放可能连续给出多个尺寸，等排版稳定后再比较。只滚动，不改焦点或选区。
+      correction = Task { @MainActor [weak self] in
+        try? await Task.sleep(for: .seconds(Tokens.V1.Motion.fast))
+        guard !Task.isCancelled, let self, !self.covered, !self.dragging else { return }
+        self.before = (size, self.visibleHeight)
+        guard self.editing, self.visibleHeight < before.visible else { return }
+        self.scrollToVisible(self.bounds.insetBy(dx: 0, dy: -Tokens.V1.Space.xs))
+      }
     }
   }
 }
@@ -707,21 +907,21 @@ final class SettingsContentsTracker {
 /// 目录与组标题一一对应。贴边的左侧辅助栏，没有标题和收起按钮；
 /// 从分区那一行下面开始排，看得出目录跟着分区换。
 private struct SettingsContentsSidebar: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   let titles: [String]
   let focused: String?
   let onSelect: (String) -> Void
 
   var body: some View {
     VStack(spacing: .zero) {
-      WindowDragArea().frame(height: Tokens.V1.Size.barHeight)
+      WindowDragArea().frame(height: topHeight)
       ScrollView {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        VStack(alignment: .leading, spacing: 0) {
           ForEach(titles, id: \.self) { title in
             item(title)
           }
         }
-        .padding(.horizontal, Tokens.V1.Space.sm)
-        .padding(.top, Tokens.V1.Space.xs)
+        .padding(.horizontal, Tokens.V1.Space.xs)
         .padding(.bottom, Tokens.V1.Space.sm)
         .runtimeAccessibilityIdentifier("settings.toc")
       }
@@ -733,26 +933,19 @@ private struct SettingsContentsSidebar: View {
     let selected = focused == title
     return Button { onSelect(title) } label: {
       Text(title)
-        .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
         .lineLimit(2)
-        .padding(.horizontal, Tokens.V1.Space.sm)
-        .padding(.vertical, Tokens.V1.Space.s2xs)
-        .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.chipsRowHeight, alignment: .leading)
-        .contentShape(Rectangle())
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
-    .buttonStyle(.plain)
-    .modifier(V1SecondaryPanelRowSurface(selected: selected))
+    .buttonStyle(V1SecondaryPanelRowStyle(selected: selected))
     .accessibilityAddTraits(selected ? .isSelected : [])
     // 未选中给空标签，不留上一次的「selected」。
     .runtimeAccessibilityIdentifier("settings.toc.\(title)", probeLabel: selected ? "selected" : "")
   }
 }
 
-/// 设置一个分区的版面：左边目录，右边一列内容。没有页题，图标轨和分区已经写着你在哪一页。
-///
-/// 最上面 `bar-h` 高的一条留给分区切换（由 `ProviderSettingsView` 放上去，换分区时它不重建），
-/// 空白处能拖窗口。内容滚到它下面时出一条细线，免得半行字像被裁坏；回到开头细线收起。
+/// 目录和正文共用首行高度。页签放在页面外，切分区不重建。
 struct SettingsPage<Content: View>: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   @ViewBuilder var content: () -> Content
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -780,12 +973,14 @@ struct SettingsPage<Content: View>: View {
           }
           VStack(spacing: .zero) {
             WindowDragArea()
-              .frame(height: Tokens.V1.Size.barHeight)
-              .overlay(alignment: .bottom) {
-                if isScrolled {
-                  Rectangle().fill(Tokens.V1.Color.rule)
-                    .frame(height: Tokens.V1.Size.controlRuleWidth)
-                }
+              .frame(height: topHeight)
+              .overlay(alignment: .bottomLeading) {
+                Rectangle().fill(Tokens.V1.Color.matrix)
+                  .frame(
+                    width: isScrolled ? nil : SettingsPageGeometry.contentWidth(for: width),
+                    height: Tokens.V1.Size.controlRuleWidth)
+                  .padding(.leading, isScrolled ? 0 : Tokens.V1.Size.pagePad)
+                  .allowsHitTesting(false)
               }
             contentColumn(width: SettingsPageGeometry.contentWidth(for: width))
           }
@@ -796,14 +991,16 @@ struct SettingsPage<Content: View>: View {
 
   private func contentColumn(width: CGFloat) -> some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.xl) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.lg) {
         content()
+          .environment(
+            \.settingsGeometry,
+            SettingsPageGeometry(width: width))
         SettingsBuildFooter()
       }
       .frame(width: width, alignment: .leading)
       .runtimeAccessibilityIdentifier("settings.form-column")
       .padding(.leading, Tokens.V1.Size.pagePad)
-      .padding(.top, Tokens.V1.Space.md)
       .padding(.bottom, Tokens.V1.Space.lg)
       .frame(maxWidth: .infinity, alignment: .leading)
     }

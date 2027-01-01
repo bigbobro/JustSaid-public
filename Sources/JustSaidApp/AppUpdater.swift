@@ -137,7 +137,7 @@ final class AppUpdater: NSObject, SPUUpdaterDelegate {
   /// 忙碌时不开始检查:手动检查由 Sparkle 显示这条说明,后台定时检查静默跳过。
   func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
     let busy = busyState
-    guard busy.isBusy else { return }
+    guard busy.blocksCheck else { return }
     throw NSError(
       domain: "com.justsaid.app.updates", code: 1,
       userInfo: [NSLocalizedDescriptionKey: busy.checkBlockedMessage])

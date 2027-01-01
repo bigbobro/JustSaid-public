@@ -83,7 +83,7 @@ private struct RosterLine: Identifiable {
   let third: String
   let fourth: String
   var fourthColor = Tokens.V1.Color.ink2
-  var spelling: Bool?
+  var voiceWarning = false
   /// 窄时第二行，各段之间用「 · 」接；没有的不写。
   let summary: [(text: String, warns: Bool)]
 
@@ -92,7 +92,8 @@ private struct RosterLine: Identifiable {
     identifier = "roster.row.\(row.id)"
     (name, isMe, joined, aliases) = (row.name, row.isMe, row.joined, row.aliases)
     (third, fourth) = (row.client ?? "", row.voiceText)
-    fourthColor = row.voice.warns ? Tokens.V1.Color.warn : row.voice == .none ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink2
+    voiceWarning = row.voice.warns
+    fourthColor = voiceWarning ? Tokens.V1.Color.warn : row.voice == .none ? Tokens.V1.Color.quietInk : Tokens.V1.Color.ink2
     summary = [row.client.map { ($0, false) }, row.voiceSummary.map { ($0, row.voice.warns) }].compactMap { $0 }
   }
 
@@ -107,7 +108,7 @@ private struct RosterLine: Identifiable {
       identifier = "roster.project.\(row.tag.owner ?? "").\(row.tag.name)"
       third = row.tag.owner ?? ""
     }
-    if !row.isUsed { fourthColor = Tokens.V1.Color.ink3 }
+    if !row.isUsed { fourthColor = Tokens.V1.Color.quietInk }
     let owns = row.tag.isClient && !third.isEmpty ? "\(row.projects.count) 个项目" : third
     summary = [owns, fourth].filter { !$0.isEmpty }.map { ($0, false) }
   }
@@ -116,23 +117,12 @@ private struct RosterLine: Identifiable {
     let identity = [name.isEmpty ? "还没填你的名字" : name, isMe ? "我" : nil, joined].compactMap { $0 }
     var parts = identity + aliases
     if !summary.isEmpty { parts.append(summary.map(\.text).joined(separator: " · ")) }
-    if let spelling { parts.append(spelling ? "帮它写对开" : "帮它写对关") }
     return parts.joined(separator: "，")
-  }
-
-  var narrowSummary: [(text: String, warns: Bool)] {
-    spelling == true ? summary + [("帮它写对", false)] : summary
   }
 }
 
 extension RosterPageModel {
   fileprivate var lines: [RosterLine] { tab == .people ? rows.map(RosterLine.init) : tagRows.map(RosterLine.init) }
-
-  fileprivate func withSpelling(_ line: RosterLine) -> RosterLine {
-    var line = line
-    if phase == .ready, !line.name.isEmpty { line.spelling = spelling(for: line.id) }
-    return line
-  }
 
   fileprivate var openLine: RosterLine.ID? { tab == .people ? selectedID.map { .person($0) } : selectedTag.map { .tag($0) } }
 
@@ -180,7 +170,9 @@ private struct RosterListPage: View {
         VStack(alignment: .leading, spacing: 0) {
           firstRow(width: listWidth)
           notices
-          list(isWide: listWidth - 2 * Tokens.V1.Size.pagePad >= Tokens.V1.Size.rosterTableMinWidth)
+          let tableWidth = model.tab == .people
+            ? Tokens.V1.Size.rosterPeopleTableMinWidth : Tokens.V1.Size.rosterTableMinWidth
+          list(isWide: listWidth - 2 * Tokens.V1.Size.pagePad >= tableWidth)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .receiptCorner { PersonMergeNotice(model: model) }
@@ -318,7 +310,7 @@ private struct RosterListPage: View {
       V1EmptyState(inline: "正在读取…").padding(.horizontal, Tokens.V1.Size.pagePad).padding(.top, Tokens.V1.Space.xs)
         .runtimeAccessibilityIdentifier("roster.loading")
     } else if rows.isEmpty, model.query.isEmpty {
-      V1EmptyState(title: "还没有\(tab.noun)", message: "在首页或会议上填过的\(tab.noun)会出现在这里。")
+      V1EmptyState(title: "还没有\(tab.noun)")
         .padding(.horizontal, Tokens.V1.Size.pagePad).padding(.top, Tokens.V1.Space.xs)
         .runtimeAccessibilityIdentifier("roster.empty")
     } else if rows.isEmpty {
@@ -334,14 +326,13 @@ private struct RosterListPage: View {
             if isWide, !isEmpty { RosterTableHeader(tab: tab) }
             ForEach(rows) { row in
               RosterTableRow(
-                row: model.withSpelling(row), tab: tab, isWide: isWide, isSelected: row.id == model.openLine,
+                row: row, tab: tab, isWide: isWide, isSelected: row.id == model.openLine,
                 isAtCursor: showsCursor && listFocused && row.id == cursor, canEdit: model.canEdit,
                 onOpen: { open(row.id) }, onFillName: { if let me = model.rows.first(where: \.isMe) { model.beginRename(me) } })
               .id(row.id)
             }
             if isEmpty {
-              V1EmptyState(
-                title: "还没有认识的人", message: "开完会，在「发言人核对」里填昵称时，可以顺手加进来。名册空着也能照常开会。")
+              V1EmptyState(title: "还没有认识的人")
                 .padding(.top, Tokens.V1.Space.lg)
                 .runtimeAccessibilityIdentifier("roster.empty")
             }
@@ -399,17 +390,17 @@ private struct RosterNotice: ViewModifier {
   }
 }
 
-/// 五列一行，表头和每一行用同一份。
-private struct RosterColumns<Name: View, Aliases: View, Third: View, Fourth: View, Spelling: View>: View {
+/// 四列一行，表头和每一行用同一份。
+private struct RosterColumns<Name: View, Aliases: View, Third: View, Fourth: View>: View {
   let tab: RosterTab
   @ViewBuilder let name: () -> Name
   @ViewBuilder let aliases: () -> Aliases
   @ViewBuilder let third: () -> Third
   @ViewBuilder let fourth: () -> Fourth
-  @ViewBuilder let spelling: () -> Spelling
 
   var body: some View {
     RosterColumnsLayout(
+      people: tab == .people,
       third: tab == .clients ? Tokens.V1.Size.rosterColProjects : nil,
       fourth: tab == .people ? Tokens.V1.Size.rosterColVoice : Tokens.V1.Size.rosterColUsage
     ) {
@@ -417,21 +408,26 @@ private struct RosterColumns<Name: View, Aliases: View, Third: View, Fourth: Vie
       aliases()
       third()
       fourth()
-      spelling()
     }
     .padding(.horizontal, Tokens.V1.Space.sm)
   }
 }
 
-/// 末两列定宽，前三列平分；第三列也定宽时，省下的给名字。
+/// 声音和使用情况定宽。窄窗优先显示姓名和同名区分信息。
 private struct RosterColumnsLayout: Layout {
+  let people: Bool
   let third: CGFloat?
   let fourth: CGFloat
 
   private func widths(_ total: CGFloat) -> [CGFloat] {
-    let spelling = Tokens.V1.Size.rosterColProjects
-    let free = max(0, total - fourth - spelling - 4 * Tokens.V1.Space.md), share = free / 3, third = third ?? share
-    return [free - share - third, share, third, fourth, spelling]
+    let free = max(0, total - fourth - 3 * Tokens.V1.Space.md)
+    if let third {
+      let half = max(0, free - third) / 2
+      return [half, half, third, fourth]
+    }
+    let narrow = people && total + 2 * Tokens.V1.Space.sm < Tokens.V1.Size.rosterTableMinWidth
+    let share = narrow ? free / 4 : free / 3
+    return [free - 2 * share, share, share, fourth]
   }
 
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -461,13 +457,11 @@ private struct RosterTableHeader: View {
       Text(tab == .clients ? "项目" : "客户")
     } fourth: {
       Text(tab == .people ? "声音" : "用在")
-    } spelling: {
-      Text("帮它写对")
     }
-    .font(Tokens.V1.Text.micro.font)
-    .foregroundStyle(Tokens.V1.Color.ink3)
-    .frame(height: Tokens.V1.Size.control)
-    .overlay(alignment: .bottom) { RosterRule() }
+    .font(Tokens.V1.Text.meta.font.weight(.medium))
+    .foregroundStyle(Tokens.V1.Color.quietInk)
+    .frame(height: Tokens.V1.Size.chipsRowHeight)
+    .surfaceBackground(Tokens.V1.Color.fieldTint)
     .accessibilityHidden(true)
   }
 }
@@ -508,9 +502,13 @@ private struct RosterTableRow: View {
           .runtimeAccessibilityIdentifier("roster.fill-name")
       }
     }
-    .background(
-      isSelected ? Tokens.V1.Color.accentSoft : isHovering || isAtCursor ? Tokens.V1.Color.rowHover : .clear,
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+    .surfaceBackground(isSelected ? Tokens.V1.Color.fieldTint : isHovering || isAtCursor ? Tokens.V1.Color.rowHover : .clear)
+    .overlay(alignment: .leading) {
+      if isSelected {
+        Rectangle().fill(Tokens.V1.Color.accent).frame(width: Tokens.V1.Size.selectionEdge)
+          .allowsHitTesting(false)
+      }
+    }
     .overlay {
       if isAtCursor {
         RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
@@ -534,30 +532,50 @@ private struct RosterTableRow: View {
     } third: {
       secondary(row.third)
     } fourth: {
-      Text(row.fourth)
-        .font(Tokens.V1.Text.label.font.weight(.regular))
-        .foregroundStyle(row.fourthColor)
-        .lineLimit(1).truncationMode(.tail).help(row.fourth)
-    } spelling: {
-      Text(row.spelling.map { $0 ? "开" : "关" } ?? "")
-        .font(Tokens.V1.Text.label.font.weight(.regular))
-        .foregroundStyle(row.spelling == true ? Tokens.V1.Color.ink2 : Tokens.V1.Color.ink3)
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        if row.voiceWarning {
+          Image(systemName: "exclamationmark.circle").font(Tokens.V1.Text.micro.font)
+            .accessibilityHidden(true)
+        }
+        Text(row.fourth)
+          .font(Tokens.V1.Text.label.font.weight(row.voiceWarning ? .medium : .regular))
+          .lineLimit(1).truncationMode(.tail).help(row.fourth)
+      }
+      .foregroundStyle(row.fourthColor)
     }
   }
 
-  private var name: some View {
+  @ViewBuilder private var name: some View {
+    if let joined = row.joined {
+      let date = Text(joined).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.quietInk)
+        .lineLimit(1).truncationMode(.tail).help(joined)
+      ViewThatFits(in: .horizontal) {
+        HStack(spacing: Tokens.V1.Space.xs) {
+          identity
+          date
+        }
+        .fixedSize()
+        VStack(alignment: .leading, spacing: 0) {
+          identity
+          date
+        }
+      }
+    } else {
+      identity
+    }
+  }
+
+  private var identity: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
       if !row.name.isEmpty {
         Text(row.name)
-          .font(Tokens.V1.Text.body.font.weight(.medium)).foregroundStyle(Tokens.V1.Color.ink)
+          .font(Tokens.V1.Text.action.font.weight(isSelected ? .semibold : .medium))
+          .foregroundStyle(isSelected ? Tokens.V1.Color.accent : Tokens.V1.Color.readInk)
           .lineLimit(1).truncationMode(.tail).help(row.name)
       }
       if row.isMe { RecapTypeTag(label: "我") }
       if isUnnamed {
-        Text("还没填你的名字").font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink3).lineLimit(1)
-      }
-      if let joined = row.joined {
-        Text(joined).font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3).fixedSize()
+        Text("还没填你的名字").font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.quietInk).lineLimit(1)
       }
     }
   }
@@ -569,18 +587,22 @@ private struct RosterTableRow: View {
   }
 
   private var twoLines: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
         name.layoutPriority(1)
         if !row.aliases.isEmpty { secondary(row.aliases.joined(separator: "、")) }
       }
-      let summary = row.narrowSummary
+      let summary = row.summary
       if !summary.isEmpty {
         HStack(spacing: 0) {
           ForEach(summary.indices, id: \.self) { index in
             let part = summary[index], isLast = index == summary.count - 1
+            if part.warns {
+              Image(systemName: "exclamationmark.circle").accessibilityHidden(true)
+                .foregroundStyle(Tokens.V1.Color.warn).padding(.trailing, Tokens.V1.Space.s2xs)
+            }
             Text(isLast ? part.text : part.text + " · ")
-              .foregroundStyle(part.warns ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+              .foregroundStyle(part.warns ? Tokens.V1.Color.warn : Tokens.V1.Color.quietInk)
               .layoutPriority(isLast ? 1 : 0)
           }
         }
@@ -597,7 +619,7 @@ extension RosterRow {
   /// 表里「声音」一列。
   var voiceText: String {
     switch voice {
-    case .none: "没有"
+    case .none: isMe ? "未登记" : "没有"
     case .enrolled: isMe ? "已登记" : "记住了"
     case .paused: "已暂停"
     case .insufficient, .outdated: isMe ? "需要重新登记" : "需要重新记住"

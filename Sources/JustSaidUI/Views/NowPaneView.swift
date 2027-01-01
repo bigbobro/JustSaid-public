@@ -3,8 +3,10 @@ import SwiftUI
 
 /// 实时小结和历史共用外层滚动区。点名靠前，暂停时保留已经整理的内容。
 struct NowPaneView: View {
+  @Environment(\.nowSweep) private var sweep
   @Environment(\.liveReferenceNames) private var names
   @Environment(\.textScale) private var textScale
+  @Environment(\.liveColumns) private var columns
   @Environment(\.meetingClockUsesHours) private var usesHours
   let state: SummaryNowState
   var isSessionLive = true
@@ -14,7 +16,7 @@ struct NowPaneView: View {
   var onToggleReview: (() -> Void)? = nil
   var onReturnFromChart: (() -> Void)? = nil
   var currentSource: TimeInterval? = nil
-  /// 当前话题从哪一刻开始；取不到就不写。
+  /// 仅合并的占位段使用；分段标题另有自己的时码。
   var since: TimeInterval? = nil
   var initialStatus: SummaryEngineStatus? = nil
 
@@ -25,46 +27,33 @@ struct NowPaneView: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      ViewThatFits(in: .horizontal) {
-        HStack(spacing: Tokens.V1.Space.sm) {
-          summaryLabel
-          freshness
-          readingActions
-          Spacer(minLength: 0)
-        }
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-          HStack(spacing: Tokens.V1.Space.sm) { summaryLabel; readingActions; Spacer(minLength: 0) }
-          freshness
-        }
-      }
-      .frame(minHeight: Tokens.V1.Size.controlSm)
-      if let context = state.context {
-        Text(display(context.topicTitle))
-          .readingText(Tokens.V1.Text.hero, size: textScale.size(Tokens.V1.Text.hero.size))
-          .foregroundStyle(Tokens.V1.Color.ink)
-          .fixedSize(horizontal: false, vertical: true)
-          .padding(.top, Tokens.V1.Space.s2xs)
-        let start = since.map { "\(MeetingClock.label(seconds: $0, usesHours: usesHours)) 起" }
-        if isSessionLive, !isPaused, let speaker = context.speaker, !speaker.isEmpty {
+    VStack(alignment: .leading, spacing: columns.isCompact ? Tokens.V1.Space.xs : Tokens.V1.Space.sm) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        summaryHeader
+        if isSessionLive, !isPaused, let context = state.context,
+          let speaker = context.speaker, !speaker.isEmpty
+        {
           // 模型给的词有时自己带着「正在」，那就照它的说，不再套一层。
           let speaking = context.speakingAbout.map(display).map {
             $0.hasPrefix("正在") ? "\(display(speaker)) \($0)" : "\(display(speaker)) 正在就\($0)发言"
           } ?? "\(display(speaker)) 正在发言"
-          contextLine([start, speaking].compactMap { $0 }.joined(separator: " · "))
+          contextLine(speaking)
+            .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
             .runtimeAccessibilityIdentifier("cockpit.now.speaker")
-        } else if let start {
-          contextLine(start)
-            .runtimeAccessibilityIdentifier("cockpit.now.since")
         }
       }
       if !state.hasCurrentContent {
         emptyState
-      } else {
+          .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+      } else if !state.lines.isEmpty {
+        // 只改变原有第一行的层级，不重新选句。
         let lines = state.lines.filter(\.isCallout) + state.lines.filter { !$0.isCallout }
-        ForEach(lines) { line in
-          NowLineRow(line: line, fontSize: textScale.size(Tokens.V1.Text.stageBody.size))
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          ForEach(lines) { line in
+            NowLineRow(line: line, isLead: line.id == lines.first?.id, compact: columns.isCompact)
+          }
         }
+        .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
       }
     }
     // 进入回看时记住正文占用的空间。多出一行先利用上下留白，继续增长才移动列表。
@@ -76,22 +65,82 @@ struct NowPaneView: View {
         return
       }
       // 长段收为一句时不留整段空白，最多为下一行预留空间。
-      let oneLine = ceil(textScale.size(Tokens.V1.Text.stageBody.lineHeight)) + Tokens.V1.Space.xs
+      let oneLine = ceil(textScale.size(Tokens.V1.Text.stageBody.lineHeight)) + Tokens.V1.Space.s2xs
       if reviewStart.height > size.height + oneLine {
         self.reviewStart = CGSize(width: size.width, height: size.height + oneLine)
       }
     }
     .frame(minHeight: reviewStart?.height, alignment: .top)
-    .frame(minHeight: reviewStart.map { $0.height + 2 * (Tokens.V1.Space.lg - Tokens.V1.Space.xs) })
-    .padding(.vertical, reviewStart == nil ? Tokens.V1.Space.lg : Tokens.V1.Space.xs)
+    .frame(minHeight: reviewStart.map { $0.height + 2 * (columns.currentInset - Tokens.V1.Space.xs) })
+    .padding(.vertical, reviewStart == nil ? columns.currentInset : Tokens.V1.Space.xs)
     .frame(maxWidth: .infinity, alignment: .topLeading)
+    .padding(.horizontal, columns.summaryInset)
+    .frame(maxWidth: .infinity, alignment: .topLeading)
+    .background {
+      if isSessionLive, !isPaused, let sweep {
+        SummaryCallLight(sweep: sweep)
+      }
+    }
+    .background(Tokens.V1.Color.now)
     .accessibilityElement(children: .contain)
+  }
+
+  // 长话题、过期说明或多一个「返回整理」放不下时，整组动作移到下一行。
+  private var summaryHeader: some View {
+    ViewThatFits(in: .horizontal) {
+      HStack(alignment: .firstTextBaseline, spacing: 0) {
+        topic(wide: true).fixedSize()
+        Spacer(minLength: Tokens.V1.Space.lg)
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.lg) {
+          freshness
+          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.md + Tokens.V1.Space.s2xs) {
+            readingActions
+          }
+        }
+        .fixedSize()
+      }
+      .frame(minWidth: Tokens.V1.Size.readingMeasure)
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+        summaryTopic.fixedSize()
+        Spacer(minLength: 0)
+        freshness
+        readingActions
+      }
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        summaryTopic
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+          freshness
+          Spacer(minLength: 0)
+          readingActions
+        }
+      }
+    }
+    .frame(minHeight: Tokens.V1.Size.controlSm)
+  }
+
+  private var summaryTopic: some View { topic(wide: false) }
+
+  private func topic(wide: Bool) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: wide ? Tokens.V1.Space.md : Tokens.V1.Space.sm) {
+      summaryLabel
+      if let context = state.context {
+        Text(display(context.topicTitle))
+          .readingText(Tokens.V1.Text.label, size: textScale.size(Tokens.V1.Text.label.size))
+          .foregroundStyle(Tokens.V1.Color.nowInk)
+          .fixedSize(horizontal: false, vertical: true)
+        if let since {
+          contextLine("本段起点 \(MeetingClock.label(seconds: since, usesHours: usesHours))")
+            .fixedSize()
+            .runtimeAccessibilityIdentifier("cockpit.now.since")
+        }
+      }
+    }
   }
 
   private func contextLine(_ text: String) -> some View {
     Text(text)
       .font(Tokens.V1.Text.meta.font.monospacedDigit())
-      .foregroundStyle(Tokens.V1.Color.ink3)
+      .foregroundStyle(Tokens.V1.Color.nowQuiet)
       .fixedSize(horizontal: false, vertical: true)
   }
 
@@ -104,8 +153,8 @@ struct NowPaneView: View {
 
   private var summaryLabel: some View {
     Text("实时小结")
-      .font(Tokens.V1.Text.strong.font)
-      .foregroundStyle(isPaused || !isSessionLive ? Tokens.V1.Color.ink3 : Tokens.V1.Color.accent)
+      .font(Tokens.V1.Text.meta.font)
+      .foregroundStyle(Tokens.V1.Color.nowQuiet)
       .fixedSize()
     .accessibilityElement(children: .combine)
     .accessibilityLabel(
@@ -117,17 +166,17 @@ struct NowPaneView: View {
   private var freshness: some View {
     // 临时话题与实时小结内容重合时没有单独的分段标题，仍要交代服务状态。
     if let status = initialStatus, status.isDegraded {
-      EngineStatusChip(status: status, through: nil)
+      EngineStatusChip(status: status, onCurrent: true)
     } else if showsFreshness {
       let indicator = FreshnessIndicator(coveredUntilLabel: coverageLabel, updatedAt: state.updatedAt)
-        .fixedSize()
+        .fixedSize(horizontal: false, vertical: true)
       if case .idle = initialStatus {
         indicator.runtimeAccessibilityIdentifier("dashboard.engine-chip.idle")
       } else {
         indicator
       }
     } else if let status = initialStatus, case .idle = status, state.hasCurrentContent, !isPaused {
-      EngineStatusChip(status: status, through: nil)
+      EngineStatusChip(status: status, onCurrent: true)
     }
   }
 
@@ -160,7 +209,7 @@ struct NowPaneView: View {
         Text(title)
       }
       .font(Tokens.V1.Text.meta.font.weight(.medium))
-      .foregroundStyle(Tokens.V1.Color.accent)
+      .foregroundStyle(Tokens.V1.Color.nowLink)
       .frame(minHeight: Tokens.V1.Size.controlSm)
       .contentShape(Rectangle())
       .fixedSize()
@@ -173,17 +222,14 @@ struct NowPaneView: View {
     if isSessionLive {
       Text("正在听…")
         .readingText(size: textScale.size(Tokens.V1.Text.body.size))
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .foregroundStyle(Tokens.V1.Color.nowQuiet)
         .opacity(isPaused ? 0 : 1)
         .accessibilityHidden(isPaused)
         .runtimeAccessibilityIdentifier("cockpit.now.listening")
     } else {
       Text("未在录制")
         .font(Tokens.V1.Text.heading.font)
-        .foregroundStyle(Tokens.V1.Color.ink2)
-      Text("开始后，话题与要点会实时整理在这里")
-        .readingText(size: textScale.size(Tokens.V1.Text.body.size))
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .foregroundStyle(Tokens.V1.Color.nowInk)
         .runtimeAccessibilityIdentifier("dashboard.organizer.empty-copy")
     }
   }
@@ -191,32 +237,31 @@ struct NowPaneView: View {
 
 private struct NowLineRow: View {
   @Environment(\.liveReferenceNames) private var names
+  @Environment(\.textScale) private var textScale
   let line: SummaryNowLine
-  let fontSize: CGFloat
+  let isLead: Bool
+  let compact: Bool
 
-  private var isCallout: Bool { line.isCallout }
+  private var style: Tokens.V1.TextStyle {
+    guard isLead else { return Tokens.V1.Text.stageBody }
+    if line.isCallout { return Tokens.V1.Text.now }
+    return compact ? Tokens.V1.Text.topic : Tokens.V1.Text.hero
+  }
+
+  private var content: AttributedString {
+    var text = line.text.renderingSpeakers(names).attributedString(calloutForeground: Tokens.V1.Color.nowLink)
+    // 纸面上的点名软底在深色实时区会冲淡文字；保留片段的字重和颜色。
+    text.backgroundColor = nil as Color?
+    return text
+  }
 
   var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-      // 点名片段的字也用 `color-call`，不再是琥珀（ui-polish A-09）。
-      Text(line.text.renderingSpeakers(names).attributedString(calloutForeground: Tokens.V1.Color.call))
-        .readingText(Tokens.V1.Text.stageBody, size: fontSize)
-        .foregroundStyle(Tokens.V1.Color.content)
-        .fixedSize(horizontal: false, vertical: true)
-      if isCallout {
-        Spacer(minLength: 0)
-      }
-    }
-    .padding(.horizontal, isCallout ? Tokens.V1.Space.sm : 0)
-    .padding(.vertical, isCallout ? Tokens.V1.Space.xs : 0)
-    .background {
-      if isCallout {
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md).fill(Tokens.V1.Color.callSoft)
-      }
-    }
-    .runtimeAccessibilityIdentifier(
-      isCallout ? "dashboard.current.callout-row" : "dashboard.current.line"
-    )
+    Text(content)
+      .readingText(style, size: textScale.size(style.size))
+      .foregroundStyle(Tokens.V1.Color.nowInk)
+      .fixedSize(horizontal: false, vertical: true)
+      .runtimeAccessibilityIdentifier(
+        line.isCallout ? "dashboard.current.callout-row" : "dashboard.current.line")
   }
 }
 
@@ -273,17 +318,17 @@ private struct FreshnessIndicator: View {
       let lag = max(0, Int(context.date.timeIntervalSince(updatedAt)))
       Text(label(lag: lag))
         .font(Tokens.V1.Text.meta.font.monospacedDigit())
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .foregroundStyle(Tokens.V1.Color.nowQuiet)
     }
   }
 
-  /// 只有「更新较慢」这几个字用警示色，整理到哪仍是灰字。
+  /// 只有「更新较慢」这几个字用警示色，整理到哪仍用普通副色。
   private func label(lag: Int) -> AttributedString {
     var text = AttributedString(
       SummaryFreshness.label(
         coveredUntil: coveredUntilLabel, lag: lag, allowsStaleAlert: allowsStaleAlert))
     if let slow = text.range(of: SummaryFreshness.staleText) {
-      text[slow].foregroundColor = Tokens.V1.Color.warn
+      text[slow].foregroundColor = Tokens.V1.Color.wingWarning
     }
     return text
   }

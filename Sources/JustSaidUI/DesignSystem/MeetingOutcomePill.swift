@@ -7,7 +7,7 @@ import SwiftUI
 /// 三列是过程,结论只有一个,所以收敛成这一个词;细节留给悬停与点开的浮层。
 /// 2026-12-09 起(capture-source-exit 票 04)录音缺口不再进结论:缺口只是历史状态,不用谁去处理,
 /// 由会名旁的标签说明;这里只说精转和纪要。
-/// 只写字,不画底和图标;颜色只给要你处理的状态。已经有正式纪要的写「已有纪要」。
+/// 状态旁的图标不单用颜色传达信息。还没开始处理时只显示文字。
 public struct MeetingOutcomePill: View {
   public enum Outcome {
     case processing(String)
@@ -28,6 +28,15 @@ public struct MeetingOutcomePill: View {
     var foreground: Color {
       if case .attention = self { return Tokens.V1.Color.warn }
       return Tokens.V1.Color.ink3
+    }
+
+    var symbol: String? {
+      switch self {
+      case .processing: "clock.arrow.circlepath"
+      case .attention: "exclamationmark.circle"
+      case .done: "checkmark"
+      case .pending: nil
+      }
     }
 
     var isDone: Bool {
@@ -56,10 +65,16 @@ public struct MeetingOutcomePill: View {
   }
 
   public var body: some View {
-    Text(outcome.text)
-      .font(Tokens.V1.Text.meta.font)
-      .lineLimit(1)
-      .foregroundStyle(outcome.foreground)
-      .runtimeAccessibilityIdentifier("meeting.outcome.\(outcome.text)")
+    HStack(spacing: Tokens.V1.Space.s2xs) {
+      if let symbol = outcome.symbol {
+        Image(systemName: symbol)
+          .frame(width: Tokens.V1.Size.statusIcon)
+          .accessibilityHidden(true)
+      }
+      Text(outcome.text).lineLimit(1)
+    }
+    .font(Tokens.V1.Text.meta.font)
+    .foregroundStyle(outcome.foreground)
+    .runtimeAccessibilityIdentifier("meeting.outcome.\(outcome.text)")
   }
 }

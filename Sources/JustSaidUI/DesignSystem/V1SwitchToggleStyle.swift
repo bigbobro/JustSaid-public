@@ -45,12 +45,8 @@ public struct V1SwitchToggleStyle: ToggleStyle {
                   Circle().strokeBorder(Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth)
                 }
               }
-              .frame(width: Tokens.V1.Space.md, height: Tokens.V1.Space.md)
-              .shadow(
-                color: Tokens.V1.Shadow.control.color, radius: Tokens.V1.Shadow.control.radius,
-                y: Tokens.V1.Shadow.control.y
-              )
-              .padding(.horizontal, Tokens.V1.Space.s3xs + Tokens.V1.Size.controlRuleWidth)
+              .frame(width: Tokens.V1.Size.switchKnob, height: Tokens.V1.Size.switchKnob)
+              .padding(.horizontal, Tokens.V1.Space.s2xs)
           }
           .animation(feedback, value: configuration.isOn)
           .overlay {

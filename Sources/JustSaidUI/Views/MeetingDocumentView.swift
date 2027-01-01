@@ -432,14 +432,14 @@ struct MarkdownLineView: View {
         .overlay(alignment: .leading) {
           Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.meetingEvidenceBarWidth)
         }
-        .padding(.vertical, Tokens.V1.Space.s3xs)
+        .padding(.vertical, Tokens.V1.Space.s2xs)
     } else if trimmed.hasPrefix("|") {
       // 不成表的竖线行按原文折行，不横向滚；成表的由 `MarkdownTableView` 画。
       Text(trimmed)
         .font(.system(size: Tokens.V1.Text.action.size * scale, design: .monospaced))
         .foregroundStyle(Tokens.V1.Color.ink2)
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.vertical, Tokens.V1.Space.s3xs)
+        .padding(.vertical, Tokens.V1.Space.s2xs)
     } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
       // 会议包每级缩进两格。手改稿的制表符也算一级，避免过长的行首空白把正文推出窗口。
       let indent = line.prefix(while: { $0 == " " || $0 == "\t" }).reduce(0) { $0 + ($1 == "\t" ? 2 : 1) }
@@ -453,7 +453,7 @@ struct MarkdownLineView: View {
       .padding(.leading, CGFloat(min((indent + 1) / 2, 4)) * Tokens.V1.Space.md)
       .padding(.vertical, Tokens.V1.Space.s2xs)
     } else {
-      paragraph(trimmed).padding(.vertical, Tokens.V1.Space.s3xs)
+      paragraph(trimmed).padding(.vertical, Tokens.V1.Space.s2xs)
     }
   }
 
@@ -470,7 +470,7 @@ struct MarkdownLineView: View {
       .foregroundStyle(Tokens.V1.Color.ink)
       .fixedSize(horizontal: false, vertical: true)
       .padding(.top, top)
-      .padding(.bottom, Tokens.V1.Space.s3xs)
+      .padding(.bottom, Tokens.V1.Space.s2xs)
   }
 
   /// 行内 `**强调**` / `` `代码` `` 交给系统解析；解析不了就原样显示，不吞内容。

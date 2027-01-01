@@ -18,7 +18,7 @@
     },
     {
       "path": "CHANGELOG.md",
-      "sha256": "274d47d379bb168e20b73cbc182628687881c7ccce3283985f83bd711468f1e9"
+      "sha256": "16ff05c0622a94aca0b8770496a0194c3fa5cb61d2c89a7323d743052940beaf"
     },
     {
       "path": "LICENSE",
@@ -34,11 +34,11 @@
     },
     {
       "path": "README.en.md",
-      "sha256": "a15520b1d390a5752c8505c7d37f75d627f3632438becf20d6cf2812defb5fa1"
+      "sha256": "ca7f31f2f613ad4eec69c06108a38810b35d04ab59400f15051349879a7deaa8"
     },
     {
       "path": "README.md",
-      "sha256": "ecc29579fdebba1a7f999b4b4fbb90f80284942df2b9689fc8b23009eca2213a"
+      "sha256": "0dafed9fa179497f10ad6f50c22f46a7003ace94b2d631affa3579af73e7586a"
     },
     {
       "path": "Scripts/ci/pr-hygiene.sh",
@@ -62,7 +62,7 @@
     },
     {
       "path": "Scripts/verify-concurrency-policy.py",
-      "sha256": "40f14e57f87bec1fbcc0577da361cb79be54db3b961e83bc784058ec876c4bff"
+      "sha256": "449bf0f5cfe076cd958951a0e6977b91de82b4ea66cfd58b7f355a2c4486ae1b"
     },
     {
       "path": "Scripts/verify-public-tree.py",
@@ -110,7 +110,7 @@
     },
     {
       "path": "Sources/JustSaidApp/AppUpdater.swift",
-      "sha256": "41399bc06345edac2f076bb42923fde31e118e2646b287db24804a4d1f81bcb3"
+      "sha256": "7dcdfa40415febb8af791e644eff26d0da9319648675da7b111564bfaf5f5174"
     },
     {
       "path": "Sources/JustSaidApp/JustSaidApp.swift",
@@ -118,7 +118,7 @@
     },
     {
       "path": "Sources/JustSaidCLI/Arguments.swift",
-      "sha256": "78f240650c3be49b61a2631d38a57d04cb84f0ee983090344d42a038000b71bf"
+      "sha256": "8b8325ff3f9ea657e495142262336278425c2ffdb5218f2bd9a888cbc6065f7d"
     },
     {
       "path": "Sources/JustSaidCLI/ContentKind.swift",
@@ -134,7 +134,7 @@
     },
     {
       "path": "Sources/JustSaidCLI/GetCommand.swift",
-      "sha256": "14743935d57457b43908af4ee8ce01fd3b447e614addcac991e4059e589db3a6"
+      "sha256": "aa1d2f04f297c7743e50932b4eb0d57e7d188ccf375a5f8ce62a90b40aa12425"
     },
     {
       "path": "Sources/JustSaidCLI/JustSaidCommand.swift",
@@ -186,7 +186,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Audio/LiveEchoCancellationStage.swift",
-      "sha256": "b417ae1011f71e1f40434233645d0207ccd420ff75f1d32575264e9686f73d4d"
+      "sha256": "ae89749a8289cb1fec18a2d50afb57b1121abd890f3aefcdec13efd9b0429ad6"
     },
     {
       "path": "Sources/JustSaidCore/Audio/MicrophoneCapture.swift",
@@ -194,11 +194,11 @@
     },
     {
       "path": "Sources/JustSaidCore/Audio/RecordingSaveFailure.swift",
-      "sha256": "231048324dea4b1760d26d2c3c9fe1694b39b32cd27781bc3e8674b7421506cc"
+      "sha256": "c32dcae5e45e90e903ded20a8691f92d25668fe29963fa0f72d52a8b9ac41304"
     },
     {
       "path": "Sources/JustSaidCore/Audio/RecordingSession.swift",
-      "sha256": "d73c8cf12a3080b8349e8974927ab58ff4923ac863c9020c16e0b233c584995c"
+      "sha256": "15eb1c7733288c4797a4ad12cf13765b0b543d718bf880edfcd52056ad44e640"
     },
     {
       "path": "Sources/JustSaidCore/Audio/RecordingSessionConfiguration.swift",
@@ -298,7 +298,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Diagnostics/PostMeetingFailureAdvice.swift",
-      "sha256": "91f7fe9fcf5664cf39c1052e4fcd492e09cc33d0c9c6d77b919c66a07544772e"
+      "sha256": "f6282bb5d85a95a7b302110a4f4bbbf1dbd5d47a9af7f886181b38dffcc830b5"
     },
     {
       "path": "Sources/JustSaidCore/Diagnostics/ProcessMemorySampler.swift",
@@ -374,15 +374,19 @@
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAAnswerParser.swift",
-      "sha256": "8f075d38efad5b8726ee3179fd57e3bf5ad41850e05f44e4e7dd7284cea24c36"
+      "sha256": "2aa95be087a60e496c2b1da6b7016cb77fc707f350d4abaf268ce4f3ad27a7e5"
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAContext.swift",
-      "sha256": "7bcbdf94caa44a6bb803a9363839b12e17263c7da620c0de90036e286cc6269d"
+      "sha256": "c7ee333fe694478f4b436e95cf52354210e3e4d49064f65e75183fa2bd39f6b9"
+    },
+    {
+      "path": "Sources/JustSaidCore/MeetingQA/MeetingQAImages.swift",
+      "sha256": "1273e4c9206f2c0f2d597012b98eb2c4f26278cd90172c60904ec7bb2bee9fdc"
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAModels.swift",
-      "sha256": "2c68d3c177c0e8e291b9e0b1c969c26d4e315b87437c484386ded93bc2a6742e"
+      "sha256": "1f3a2fcf3caf4b6cddfafbbac1336dd12ebe34b5c9aced19af434683972004c6"
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAPrompt.swift",
@@ -390,7 +394,7 @@
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQAService.swift",
-      "sha256": "40e93ad45f4097064ee3b01ed604fa63c7587a22dc5edf2863a2ae990e7c2464"
+      "sha256": "7d84f767c1ca27aa44e6edb008973dd752c81c7242611a70b070c9d52ce9eae9"
     },
     {
       "path": "Sources/JustSaidCore/MeetingQA/MeetingQASettings.swift",
@@ -437,8 +441,16 @@
       "sha256": "ccbaa636d36532c00e57fda89f4a2c0d0accacbb58b2e8669d72c14bcfb527bc"
     },
     {
+      "path": "Sources/JustSaidCore/Notes/NoteImage.swift",
+      "sha256": "c9ffda45cd8d2644c866c9a091f807ee92c32d7aa65c4f6e25608d609bf5b754"
+    },
+    {
+      "path": "Sources/JustSaidCore/Notes/NoteSummaries.swift",
+      "sha256": "7dfff2c1f73283c3777b7337257aac5f7c8ed07ad70bd44063c00b32b03e2a6c"
+    },
+    {
       "path": "Sources/JustSaidCore/Notes/NotesWriter.swift",
-      "sha256": "58d91bba9e277d8c53b6025af5491d0c1b83a36fb48bdeaa92273fa095f6fc89"
+      "sha256": "58745c7d9ceb5e8720509c8325cc5df67005bd5d3dd8f2b4b879e374a7111725"
     },
     {
       "path": "Sources/JustSaidCore/Notes/SavedNote.swift",
@@ -453,8 +465,16 @@
       "sha256": "67fdfc577812b543e3dc2806c4fcd5350eec2b4131228bc7882ba520f7452fc3"
     },
     {
+      "path": "Sources/JustSaidCore/Persistence/CloudConfirmation.swift",
+      "sha256": "e6c6412b18c09a8b7945938ea36ea33610b10a4a21fcab4b7b89e7e30bb992ad"
+    },
+    {
       "path": "Sources/JustSaidCore/Persistence/CompletenessScanner.swift",
       "sha256": "aefeec334357ef81b8e548c30f8ba68cbc617e76d7043adb8e7b05463c5580a5"
+    },
+    {
+      "path": "Sources/JustSaidCore/Persistence/ConfinedFile.swift",
+      "sha256": "139d731fa020e68d03e98ae4291742bf1bcc55698f594c60d6bcc2f9f056e481"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/DictionaryEntry.swift",
@@ -466,7 +486,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Persistence/ExclusionPolicy.swift",
-      "sha256": "8a84928d597c4860535f417712bfd0764361b4e573a7352dfbca2bdaef57ecdb"
+      "sha256": "8c00f43af9ded62af60ef62720da4037349f8fa7f194904849240f1692b97dbb"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/ExternalRecordingImport.swift",
@@ -478,7 +498,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Persistence/LocalSpeakerNames.swift",
-      "sha256": "ff641df0bd40a9f4d9afa9e036c12c258468ecce04acc91538e0174481620d1d"
+      "sha256": "d345fee162868249cde237ebae265ac2eddcbdacf8dd1a7d876b8f68fdee0eb5"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/MP4ContainerDuration.swift",
@@ -494,19 +514,19 @@
     },
     {
       "path": "Sources/JustSaidCore/Persistence/MeetingMetadata.swift",
-      "sha256": "52c5eecdf5cbfe6fcedf2e4cdd61941dede3d23a0c424886b20868639e387d9e"
+      "sha256": "4858aaf85dea9da4322be62178788914c1115d7ae516778b7ec4abbba7fe3c75"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/MeetingReading.swift",
-      "sha256": "f6833e795a4afb845f73582f529d8bb486fd0dd8fac2b6096b5fb367b9295e2d"
+      "sha256": "99a71c28c759641523595aa1a248afe5d6083767afd3cdfb58b690eec02c7c0a"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/MeetingSearch.swift",
-      "sha256": "6aef7e9560f26c56164925d540c1b0764a7a3ccd51c48968db5890666e4d9abe"
+      "sha256": "7545e0088b2c7be832e330518926d040e26bee32a26adcf9acd2850ce93aca58"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/MeetingStore.swift",
-      "sha256": "10f26a7a52a68a4f46f9883ebb7d20f3d61fbb8bccbd560588b393a3424d7a77"
+      "sha256": "856f63622d483d2c2ebb7dc6984b49c012fbe469df5f5dc1bb112c4bbe83a0f5"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/MeetingTagNames.swift",
@@ -514,7 +534,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Persistence/MeetingTagRenamer.swift",
-      "sha256": "a090afc91b22dc2221a13c1643d7aef2c2339b17dff789e81a367086d2c4f6cd"
+      "sha256": "3187dbebb22badb3b4cd60c4491c6a555ef9779f244c7acafe698c6458300603"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/MeetingTagRequests.swift",
@@ -526,15 +546,19 @@
     },
     {
       "path": "Sources/JustSaidCore/Persistence/MinutesInputFingerprint.swift",
-      "sha256": "7906759fe56355d701616d7585478f5eebb13bf58862c83498cde86cdca58bdd"
+      "sha256": "c00a32e4b9e8bcd938d67ed81b8c290ef1cfe4a9471184f1f44ed72e731b2a23"
+    },
+    {
+      "path": "Sources/JustSaidCore/Persistence/ModelAttribution.swift",
+      "sha256": "51c21a9245b93ad0cd17278a8f662eb77ecc32dfcae9c13d7f94abf901ea07e8"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/OutboundNames.swift",
-      "sha256": "106a107d4326ac53f2e1a7f490841078b2caaf245b1977bc2e8884caea84bf1a"
+      "sha256": "8412a95db83283de191207a5ea7e8acea5b63d538ea72b9fe7754cb5537d7f37"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/Roster.swift",
-      "sha256": "3be93610a5de800a53b3976cc2b42ee8bd1c26497493e1fb1ab450027159cfe8"
+      "sha256": "4314c2ba7da149de283f3bc8190cb4768d8ff2f78b8fbcafd2bfdc2e1765365b"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/RosterEdits.swift",
@@ -542,11 +566,11 @@
     },
     {
       "path": "Sources/JustSaidCore/Persistence/RosterImport.swift",
-      "sha256": "bae6093b1e79da8676da61df0e0bfc03ec187d5a7a0d9f8192341f7d365e4c7a"
+      "sha256": "7bbf296270db1fa3d6aa679688e1f8ccde7dfa2ade49a461cbe21b76b09bd4a8"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/RosterMerge.swift",
-      "sha256": "5527c1acb6a96c39d43899c54041b5b1e9c42679c2ed18f25dfc4a25c6aa6ee6"
+      "sha256": "8e4cab44a1ed71a2669f7660f305f9c52c9dd3e7fc28d3699e75c98b3ca872ff"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/RosterPicks.swift",
@@ -554,15 +578,19 @@
     },
     {
       "path": "Sources/JustSaidCore/Persistence/RosterTags.swift",
-      "sha256": "8acbf1f1df6f7a6c49048a093796c53f6e0e1241480846db960c9ab4d53505e3"
+      "sha256": "79c797b24b3fa11afd7385958f63e174cac4010666b1e3382a082a47d1ad508e"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/RosterTerms.swift",
-      "sha256": "a4699e5a135240ec096c71441ba3f3b4aa7a8b5324b2cd380387ccc959842e88"
+      "sha256": "494ff8cb480b577c4896adf903a37aeb23e46b6d2d536bc35f8b343ca27fb104"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/SleepPauseNotes.swift",
       "sha256": "c81966dfa27c1dcbf0f3f540ae11754f125c24005df28fcd8f04c71da5ef6048"
+    },
+    {
+      "path": "Sources/JustSaidCore/Persistence/SpeakerSpans.swift",
+      "sha256": "ca8db01951e90d3de7f46eb77c5a65e9912c3d16fa92b9e41988a214ae6bb148"
     },
     {
       "path": "Sources/JustSaidCore/Persistence/StructuredArtifactCodec.swift",
@@ -590,7 +618,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Persistence/TranscriptSpeakerNaming.swift",
-      "sha256": "d34700d6ee9caa566712b71f7095eb28f913fa92bd3cd3eb7501e16a0382ab92"
+      "sha256": "683cfba2e4d4bded3b01dc0dffce6741e077a73fda1cffe12832091bde2c54b6"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/ActionItemsRenderer.swift",
@@ -606,7 +634,7 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/LibrarySearchScanner.swift",
-      "sha256": "845b45d399aa53c0b60c9179200a15bcb0c93545c446d28c6fa8e402aff20c7f"
+      "sha256": "4b2c5bc77e85af91d4a7ce534137b791bffd1cbe7162c520a3007485ebfef5f6"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/LiveTranscriptRoute.swift",
@@ -614,11 +642,11 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/LocalOfflineRecording.swift",
-      "sha256": "f072264edf741517ef8048533931a30476578b3928f8d57eae8ecb011b3a6d0b"
+      "sha256": "314ab25725315126843358d5e46bdd5f0908fa8862586aacf3a79b58ecd1102d"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/LocalOfflineRoute.swift",
-      "sha256": "1399c2a8a980557ec0ed4351b7c24986830ed1a2c51707c2bee7020ed74ce718"
+      "sha256": "6ce674bd31f3926cd823e6d92ffc6db8697ad01acaf33455d976cfc9321669a7"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/LocalTranscriptInputs.swift",
@@ -638,7 +666,7 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/MeetingPackageExporter.swift",
-      "sha256": "b23cc64eb643860b84e434fc557f569629a0473f81df2163f3ee6f2a46f92505"
+      "sha256": "8ae42180ad5722c795f1d6cc99cb97a56f7c7c30904dfdbe9267449ec577e09c"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/MeetingRecap+OutputActions.swift",
@@ -650,7 +678,7 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/OriginalQuote.swift",
-      "sha256": "47e47f0560143c7544f8162cf47fa61279d1a58f75fe8f9699b1f1e9bd70db38"
+      "sha256": "d9169231ab33b206cef51b30edf40cf2d60393ea3638c2837e892563af38ed16"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/PartialMinutesRenderer.swift",
@@ -678,11 +706,15 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/PostMeetingPipeline.swift",
-      "sha256": "85b02479bf8e3731ffd2502af2aac7c217b1670f47c851c501262353191beb62"
+      "sha256": "8628bd0510351761bcc58e665584be9f77af8548d1840c4a6419a7a4cab92c13"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/PostMeetingProgress.swift",
       "sha256": "1aadc2918a5029f93477bbfcff27355b3cd8b6b11e9e3e2e4cfb98e344f6fd56"
+    },
+    {
+      "path": "Sources/JustSaidCore/PostMeeting/PostMeetingRunClaim.swift",
+      "sha256": "9896da6f55e5360e5adb81befc8455e898efbcaa2f9c6589dd29323a6b5f1d75"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/PostMeetingStereoAudioComposer.swift",
@@ -694,7 +726,7 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/PostMeetingTaskCoordinator.swift",
-      "sha256": "171daf61d92c2ca029dab3f027f944cd1e8944a01e61facdf70ca1da240c3786"
+      "sha256": "82f5a46c68bb58100accc9fc02d34cc6ecaf6f3ea6809f7a050202eb5c6d4b11"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/RemoteAudioExpiryCheckSchedule.swift",
@@ -702,7 +734,7 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/RemoteObjectCleanupService.swift",
-      "sha256": "0c45d4e84c352cd5cbdbb0c88648d0019543709fb64a8a3bbee499f96f40f584"
+      "sha256": "013d5537684c02fc6ed51d9cbb6bca73a77454882410ffa0e39b676d6430f40d"
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/SpeakerSuggestionsSidecar.swift",
@@ -710,7 +742,7 @@
     },
     {
       "path": "Sources/JustSaidCore/PostMeeting/TranscriptPublisher.swift",
-      "sha256": "ff944bf35ad9df194e724fd54f0a615982a98e981bad4e4c630828b0ec3f2160"
+      "sha256": "cbfcefacbe69e48279ca6ffc8d1e4cebd9bb53a63eccb3f7e179f70d67671b41"
     },
     {
       "path": "Sources/JustSaidCore/Providers/AnthropicMessagesLLMClient.swift",
@@ -753,6 +785,10 @@
       "sha256": "b90dc0666756966f42fb84d458d4b8534def0f4b2f97b82482fc300d81c9ba03"
     },
     {
+      "path": "Sources/JustSaidCore/Providers/NoteVision.swift",
+      "sha256": "e7576ba846fbdbeecbc7bd48b1e67ec4f30242d3a512e6c9ccdc2af2fe6b6d7f"
+    },
+    {
       "path": "Sources/JustSaidCore/Providers/OpenAICompatibleLLMClient.swift",
       "sha256": "787f5756d0452ba394ab9fb848698c378e28dac5fa9aeddd7f151dd990d31144"
     },
@@ -762,11 +798,11 @@
     },
     {
       "path": "Sources/JustSaidCore/Providers/OutboundNameGuard.swift",
-      "sha256": "7f902f01f23b28535d80086e5738003d995da66996a11b546a5df94002b65e92"
+      "sha256": "d60d039c3688adf2780575d4147f0b0a3264c4fca67d252f48a0bda52acd6531"
     },
     {
       "path": "Sources/JustSaidCore/Providers/ProviderContracts.swift",
-      "sha256": "e393beb5822e50b8a1db993d4ec9da797a946b71dbbd09996ce4a45cddfefeae"
+      "sha256": "acb006aa960ef1d9997ffcac0d9b8320c851a1ad943b8dea74ac927f2b1766ec"
     },
     {
       "path": "Sources/JustSaidCore/Providers/ProviderRegistry.swift",
@@ -782,7 +818,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Providers/VolcengineBatchTranscriptionProvider.swift",
-      "sha256": "3776ed083982baeb862d153b8cd2170fa3aaf90aa04494c19b569dd68e2fdb7e"
+      "sha256": "43419e0b63ea7193e6cc3471a766b606d0bd3ae746debf4e29ee0cb3d5d8c003"
     },
     {
       "path": "Sources/JustSaidCore/Security/KeychainStore.swift",
@@ -814,7 +850,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Settings/ProviderSettingsStore.swift",
-      "sha256": "df54b003b1e35f650f69495c8303117ad7fe272906f3079c351f83df55bf1503"
+      "sha256": "07b471b9a4b75cdad86afa3c7fc6b7de3a4d01a7c80dc7a7aff2fb991f04a113"
     },
     {
       "path": "Sources/JustSaidCore/Summary/LiveDiagramProposal.swift",
@@ -822,7 +858,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Summary/LiveSummaryFeed.swift",
-      "sha256": "061c606e070b48f2c0dfd63a37216cb674fe2811bfb814e3de85bebb393337ab"
+      "sha256": "53c0fb25c4883f87bdfbfa3647c6a4a9fd5b03fa613a8fd4ffcf5d7958f1538c"
     },
     {
       "path": "Sources/JustSaidCore/Summary/SummaryBlocks.swift",
@@ -838,7 +874,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Summary/SummaryFailurePolicy.swift",
-      "sha256": "b2ac5b89d7d8fa7d21de11760119f34aa5d28735346a4f5a613b9dadac1dc9ae"
+      "sha256": "c1700b4bbf921f688dc8ec30258143259f2a77c49d2eda12ed98f56e29a742d4"
     },
     {
       "path": "Sources/JustSaidCore/Summary/SummaryMarkdownRenderer.swift",
@@ -846,7 +882,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Summary/SummarySpeakerReferences.swift",
-      "sha256": "0265ea7deb74d4ed190e654f26d0f3085bf39abd9599883c99eef9a6c9dc55bb"
+      "sha256": "1f9412701863f23fc89f9bac61b738d952e275323a1d3e51d93c57acfc98c234"
     },
     {
       "path": "Sources/JustSaidCore/Summary/SummaryVisualizationWire.swift",
@@ -894,7 +930,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Transcription/AudioPCMBufferUtilities.swift",
-      "sha256": "177569103f1ca19e513f8db95edeeb8db6128deabf227f52daad99e65b6920ab"
+      "sha256": "d046adb75095398ce455aac46f181a7bc5014fc284871d0aec2cf17eac8f611d"
     },
     {
       "path": "Sources/JustSaidCore/Transcription/Backchannel.swift",
@@ -910,7 +946,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Transcription/ImportAudioReader.swift",
-      "sha256": "a9a9b694b9805d063c535a4696f6b0c6aeb459eb9075b3769bb3634606b12a4d"
+      "sha256": "a7c3053c36933ce9433be91b48096e3aa6cda1c29769f005c7063241762f0b2f"
     },
     {
       "path": "Sources/JustSaidCore/Transcription/LiveDecodeObservation.swift",
@@ -926,7 +962,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Transcription/LiveTranscriptWriter.swift",
-      "sha256": "9c9f8dc0195a36e1a47dbca5e832cae407dfe64e30bb9faebeee1e270fdc054e"
+      "sha256": "41bc8105c320d752b1a397e523e9ea48bdb000e132bd38bde9153c908fb5b496"
     },
     {
       "path": "Sources/JustSaidCore/Transcription/LocalOfflineTimeline.swift",
@@ -942,7 +978,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Transcription/LocalOfflineTranscriptionPipeline.swift",
-      "sha256": "5dddcf15d743e37cee122b4f8731e6e55255186dfed411b18d46adb4bfad72ae"
+      "sha256": "ae23c2b736ead3dc680056562d093d3df379cd2269249a1c5cdc424e4aed2045"
     },
     {
       "path": "Sources/JustSaidCore/Transcription/OfflineSpeechCut.swift",
@@ -978,7 +1014,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Transcription/SpeakerDiarizationStage.swift",
-      "sha256": "62dfabf0ba47b77a889056c04ed028d5deaa5c399ad9013183b3ab28b36aaf91"
+      "sha256": "8072693e4560775b03b87d732d78d59387ed05ca232cfbb21b3194751daf43ff"
     },
     {
       "path": "Sources/JustSaidCore/Transcription/SpeakerTimeline.swift",
@@ -986,7 +1022,7 @@
     },
     {
       "path": "Sources/JustSaidCore/Transcription/SpeechAnalyzerTranscriberEngine.swift",
-      "sha256": "b206d44e4927368d45a56fc35ec7f2d5ccfa4ac8d031ff1696bc4b7abf834715"
+      "sha256": "7361401b5414e710f546aaa7f6019c39abc67ee583ffa525d96b10236e5bb293"
     },
     {
       "path": "Sources/JustSaidCore/Transcription/TranscribeGPUSession.swift",
@@ -1002,7 +1038,15 @@
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/AcquaintanceEnrollment.swift",
-      "sha256": "5a3041c9bc0b866a5450f4cd23ca620d0c805ab8feb0fc2bfc42b9492cbf273d"
+      "sha256": "813120a8da39d7ab3eb71f8f3a2585cb4a8e012bb6d852df286e17e5de87cba6"
+    },
+    {
+      "path": "Sources/JustSaidCore/Voiceprint/EnrollmentScope.swift",
+      "sha256": "664e39d963c63768e5b57b8caad3b314d6f107168adca01bc0bf161b28dbfd53"
+    },
+    {
+      "path": "Sources/JustSaidCore/Voiceprint/EnrollmentSelection.swift",
+      "sha256": "c61548ee5d82aebde28e43ce32e9f348aaa98cd91a008b70dd5e2c106239c5d9"
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/LiveVoiceprintNames.swift",
@@ -1014,31 +1058,39 @@
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/LiveVoiceprintReview.swift",
-      "sha256": "fe3dc5571b06e526684e06a134cfd909542b4b3721da3c538aa061ceb3ffd46e"
+      "sha256": "7801e9b39d406d6ab148dce80996d1c3ce0c6e4c425e53155555c910ab52bcee"
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/LiveVoiceprintSession.swift",
       "sha256": "6e3fe08083dbb8529b52286317edba05e00d4b1a371ece0f79b6379bc1084bb9"
     },
     {
+      "path": "Sources/JustSaidCore/Voiceprint/MixedSentences.swift",
+      "sha256": "9f84e142f5c22eb5e1af8f275bb4ffc4d927defcca2f0e2e40e61adc22ebd9ee"
+    },
+    {
+      "path": "Sources/JustSaidCore/Voiceprint/PooledVoices.swift",
+      "sha256": "a69fa112a0db27c4352fa8b0a0725114a690b8089a2730e0a8fd2d47aca4d474"
+    },
+    {
       "path": "Sources/JustSaidCore/Voiceprint/SelfVoiceQuestion.swift",
-      "sha256": "2859457a927453eebf332f6562ff6750d34b91bf5e0452be884750a39f331ff7"
+      "sha256": "7a250034da4ac96ae1511a8d599e7ca6f2e14e30b9fb4ef80718828b4c3fd68f"
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/VoiceprintAssignments.swift",
-      "sha256": "d5bcb89e60fded8967b36e3cde4cdf368263b3e12e350737d49186cea58a28b1"
+      "sha256": "421e7437991e9c8f11ee0f6e5fcc8fec41e8534f7ac6f36484cb4b97eb1c9693"
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/VoiceprintEnrollment.swift",
-      "sha256": "b5fb38fc822d9fa8fc343ee5ba52d0d7f3e9e81e530b07e5f8def82f63f69e12"
+      "sha256": "f790f816be244a449dabbf01bacb5f49311322598f19ebc9bb39c3a24572f6d3"
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/VoiceprintExtractor.swift",
-      "sha256": "c33109cefd4ce6a357ee48283194a1594e751ddf481e41e11b2282ff1fac500b"
+      "sha256": "7950c5121f5bdc5182f726ad8c0872af18ca63a2e69220689716894131012ed3"
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/VoiceprintImportQueue.swift",
-      "sha256": "122e8650eab347ca215e457253a47fe3c6de5364950984e6d90a08ea4b071108"
+      "sha256": "8f50a697b9f1759cd0babcdd825779c881572e482b202fa3ffa795c8a361886d"
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/VoiceprintProfiles.swift",
@@ -1050,15 +1102,15 @@
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/VoiceprintRecognition.swift",
-      "sha256": "16a5956ba26c5a55a133f2a0f9564e6024e1722371f0a8316d9203b5ad2587c3"
+      "sha256": "1330b4781f303c529f5ad88efa87f6735e0869f300f1d17b9bf706713ea0bea4"
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/VoiceprintSampling.swift",
-      "sha256": "7ab551cc310bc0b88be9e212a2662ce1cbd429769776bcbd511e752e071dc468"
+      "sha256": "5ab1545338b4a0ab030f540f28b061e8aad18a9b112647f425c6d182945de6e2"
     },
     {
       "path": "Sources/JustSaidCore/Voiceprint/VoiceprintWindows.swift",
-      "sha256": "f81019ff878ad9d2d5651166cf1dbfc8a19501d3b7afecb7656fdf6d923e96bc"
+      "sha256": "497e0916ab721472432f940af187fe84d6038cdfd8b9a7c59489dc89e0d3051e"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/AppAppearance.swift",
@@ -1082,19 +1134,19 @@
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/Components.swift",
-      "sha256": "9cf9558f73e108e144e7dc9c27e58a6c979ef02d15fe38db7323c5627ad4b86c"
+      "sha256": "2b9e1bf4578bb83ee680966ef323590c4c4742ec80b8a7514e36d59727915592"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/DesignTokens.swift",
-      "sha256": "72735923934cc8a0b734e57754a34e02ef73026ea0c3f02c3a03a0de56eff251"
+      "sha256": "6cce4c8b2db21dd6eacb72521e9a209e180c84686a8299be17743721223b4d18"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/DesignTokensV1.swift",
-      "sha256": "515bb2a4d863586e39445013420287728a62ee367bf0297af108320236b48001"
+      "sha256": "2985851202d9bc9bdbf3bdf802a67e8d8ee5c03ae15efed1b47d0161e29a5c95"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/DottedFlow.swift",
-      "sha256": "9ca3e7cb73897921816458ed181bdb59c63d94418bb8b49268c2f0f55825759b"
+      "sha256": "e25ed370a7bc38f2e5d783c799e0347f1f606718b71dc1223f42a87a4ed7bb36"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/ElapsedTime.swift",
@@ -1106,7 +1158,7 @@
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/HomeCardBackdrop.swift",
-      "sha256": "46166b460b42ea7062fee5c69222a4036d47dd72fa10b97cdfa8da253e41508d"
+      "sha256": "90cac8abc7a47f686b8d8010b3a16d01586079be32f884c579f37966889d55c0"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/InitialFocus.swift",
@@ -1114,11 +1166,11 @@
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/MeetingMarks.swift",
-      "sha256": "56d7c9cc2f22e67dbb20acc893902c976877ab0c4a678cf05d3c4da06b40c1d4"
+      "sha256": "fefdcff8ce99f3a008319f520d23fd07d50c29e5e2fa5e535d118616a4432c4f"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/MeetingOutcomePill.swift",
-      "sha256": "7098e810aa3ae6730885ea07c255abd0600d833a207e669bb285995c1d4d7def"
+      "sha256": "ae1b7238a6b08f921f3e130403db17f33e6620cb4ee8b247438adb47a7687133"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/MenuChoice.swift",
@@ -1134,11 +1186,11 @@
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/RichTextView.swift",
-      "sha256": "11d10ff14dd9a1a7334e4227999c66c15a01ab12d3e7cd6918ae2d82fd592a4c"
+      "sha256": "ab00fda2b51d30fdcd6981b4340d112ba5e1b15789092b67aa3139cd8da1a82d"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/SettingsForm.swift",
-      "sha256": "342696293ef85d986503f6f97f6e10b3225b8f922f3870b232d04ba1ff62bf7c"
+      "sha256": "0459e33767839deba6a96d91e1a5f557276109e5059a326a4f37ff53b8879a32"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/StatusGlyph.swift",
@@ -1149,24 +1201,36 @@
       "sha256": "d9f8645978c09bc2ab4d8d4b1267494717a81075f25cb68e93f899d2ddee437b"
     },
     {
+      "path": "Sources/JustSaidUI/DesignSystem/ToolbarNoticeLabel.swift",
+      "sha256": "b85e8b307f917fb0ad71673d8ea5942782d544ae13f1f20934eccee778c8352b"
+    },
+    {
       "path": "Sources/JustSaidUI/DesignSystem/V1ButtonStyles.swift",
-      "sha256": "5f52a1c1f121ba83d881cebfd3083fd80a6cd64410fb577b513c54739b066bd5"
+      "sha256": "f0360f8a370d0c89294754b49e0c65b18f364f637f9bee2c4a4d650622543b6c"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/V1Checkbox.swift",
-      "sha256": "9e58daaaa64656e552a4b94a216de09b1d3aaa968edb4996bd7bf7da214b13e8"
+      "sha256": "c323d74e7afed4c58023adca78c17cce8bb66235f3c349a20951b61161720cb3"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/V1DetailPanel.swift",
-      "sha256": "6928e6fa62a5c6a6e3d749b8a6435224e719ff99f68f6b3f2f08184cc7a5b2bd"
+      "sha256": "a7040488b1e91e9902302937c73b914c7c5a3582eb5db18dc714e4e1e2b8256a"
+    },
+    {
+      "path": "Sources/JustSaidUI/DesignSystem/V1Disclosure.swift",
+      "sha256": "527f183a92b73855fe4cdbea89698013eda396779158379ef13696606659b044"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/V1EmptyState.swift",
       "sha256": "700b11be7e4fecaa561a86f20df682ed91c8bedd8ba041668989602e7dac1b4d"
     },
     {
+      "path": "Sources/JustSaidUI/DesignSystem/V1FlowLayout.swift",
+      "sha256": "9ffbafbb18f1b182e07599fa7a74fb73ad01e8b5b84f989347d8e89a87038039"
+    },
+    {
       "path": "Sources/JustSaidUI/DesignSystem/V1FormControls.swift",
-      "sha256": "96afef7344155e61d23ff7492818595946fd55e43bdce1f2edf7546a71eafbcc"
+      "sha256": "1a96d68c3cde50a3a733699a9220f7c456f654cbdc9b18385a873192e9718557"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/V1Glass.swift",
@@ -1174,31 +1238,31 @@
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/V1PageTabs.swift",
-      "sha256": "cd66cd9aa15f877bb7a00a74885ad62b93d05876c8d3c26d28a1a4eb00cdaaf0"
+      "sha256": "1a318ae6e486027838cc769a8bf8028f8b22aa1e3efd7e64d6c4ad391b9a0393"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/V1Receipt.swift",
-      "sha256": "dac3ab9c7be8e6bf6b2e9dddcf0bc885131becc7be2f49af590eb39069d04dbb"
+      "sha256": "77bf5a0363c803ec88043a0ebddb257073089ae2625618c666363513b803ab25"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/V1SecondaryPanel.swift",
-      "sha256": "bd7afa672a8b78620e39146b8c353412516d82fb18b96cc0b049d5deaaf9b5c0"
+      "sha256": "3dada89982fe3a54f1179cb7d786a5c55ac01c63f8c6d02eac7734c9f7adb311"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/V1SegmentedPicker.swift",
-      "sha256": "edd4437be9b7bdb06ddeea90c0965142ac3e35e398f70823c65ce6a3b80d418d"
+      "sha256": "62140f31e114b12834159aeeadbfcdc196b48280e09f8890fd393cece37bb728"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/V1SwitchToggleStyle.swift",
-      "sha256": "f6eca27c9ba7164f804f8414191c675aff09820db833e2fae87d7fa6b7788b75"
+      "sha256": "993b265bd6e4d5ee329317e4f50a9f44e4a5f1a2b8469fbd312bcac4d0270792"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/WorkspaceFirstRow.swift",
-      "sha256": "40df493698b864eaed0deae648fa627245a9e2ee6bd5c19964f2058112520e67"
+      "sha256": "224181df987c43981c36bcb6623b513c5d5b177f7d1257ebd48a570efec8e84c"
     },
     {
       "path": "Sources/JustSaidUI/DesignSystem/WorkspaceSearchField.swift",
-      "sha256": "76158deafba826eaa19383b31e191c5f67042e2f8536afe77e9cfc99530e6bc1"
+      "sha256": "769984308cffb5c0a261e38de42e7609e126b31554229fd1806f0c6974ad7d80"
     },
     {
       "path": "Sources/JustSaidUI/MeetingDetection/MeetingDetectionController.swift",
@@ -1218,19 +1282,19 @@
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingFocusPane.swift",
-      "sha256": "25e3c972c070321812c546f3c82c461e501916316cc1d9cbcc2f8f91f406a038"
+      "sha256": "bd696efa82409a64640443706ae3c716aae1db5a439ddd06892d13c311c48763"
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingFocusReader.swift",
-      "sha256": "6d2ea9926e396c42c21f0efe0367f7fcbe54a936b35903d0e0ff89d6467c5b71"
+      "sha256": "3a4e73442776624ee5df1833df4b99c7911c24e92c77088e6c801d6a2545a7fd"
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingQACitedText.swift",
-      "sha256": "d898447ecdf134b6983caba5be27e9264503c16c6655e61d6a7188b1ab3ce7a6"
+      "sha256": "1b377e711d53198e7915e2af6d065b65b73c347ad14bfffbc5f08ed2dafb2aab"
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingQAController.swift",
-      "sha256": "d564d58e8d6ee42afd85e6c86c1603ff36f9d074839f9d42f6fe95ff8fc54a50"
+      "sha256": "cfb135e66ca6496701cb98bb5048a1f65fa18267f709f50546255f8feee04e4b"
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingQAMenuItem.swift",
@@ -1238,11 +1302,11 @@
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingQAPaneView.swift",
-      "sha256": "cbfcedcdb12f66a5c4e411a5e6365d243194fe285b42da27e08e213a1b09ee36"
+      "sha256": "f8df32c2be67f2518fb06edb1fb5c702e4298a21974297dea093e13515628c43"
     },
     {
       "path": "Sources/JustSaidUI/MeetingQA/MeetingQASettingsCard.swift",
-      "sha256": "e3edf4ab6ac2e65ee2e160d2d196fbadaf7bdf83f10f41275121dd5a43b3f9b7"
+      "sha256": "f07a1bf0c268ceb5398cb1e83495ea1fcca8450f6f7e80d52898f0e78959f073"
     },
     {
       "path": "Sources/JustSaidUI/Notes/NoteDeletion.swift",
@@ -1250,11 +1314,11 @@
     },
     {
       "path": "Sources/JustSaidUI/Notes/NotesController.swift",
-      "sha256": "2899c7af7238248af39903ff25ec8c94a809166fe5de392fa5f058620d12d938"
+      "sha256": "a12d1df3a0a2757f09e76180aba61f9e139b17c1308e9cebba1a71be5e7de634"
     },
     {
       "path": "Sources/JustSaidUI/Notes/SavedNotes.swift",
-      "sha256": "420b2d00b5bd418fc5de09b4d5bd97187701cfe579b8c4c05000e7d3c2d39435"
+      "sha256": "71e7d5ea115a11c999167713a5b7bbf3207602ffc0038f310fd1de2c1c3dbe89"
     },
     {
       "path": "Sources/JustSaidUI/Summary/PreviewSummaryFeed.swift",
@@ -1262,7 +1326,7 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/AcquaintanceView.swift",
-      "sha256": "b99fb864b730a5090f8dc8a8fa4b0ff23dbbc9e227e98fe34b43c2c8f28c84bf"
+      "sha256": "3ea25d2172c4a096dae56666dc35ddd3389581e3e191a19ac4224aa4c71adac4"
     },
     {
       "path": "Sources/JustSaidUI/Views/ActionFailure.swift",
@@ -1270,19 +1334,19 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/ActionItemsPaneView.swift",
-      "sha256": "9916c5c13c49396e5ae1e77ad4241f84ea8ccd2f386b97d05513f0b764ed6029"
+      "sha256": "7576de1fde4c6bdfc86850f8aca8d24d3ecfefe9764aee3bd16b9dd8dc05b51d"
     },
     {
       "path": "Sources/JustSaidUI/Views/AgentToolsSettingsCard.swift",
-      "sha256": "df57d7580a09daa8a6aaa877f3309fd35a6c9a8caa3873025106f199022fdab3"
+      "sha256": "1356b138a051ef976f648a852b4306d5628aa0504a44e0ea8dd70bf83008007e"
     },
     {
       "path": "Sources/JustSaidUI/Views/AppRailView.swift",
-      "sha256": "ca9375aac77a7b5f33e2257befbed20879292032782b7998108a8d15bb78c472"
+      "sha256": "78a9e38c8d6069c6ffaa898c85eb2d31d55316a414cf06676baa7448e0fe72f9"
     },
     {
       "path": "Sources/JustSaidUI/Views/AppShellView.swift",
-      "sha256": "0d8aac3cee50d016d737dd27cfe3d78204f811ffa29c6a530a31bcc03295dd3a"
+      "sha256": "b0760ace9a315df6570709ed7f968720334057dcaaf3658db62a6dd1330c4cff"
     },
     {
       "path": "Sources/JustSaidUI/Views/BundledTutorial.swift",
@@ -1290,19 +1354,19 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/ChannelEditorView.swift",
-      "sha256": "13dd4fd7f21d3b43835452d6da2a0779556b751298b18ba4a284a434c7b9b3fe"
+      "sha256": "d57b911339001848e320d5cfe146b85035a6d98d42eb3a65b78d739f7db8bb09"
     },
     {
       "path": "Sources/JustSaidUI/Views/ChannelRoleCard.swift",
-      "sha256": "b1ff0c92ffe01c754e5f181c367f95d4f78cb9abe4002f0b1985866cf8fb7729"
+      "sha256": "b8cc4d8022d25ce021b3b4c0e4effe53d2d8d1a19f18031ce5375b7b9e6a4f59"
     },
     {
       "path": "Sources/JustSaidUI/Views/ChapterDirectoryView.swift",
-      "sha256": "835b7817fcd42160f7bcaf18f4371e62fa840693817938183ce2be772ef56e76"
+      "sha256": "ee0540c78930925d5cefd810b70338b06d06f325a609425fa369a45b062f9770"
     },
     {
       "path": "Sources/JustSaidUI/Views/ChatGPTPlanViews.swift",
-      "sha256": "304e3f947f3b00027df7bc0563e3afe9e5ac0a8f22fdbcc0759a548cd442f062"
+      "sha256": "54c2f1662f07591ece9b9ab5a855e600c480c0882c011a3af4d6715fd2d47ffd"
     },
     {
       "path": "Sources/JustSaidUI/Views/ClientProjectDirectory.swift",
@@ -1310,15 +1374,15 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/CockpitRailView.swift",
-      "sha256": "0063629373679f4c4a32d7b317b9b67fe3f0f6322261438e6fdea587dc0c76f2"
+      "sha256": "984a033f1b8c6b5397cbdeada41d319c64ac7f11530b95857f75176db5a7b4de"
     },
     {
       "path": "Sources/JustSaidUI/Views/CompactOverlayView.swift",
-      "sha256": "46b5a0ea3b28ec8c554bdc06357169ebc462c9e8b09962cad38b758f694b8ca6"
+      "sha256": "bb8bd6df83ba06fde01262cb5aa2f0d075df5e95ad01e65acc6a2dafc1594cdb"
     },
     {
       "path": "Sources/JustSaidUI/Views/CurrentMeetingTitleField.swift",
-      "sha256": "851f3a6cbe621135f4db230480cbb22fc9e8d43fb22eca0b9b0f0fe0991a0082"
+      "sha256": "ef77eca5faf62b74c89900cb71619d80fa9a6f017463f9344936692bc4907691"
     },
     {
       "path": "Sources/JustSaidUI/Views/DiagramProposalLink.swift",
@@ -1326,15 +1390,19 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/DictionarySettingsView.swift",
-      "sha256": "8d0e420d3ca1f3be729e20bf9c3072797652cd379b6d873809e59982c98d1c16"
+      "sha256": "1a4318882993c25f405c99f36d497a24de5c95ca87b47ca5af6a92aa70347a70"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/EnrollmentPanel.swift",
+      "sha256": "16561c500e88ac450ea6dcafb53e1493870ac32ef432e099e624f58bf7867548"
     },
     {
       "path": "Sources/JustSaidUI/Views/ExclusionSupport.swift",
-      "sha256": "1dc4df576c26f40c5dadb32bf02813ee3ef9739b13164f3000a8998677458268"
+      "sha256": "0709127a741518f9d2b8a5d349ea9d2ae72a43b467e56137fb08b459ba25fcec"
     },
     {
       "path": "Sources/JustSaidUI/Views/FigureComponents.swift",
-      "sha256": "203a7577a53f87a4e33e2ed919153b63298d28500f4aeee996e2b225a4f861b2"
+      "sha256": "40ba7a52d0559d4db88789abd9eb9653db287b73fa5133fbe12af48223809238"
     },
     {
       "path": "Sources/JustSaidUI/Views/FigureReading.swift",
@@ -1342,59 +1410,83 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/GeneralSettingsPane.swift",
-      "sha256": "e728f27300625889a779f2577aaeb7ffac6031c7ec98ab78da86826b5ccbfb47"
+      "sha256": "cc75588d9437b79fba57a3f3ee1990f6aa9004ff446017f496e4cb2c6a6a0e14"
     },
     {
       "path": "Sources/JustSaidUI/Views/HistoryPaneView.swift",
-      "sha256": "7e4bac9e6bd2166fa261e8540eeee9309aff23f90c11529e1bf6d82ea91cf2b0"
+      "sha256": "f3f0d8f07661c7ea66b79fcfeaa7f6756b7632042f441bd7005070933b3df163"
     },
     {
       "path": "Sources/JustSaidUI/Views/HomeLayout.swift",
-      "sha256": "26f2f0a8cf2c64093e130b69a53ce12f1ece769506d2a0ea01b24a492443a3e8"
+      "sha256": "461a88748f452550ff2e2dfaa3445b9498caf2cacf4a40b08449c26bcebd57de"
     },
     {
       "path": "Sources/JustSaidUI/Views/HomeMeetingsView.swift",
-      "sha256": "67247abb939c1f0ce197ca05998d279274bb2f6d339c617f31eed53c87a2d17c"
+      "sha256": "88bd627aa20ffd126a0c2d591778616b31b29ec6c7ae458cf425059713d03d78"
     },
     {
       "path": "Sources/JustSaidUI/Views/HomeModelPreparationView.swift",
-      "sha256": "db8260849866ba4a4daa0f1113accc89d2a68c8122386add6f9743b3ab1a4e24"
+      "sha256": "22e43251980423298b39cf0f952130411ba38d65be2169598b05d0f1dd9a6e6c"
     },
     {
       "path": "Sources/JustSaidUI/Views/HomeView.swift",
-      "sha256": "5b28f226427f3432bbbdaf925a1f47ddab8437da7dd2e0338f4529368d8fb4b3"
+      "sha256": "94d4c23b51bafb6326e15fc1389454ef3a4bead8ae2dffe9f348522a4ee76024"
     },
     {
       "path": "Sources/JustSaidUI/Views/LLMRecoveryNotice.swift",
-      "sha256": "5f6c345b11b8319a12c9fc094fba2248ce34873a53c6ec1cfd48126d3c8fbd77"
+      "sha256": "d4885c08c4e8d12e9cbfa4c2715f0331ee950f69c2f7b28f330ce46fd398bd1e"
     },
     {
       "path": "Sources/JustSaidUI/Views/LanguageMismatchBanner.swift",
-      "sha256": "6582a56c0bafb29ff3591d7bd9ca93efa6f8a085d3be09343460c22c14688de1"
+      "sha256": "c4383783069c0d9f8f817a903bdc5aaa99a3617bcf40c4973a42645c41732f61"
     },
     {
       "path": "Sources/JustSaidUI/Views/LibraryChrome.swift",
-      "sha256": "9f90328102ad1a9115a2567c73a647efbc0f57d2cf9854c04e99aa1cd12aae4e"
+      "sha256": "c513b28fa0fb5b8e150de079eb1dbfe9d3dd7b5c0372cdca65858332ff3d9388"
     },
     {
       "path": "Sources/JustSaidUI/Views/LibraryEditFields.swift",
-      "sha256": "1f5f4f5debd3d55edbf67940307e5884b3b658d4b291152e9a52ae0e24578b62"
+      "sha256": "cf4b2b48f0b8341bce0388028098d5607fbe16c30644dd2a5c394e3f665b9fc5"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/ListenList.swift",
+      "sha256": "610cfb545ac805fbf6fd010652e6fe57d082e92b369af3913180dab47f3e89d3"
     },
     {
       "path": "Sources/JustSaidUI/Views/LiveNoticeRegistry.swift",
-      "sha256": "b5db0eba53130439daf846c2243468c3c8728cbd5445cdc1d0f4fa0cb674ddde"
+      "sha256": "df295f92ef611ad53220fbb62b12f7eda84f0b6fb09261e61559562703d80cfc"
     },
     {
       "path": "Sources/JustSaidUI/Views/LiveSummaryReview.swift",
-      "sha256": "ab8408858daeddaa449ea404eb4e4abf926cc386eb6bb00897c454bab9038521"
+      "sha256": "26a292758a4033813e56f5140ff8aba4e229736da7941837dc35a8146cd4d791"
     },
     {
       "path": "Sources/JustSaidUI/Views/LiveTranscriptPresentation.swift",
-      "sha256": "b6d1ba352d3a3184e86c3637e896146bc8b4e540886faeaf9bc2cef3db7db332"
+      "sha256": "0359dd9b1b57f42705b458752c11c447b878d9727c9114366a21c9b7f0dcd108"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/LocalFindField.swift",
+      "sha256": "76cf57d283617539b61a65eda24b929996896c730d7bdf350a335fc5f090e58b"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/LocalFindModel.swift",
+      "sha256": "b82c3f4845afb5a8d8f5b1092c5d4c6e24a4c50a05c711b672df6c875188ebc2"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/LocalFindPanel.swift",
+      "sha256": "cb532945e8a38126a3068a7594d198bd77aeb61f9cd506e32ed832f37687e023"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/LocalFindResult.swift",
+      "sha256": "d6cbb62f4511d02d93f2bea30bc843612ae22301924434713bd0079980e49ef6"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/LocalFindSource.swift",
+      "sha256": "5ca75cff4c34b4ddc1057a0c5c0489f961c9b1297a49ffff61cc0cdcb443c9bb"
     },
     {
       "path": "Sources/JustSaidUI/Views/LocalModelsSettingsCard.swift",
-      "sha256": "549fd4e8b2361bdcc6fdda4ca4044cbc5fd3923497fc29c752ac7cffbc369770"
+      "sha256": "b502c2bc92dfd389f0e46068f42d6cdb8646b4ca1ebf2a821e47adc8a225e9a9"
     },
     {
       "path": "Sources/JustSaidUI/Views/LocalTranscriptionSheet.swift",
@@ -1402,11 +1494,11 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MainWorkspaceView+Banners.swift",
-      "sha256": "b49e86862bcb26adfd1555cf8d956e350938dccc4d3e5506fa7f9508db281ac2"
+      "sha256": "dbd05944fdafe9660ced38a63cc9112b52852ca0c3add36073e667293b88926a"
     },
     {
       "path": "Sources/JustSaidUI/Views/MainWorkspaceView+Exclusions.swift",
-      "sha256": "535018ad1f92bde17de99b3645c9052a51ff2701ab1bf0e5a75e74c1ac79db5d"
+      "sha256": "5da8ec07433d9c780efc3a06ffb0230fbfbce931773f35023938734e675df2be"
     },
     {
       "path": "Sources/JustSaidUI/Views/MainWorkspaceView+Sheets.swift",
@@ -1414,15 +1506,19 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MainWorkspaceView+Toolbars.swift",
-      "sha256": "56b8faa1c0dab3de2b25c2748729a692dcfb0310d427945d78601081432e45fd"
+      "sha256": "958449aa14f8218f4484fb6c54367454d8464de6226ab4133f3773e264c0a5a4"
     },
     {
       "path": "Sources/JustSaidUI/Views/MainWorkspaceView.swift",
-      "sha256": "52542d91a1cf643a22f1e753040584fa409b69c744dca5b468df42929a1a3e4e"
+      "sha256": "bb820b5a33f7f6f1d9c6b17ba04523917d6ba121d85075d4ba38fbc729caaefd"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/MeetingCallLight.swift",
+      "sha256": "4106bd639a42a630b6feb9e2fea7418f11edf542b77d193c35596f5d71dc1584"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingContentsPanel.swift",
-      "sha256": "1e84c35634ebd49e08205886bde594821dc6e9bb2a6d23f0d10b6cab6817939c"
+      "sha256": "58f2c5239d8f56e1d6c8c52fd084c5f0b6469001bcd12249f163cdc6a9b37f74"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingDetailColumns.swift",
@@ -1430,11 +1526,11 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingDiagramLayout.swift",
-      "sha256": "febcaaa313990915c8d38189fd4d5335123e4e3f41ed940a04fdc79ce897e6fe"
+      "sha256": "640166475ea241ce37cba68b972cad5d74ccec414a12884018220f722536426e"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingDiagramMetrics.swift",
-      "sha256": "72d2177252ae5049a7de1272003f46618f414fa41bbda696052532c1598f5d25"
+      "sha256": "8c4831e0d8c9aba45c22b07b3a9f65e83e0631c0cb7a4c2b0c3d214bcc471a7c"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingDiagramTopology.swift",
@@ -1442,19 +1538,19 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingDiagramView.swift",
-      "sha256": "bffa1064d072bc5e6614a6628e3fdfc5719bce871220a3eb6b4ac189c98bf039"
+      "sha256": "1bd018927fb4e12972f29dbc637d0b1ba4e579436fc658406e1761f2f56aa04b"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingDocumentView.swift",
-      "sha256": "d228f2590ded266873ad76d4edffed3d2eebe15951fc0d0602e0f881b6bfac21"
+      "sha256": "1cdd720d02fd3ad501c22db03fb9c84e6068ac913f5d879a02cebf81c215d749"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingHeaderScroll.swift",
-      "sha256": "fcd1026f36b2f98cbc1cc5ee484523efcb5d890392b22eb9e997416dcd392a4f"
+      "sha256": "d0ce21ed3f1a5d9cdb80145f9cc66611ebd31363f6d388899a0b26814d88b4c3"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryBackgroundIO.swift",
-      "sha256": "6d4c10ad63c11f1d0c44f2c37a67d75d41706a4914a6b5302ec466e588c79f5b"
+      "sha256": "b4b43b9d7182d5d68c51d87929d6a4a22bed59a0ff8e32801ad0c704f65220d9"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryModel+ActionItems.swift",
@@ -1462,11 +1558,11 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryModel+Exclusions.swift",
-      "sha256": "94fc064ae8395f6760d578bc0eb3444b8443b3f1b859e8a4967070b1f439e103"
+      "sha256": "cd19310daf022a065a4e91ba818e13ee5cf2c88ecfa043f991437559bfbb7d28"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryModel+Naming.swift",
-      "sha256": "c9b0e3a193387f1cc89962af2d59ed211ce9cda8402369476eb88570dade9af7"
+      "sha256": "a743cc95bb9a0cfcb1568f6c9587d46406750317a4b7e1f02b347de1f394902b"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryModel+OriginalQuote.swift",
@@ -1474,27 +1570,31 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryModel+Search.swift",
-      "sha256": "5aacb92b2fdf57f4ea3249fd5eb6bac422df1e674615284f7184732628f73df9"
+      "sha256": "d017f6e7db2d990c748c6958023c6695d53e5e1b016f8cef72df3f56136dfd96"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/MeetingLibraryModel+SpeakerWords.swift",
+      "sha256": "4a2a16a8a3444cffe7e5a8b82f91685ba4df6eee360fa71f03d0d9cb511abdc1"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryModel+Transcription.swift",
-      "sha256": "e6b8a1feff85cefac58a18fcb72412dc6634dde08811e9e7092707ea37b771a0"
+      "sha256": "c4f2bdf76a21f319a29fdc6d12ab6042cbe1e392043c3c776506c99b8b7f59d2"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryModel.swift",
-      "sha256": "a2a2dfb3832c3605d906df78c7a629432dcddbd49b68f5451416913db2cc6d27"
+      "sha256": "29ba06cd56b9d1de1b77d9a8fd3b6af83b43a48370ee7d710438fba68b2ca5c4"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+DetailHeader.swift",
-      "sha256": "977b6a512a7518c6444dec657909e7bdb5ac3ea6bacac64a21609fc6cc7efb3b"
+      "sha256": "4d3a1c9b6e02472d597aea8ffab5e58a1be6bec6d1f7c1fe7abbfece30112fc3"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+DetailPane.swift",
-      "sha256": "51a4c0b1af36b765698a2735db0d5789479cd8c66a88137433ddef4a5ce094cc"
+      "sha256": "f246993cbb34c4472bd16effe32f9ca77b62f4fa7f47bd6855851ca832e1632a"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+DetailTools.swift",
-      "sha256": "a053cc2d45093a22eb616cee78d31bfef4e84ec9b815df1c16865815757268b4"
+      "sha256": "3cbb893775444a27dca8d0df1de79a7feb7c82a0759e01b313f79aa1cb539d0e"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+DocumentPane.swift",
@@ -1502,87 +1602,87 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+Filters.swift",
-      "sha256": "faf114d70d2fa2aa97eefec1608f280ed4757027c1a06d83e2b4e26a6dc5b058"
+      "sha256": "ae0e42f6d0696b3c4b28ef40643af2146283ddd059e22caf9055e8d4a0707b9d"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+InMeetingTab.swift",
-      "sha256": "69a8c4f4defae12cd1c4fd50a611260dfc9a46f6dbebfd216a4b878a3d925d07"
+      "sha256": "1abd6027bb8abe5b2fe02722756a277d76186c6283cf6dfa1f91591ac41e0396"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+ListPane.swift",
-      "sha256": "8e3ab483d8d3ac902c6e19b3bd02ed9e052a3fcab87aae282f299f7fa1680faf"
+      "sha256": "032eee6596ec182819be3bbb8c27cd5fa806aa3c54758a29f5f3b4089eb6f73d"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+SearchPane.swift",
-      "sha256": "a961c26a81b153ac58b93029db68f888ae4bb8a0da113380235ac307d2e752b8"
+      "sha256": "10518145c06c056c7265dc73e8fe19ff0d69b8dc6172b5ebcf26c9fee4642770"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+SpeakerReview.swift",
-      "sha256": "3f93ff0fe8ef0a8cfb2e32b35ac0728e70248644bedce600b89b635bd039a81a"
+      "sha256": "6405c23e418528c96e30cf0ca2e94a48265591feb80ab155de4e958940d6bff2"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+TranscriptBody.swift",
-      "sha256": "91ed294c607c444ec4d56c3a34ddebf0d1e4864c15b90d074b867c12e6d02d80"
+      "sha256": "8342d930b29bd200c83e6852e9a682de0603229c039bf819244729aa8c66daaf"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView+TranscriptTab.swift",
-      "sha256": "b79a1593f6394b532494ca7e6a98230714fc689a54b9ba5a8a0cf4a1bea505cf"
+      "sha256": "291daeb7bdd627f383ff6d32e346d596e1dea8e27e9836a5aaec6c3d4f57cf44"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingLibraryView.swift",
-      "sha256": "eb61b09b6b303c004cf04d0a16e98835c451eac761460ab3cf3de2dec1851769"
+      "sha256": "77e0b67338f6f5e69deb700902e69a0f9e0cd6144a897341238e250997b87afb"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingNotesDocumentView.swift",
-      "sha256": "9082c899c2a4feeec81495a5f3c0527ac7bb6101363bd262fc0a69d3859b765b"
+      "sha256": "3d8ddc9c9eeaf4d183a5cdaa2f9272bff9c173be6705df85f490848b2a02d610"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingPipelineState.swift",
-      "sha256": "7823683df3fa68cb2c7daec4857edc03e44b0dac98f8d376f3fb1b3e2f796e03"
+      "sha256": "f2c922a8a04ec06d15092c7360048f4b1bfa0cb4057b0b11b53d67e81d3edf43"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingPromptViews.swift",
-      "sha256": "b8e833b9366dabd33a14d453afbd057d535935662076803bfaa8e887ecb3683a"
+      "sha256": "65e57ea97c5b01b79ca1c2476ad28c4c141b32144cf6477489fa0ee7bfb5fda1"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRecap/RecapActionBoard.swift",
-      "sha256": "4ebfaac73c6fd3234af1b084e45ebe24c074a8c28a8e949888d0030c9ef2d0c6"
+      "sha256": "ef57fa78601edff23f04d8984977dc3e46c475e4214ad374cf1a8e4a9edb73f0"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRecap/RecapActionViews.swift",
-      "sha256": "3cf03098b36e782924e67b2d8ab94df4eb9913dda7441f53b52cf6e4c1c4def0"
+      "sha256": "1e02aa060c12406095c2abbabe9392012455158c6ef8f518120684e565085bc4"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRecap/RecapReadingComponents.swift",
-      "sha256": "493197f1814943dbdf9d309701307cd24fc75cb75748b8977fb30ab3357b9bb7"
+      "sha256": "ee1d59faaa5af7bc0860676f5fb1741ed83eeef07d98fc2e93f29ac84070370a"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRecapOutput.swift",
-      "sha256": "6a10286a89a70a54597ce60367a3f5b85d26fdc1cc1de4911ae9cac0848deebc"
+      "sha256": "88eb7bc3524e63870b08cd01d6e2f09065c8e40d74249afd6547bbae7f5a4c93"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRecapPage.swift",
-      "sha256": "e5862ed103d6f47adee19a989f0db565b6c2f78d0625c8da26637edf42429648"
+      "sha256": "71d16ea1698e74ca099637325aeedb822582d3a9ae72ab677ff52ddac15cc5e5"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingRowStep.swift",
-      "sha256": "c7a506807a1912d12c30bd5d6fd2a7f1eb80013362cd2e641324626f590c2675"
+      "sha256": "4e039bb52934c653b2c4f81915df6ffee16bc89ba0da37b803422dabbc7e73b2"
     },
     {
       "path": "Sources/JustSaidUI/Views/MeetingTagRename.swift",
-      "sha256": "64b8405de8dd54fb0bf1ba2e41c14ab87d44e6d7441b00c00580f3167f6d294f"
+      "sha256": "8cb8a954e0bd1d954f2b581c2cb56554e460fef35c74848670701a92b950e9b9"
     },
     {
       "path": "Sources/JustSaidUI/Views/MicrophonePauseBanner.swift",
-      "sha256": "d3556548a30d6172db79a2f48c57a218f47e35d0d4e022b70c48c560da633ad2"
+      "sha256": "cfb6bbdbdb1578c6e89666c9e4f24d2d031e27793d5a68fe19e478a4aafde0cb"
     },
     {
       "path": "Sources/JustSaidUI/Views/MinutesDocumentPane.swift",
-      "sha256": "8d7edf62aabbfc382669db31a39be15096446f2059a279f15fc593817bd59e66"
+      "sha256": "896c761dde7675f7b055910ded6b34ee0a06fc5e0b34db6bac2b44ec3b8004d6"
     },
     {
       "path": "Sources/JustSaidUI/Views/MinutesStructuredView.swift",
-      "sha256": "d11f5a746eab6cc6917fca273d08cc948c0cb8c4abf2608dab07168e26ccaf5a"
+      "sha256": "dd550e3370ee2124e0039800f5b157e7400b7ea01cc77f827644bb42b1f980ce"
     },
     {
       "path": "Sources/JustSaidUI/Views/ModelPreparationView.swift",
@@ -1590,39 +1690,43 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/NameAlertSettingsPane.swift",
-      "sha256": "d24520ce7e2386cff708f1911444129522f697881c4e0fc36701331e3ae1585a"
+      "sha256": "42bcbaaa52c2e7ad3c94481f41a5ca5b1c32517e6fa4e3fe1207522e9b76a466"
     },
     {
       "path": "Sources/JustSaidUI/Views/NameAlertViews.swift",
-      "sha256": "37dc0058454ecd772f252578287e2e7cd1ba339cd773d16a3be86d4eea81cc4c"
+      "sha256": "6dcba01bac8d77d4a4376d2f9bb9c03ebace9e62f8cbadc6ae420271e8db859e"
     },
     {
       "path": "Sources/JustSaidUI/Views/NoteDeletionViews.swift",
-      "sha256": "5a5d5c7717c26599b280bbaeba307cafbe94c9cd836be16f6d3b4c288799ea46"
+      "sha256": "0ca3334180bf7bd1fa82ee15b4c26a0b925019d3d07eb0a5fe05568e0a9261dd"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/NoteImageViews.swift",
+      "sha256": "b0809f79c49ed4e90c20c597ae96479afc2b892064cce04348e77a3ddc42c6b3"
     },
     {
       "path": "Sources/JustSaidUI/Views/NotesPaneView.swift",
-      "sha256": "c97ccfb4588a46a15fa8d75351ed250d6d26255eb6aea8984d8f0f36f74ac9ab"
+      "sha256": "8c2680a118d920ba340280309d1d0af367e70f53bd74bcb33fc77bb825209d99"
     },
     {
       "path": "Sources/JustSaidUI/Views/NowPaneView.swift",
-      "sha256": "6d30187e7afa4ba157f5a3ee6390b7069aec8a4944830489e2fae03bbb6a0c2a"
+      "sha256": "e2247013320976e009ab8011c106ec5ea2bc389e753dc60107eae2370e076007"
     },
     {
       "path": "Sources/JustSaidUI/Views/OnePagerView.swift",
-      "sha256": "eccca5a2ef7164c72ea44662b1096f676660a80597e03e769b4c373e9189f468"
+      "sha256": "8101ac8f7b08a29f6f28198829c31c3917dd055c8322bd4884de2d43a04fc8e3"
     },
     {
       "path": "Sources/JustSaidUI/Views/OriginalQuoteButton.swift",
-      "sha256": "ba4ddce3a9053bb5bfccaf8b2c28f497058166a293470b1d894002f93ac37ccd"
+      "sha256": "c907b0302fc9722b38a136b668980270b13e9c9849e809df4ade32d8222173bc"
     },
     {
       "path": "Sources/JustSaidUI/Views/OriginalQuotePlayback.swift",
-      "sha256": "8c9a42cb3aacf4673d5df127fa033f5a7834bd36433a89f8b94e9a99bc266440"
+      "sha256": "0b9529ddbab79f1c1b0d6e591d5cfe0da576a6eaae0090ac67139339b0ae6c67"
     },
     {
       "path": "Sources/JustSaidUI/Views/ProModeSwitchState.swift",
-      "sha256": "87671f51c544ebb1b9f3ecac49d983a1cb538bb82a02697158ea40884f85fa96"
+      "sha256": "01cfe9e0b47141efd28fdd9cb2401b59fd96dad2f4b234e1665b362a807f6f60"
     },
     {
       "path": "Sources/JustSaidUI/Views/ProModeViews.swift",
@@ -1630,15 +1734,19 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/ProviderSettingsView.swift",
-      "sha256": "bc8bb710f6352b0d556df4ba034a8bfeab680b228a64ff899b82287c6f969e57"
+      "sha256": "0da2238ae4c3d8920a401d073edbb8083112577a076e3994e34c7a22787e0dbf"
     },
     {
       "path": "Sources/JustSaidUI/Views/ReadingKeys.swift",
       "sha256": "25b65ca30237bec9da0eaeea489e961a9cfcdc6dfcc455fedaa77dd5f0f965e5"
     },
     {
+      "path": "Sources/JustSaidUI/Views/RecordingWave.swift",
+      "sha256": "49be9fc351205fd24de2d9b25d5e44ee97ec2aeb225e0f8c1382ab49d6b709cc"
+    },
+    {
       "path": "Sources/JustSaidUI/Views/RecoveryDiagnosticsModel.swift",
-      "sha256": "0cd20fc4791bf9d04ad1359b0f725a84e4690ba26c9e347ff48fa939c2f2eceb"
+      "sha256": "b4cee5d1c3af7b9540df4b8fa50ad92f5030aa9d1f0555e6f734962878756d8e"
     },
     {
       "path": "Sources/JustSaidUI/Views/RememberedScrollView.swift",
@@ -1650,47 +1758,47 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/PersonMergeDialog.swift",
-      "sha256": "ba7c3df2c73cf3df66a09df37d76c717d625c44756746478a66cbd9cdf4df5d3"
+      "sha256": "08ea561a6d784b33dcd3c794e0c42b006698b0f1f599c415b5c4c37ea2bc882e"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/RosterMergeSheet.swift",
-      "sha256": "8dcb5854ca001d2b057b0ba2b8edc10c6e4278e558b6e846d4477699ee469a78"
+      "sha256": "a5a99e3a22c68d1171daf4f7896c00c11d9dfae2bf6f4aeb29f20c4e543f3f32"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/RosterPageModel.swift",
-      "sha256": "f0b950542dde1b3c167ddd6a5787aa1f229c583d1a6acdf7e1d222c6acf13c02"
+      "sha256": "9398eb5bdb3e710ff67cbb06e368aa848620934f70777ed17debcec1741ce4d7"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/RosterPageView.swift",
-      "sha256": "408c2a7344fabb72517f94d16299c677e871c887380568c4af6bbb0f704e9115"
+      "sha256": "eaf72755aa1c636e06d147b34dd395ec0a0b1ffb58eab2584eafce1713b8fb4b"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/RosterPersonDetail.swift",
-      "sha256": "23634cc4b1ce652bee2766f32ae03b30bdd4e7335bb721408687892e5b430658"
+      "sha256": "4429b1464f48898edf089a1e6be9d3432c9e7011c7933437f3ac142f7ae508f7"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/RosterPersonDialogs.swift",
-      "sha256": "bc490a8a44aa05b93668b595fdbaf2fdd7b217a5c68ec3e3d99e1b29d5bfae48"
+      "sha256": "93fcb1bd5020872dd9c4752905a863c794178f38f2a29474c6c365952f98c339"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/RosterTagDetail.swift",
-      "sha256": "8b6109d83366abaa785fcb271c7c07a8b809c004e7df7cf8437aec55a5f84098"
+      "sha256": "11eef05066ae0551f1155dafafb68ff972edf5db9884fbebb7e609a113e1352e"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/RosterTagsModel.swift",
-      "sha256": "432b7b7a9ea3949a035bb0202fd52ea84cb863f11f78332252aa64fb8b9701a7"
+      "sha256": "10fc9e5f60236b9621f117511be80160bae7539a92a1217c15efc96df1d975f6"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/RosterVoiceSection.swift",
-      "sha256": "26aeceed53531d72ce06a145754f818e116b61adc64fed3a1b37fc4792c4a834"
+      "sha256": "aff1603d9785dbbbcfa00533a2c90325ac513f3f11878fde7b7674da1f3924f2"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/TermHarvestActions.swift",
-      "sha256": "72569e5504015d8eab6d35cb66e97dd42bc42cf8cb3cc07be556b42d8abe747e"
+      "sha256": "8816555286245162abaa4dd005ffb389006ef45f73994735383d44c49f2eeb21"
     },
     {
       "path": "Sources/JustSaidUI/Views/Roster/TermSortPage.swift",
-      "sha256": "af301ec3408b3ac842ddb7a1e5259a75be34ebfdf8fb9b039f3cc2f69b5298b6"
+      "sha256": "4dbdd7cbe557a04e64621cb73249e568ad28af979adfb0051e0ce7ab8c481f70"
     },
     {
       "path": "Sources/JustSaidUI/Views/RosterPicker.swift",
@@ -1698,11 +1806,11 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/SettingsChannelManagement.swift",
-      "sha256": "3e46269985272bc5b739b3f946fe862034bfaa529407d0270d8b2e97e58f41e5"
+      "sha256": "ed5572029ca921f5f09d40b0c9e1a9c44538009e946ea6d3dd2f3faff14bdd50"
     },
     {
       "path": "Sources/JustSaidUI/Views/SettingsShared.swift",
-      "sha256": "24f6cfbe0e80e066064f2a02b12b7802e51368ef2f8ce0f2935bde4b5a20bc6b"
+      "sha256": "72fca27819a01b2ef71f33f1d6f57a9e3c7b9013090132ce8a7e2754a0a9edcc"
     },
     {
       "path": "Sources/JustSaidUI/Views/ShortTranscriptRecognitionFlags.swift",
@@ -1710,19 +1818,23 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/SourcePopoverView.swift",
-      "sha256": "ee57f9a6f931fa2badb905e6e2adf5125877f0a05fcc44f36cfc91679046bce3"
+      "sha256": "caaa0d44ba528eb08d2e2f2541ff063bc61c8c5802d492aeffd0b21fadab3204"
     },
     {
       "path": "Sources/JustSaidUI/Views/SpeakerNamingSuggestionBanner.swift",
-      "sha256": "032d75e8f860534c0bbd7c56214e681d2cea00a47b4dda1a399d16f7f2b13559"
+      "sha256": "d4ceae45339394f7493c27699a7189fefd383978c18273085e8f51de2820f328"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/SpeakerNavigation.swift",
+      "sha256": "265a4ee25556010cfd4280655b7ae72243d9ecf767268b1c9c6625abe57409b2"
     },
     {
       "path": "Sources/JustSaidUI/Views/StatusBanner.swift",
-      "sha256": "1533d3ed1e007dd7f4dd8dfab365fea521da4b477931ad190f9ab246be8cb066"
+      "sha256": "67ec1087fad93ae76590b09fbf66171c03fbbe24a27dcd13aac88e495fae5560"
     },
     {
       "path": "Sources/JustSaidUI/Views/StorageSettingsCard.swift",
-      "sha256": "09fbab90ccb94962a8d56c114edb997c06cf207f76f56f4c22da85bd5fa92b5f"
+      "sha256": "0739840c14ce98dbba572eeedd2e739751956be2c7bfe36c781c4ab793d5aea5"
     },
     {
       "path": "Sources/JustSaidUI/Views/StoredSecretDigest.swift",
@@ -1734,19 +1846,19 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/SummaryPaneView.swift",
-      "sha256": "719ed387c9202e799e291bfc429ec84a945066f47ed373f28a8bde31cd3052c1"
+      "sha256": "9044b498ac5e2a83bedeeccd6f1e9aff684273977884b5fa5513f3f6c3d9fe85"
     },
     {
       "path": "Sources/JustSaidUI/Views/SummaryTopicCardsDocumentView.swift",
-      "sha256": "7716586caea3df466ccee25f7e914aecf7d33b21e095ef33440a59c9e35a3b87"
+      "sha256": "7f57471cd11c5de0978c80fd2f28e1c7e8232f2837048aa91bb567c9d8ec392c"
     },
     {
       "path": "Sources/JustSaidUI/Views/SummaryWidgetViews.swift",
-      "sha256": "6187ee3e49bc43856bb784e3fb58dc4004ea1ffe539fdd7ee816057832524ba4"
+      "sha256": "00b9a2ba71ddc6e63f93afcf3c958108fb7efb0ffc8ac8ec6995f279847ee8c0"
     },
     {
       "path": "Sources/JustSaidUI/Views/TimeZoneSettingsCard.swift",
-      "sha256": "379c123eb5846252ad213bbc0b6806ad7dab2e0044a1dcf1b0fff9a0d2b1d9d3"
+      "sha256": "719bc32127023d65f33b24f615f9ec2039e5c46d265813ad239d1f0490b1ffd1"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/MeetingCandidateSession.swift",
@@ -1758,15 +1870,15 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/MeetingCandidateViews.swift",
-      "sha256": "56fdacc056ec71d9d17a9081a8a87e392a466c27d75432d770d1d9ee403e1526"
+      "sha256": "9224911a57079b2f81ceceee5c3ea26f81a0150379cc1aa388c3eb579f132980"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoComposeForm.swift",
-      "sha256": "90f8d923b32cd94c7811eb566da85a8bda2f4c5c65c331bf0a184e28df55a913"
+      "sha256": "6eb1a4721958ac217d1a9cd59c0da24808c8ce81e08bbdcad11866f870829ada"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoDeadlinePicker.swift",
-      "sha256": "f00d3d9a7ade762c55646494647d51917985ecd5f16b9520250551d79b6bb63f"
+      "sha256": "394c083e535ee82e194090a9589e3366ef4d05f6794f118a16f4df415a20b1d6"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoDeletedMeetingLedger.swift",
@@ -1774,43 +1886,43 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoDetailView.swift",
-      "sha256": "1d50a311b1cd8353c69905b2c504909a69f82ce4a990b9d8fd35931afc8645c1"
+      "sha256": "3e233e0e0b31b3982ce372cea8cb6cf570d59ab598539c03dab31e60e1ab0810"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoDisplay.swift",
-      "sha256": "64815fdf186b7cec98dcce0cb4fd82f463539a14645a41feca6e803a46c5a8ca"
+      "sha256": "9c5c3ba1067f6fd5ce3d4a1ab9aa8cec6b64a2f08b76f414b339135c0e2f26d2"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoDragPreview.swift",
-      "sha256": "ff108531a887a444e37710df63f6ad81f96978727bcb02da26c5739aa226f48f"
+      "sha256": "fa946b42be4be1db39fbf6d35c4b8d94a06d14b9906937c4eae4104f35147195"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoEditorView.swift",
-      "sha256": "9ff4afad8e3ce669266b49da7ff219274beb54b426abcc9a74757d689d31d839"
+      "sha256": "92ae5df1f7e2dcac0317757ed030cf3f458b516cefaed33fb13825e9206d94ff"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoHighlightedText.swift",
-      "sha256": "eebdb2c4b8aa86d2ce3f26c86aafa40ba2d86aee57aa3b6a96f480806113fdb8"
+      "sha256": "5c35178361a42b894132797e296cc615069f9d75e7cc23c5061d34b9e49403e5"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoListView.swift",
-      "sha256": "b7bd6446295ef19abde4edaf16f881e8982199039b73424a6762802385169077"
+      "sha256": "17f072cf263b09bc4414b115f646c6244acf259f04aadbb291fedd23072bd809"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoMatrixView.swift",
-      "sha256": "29e9c0222e3435f16a0a92a17343b5753856b9a4d780685c529765d57bb8ce5a"
+      "sha256": "545209cbed28ffe81dbe885e8affb64d27bde549209d07ab4da07fa13351d481"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoMovePopover.swift",
-      "sha256": "3f0f15bf257f7f33ac9a3355291058b225f319ab648a420a6089dd7cd0f4a8fb"
+      "sha256": "fa73be2c2f514d691cf96804bb2d8c0064e2a26bd055901aae540346179138e2"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoPageModel.swift",
-      "sha256": "070e2a03c9df0b9198c1f1fa6accc18f91a3d475abd640d38b090c8a5c875700"
+      "sha256": "241b5bfae218ecc4c3edc6a9ed3194b3ceb335f8fa3eb8e65ebb5ce7a818643a"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoPageView.swift",
-      "sha256": "a0f42e441aefb19944fc4264f3c08ea30906b379e75d79500c19b065fcf6889a"
+      "sha256": "6f3ece73a72486c313f0c97579fc8b9c7ef5cde55529640e1b81f4d31da56c4e"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoRowMenu.swift",
@@ -1818,27 +1930,39 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoRowView.swift",
-      "sha256": "5f135d0c98527f928549a5dcf5609cd010f614d2bd5b2b937933b78faa3ff18f"
+      "sha256": "f609dea14fed852b56e9e4ae8daced1ca6403155d25d2b8611470fef2732914e"
     },
     {
       "path": "Sources/JustSaidUI/Views/Todos/TodoSidebarView.swift",
-      "sha256": "b0c1c46a7b8682ebefe2d84e1d62185ce064412b8ad7a365c30f810b628e23a0"
+      "sha256": "5fa653cac1b576cbc1c10600f4af3db1b6b05a819400b90dc47705daef5ecfbc"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/ToolbarNotices.swift",
+      "sha256": "fce2d2c3e1e99848f0b12ed24a4a47c6c970f90ca37815282da71870bd091e22"
     },
     {
       "path": "Sources/JustSaidUI/Views/TranscriptDocumentView.swift",
-      "sha256": "11310d63334307babf423a6a42e722d64ca1a82e18c5f7b07e3ff705347f1cad"
+      "sha256": "e0f90a55f77c46999059fc35aa656792148de362f29cb4cb8698e84f97ba76ca"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/TranscriptLineMenu.swift",
+      "sha256": "ea541bb6847b9ae6d4f9b508677336590a55f2ad96c91b21af2334c334b17745"
     },
     {
       "path": "Sources/JustSaidUI/Views/TranscriptPaneView.swift",
-      "sha256": "035905feda1f61b478ceb040ce31fdaafdfe41f65a37c847da3622f34c2f5e0e"
+      "sha256": "cecb23a31a9f7b73cabedb9cfe3afd593f9147d40b609759eae65a6a63f61ad0"
     },
     {
       "path": "Sources/JustSaidUI/Views/TranscriptTextView.swift",
-      "sha256": "8c66d45524a944a37f93a7d43532ea57c4cf464afd3062ac0c1ec6bd92c65404"
+      "sha256": "2f9a558c7bc54c38516b71f63920eac9e32bd85fe77757c439526273d42fa0bd"
+    },
+    {
+      "path": "Sources/JustSaidUI/Views/TranscriptWords.swift",
+      "sha256": "777ae5e903606c9d3f2a651b50f521d20c6cfcdecf39685a990d83abbdb47f5d"
     },
     {
       "path": "Sources/JustSaidUI/Views/VerifyWorkbenchView.swift",
-      "sha256": "c75d175f3cba4474dcabad0b37ff33c331336ec92c7f0be22cb3bcd67d2f4292"
+      "sha256": "58cfdd8419228c78374a0913fddf93d7ca3349236687b724b081787ae0b9d756"
     },
     {
       "path": "Sources/JustSaidUI/Views/VoiceprintCorrectionRow.swift",
@@ -1854,15 +1978,15 @@
     },
     {
       "path": "Sources/JustSaidUI/Views/VoiceprintReferencePanel.swift",
-      "sha256": "07f329d98d4ce7f8ecbb5217b01830775dffcc0c607694492c49841ada5fb32b"
+      "sha256": "706e803c0dbd146d5034eeb812a5fcb58e2801ca2984774ae53fdd4348a6e3ca"
     },
     {
       "path": "Sources/JustSaidUI/Views/VoiceprintTrialEnrollmentView.swift",
-      "sha256": "cf3d0d395323c75a04ade0b89f1c46b78eb569367ffca27382251da1cf5c34c9"
+      "sha256": "cc92f1a120347e1a6b529d27e1ea22a98a0e5342a58d4ef85c6a0cf645c3258d"
     },
     {
       "path": "Sources/JustSaidUI/Views/VoiceprintTrialManagement.swift",
-      "sha256": "973f5a27005cdf12194d40f79ff2aeed9d869d8a075a3da6d6115b92dbecec93"
+      "sha256": "c427d870b74a491e08bdad42f46137d1612f836667fe2529a4c106f46ed32cd0"
     },
     {
       "path": "Sources/JustSaidUI/Windowing/AppCoordinator+SleepPause.swift",
@@ -1870,23 +1994,23 @@
     },
     {
       "path": "Sources/JustSaidUI/Windowing/AppCoordinator.swift",
-      "sha256": "41bf20ebb5e3ea72aa7390c04cebcbc3c1692376fd13584ccc31aa3a4651b916"
+      "sha256": "131367270c5ec97c42907ee3c0c6eeaf3fdd0fef74d038f61c7c260f77a35c7b"
     },
     {
       "path": "Sources/JustSaidUI/Windowing/AppUpdates.swift",
-      "sha256": "d2d51b38dbd391f318d47d34448ad1434c368ee1244ccd3b27941e99f9ee6a4d"
+      "sha256": "fcaee12e9b079b70e8660cb5b70b60405d3313a001080d42c6f0d274046c6c3b"
     },
     {
       "path": "Sources/JustSaidUI/Windowing/CompactOverlayViewModel.swift",
-      "sha256": "a8a4309bff0b99869c3e4e09460642c1c3bd2d6742c5a7f769de09986ae3e363"
+      "sha256": "5e4ac2a8e2a579262134d5f2f0db2b95ff45d80e8931e92ed29563fd57bdb285"
     },
     {
       "path": "Sources/JustSaidUI/Windowing/CompactPanelController.swift",
-      "sha256": "713fc8799ce75fd20096214b624fd0b16ce00443c4e69b353ea1dcdf1c4ebe3f"
+      "sha256": "52e809172772dedd79ecd5cf7d8349c03f8ffa616b56dd7636af1c29017fc400"
     },
     {
       "path": "Sources/JustSaidUI/Windowing/GlobalHotkeyManager.swift",
-      "sha256": "9f6dc0bd538db946c0e6274738d1b2f96b04eceede2eaca97b66cbd0bae516f0"
+      "sha256": "f7be39fd7a5699816248e375e6b714446e78bf713b8eddd199e7d442690bcfbf"
     },
     {
       "path": "Sources/JustSaidUI/Windowing/MainActorDelivery.swift",
@@ -1898,7 +2022,7 @@
     },
     {
       "path": "Sources/JustSaidUI/Windowing/MeetingPresenceController.swift",
-      "sha256": "d5b5157fed5593bcf6b96b233c4036171d373ce76e4ea42e513c00004f91928d"
+      "sha256": "a455621e4fbeae2bf13976fb06158e2fd104ec1ab3c45c56f535c591124e5fa3"
     },
     {
       "path": "Sources/JustSaidUI/Windowing/MeetingPresenceGeometry.swift",
@@ -1918,7 +2042,7 @@
     },
     {
       "path": "Sources/JustSaidUI/Windowing/QuitConfirmation.swift",
-      "sha256": "3ffb7ddc897d2ed5d4f46f296f4ba44c529ba1e703111f66f4db4e90e52ff1ca"
+      "sha256": "ea41e1bf1cebed8b76b79c102229bd65918ef887d990fd56da7c00a0bf37e9a9"
     },
     {
       "path": "Sources/JustSaidUI/Windowing/RecordingPauseMenuItem.swift",
@@ -1962,7 +2086,7 @@
     },
     {
       "path": "docs/publication/CHANGELOG.public.md",
-      "sha256": "274d47d379bb168e20b73cbc182628687881c7ccce3283985f83bd711468f1e9"
+      "sha256": "16ff05c0622a94aca0b8770496a0194c3fa5cb61d2c89a7323d743052940beaf"
     },
     {
       "path": "docs/publication/PUBLIC_SCOPE.md",
@@ -1974,11 +2098,11 @@
     },
     {
       "path": "docs/publication/README.en.public.md",
-      "sha256": "a15520b1d390a5752c8505c7d37f75d627f3632438becf20d6cf2812defb5fa1"
+      "sha256": "ca7f31f2f613ad4eec69c06108a38810b35d04ab59400f15051349879a7deaa8"
     },
     {
       "path": "docs/publication/README.public.md",
-      "sha256": "ecc29579fdebba1a7f999b4b4fbb90f80284942df2b9689fc8b23009eca2213a"
+      "sha256": "0dafed9fa179497f10ad6f50c22f46a7003ace94b2d631affa3579af73e7586a"
     }
   ],
   "format": 2,
@@ -2068,6 +2192,6 @@
   },
   "policy_revision": "2026-12-24.1",
   "source_mode": "private_canonical",
-  "source_sha": "c48bc980f54fffd6988783533aaee58fb93184e6",
+  "source_sha": "aff87d52d017e28b2ae0e4f8f329dbb2719c284e",
   "source_status": "clean"
 }

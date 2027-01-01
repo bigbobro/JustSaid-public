@@ -48,6 +48,7 @@ extension MeetingLibraryView {
   /// 钉在完整转写正文上面的条件行：搜索、筛选、高亮，最后是选段条。没出现的不占位。
   @ViewBuilder
   func transcriptPinnedRows(_ item: MeetingLibraryItem) -> some View {
+    speakerSpanNotice(item)
     transcriptFilterRow(item)
     transcriptSelectionRow(item)
   }
@@ -64,6 +65,15 @@ extension MeetingLibraryView {
       transcriptControls(item, dismissed: dismissed, dismiss: dismiss)
     }
     .id(item.id)
+    .onChange(of: item.transcriptFingerprint, initial: true) { _, fingerprint in
+      guard let fingerprint, let saved = meetingPageMemory.speakerDrafts[item.meetingID] else { return }
+      guard saved.target.item.id == item.id, saved.target.item.transcriptFingerprint == fingerprint else {
+        meetingPageMemory.speakerDrafts[item.meetingID] = nil
+        return
+      }
+      guard model.pendingSpeakerOverride == nil, model.canEditTranscript(for: item) else { return }
+      model.pendingSpeakerOverride = saved.target
+    }
   }
 
   @ViewBuilder
@@ -73,7 +83,8 @@ extension MeetingLibraryView {
     // 出错信息也挂在这一行:命名行只在「有非我说话人」时才出现,而右键更正对每一段都开放
     // (包括「我」的段落)。只靠命名行报错,通篇都是「我」的会议就会静默失败——
     // 那正是 speakerNameError 存在要防的事。
-    let overrideError = model.speakerNameError
+    // 从核对栏改的写在那一段下面，这里不重复。
+    let overrideError = showsReviewError(item) ? nil : model.speakerNameError
     let contextRevision = model.transcriptContextRevision
     let normalizedQuery = normalizedTranscriptSearchQuery
     let filteredCount = normalizedQuery.isEmpty ? 0 : TranscriptDocumentView.filtering(
@@ -97,22 +108,22 @@ extension MeetingLibraryView {
     {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         if isTranscriptSearchPresented {
-          HStack(spacing: Tokens.V1.Space.s2xs) {
+          HStack(spacing: Tokens.V1.Space.xs) {
             Image(systemName: "magnifyingglass")
               .font(Tokens.V1.Text.label.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
+              .foregroundStyle(Tokens.V1.Color.quietInk)
               .accessibilityHidden(true)
             TextField("搜索完整转写", text: $transcriptSearchQuery)
               .textFieldStyle(.plain)
-              .font(Tokens.V1.Text.body.font)
+              .font(Tokens.V1.Text.label.font.weight(.regular))
               .foregroundStyle(Tokens.V1.Color.ink)
               .focused($isTranscriptSearchFocused)
               .onFieldEscape { closeTranscriptSearch() }
               .runtimeAccessibilityIdentifier("transcript.search.field")
             if !normalizedQuery.isEmpty {
               Text("命中 \(filteredCount) 条")
-                .font(Tokens.V1.Text.meta.font)
-                .foregroundStyle(Tokens.V1.Color.ink3)
+                .font(Tokens.V1.Text.meta.font.monospacedDigit())
+                .foregroundStyle(Tokens.V1.Color.quietInk)
                 .fixedSize(horizontal: true, vertical: false)
                 .runtimeAccessibilityIdentifier("transcript.search.count")
             }
@@ -167,9 +178,20 @@ extension MeetingLibraryView {
           )
         }
         if let pending = model.pendingSpeakerOverride {
-          NewSpeakerNameField(line: pending.line, roster: RosterPeople.shared.roster) { choice in
+          let memory = meetingPageMemory
+          let saved = memory.speakerDrafts[pending.item.meetingID]
+          NewSpeakerNameField(
+            words: pending.words?.words, roster: RosterPeople.shared.roster,
+            onLeave: { text in
+              // 确定成功、取消、改选另一段都会撤下旧框，不能把旧文字交给新目标。
+              guard !text.isEmpty, let current = model.pendingSpeakerOverride, current.fieldID == pending.fieldID else { return }
+              memory.speakerDrafts[current.item.meetingID] = (current, text)
+            },
+            draft: saved?.target.fieldID == pending.fieldID ? saved?.text ?? "" : ""
+          ) { choice in
             guard model.isCurrentTranscriptUIContext(for: pending.item, revision: contextRevision)
             else { return }
+            if let words = pending.words { return model.fillSpeakerWords(words, with: choice) }
             switch choice {
             case .person(let person): model.setSpeakerOverride(person, for: pending.line, of: pending.item)
             case .typed(let name): model.setSpeakerOverride(name, for: pending.line, of: pending.item)
@@ -178,17 +200,27 @@ extension MeetingLibraryView {
           } onAddToRoster: { name in
             guard model.isCurrentTranscriptUIContext(for: pending.item, revision: contextRevision)
             else { return }
-            Task { await model.addToRoster(name, for: pending.line, of: pending.item) }
+            Task {
+              if let words = pending.words { return await model.addToRoster(name, for: words) }
+              await model.addToRoster(name, for: pending.line, of: pending.item)
+            }
           } onCancel: {
             model.pendingSpeakerOverride = nil
           }
-          .id("\(pending.item.id):\(pending.item.transcriptFingerprint ?? "")")
+          .id(pending.fieldID)
+          .onAppear { memory.speakerDrafts[pending.item.meetingID] = nil }
         }
       }
       .padding(.vertical, Tokens.V1.Space.sm)
-      // 左右 40，和正文同一列。
+      // 和正文共用阅读列边距。
       .leadingReadingColumn()
     }
+  }
+}
+
+private extension MeetingLibraryModel.PendingSpeakerOverride {
+  var fieldID: String {
+    "\(item.id):\(item.meetingID):\(item.transcriptFingerprint ?? ""):\(line.overrideKey):\(words.map { String(describing: $0.words.range) } ?? "")"
   }
 }
 
@@ -255,8 +287,8 @@ package struct TranscriptFilterSummary: View {
       .foregroundStyle(Tokens.V1.Color.ink2)
       .padding(.horizontal, Tokens.V1.Space.xs)
       .padding(.vertical, Tokens.V1.Space.s2xs)
-      .background(Tokens.V1.Color.paper2, in: Capsule())
-      .contentShape(Capsule())
+      .background(Tokens.V1.Color.fieldTint, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
+      .contentShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
     }
     .buttonStyle(.plain)
     .help(text)
@@ -292,7 +324,10 @@ public struct SpeakerHighlightBar: View {
 
   public var body: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
-      Text("高亮：\(speaker) · \(index + 1)/\(count)").lineLimit(1)
+      Text("高亮：\(speaker) · \(index + 1)/\(count)")
+        .font(Tokens.V1.Text.strong.font.monospacedDigit())
+        .foregroundStyle(Tokens.V1.Color.accent)
+        .lineLimit(1)
       Button("上一处", systemImage: "chevron.left", action: onPrevious)
         .runtimeAccessibilityIdentifier("transcript.highlight-bar.previous")
       Button("下一处", systemImage: "chevron.right", action: onNext)

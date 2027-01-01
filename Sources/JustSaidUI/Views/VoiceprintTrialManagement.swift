@@ -155,7 +155,7 @@ struct VoiceprintSettingsRow: View {
     guard isLoaded else { return "检查中" }
     if pending { return "" }
     if isDamaged { return "需要修复" }
-    return (me == nil ? "你没登记" : "你已登记") + (others == 0 ? "" : " · 认识的人 \(others) 位")
+    return (me == nil ? "未登记" : "你已登记") + (others == 0 ? "" : " · 认识的人 \(others) 位")
   }
 
   private var dependencies: VoiceprintTrialDependencies {

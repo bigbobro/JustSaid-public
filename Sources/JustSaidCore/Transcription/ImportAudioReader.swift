@@ -44,7 +44,8 @@ final class ImportAudioReader {
     // 转写的几遍都用 .normal，切出的位置才对得上取出的声音。分人对齐会中，跳过重采样预热。
     converter = PCMBufferConverter(
       outputFormat: AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!,
-      primeMethod: primeMethod, downmix: true)
+      primeMethod: primeMethod,
+      downmix: file.lastPathComponent == "mic.m4a" ? .average : .bothSides)
     // 导入只改文件名，不转码。AudioFileOpenURL 的提示允许按内容纠正，不能强制 MIME：
     // 例如 FLAC、AIFF 的火山短码都回落为 m4a。AVAudioFile 没有类型提示参数，仍负责 PCM 解码。
     let hint: AudioFileTypeID = switch format ?? Self.storedFormat(for: file) {

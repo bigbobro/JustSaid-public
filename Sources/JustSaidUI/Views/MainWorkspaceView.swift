@@ -42,6 +42,12 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   @AppStorage("justsaid.meeting.language") private var languageRaw: String = MeetingLanguage.auto
     .rawValue
   @StateObject private var dictionaryPane: DictionaryPaneModel
+  @State private var wave: RecordingWave?
+  @State var lastWaveSlot: WaveTitleSlot?
+  var stoppingWave: Bool {
+    if case .stopping = wave { return recordingSession.phase == .stopping }
+    return false
+  }
   @State var isConfirmingDiscard = false
   @State var isShowingChapterDirectory = false
   @State var isShowingReadingOptions = false
@@ -77,17 +83,15 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   /// 「还有 N 条提示」展开了没有。刻意**不**在新提示进来时自动展开——
   /// 自动展开等于替用户决定他现在该被打断(设计系统「做成什么感觉」第 2 条)。
   @State var isShowingAllNotices = false
+  /// 首行「重试」需要重新确认时用。归工作台持有：提示和弹层会在重试中收起，确认框不能跟着没了。
+  @State var summaryRetryModel: MeetingLibraryModel?
   /// 散会兜底(契约硬要求):有未封口区间时,胶囊「结束记录」先弹明示选择。
   /// 顶栏与菜单的「结束会议」把这一问并进结束选择,不连着弹两个框。
   @State var isConfirmingChatClose = false
   /// 结束选择(end-meeting-choice):「结束会议」先让人选结束、废弃并删除,还是继续录。
   @State var isChoosingEndMeeting = false
 
-  /// 麦克风暂停起点的呈现层记账(08-14 mic-only-pause):session 没有发布
-  /// pausedAt,UI 在 isMicrophonePaused 上升沿自记、恢复/换场清零。
-  /// 权威暂停区间在 meeting.json 的 microphonePauseIntervals(采集层落盘),
-  /// 这里只服务状态条的时长显示与超时轻提醒。
-  @State var microphonePausedAt: Date?
+  var microphonePausedAt: Date? { appCoordinator.meetingPresence?.overlayModel.microphonePausedAt }
 
   @State var libraryImportAction: (() -> Void)?
   @State var preparationSessionActive = false
@@ -304,8 +308,14 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
             .frame(width: geometry.size.width, height: geometry.size.height)
             .opacity(appCoordinator.workspaceMode == .cockpit ? 1 : 0)
             .allowsHitTesting(appCoordinator.workspaceMode == .cockpit)
+            // 浮在记录框上的保存按钮会越过父层的 accessibilityHidden。
+            // 只在离页时停用子树的辅助功能，回来沿用系统环境和按钮原生的命中范围。
+            .transformEnvironment(\.accessibilityEnabled) { enabled in
+              if appCoordinator.workspaceMode != .cockpit { enabled = false }
+            }
             .accessibilityHidden(appCoordinator.workspaceMode != .cockpit)
             .keepsFocusWhileHidden(appCoordinator.workspaceMode != .cockpit)
+            .excludesHiddenFindNotices(appCoordinator.workspaceMode != .cockpit)
           Group {
             switch appCoordinator.workspaceMode {
             case .home:
@@ -316,7 +326,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
                 project: $meetingProjectDraft, language: languageSelection,
                 modelManager: modelAssetManager, preparationVisible: isPreparationVisible,
                 capabilityID: visiblePreparationCapabilityID,
-                discarding: isDiscardingMeeting, onStart: startMeeting
+                discarding: isDiscardingMeeting, onStart: { startMeeting(fromHome: true) }
               ) {
                 // 首页与驾驶舱/会议库共用同一个仲裁入口:以前首页自己又挂了一份路由横幅,同一条会中 issue
                 // 会画两遍(2026-10-20 owner 截图:速记引擎异常上下各一条)。录音失败的红条只在失败后画,
@@ -326,6 +336,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
                   saveFailureBanner(edgeToEdge: false)
                   systemBanners()
                 }
+                .aboveLocalFind()
               }
             case .cockpit:
               Color.clear.allowsHitTesting(false)
@@ -345,8 +356,13 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
           }
         }
         .frame(width: geometry.size.width, height: geometry.size.height)
+        .modifier(LocalFindOverlay(
+          coordinator: appCoordinator,
+          recording: isSessionLive ? recordingSession.currentMeetingDirectory?.standardizedFileURL : nil))
       }
     }
+    .modifier(RecordingWaveLayer(
+      request: $wave, slot: $lastWaveSlot, mode: appCoordinator.workspaceMode, session: recordingSession))
     .onChange(of: appCoordinator.workspaceMode) { _, _ in
       dictionaryPane.reload()
       exclusionReceipt = nil
@@ -362,12 +378,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     .environment(appCoordinator.rosterPage)
     .environment(\.openStorageSettings) { appCoordinator.showSettings(section: .providers) }
     // 单场转写动作的投影读当前默认方式与云端就绪(票 07);「重新检查」只读就绪缓存外的非交互查询。
-    .environment(
-      \.postMeetingTranscriptionSettings,
-      PostMeetingTranscriptionSettings(
-        settings: providerSettings, assets: modelAssetManager,
-        localModelsReady: modelAssetManager.startGate(forProviderID: LocalModelKnownIDs.qwenProvider) == .ready)
-    )
+    .environment(\.postMeetingTranscriptionSettings, transcriptionSettings)
     .environment(\.recheckCloudTranscription) { [providerSettings] in
       providerSettings.refreshCloudTranscriptionReadiness()
     }
@@ -388,9 +399,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       languageMismatch = nil
       isLanguageMismatchDismissed = false
       lowRecognition = LowRecognitionNoticeState()
-      // 换场清零暂停记账(Core 起/停会时已把 isMicrophonePaused 归位,
-      // 这里清的是呈现层的时长起点)。
-      microphonePausedAt = nil
       displayEchoFilter.reset()
       displaySegments =
         displayEchoFilter.removeEcho(
@@ -452,11 +460,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
           ).segments
       }
     }
-    .onChange(of: recordingSession.isMicrophonePaused) { _, paused in
-      // 呈现层记账:上升沿记暂停起点、恢复清零;权威区间在 meeting.json,
-      // 这里不读不写。悬浮内容的暂停态由应用级呈现宿主同步。
-      microphonePausedAt = paused ? Date() : nil
-    }
     .onReceive(
       NotificationCenter.default.publisher(for: .justSaidPostMeetingRecovered)
     ) { notification in
@@ -511,10 +514,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         meetingID: recordingSession.currentMeetingID)
       if recordingSession.currentMeetingDirectory != nil {
         reloadExclusionState()
-      }
-      // 暂停态可能由快捷键路径错过 onChange,出现时补一次起点(无从追溯就用当下时刻,只影响时长显示)。
-      if recordingSession.isMicrophonePaused, microphonePausedAt == nil {
-        microphonePausedAt = Date()
       }
       // 只捕获 feed:控制器归应用级持有,捕获整个视图会让关掉的主窗放不掉。
       notesController.markDistillationHandler = { [summaryFeed] markID, start, end in
@@ -574,12 +573,11 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   /// 工作台持有录音和转写意图。小结、回看和原话共享一列，右侧保持可编辑。
   private var cockpit: some View {
     VStack(spacing: 0) {
-      cockpitToolbar
-      recordingFailureBanner(edgeToEdge: true)
-      saveFailureBanner(edgeToEdge: true)
+      cockpitToolbar.aboveLocalFind()
+      recordingFailureBanner(edgeToEdge: true).aboveLocalFind()
+      saveFailureBanner(edgeToEdge: true).aboveLocalFind()
       SummaryPaneView(
         feed: summaryFeed,
-        nameAlerts: appCoordinator.meetingPresence?.nameAlerts,
         notesController: notesController,
         scrollRequest: $scrollRequest,
         onSaveSourceAsNote: {
@@ -618,7 +616,6 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
           }, isShown: appCoordinator.workspaceMode == .cockpit),
         transcriptActions: AnyView(chatButton),
         receipt: exclusionReceiptView.map { AnyView($0) },
-        notices: AnyView(systemBanners(inCockpit: true)),
         onSplitsChange: { isTranscriptBeside = $0 }
       )
         // 溯源弹层的引文和转写一样写「发言人 N」(local-speaker-diarization 票 06)。
@@ -626,8 +623,24 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         .environment(\.liveReferenceNames, recordingSession.voiceprintReferences)
         .environment(\.voiceprintSession, VoiceprintMode.current.includesAcquaintances ? recordingSession : nil)
         .environment(\.liveTranscriptListening, isSessionLive && recordingSession.sleepPause == nil)
+        .modifier(MeetingCallLightSource(
+          coordinator: appCoordinator, alerts: appCoordinator.meetingPresence?.nameAlerts,
+          live: recordingSession.phase == .recording && recordingSession.sleepPause == nil))
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .background {
+      if let summaryRetryModel {
+        Color.clear
+          .modifier(TranscriptionConfirmationDialog(model: summaryRetryModel, detailed: false))
+          .onDisappear { summaryRetryModel.cancelViewScopedWork() }
+      }
+    }
+  }
+
+  var transcriptionSettings: PostMeetingTranscriptionSettings {
+    PostMeetingTranscriptionSettings(
+      settings: providerSettings, assets: modelAssetManager,
+      localModelsReady: modelAssetManager.startGate(forProviderID: LocalModelKnownIDs.qwenProvider) == .ready)
   }
 
   private var cockpitControls: some View {
@@ -653,7 +666,8 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       language: railLanguage,
       onOpenSettings: { appCoordinator.showSettings(section: .nameAlert) },
       nameAlertPreferences: appCoordinator.nameAlertPreferences,
-      nameAlertSession: appCoordinator.meetingPresence?.nameAlerts
+      nameAlertSession: appCoordinator.meetingPresence?.nameAlerts,
+      onJumpToTranscript: showTranscript
     )
     .environment(\.liveReferenceNames, recordingSession.voiceprintReferences)
   }
@@ -673,6 +687,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         NameAlertLibraryStrip(session: nameAlerts)
       }
     }
+    .aboveLocalFind()
   }
 
   /// 从问答来源打开的往期会回会中；那场会已经结束，就回会议库。
@@ -741,7 +756,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
 
   // MARK: - Actions
 
-  func startMeeting() {
+  func startMeeting(fromHome: Bool = false) {
     HangSentinel.shared.note("meeting-start:requested")
     let trimmedTitle = meetingTitleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
     meetingTitle = trimmedTitle.isEmpty ? "会议" : trimmedTitle
@@ -756,7 +771,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
       Task {
         await modelAssetManager.refresh()
         continueStartMeeting(
-          title: title,
+          fromHome: fromHome, title: title,
           language: selectedLanguage,
           providers: bindings,
           providerID: providerID
@@ -766,21 +781,21 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     }
     applyStartGate(
       decision,
-      title: title,
+      fromHome: fromHome, title: title,
       language: selectedLanguage,
       providers: bindings
     )
   }
 
   private func continueStartMeeting(
-    title: String,
+    fromHome: Bool, title: String,
     language: MeetingLanguage,
     providers: [RoleProviderBinding],
     providerID: String
   ) {
     applyStartGate(
       modelAssetManager.startGate(forProviderID: providerID),
-      title: title,
+      fromHome: fromHome, title: title,
       language: language,
       providers: providers
     )
@@ -788,7 +803,7 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
 
   private func applyStartGate(
     _ decision: LocalModelStartGateDecision,
-    title: String,
+    fromHome: Bool, title: String,
     language: MeetingLanguage,
     providers: [RoleProviderBinding]
   ) {
@@ -821,6 +836,12 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
         let opened = await recordingSession.start(
           title: title, language: language, providers: providers, livePro: livePro)
         guard opened else { return }
+        // start 返回成功才属于本次首页操作。切页仍由 phase 触发，录音和计时不等动画。
+        if fromHome, appCoordinator.workspaceMode == .home, recordingSession.canAnimateWave,
+          let id = recordingSession.currentMeetingID
+        {
+          wave = .opening(id)
+        }
         if canStart {
           appCoordinator.resetMeetingLanguagePreference(defaults: .standard)
           // 参数 language 是本场开录语言。这里写的是偏好绑定,选择器跟着回到 Auto。
@@ -917,6 +938,12 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
   }
 
   func endMeeting() {
+    // 只记录确认时可见的电平。实际停录、保存和导航照原顺序执行。
+    if appCoordinator.workspaceMode == .cockpit, recordingSession.canAnimateWave,
+      let id = recordingSession.currentMeetingID
+    {
+      wave = .stopping(id)
+    }
     // 确认结束这一刻起右栏收尾只读,不等相位变化(票 02 规则表切换规则 2)。
     notesController.beginClosing(
       directory: recordingSession.currentMeetingDirectory,
@@ -988,6 +1015,9 @@ public struct MainWorkspaceView<Feed: SummaryFeed>: View {
     if opensLibrary, recordingSession.currentMeetingDirectory == completedDirectory,
       recordingSession.currentMeetingID == completedMeetingID
     {
+      if let id = completedMeetingID, wave == .stopping(id), appCoordinator.workspaceMode == .cockpit {
+        wave = .leaving(id)
+      }
       appCoordinator.openLibrary(focus: completedDirectory)
     }
   }

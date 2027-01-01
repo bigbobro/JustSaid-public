@@ -13,7 +13,7 @@ final class SavedNotes: ObservableObject {
   @Published private var attempts: [SavedNote: Status] = [:]
   private let controller: NotesController
   private let store: MeetingStore
-  private let paths: MeetingPaths
+  let paths: MeetingPaths
   let meetingID: UUID
   /// 存上以后。会议页据此重读补充记录、出回执。
   var onSaved: () -> Void = {}
@@ -70,11 +70,34 @@ final class SavedNotes: ObservableObject {
 
   func delete(_ entry: MeetingNoteEntry) {
     guard !entry.isPending else { return }
-    deletion.remove(id: entry.id, text: entry.record.raw, hasMinutes: hasMinutes) { [self] in
-      try await edit(entry.record, restore: false)
+    guard case .text(let record) = entry.source else {
+      if case .image(let image) = entry.source { deleteImage(image) }
+      return
+    }
+    deletion.remove(id: entry.id, text: record.raw, hasMinutes: hasMinutes) { [self] in
+      try await edit(record, restore: false)
       return { [weak self] in
         guard let self else { throw NoteChanged() }
-        try await self.edit(entry.record, restore: true)
+        try await self.edit(record, restore: true)
+      }
+    }
+  }
+
+  private func deleteImage(_ image: NoteImage) {
+    guard image.meetingID == meetingID else { return }
+    let paths = paths
+    let store = store
+    deletion.remove(id: image.id, text: "", hasMinutes: hasMinutes) { [self] in
+      guard controller.owner != .meeting(meetingID) else { throw NoteChanged() }
+      await controller.flushPendingWrites(for: .meeting(meetingID))
+      let removed = try await Task.detached(priority: .userInitiated) {
+        try store.noteImage(image, at: paths, removing: true)
+      }.value
+      onEdited()
+      return { [weak self] in
+        guard let self, self.controller.owner != .meeting(image.meetingID) else { throw NoteChanged() }
+        try await Task.detached(priority: .userInitiated) { try store.saveNoteImage(removed, at: paths) }.value
+        self.onEdited()
       }
     }
   }
@@ -187,7 +210,7 @@ private struct SavableBlock: ViewModifier {
   func body(content: Content) -> some View {
     let status = notes.status(of: note)
     let margin = Tokens.V1.Space.md
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       content
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .bottomTrailing) {

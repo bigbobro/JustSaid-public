@@ -7,8 +7,8 @@ import os
 /// 声纹)一律不读进请求。唯一的例外:纪要和会后问答里,用户标成「我」的句子写「我」。正文(转写原文、笔记、名册、提问、问答历史、话题、
 /// 文字认名建议、往期纪要)照发,不扫描、不因同名拦截或改写。
 ///
-/// 这里只核对结构:请求里每个发言段的说话人字段,必须等于该段按来源算出的应发编号(原始标签,旧单段更正
-/// 按 e2914 换成的编号,会中「我」、定稿编号或「其他人」)。只查格式或全场编号集合分不出「本段应为 1、却发成了 2」,
+/// 这里只核对结构:请求里每个发言段的说话人字段,必须等于该段按来源算出的应发编号(原始标签,改过人的字
+/// 换成的编号,会中「我」、定稿编号或「其他人」)。纪要和会后问答还逐段核对原话,防止边界挪了、漏了字。只查格式或全场编号集合分不出「本段应为 1、却发成了 2」,
 /// 所以逐段对照。不通过就抛 `OutboundNameGuardError`(请求未发出,不记账、不重试、不降级重发),
 /// 记一条不含正文和署名的诊断。
 public enum OutboundSpeakerCheck {
@@ -140,28 +140,111 @@ public enum OutboundSpeakerCheck {
     }
   }
 
-  /// 纪要请求每段应发的编号:按原文行序,去掉排除段,原始标签,旧单段更正按 e2914 换成的编号。
-  /// 与组装用的 `ExclusionPolicy.filterTranscriptForModel` 分开算,按原文行键取更正。
-  static func expectedSpeakers(
-    transcript: String, exclusion: ExclusionPolicy, labelsByLine: [String: String]
-  ) -> [String] {
+  /// 稿子里不归本机昵称管的转写（认名、起名）：按原文行序去掉排除段，说话人写原来的编号。
+  static func expectedSpeakers(transcript: String, exclusion: ExclusionPolicy) -> [String] {
     let rows = TranscriptSpeakerNaming.rows(in: transcript)
     return exclusion.filterTranscriptWithLineIndices(transcript).originalLineIndices.compactMap { index in
       guard let index, case .speech(let line) = rows[index] else { return nil }
-      return labelsByLine[line.overrideKey] ?? line.originalSpeaker
+      return line.originalSpeaker
     }
   }
 
-  /// 纪要和会后问答用。上面那个拿的是同一份标签，标签算错了比不出来，所以写成「我」的每一句另要在昵称库里
-  /// 找得到依据。找不到的按原编号算应发，`verify` 比出不同就拒发。
-  package static func expectedSpeakers(
-    _ snapshot: MeetingTranscriptSnapshot, exclusion: ExclusionPolicy
-  ) -> [String] {
-    let labels = snapshot.modelLabelsByLine.filter { line, label in
-      label != TranscriptSpeakerNaming.selfSpeakerLabel || snapshot.recordedLinesOfMe.contains(line)
-    }
-    return expectedSpeakers(transcript: snapshot.transcript ?? "", exclusion: exclusion, labelsByLine: labels)
+  /// 应发的一段原话。
+  package struct Speech: Equatable, Sendable {
+    /// 在原稿第几行。一句里有几个人的，几段同一行。
+    let row: Int
+    let stamp: String
+    let speaker: String
+    let text: String
   }
+
+  /// 纪要和会后问答逐段应发的内容。直接从昵称库的原始记录算，不看组装用的 `ModelAttribution`：
+  /// 那边标签换了、边界挪了、把谁错当成「我」，和这份一比就不同。
+  package static func expectedSpeech(
+    _ snapshot: MeetingTranscriptSnapshot, exclusion: ExclusionPolicy
+  ) -> [Speech] {
+    let transcript = snapshot.transcript ?? "", records = snapshot.speakerRecords
+    let kept = Set(exclusion.filterTranscriptWithLineIndices(transcript).originalLineIndices.compactMap(\.self))
+    let rows = TranscriptSpeakerNaming.rows(in: transcript).enumerated().compactMap { index, row -> (Int, TranscriptSpeechLine)? in
+      if case .speech(let line) = row { return (index, line) }
+      return nil
+    }
+    let labels = Set(rows.map(\.1.originalSpeaker)), me = TranscriptSpeakerNaming.selfSpeakerLabel
+    let isMine = { (label: String) in label == me || records.mine.contains(label) }
+    var spare = AnonymousNumbers(labels)
+    var numbers: [SpeakerRecords.Speaker: String] = [:]
+    func label(_ speaker: SpeakerRecords.Speaker) -> String {
+      switch speaker {
+      case .label(let label): return isMine(label) ? me : label
+      case .person(let id):
+        let own = records.bound.filter { $0.value == id && labels.contains($0.key) && !isMine($0.key) }.keys
+        if own.count == 1 { return own.first! }
+      case .once: break
+      }
+      if let number = numbers[speaker] { return number }
+      let number = spare.next()
+      numbers[speaker] = number
+      return number
+    }
+    var speech: [Speech] = []
+    for (index, line) in rows {
+      let bytes = Array(line.text.utf8)
+      let parts = records.lines[line.overrideKey] ?? [.init(end: bytes.count, speaker: .label(line.originalSpeaker))]
+      var spoken: [(label: String, end: Int)] = []
+      // 排除的句子也要走一遍：编号按整份稿子排，排除了谁不影响别人是几号。
+      for part in parts {
+        let label = label(part.speaker)
+        if spoken.last?.label == label { spoken[spoken.count - 1].end = part.end }
+        else { spoken.append((label, part.end)) }
+      }
+      guard kept.contains(index) else { continue }
+      var start = 0
+      for (label, end) in spoken {
+        speech.append(.init(
+          row: index, stamp: line.timestamp, speaker: label, text: String(decoding: bytes[start..<end], as: UTF8.self)))
+        start = end
+      }
+    }
+    return speech
+  }
+
+  /// 纪要的转写（`[时间] 说话人：正文`）：逐段的时间、说话人和原话都和应发的一样。
+  package static func verify(
+    transcript sent: String, in request: LLMRequest, expected: [Speech], context: LLMCallDiagnosticContext,
+    diagnostics: DiagnosticEventLedger = .shared
+  ) throws {
+    let rows = TranscriptSpeakerNaming.rows(in: sent).compactMap { row -> TranscriptSpeechLine? in
+      if case .speech(let line) = row { return line }
+      return nil
+    }
+    guard request.userPrompt.contains(sent), rows.count == expected.count,
+      zip(rows, expected).allSatisfy({ row, speech in
+        same(row.timestamp, speech.stamp) && same(row.originalSpeaker, speech.speaker) && same(row.text, speech.text)
+      })
+    else { return try block(context: context, diagnostics: diagnostics) }
+  }
+
+  /// 会后问答的转写：每段从行首到行尾正好是应发的那一行。
+  static func verify(
+    transcript sent: RenderedTranscript, in request: LLMRequest, expected: [Speech],
+    context: LLMCallDiagnosticContext, diagnostics: DiagnosticEventLedger = .shared
+  ) throws {
+    let bytes = Array(sent.text.utf8), newline = UInt8(ascii: "\n")
+    guard request.userPrompt.contains(sent.text), sent.speakers() != nil, sent.speakerRanges.count == expected.count,
+      zip(sent.speakerRanges, expected).allSatisfy({ range, speech in
+        guard let time = MeetingQATimeLabel.parse(speech.stamp) else { return false }
+        let head = Array("[\(MeetingQATimeLabel.format(time))] ".utf8)
+        let line = head + Array("\(speech.speaker)：\(speech.text)".utf8)
+        let start = sent.text.utf8.distance(from: sent.text.startIndex, to: range.lowerBound) - head.count
+        let end = start + line.count
+        return start > 0 && end <= bytes.count && bytes[start - 1] == newline
+          && (end == bytes.count || bytes[end] == newline) && bytes[start..<end].elementsEqual(line)
+      })
+    else { return try block(context: context, diagnostics: diagnostics) }
+  }
+
+  /// 逐字节比。`String` 相等会把写法不同的同一个字算成一样。
+  private static func same(_ left: String, _ right: String) -> Bool { left.utf8.elementsEqual(right.utf8) }
 
   /// 从原段和定稿编号独立生成预期值，不信任已拼接的说话人字段。
   public static func liveSpeaker(_ segment: TranscriptSegment, number: Int? = nil) -> String {

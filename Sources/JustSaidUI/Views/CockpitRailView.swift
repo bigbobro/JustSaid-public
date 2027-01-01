@@ -16,6 +16,7 @@ struct CockpitRailControls: View {
   /// 点名提醒:与设置、会议库顶栏读写同一份偏好。
   let nameAlertPreferences: NameAlertPreferencesStore
   let nameAlertSession: NameAlertSession?
+  let onJumpToTranscript: (TimeInterval) -> Void
 
   @Environment(\.workspaceRail) private var layout
   @State private var isMicrophoneHovering = false
@@ -50,7 +51,7 @@ struct CockpitRailControls: View {
 
   var body: some View {
     if isSessionActive {
-      VStack(spacing: Tokens.V1.Space.s2xs) {
+      VStack(spacing: layout.height <= Tokens.V1.Size.shortWindowHeight ? 0 : Tokens.V1.Space.s2xs) {
         // 会中页的首行已经有红点和时长，这一块只在离开会中页时出现，是那些页面上唯一的录制指示。
         if !isSelected { recordingIndicator }
         microphoneIndicator
@@ -83,17 +84,17 @@ struct CockpitRailControls: View {
               if isSleepPaused {
                 Image(systemName: "pause.fill")
                   .font(.system(size: Tokens.V1.Space.xs, weight: .bold))
-                  .foregroundStyle(Tokens.V1.Color.warn)
+                  .foregroundStyle(Tokens.V1.Color.wingWarning)
                   .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
                   .runtimeAccessibilityIdentifier("cockpit.rail.recording.sleep-paused")
               } else if stoppedAt != nil {
                 Image(systemName: "exclamationmark.triangle.fill")
                   .font(.system(size: Tokens.V1.Space.xs, weight: .bold))
-                  .foregroundStyle(Tokens.V1.Color.rec)
+                  .foregroundStyle(Tokens.V1.Color.wingTimer)
                   .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
                   .runtimeAccessibilityIdentifier("cockpit.rail.recording.stopped")
               } else {
-                PulsingDot(color: Tokens.V1.Color.rec, size: Tokens.V1.Space.xs)
+                PulsingDot(color: Tokens.V1.Color.wingTimer, size: Tokens.V1.Space.xs)
               }
             }
             // 展开时红点和上下几格的图标同一中线。
@@ -101,20 +102,20 @@ struct CockpitRailControls: View {
             Text(ElapsedTime.shortLabel(
               stoppedAt ?? recordingSession.meetingElapsed(at: context.date)))
               .font((layout.expanded ? Tokens.V1.Text.strong : Tokens.V1.Text.micro).font.monospacedDigit())
-              .foregroundStyle(isSleepPaused ? Tokens.V1.Color.warn : Tokens.V1.Color.rec)
+              .foregroundStyle(isSleepPaused ? Tokens.V1.Color.wingWarning : Tokens.V1.Color.wingTimer)
               .lineLimit(1)
               .fixedSize()
             if layout.expanded { Spacer(minLength: 0) }
             MicLevelBar(
               level: stoppedAt == nil ? recordingSession.microphoneLevel : 0,
               isPaused: recordingSession.isMicrophonePaused,
-              width: layout.expanded ? nil : Tokens.V1.Size.control)
+              width: layout.expanded ? nil : Tokens.V1.Size.control, onRail: true)
               .frame(maxWidth: layout.expanded ? Tokens.V1.Space.lg : Tokens.V1.Size.control)
           }
           .padding(.trailing, layout.expanded ? Tokens.V1.Space.xs : 0)
           .frame(
             width: layout.expanded ? layout.itemWidth : Tokens.V1.Size.recordBlock.width,
-            height: layout.expanded ? Tokens.V1.Size.railItem.height : Tokens.V1.Size.recordBlock.height)
+            height: Tokens.V1.Size.recordBlock.height)
           .contentShape(Rectangle())
         }
       }
@@ -169,10 +170,10 @@ struct CockpitRailControls: View {
       }
     } label: {
       RailControlLabel(symbol: "mic.fill", title: Text("麦克风"), status: microphoneStatus)
-      .foregroundStyle(.control(Tokens.V1.Color.ink2))
+      .foregroundStyle(Tokens.V1.Color.wingText)
       .background(
-        RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-          .fill(isMicrophoneHovering ? Tokens.V1.Color.rowHover : .clear)
+        RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg)
+          .fill(isMicrophoneHovering ? Tokens.V1.Color.wingHover : .clear)
       )
       .contentShape(Rectangle())
       .onHover { isMicrophoneHovering = $0 }
@@ -185,7 +186,7 @@ struct CockpitRailControls: View {
     .buttonStyle(V1PlainButtonStyle())
     .menuIndicator(.hidden)
     .fixedSize()
-    .tint(Tokens.V1.Color.ink2)
+    .tint(Tokens.V1.Color.wingText)
     .disabled(recordingSession.phase == .stopping)
     .help([recordingSession.microphoneInputStatus.text, recordingSession.microphoneInputStatus.notice]
       .compactMap { $0 }.joined(separator: "\n"))
@@ -199,9 +200,9 @@ struct CockpitRailControls: View {
     guard recordingSession.sleepPause == nil else { return nil }
     switch recordingSession.microphoneInputStatus {
     case .active: return nil
-    case .idle: return .init(text: "待开录", color: Tokens.V1.Color.ink3)
-    case .pending: return .init(text: "切换中", color: Tokens.V1.Color.ink3)
-    case .unready: return .init(text: "未就绪", color: Tokens.V1.Color.warn)
+    case .idle: return .init(text: "待开录", color: Tokens.V1.Color.wingMuted)
+    case .pending: return .init(text: "切换中", color: Tokens.V1.Color.wingMuted)
+    case .unready: return .init(text: "未就绪", color: Tokens.V1.Color.wingWarning)
     }
   }
 
@@ -254,6 +255,10 @@ struct CockpitRailControls: View {
     NameAlertToolbarMenu(
       preferences: nameAlertPreferences,
       session: nameAlertSession,
+      onShowCall: isSelected ? { elapsed in
+        layout.dismissPreview()
+        onJumpToTranscript(elapsed)
+      } : nil,
       isMeetingPaused: recordingSession.sleepPause != nil,
       onOpenSettings: onOpenSettings
     )
@@ -281,7 +286,7 @@ struct CockpitRailControls: View {
           isShowingChapterDirectory = false
         }
       }
-      .help("章节目录：跳到任意已聊过的话题")
+      .help("章节目录")
       .accessibilityLabel("章节目录")
       .runtimeAccessibilityIdentifier("cockpit.rail.chapters")
     }
@@ -322,7 +327,7 @@ private struct RailLanguageMenu: View {
 
   var body: some View {
     let cell = RailControlLabel(symbol: "character.bubble", title: Text(language.current.displayName))
-      .foregroundStyle(language.selection == nil ? Tokens.V1.Color.disabledInk : Tokens.V1.Color.ink2)
+      .foregroundStyle(language.selection == nil ? Tokens.V1.Color.wingMuted : Tokens.V1.Color.wingText)
     Group {
       if let selection = language.selection {
         Menu {
@@ -330,8 +335,8 @@ private struct RailLanguageMenu: View {
         } label: {
           cell
             .background(
-              isHovering ? Tokens.V1.Color.rowHover : .clear,
-              in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+              isHovering ? Tokens.V1.Color.wingHover : .clear,
+              in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg))
             .contentShape(Rectangle())
             .onHover { isHovering = $0 }
         }
@@ -339,12 +344,12 @@ private struct RailLanguageMenu: View {
         .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
-        .tint(Tokens.V1.Color.ink2)
-        .help("本场说话语言。切换后从下一句起生效；已经出来的转写不变")
+        .tint(Tokens.V1.Color.wingText)
+        .help("本场语言")
         .accessibilityLabel("本场说话语言，当前 \(language.current.displayName)")
       } else {
         cell
-          .help("本场说话语言，这个速记引擎开录后不能切换")
+          .help("录制中不能切换")
           .accessibilityElement(children: .ignore)
           .accessibilityLabel("本场说话语言：\(language.current.displayName)")
       }
@@ -392,14 +397,16 @@ struct RailControlLabel: View {
     }
     .lineLimit(1)
     .frame(
-      width: layout.itemWidth, height: Tokens.V1.Size.railItem.height,
+      width: layout.itemWidth,
+      height: layout.height <= Tokens.V1.Size.shortWindowHeight
+        ? Tokens.V1.Size.railItem.height : Tokens.V1.Size.barHeight,
       alignment: layout.expanded ? .leading : .center)
   }
 
   private func statusText(_ status: Status) -> some View {
     Text(status.text)
       .font(Tokens.V1.Text.micro.font)
-      .foregroundStyle(.control(status.color))
+      .foregroundStyle(status.color)
       .fixedSize()
       .runtimeAccessibilityIdentifier("cockpit.rail.mic.status")
   }
@@ -420,9 +427,9 @@ struct RailButton: View {
       .overlay(alignment: .topTrailing) {
         if let statusDotIdentifier {
           Circle()
-            .fill(Tokens.V1.Color.warn)
+            .fill(Tokens.V1.Color.wingWarning)
             .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
-            .overlay(Circle().stroke(Tokens.V1.Color.railTint, lineWidth: Tokens.V1.Size.focusWidth))
+            .overlay(Circle().stroke(Tokens.V1.Color.wing, lineWidth: Tokens.V1.Size.focusWidth))
             .padding(.top, Tokens.V1.Space.s2xs)
             .padding(.trailing, Tokens.V1.Space.xs)
             .accessibilityHidden(true)
@@ -441,20 +448,24 @@ struct MicLevelBar: View {
   var isPaused = false
   /// nil 时随容器撑满（设置里的测试电平）；默认保持控制轨的固定宽度。
   var width: CGFloat? = Tokens.V1.Size.control
+  var onRail = false
+  var height: CGFloat = Tokens.V1.Space.s2xs
+  var track: Color?
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     GeometryReader { geometry in
       ZStack(alignment: .leading) {
-        Capsule().fill(Tokens.V1.Color.rule)
+        Capsule().fill(track ?? (onRail ? Tokens.V1.Color.wingPressed : Tokens.V1.Color.rule))
         Capsule()
-          .fill(isPaused ? Tokens.V1.Color.warn : Tokens.V1.Color.ok)
+          .fill(isPaused ? (onRail ? Tokens.V1.Color.wingWarning : Tokens.V1.Color.warn)
+            : (onRail ? Tokens.V1.Color.hot : Tokens.V1.Color.ok))
           .frame(width: geometry.size.width * (isPaused ? 1 : CGFloat(min(max(level, 0), 1))))
           .animation(reduceMotion ? nil : .linear(duration: Tokens.V1.Motion.fast), value: level)
       }
     }
-    .frame(width: width, height: Tokens.V1.Space.s2xs)
+    .frame(width: width, height: height)
     .accessibilityHidden(true)
   }
 }

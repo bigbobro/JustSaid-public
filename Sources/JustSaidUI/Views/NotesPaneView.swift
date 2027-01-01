@@ -1,3 +1,5 @@
+import AppKit
+import CoreText
 import JustSaidCore
 import SwiftUI
 
@@ -12,13 +14,17 @@ struct NotesPaneView: View {
   var exclusions = ExclusionPolicy.none
   var onJumpToTranscript: (TimeInterval) -> Void = { _ in }
   @Environment(\.textScale) private var textScale
+  @Environment(\.liveColumns) private var columns
+  @State private var singleRow: (id: UUID, height: CGFloat)?
   @FocusState private var isInputFocused: Bool
+  @FocusState private var removeFocused: Bool
+  @Environment(\.meetingClockUsesHours) private var usesHours
 
   var body: some View {
     VStack(alignment: .leading, spacing: 0) {
       header
       inputRow
-      if let warning = controller.persistenceWarning {
+      if let warning = controller.imageWarning ?? controller.persistenceWarning {
         DegradedBanner(text: warning)
           .padding(.top, Tokens.V1.Space.xs)
       }
@@ -54,11 +60,11 @@ struct NotesPaneView: View {
   private var header: some View {
     HStack(spacing: Tokens.V1.Space.sm) {
       Text("补充记录")
-        .font(Tokens.V1.Text.title.font)
-        .foregroundStyle(Tokens.V1.Color.ink)
+        .readingText(Tokens.V1.Text.heading, size: textScale.size(Tokens.V1.Text.heading.size))
+        .foregroundStyle(Tokens.V1.Color.readInk)
         .fixedSize()
         .accessibilityLabel("补充记录 \(items.count) 条")
-      Spacer()
+      Spacer(minLength: 0)
       Button {
         // 与全局热键共用 220ms 门:Carbon 与 SwiftUI keyboardShortcut 偶发双投时只落一记。
         guard MarkTriggerGate.tryBegin() else { return }
@@ -69,38 +75,99 @@ struct NotesPaneView: View {
       .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
       // ⌥⌘M 注册就在这颗按钮上（合并重复入口后从当前区搬来）。
       .keyboardShortcut("m", modifiers: [.command, .option])
-      .help("把最近约一分钟内容提炼成一条补充记录  ⌥⌘M")
+      .help("标记最近一分钟 ⌥⌘M")
       .runtimeAccessibilityIdentifier("notes.mark")
       .notesEntryAvailability(controller.availability)
       .accessibilityLabel("标记重点，快捷键 Option Command M")
-      .accessibilityHint("把最近约一分钟内容提炼成一条补充记录")
+      .accessibilityHint("标记最近一分钟")
     }
-    .frame(height: Tokens.V1.Size.controlLg)
+    .frame(minHeight: Tokens.V1.Size.controlLg)
+  }
+
+  private var inputText: Binding<String> {
+    guard let image = controller.imageDraft?.record else { return $draft }
+    return Binding(get: { controller.imageDraft?.record.caption ?? "" },
+      set: { controller.updateCaption($0, id: image.id) })
+  }
+
+  private func removeImage() {
+    guard let image = controller.imageDraft else { return }
+    draft = image.record.caption
+    controller.removeDraftImage()
+    isInputFocused = true
   }
 
   private var inputRow: some View {
-    TextField(
-      "补充需要保留的重点", text: $draft,
-      prompt: Text("补充需要保留的重点").foregroundColor(Tokens.V1.Color.ink3),
-      axis: .vertical
-    )
-    .lineLimit(1...3)
-    .textFieldStyle(.plain)
-    .font(.system(size: textScale.size(Tokens.V1.Text.label.size)))
-    .foregroundStyle(Tokens.V1.Color.content)
-    .focused($isInputFocused)
-    .onSubmit(submitDraft)
-    .runtimeAccessibilityIdentifier("notes.draft")
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .padding(.trailing, Tokens.V1.Size.controlSm + Tokens.V1.Space.s2xs)
-    .padding(Tokens.V1.Space.sm)
-    .frame(height: Tokens.V1.Size.liveNoteFieldHeight)
+    let owner = controller.owner
+    let hasImage = controller.imageDraft != nil
+    let fontSize = textScale.size(Tokens.V1.Text.label.size)
+    let line = ceil(NSLayoutManager().defaultLineHeight(for: .systemFont(ofSize: fontSize)))
+    // 紧凑窗也要能放下原有的三行文字。大字或带图时优先保留编辑空间。
+    let textLines = 3
+    let compact = columns.isCompact && !hasImage
+      && line * CGFloat(textLines) + 2 * Tokens.V1.Space.s2xs <= Tokens.V1.Size.liveNoteCompactHeight
+    let fieldHeight = compact ? Tokens.V1.Size.liveNoteCompactHeight : Tokens.V1.Size.liveNoteFieldHeight
+    let textPadding = compact ? Tokens.V1.Space.s2xs : Tokens.V1.Space.xs
+    // 图占一行，余量只够一行配文。按原生编辑器的单行高度布局，多出的空间不交给滚动区。
+    let remaining = fieldHeight - Tokens.V1.Size.noteImageHeight - Tokens.V1.Space.s2xs
+    let imagePadding = max(0, (remaining - line) / 2)
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      if let image = controller.imageDraft {
+        HStack(spacing: Tokens.V1.Space.xs) {
+          NoteThumbnail(image: image.record, paths: nil, draft: image.original, alignment: .center)
+          Text(MeetingClock.label(seconds: image.record.elapsed, usesHours: usesHours))
+            .font(Tokens.V1.Text.timecode.font).monospacedDigit()
+            .foregroundStyle(Tokens.V1.Color.ink3)
+          Button(action: removeImage) { Image(systemName: "xmark.circle") }
+            .buttonStyle(.plain)
+            .focusable()
+            .focused($removeFocused)
+            .onKeyPress(.return) { removeImage(); return .handled }
+            .help("移除截图")
+            .accessibilityLabel("移除截图")
+        }
+      }
+      TextField(
+        "写下重点，或粘贴截图", text: inputText,
+        prompt: Text("写下重点，或粘贴截图").foregroundColor(Tokens.V1.Color.ink3),
+        axis: .vertical
+      )
+      .lineLimit(1...(hasImage ? 1 : textLines))
+      .textFieldStyle(.plain)
+      .font(.system(size: fontSize))
+      .foregroundStyle(Tokens.V1.Color.content)
+      .frame(height: hasImage ? line : nil)
+      .clipped()
+      .focused($isInputFocused)
+      .onSubmit(submitDraft)
+      .runtimeAccessibilityIdentifier("notes.draft")
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .background {
+        NoteImagePaste(focused: isInputFocused && controller.canAcceptNotes && !controller.savingImage) { data, date in
+          guard owner == controller.owner else { return }
+          let empty = controller.imageDraft == nil
+          controller.pasteImage(data, caption: draft, now: date)
+          if empty, controller.imageDraft != nil { draft = "" }
+        }
+      }
+      .padding(.trailing, Tokens.V1.Size.controlSm + (hasImage ? Tokens.V1.Space.xs : Tokens.V1.Space.s2xs))
+    }
+    .padding(.horizontal, Tokens.V1.Space.sm)
+    .padding(.vertical, hasImage ? imagePadding : textPadding)
+    .frame(height: fieldHeight)
     .modifier(V1FormSurface(focused: isInputFocused))
     // 放在框的外层：框置灰时整块降透明度，里面的箭头会淡两次。
     .overlay(alignment: .bottomTrailing) {
-      V1SubmitButton(title: "保存补充记录", enabled: !draftIsEmpty, action: submitDraft)
+      let canSubmit = hasImage || !draftIsEmpty
+      V1SubmitButton(title: "保存补充记录", enabled: canSubmit, action: submitDraft)
+        .focusable(canSubmit)
+        .onKeyPress(.return) { submitDraft(); return .handled }
         .runtimeAccessibilityIdentifier("notes.submit")
         .padding(Tokens.V1.Space.sm)
+    }
+    .disabled(controller.savingImage)
+    .onChange(of: controller.savingImage) { old, new in
+      if old && !new && controller.canAcceptNotes { isInputFocused = true }
     }
     .notesEntryAvailability(controller.availability)
     .padding(.bottom, Tokens.V1.Space.xs)
@@ -111,12 +178,14 @@ struct NotesPaneView: View {
   }
 
   private var list: some View {
-    ScrollView {
+    let items = self.items
+    let singleID = items.count == 1 ? items.first?.id : nil
+    return ScrollView {
       LazyVStack(alignment: .leading, spacing: 0) {
         // 空着时不写说明:栏头「标记重点」和输入框占位已经说了这里记重点(ui-polish A-13)。
         ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
           NoteRow(
-            item: item,
+            item: item, paths: controller.imagePaths,
             index: index,
             fontSize: textScale.size(Tokens.V1.Text.body.size),
             availability: controller.availability,
@@ -128,25 +197,38 @@ struct NotesPaneView: View {
               deletion: controller.deletion, id: item.id, identifier: "notes.row.\(index).delete",
               enabled: controller.availability == .accepting && item.kind != .markPending,
               delete: { controller.delete(item) },
-              failureIndent: item.kind == .normal ? Tokens.V1.Size.transcriptColTime : 0)
+              failureIndent: 0)
           )
-          .padding(.vertical, Tokens.V1.Space.sm)
+          .padding(.vertical, columns.recordInset)
+          .background {
+            if let singleID {
+              Color.clear.onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                singleRow = (singleID, size.height + Tokens.V1.Size.controlRuleWidth)
+              }
+            }
+          }
           rowRule
         }
       }
       .padding(.trailing, Tokens.V1.Space.md)
     }
+    // 删到只剩一条时，惰性列表可能还按多条的平均高度估算。按当前行报理想高度，仍由 RecordsLayout 限高。
+    .frame(idealHeight: singleID == singleRow?.id ? singleRow?.height : nil)
     // 滚动条放进栏的外侧留白，避免盖住删除按钮。
     .padding(.trailing, -Tokens.V1.Space.md)
   }
 
   private var rowRule: some View {
     Rectangle()
-      .fill(Tokens.V1.Color.rule)
+      .fill(Tokens.V1.Color.matrix)
       .frame(height: Tokens.V1.Size.controlRuleWidth)
   }
 
   private func submitDraft() {
+    if controller.imageDraft != nil {
+      controller.saveDraftImage()
+      return
+    }
     guard controller.addNote(draft) else {
       return
     }
@@ -157,6 +239,7 @@ struct NotesPaneView: View {
 
 private struct NoteRow: View {
   let item: NotesController.NoteItem
+  let paths: MeetingPaths?
   let index: Int
   let fontSize: CGFloat
   let availability: NotesController.Availability
@@ -167,27 +250,99 @@ private struct NoteRow: View {
 
   private var timeLabel: String { MeetingClock.label(seconds: item.elapsed, usesHours: usesHours) }
 
+  @State private var firstLineWidth: CGFloat = 0
+
+  private var jumpLabel: String { "回跳到补充记录时刻 \(timeLabel)" }
+
+  private var timeButton: some View {
+    Button(action: onJump) {
+      TranscriptAnchorChip(label: timeLabel)
+    }
+    .buttonStyle(.plain)
+    .fixedSize()
+    .accessibilityLabel(jumpLabel)
+  }
+
+  // 只给首行的原话时间留位置。按系统字形换行，避免从 emoji 或组合字符中间切开。
+  private var lines: (first: String, rest: String) {
+    let text = item.text
+    guard firstLineWidth > 0 else { return (text, "") }
+    let attributed = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: fontSize)])
+    let typesetter = CTTypesetterCreateWithAttributedString(attributed)
+    let count = CTTypesetterSuggestLineBreak(typesetter, 0, firstLineWidth)
+    guard count > 0, count < attributed.length,
+      let first = Range(NSRange(location: 0, length: count), in: text) else { return (text, "") }
+    var head = text[first]
+    if head.last?.isNewline == true { head = head.dropLast() }
+    return (String(head), String(text[first.upperBound...]))
+  }
+
+  private func paragraph(_ text: Text) -> some View {
+    text
+      .readingText(size: fontSize)
+      .foregroundStyle(Tokens.V1.Color.readInk)
+      .fixedSize(horizontal: false, vertical: true)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private var plainNote: some View {
+    let parts = lines
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        paragraph(Text(parts.first))
+          .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { firstLineWidth = $0 }
+        timeButton
+      }
+      if let tag = item.suffixTag {
+        let badge = RecapTypeTag(label: tag)
+          .runtimeAccessibilityIdentifier("notes.row.\(index).mark", probeLabel: tag)
+        if parts.rest.isEmpty {
+          badge
+        } else {
+          SentenceWithTail(text: Text(parts.rest), time: tag) {
+            paragraph($0)
+          } tail: {
+            badge
+          }
+        }
+      } else if !parts.rest.isEmpty {
+        paragraph(Text(parts.rest))
+      }
+    }
+    .runtimeAccessibilityIdentifier("notes.row.\(index)")
+  }
+
+  @ViewBuilder
+  private var normalNote: some View {
+    if let image = item.image {
+      HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
+        NoteImageBody(image: image, paths: paths, color: Tokens.V1.Color.readInk)
+        timeButton
+      }
+      .accessibilityElement(children: .contain)
+    } else if SavedNote.isSaved(item.text) {
+      // 已保存的问答和视角沿用原先的四行折叠、来源说明和展开入口。
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        NoteBodyText(
+          text: item.text, color: Tokens.V1.Color.readInk, identifier: "notes.row.\(index)",
+          labelsPlainText: false)
+        timeButton
+      }
+      .accessibilityElement(children: .combine)
+    } else {
+      // 时间在右，正文可能分成两段排。读屏仍按时间、完整正文、来源各读一次，保留回跳动作。
+      let spoken = [jumpLabel, item.text, item.suffixTag].compactMap { $0 }.joined(separator: ", ")
+      plainNote
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(verbatim: spoken))
+    }
+  }
+
   var body: some View {
-    // 每行「时间 · 正文 · 来源标签」,行间细线由列表画;原来行首那条 2 点竖线退役。
     Group {
       switch item.kind {
       case .normal:
-        HStack(alignment: .firstTextBaseline, spacing: 0) {
-          Button(action: onJump) {
-            TranscriptAnchorChip(label: timeLabel)
-          }
-          .buttonStyle(.plain)
-          .fixedSize()
-          .frame(width: Tokens.V1.Size.transcriptColTime, alignment: .leading)
-          .accessibilityLabel("回跳到补充记录时刻 \(timeLabel)")
-          NoteBodyText(text: item.text, color: Tokens.V1.Color.ink, identifier: "notes.row.\(index)", labelsPlainText: false)
-          if let suffixTag = item.suffixTag {
-            RecapTypeTag(label: suffixTag)
-              .fixedSize()
-              .padding(.leading, Tokens.V1.Space.xs)
-          }
-        }
-        .accessibilityElement(children: .combine)
+        normalNote
 
       case .markPending:
         // 「AI 正在工作」在全应用只有一种说法：三点呼吸。斜体文字自己不会动，

@@ -18,10 +18,10 @@ public final class CompactOverlayViewModel: ObservableObject {
   /// 会议时刻(`RecordingSession.meetingElapsed(at:)`,扣掉睡眠暂停);计时读它,不拿墙钟减 `startedAt`。
   var meetingClock: (Date) -> TimeInterval = { _ in 0 }
   @Published var coveredUntilLabel = "--:--"
-  /// 麦克风暂停态(08-14 mic-only-pause):由应用级呈现控制器从
-  /// `RecordingSession.isMicrophonePaused` 同步,暂停小条的显隐收在视图内部。
-  /// public 是因为 UIHierarchy 探针在模块外直接构造暂停态(与 update(from:) 同理)。
-  @Published public var isMicrophonePaused = false
+  /// 主窗和悬浮窗共用会中呈现宿主记录的暂停起点，重建窗口不重新计时。
+  @Published var microphonePausedAt: Date?
+  public var isMicrophonePaused: Bool { microphonePausedAt != nil }
+  var sleepPausedDuration: (Date, Date) -> TimeInterval = { _, _ in 0 }
   /// 整场暂停(录音中电脑睡眠)时暂停带的那一句;nil = 没有暂停。由呈现控制器从
   /// `RecordingSession.sleepPause` 同步,视图不自己推断。
   @Published public var recordingPauseTitle: String?

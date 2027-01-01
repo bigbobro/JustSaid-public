@@ -324,7 +324,7 @@ struct StorageSettingsCard: View {
     }
     targetChangeNotice
     if hasUnsavedAzureContainerDraft {
-      Text("容器地址尚未保存，请先点上方「\(targetConfirmButtonTitle)」或「恢复原值」，再保存账户密钥。")
+      Text("先保存上面的地址")
         .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.warn)
         .fixedSize(horizontal: false, vertical: true)
@@ -347,9 +347,6 @@ struct StorageSettingsCard: View {
         identifierPrefix: "settings.storage.azure.account-key"
       )
       .disabled(hasUnsavedAzureContainerDraft)
-      Text("只需账户密钥；上传/删除所需的短效 SAS 由应用现场派生，无需手动准备。")
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
     }
   }
 
@@ -396,7 +393,7 @@ struct StorageSettingsCard: View {
     }
     targetChangeNotice
     if hasUnsavedR2AccountDraft {
-      Text("Account ID 尚未保存，请先点上方「\(targetConfirmButtonTitle)」或「恢复原值」，再保存密钥。")
+      Text("先保存上面的地址")
         .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.warn)
         .fixedSize(horizontal: false, vertical: true)
@@ -433,7 +430,7 @@ struct StorageSettingsCard: View {
         identifierPrefix: "settings.storage.r2.secret-key"
       )
       .disabled(hasUnsavedR2AccountDraft)
-      Text("Access Key / Secret Key 只进钥匙串，不会写入会议档案。")
+      Text("密钥存在钥匙串")
         .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
     }
@@ -849,7 +846,7 @@ struct StorageSettingsRow: View {
     }
     let key = storedSecret
     if key == .loading { return target }
-    if key == .unconfirmed { return "\(target) · 暂时无法确认凭证" }
+    if key == .unconfirmed { return "\(target) · 读不到密钥" }
     return "\(target) · \(key.suffix != nil ? "密钥已保存" : "未存密钥")"
   }
 
@@ -905,7 +902,7 @@ private extension PostMeetingTranscriptionSettings {
     switch cleanupStorageAvailable {
     case .some(true): nil
     case .some(false): "请先完成对象存储配置并保存密钥"
-    case nil: checkingStorageCredentials ? nil : "暂时无法确认凭证"
+    case nil: checkingStorageCredentials ? nil : "读不到密钥"
     }
   }
 }

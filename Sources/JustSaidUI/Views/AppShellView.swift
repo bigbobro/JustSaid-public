@@ -3,6 +3,7 @@ import SwiftUI
 /// 侧栏只调整工作区的可用宽度。窄窗临时展开时，正文保留原尺寸与滚动位置。
 struct WorkspaceRailLayout {
   var width: CGFloat = Tokens.V1.Size.railWidth
+  var height: CGFloat = .infinity
   /// 收起盖在页面上的侧栏，不改偏好。选页、进会议都先调它。
   var dismissPreview: @MainActor () -> Void = {}
   /// 轨底的侧栏开关和「显示」菜单走的是这一个，不经过 `dismissPreview`。
@@ -54,7 +55,7 @@ struct AppShellView<Rail: View, Content: View>: View {
         Tokens.V1.Size.railExpandedMin, min(budget, Tokens.V1.Size.railExpandedMax, preferred))
       let layout = WorkspaceRailLayout(
         width: expanded ? (narrow ? Tokens.V1.Size.railExpandedMax : width) : Tokens.V1.Size.railWidth,
-        dismissPreview: { previewing = false },
+        height: proxy.size.height, dismissPreview: { previewing = false },
         toggle: { if narrow { previewing.toggle() } else { prefersExpanded.toggle() } })
       HStack(spacing: 0) {
         rail()
@@ -62,7 +63,7 @@ struct AppShellView<Rail: View, Content: View>: View {
           .frame(width: layout.width)
           .frame(maxHeight: .infinity)
           // 同 `surfaceBackground`。窄窗里侧栏盖在遮罩上时才接收点击，不然点侧栏的空白会落到遮罩，把自己收起来。
-          .background { Tokens.V1.Color.railTint.allowsHitTesting(narrow && previewing) }
+          .background { Tokens.V1.Color.wing.allowsHitTesting(narrow && previewing) }
           .runtimeAccessibilityIdentifier("app.rail")
           .runtimeAccessibilityIdentifier("cockpit.rail")
           // 窄窗里展开的侧栏只盖住正文，不能改变正文的位置。
@@ -89,6 +90,10 @@ struct AppShellView<Rail: View, Content: View>: View {
             }
           }
       }
+      .environment(
+        \.workspaceTopHeight,
+        proxy.size.height <= Tokens.V1.Size.shortWindowHeight
+          ? Tokens.V1.Size.barHeight : Tokens.V1.Size.topRegularHeight)
       .onChange(of: narrow) { _, _ in previewing = false }
       // 关掉主窗再打开时也要重新回报，所以不靠 onChange 的首次触发。
       .onAppear { onExpandedChange(expanded) }

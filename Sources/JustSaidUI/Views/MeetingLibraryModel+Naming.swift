@@ -53,7 +53,11 @@ extension MeetingLibraryModel {
       dismissedSuggestions: metadata.dismissedSpeakerSuggestions ?? [],
       rosterForms: rosterForms(neededFor: suggestions),
       excludedSpeakers: item.transcriptSource == .localOffline ? metadata.excludedSpeakers ?? [] : []
-    )
+    ).map { row in
+      guard case .prefill(let suggestion) = row, snapshot.correctedSpeakerLabels.contains(suggestion.label)
+      else { return row }
+      return .corrected(suggestion)
+    }
   }
 
   /// 名册懒加载:只有存在 addressed 级建议时才需要名册(selfIntro 判定用不到),
@@ -337,11 +341,13 @@ extension MeetingLibraryModel {
     return written
   }
 
+  static let textAdoptionFailure = "没能采纳：内容已变化，请重新核对。"
+
   /// 本机试用的文字建议采纳：与手填同一字段。是否仍可采由 Core 在写锁内按当前保存的数据、
   /// 原来源优先级与回落重取建议，再用界面同一个 `namingSuggestionRows` 规则判定（第 12、13 行）；
   /// 不看界面缓存。锁内另挡手改、单段更正、本人绑定与编号消失。
   func adoptNamingSuggestionChecked(_ suggestion: SpeakerNameSuggestion, of item: MeetingLibraryItem) {
-    let failure = "没能采纳：内容已变化，请重新核对。"
+    let failure = Self.textAdoptionFailure
     guard let fingerprint = try? adoptionContext(suggestion.label, of: item) else {
       speakerNameError = failure
       return
@@ -362,6 +368,11 @@ extension MeetingLibraryModel {
         return false
       }
     }) != nil
+    // 文字采纳同步提交。拒写时立即提示，避免切到下一人后才挂出上一人的错误。
+    guard written else {
+      speakerNameError = failure
+      return
+    }
     Task {
       await finishAdoption(written, label: suggestion.label, of: item, fingerprint: fingerprint,
         from: before, failure: failure)

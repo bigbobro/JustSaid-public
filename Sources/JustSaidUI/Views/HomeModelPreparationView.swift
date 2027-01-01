@@ -4,19 +4,27 @@ import SwiftUI
 /// 首页起会卡动作列里的大按钮：「开始记录」「返回会议」「下载并安装」「重新下载并修复」。
 struct HomeEntryButton: View {
   let title: String
+  @Environment(\.workspaceTopHeight) private var topHeight
   var systemImage: String?
   let action: () -> Void
 
   var body: some View {
+    let short = topHeight == Tokens.V1.Size.barHeight
+    let height = short ? Tokens.V1.Size.homeEntryTightHeight : Tokens.V1.Size.homeEntryButton
+    let font = short ? Tokens.V1.Text.topic.font : Tokens.V1.Text.hero.font
     Button(action: action) {
       HStack(spacing: Tokens.V1.Space.xs) {
-        if let systemImage { Image(systemName: systemImage).accessibilityHidden(true) }
+        if let systemImage {
+          Image(systemName: systemImage)
+            .font(.system(size: Tokens.V1.Size.railCompactIcon, weight: .semibold))
+            .frame(width: Tokens.V1.Size.railIcon)
+            .accessibilityHidden(true)
+        }
         Text(title)
       }
       .frame(maxWidth: .infinity)
     }
-    .buttonStyle(
-      V1ButtonStyle.v1Primary.height(Tokens.V1.Size.homeEntryButton).labelFont(Tokens.V1.Text.title.font))
+    .buttonStyle(V1ButtonStyle.v1Primary.height(height).labelFont(font))
   }
 }
 
@@ -90,7 +98,7 @@ public struct HomeModelPreparationView: View {
           }
         case .idle:
           if snapshot?.isReady == true {
-            HomeEntryButton(title: "开始记录", action: onStart)
+            HomeEntryButton(title: "开始记录", systemImage: "mic.fill", action: onStart)
               .help("开始记录  ⌘R")
               .runtimeAccessibilityIdentifier("home.start-recording")
           } else if snapshot == nil || snapshot?.status == .checking {
@@ -100,11 +108,11 @@ public struct HomeModelPreparationView: View {
             }
             .frame(height: Tokens.V1.Size.homeEntryButton)
           } else {
-            // 第一次装时先说装的是什么、多大(取清单里的实际下载量,不写死),只需一次(ui-polish D-18)。
+            // 第一次装时先说装的是什么、多大(取清单里的实际下载量,不写死)(ui-polish D-18)。
             if !repairNeeded, let bytes = snapshot?.missingDownloadBytes, bytes > 0 {
               // 不换行空格：数字和单位不拆到两行。
               let size = LocalModelByteDisplay.size(bytes).replacingOccurrences(of: " ", with: "\u{a0}")
-              Text("开会前要先下载本机识别模型（\(size)），只需一次。")
+              Text("先下载识别模型（\(size)）")
                 .foregroundStyle(Tokens.V1.Color.ink3)
                 .fixedSize(horizontal: false, vertical: true)
                 .runtimeAccessibilityIdentifier("home.models.download-note")

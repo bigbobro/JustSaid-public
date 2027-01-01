@@ -21,6 +21,11 @@ final class OriginalQuotePlayback: ObservableObject {
 
   private(set) var duration: TimeInterval = 0
   @Published private(set) var currentLineKey: String?
+  /// 只播一段时是哪段。从加载起就有，停了、转成连续播放就没有。
+  @Published private(set) var singleLineKey: String?
+  /// 登记声音正在试听的片段在哪句。声音由那边放，占用只在这里登记，两路不会一起响。
+  @Published private(set) var clipLineKey: String?
+  private var stopClip: (() -> Void)?
   @Published var followsPlayback = true
 
   var displayedPosition: TimeInterval {
@@ -65,7 +70,8 @@ final class OriginalQuotePlayback: ObservableObject {
     self.lease = lease
     self.timeline = timeline
     sentence = singleSentence ? timeline.sentence(at: location.seconds) : nil
-    requestFollow()
+    singleLineKey = singleSentence ? lineKey : nil
+    if singleSentence { followsPlayback = false } else { requestFollow() }
     preferredLine = lineKey ?? location.lineKey
     wantsPlayback = true
     let urls = Self.recordingURLs(paths)
@@ -94,8 +100,11 @@ final class OriginalQuotePlayback: ObservableObject {
     }
     guard seconds < duration, case .located(let location) = timeline.locate(seconds: seconds, loadedDuration: duration),
       location.canListen else { stop(); return }
+    if sentence?.contains(seconds) == false {
+      sentence = nil
+      singleLineKey = nil
+    }
     requestFollow()
-    if sentence?.contains(seconds) == false { sentence = nil }
     start(.init(meeting: meeting, seconds: seconds), location: location)
   }
 
@@ -126,7 +135,7 @@ final class OriginalQuotePlayback: ObservableObject {
   }
 
   // 只在用户发起定位或恢复跟随时记时。加载完成、seek 落地和进度回调不能覆盖后来的阅读请求。
-  private(set) var lastFollowRequest: ContinuousClock.Instant?
+  @Published private(set) var lastFollowRequest: ContinuousClock.Instant?
 
   func requestFollow() {
     lastFollowRequest = .now
@@ -220,13 +229,35 @@ final class OriginalQuotePlayback: ObservableObject {
     player = nil
   }
 
+  /// 停掉别的声音，换成登记声音的片段。
+  func beginClip(at lineKey: String?, stop: @escaping () -> Void) {
+    self.stop()
+    followsPlayback = false
+    clipLineKey = lineKey
+    stopClip = stop
+  }
+
+  func endClip() {
+    stopClip = nil
+    clipLineKey = nil
+  }
+
+  /// 只停「只播一段」，正文开始的连续播放不动。
+  func stopSingle() {
+    if singleLineKey != nil { stop() }
+  }
+
   func stop() {
+    let stopClip = stopClip
+    endClip()
+    stopClip?()
     detach()
     scrubbing = false
     composition = nil
     timeline = nil
     lease = nil
     sentence = nil
+    singleLineKey = nil
     preferredLine = nil
     currentLineKey = nil
     duration = 0
@@ -289,7 +320,25 @@ struct OriginalQuoteContext {
   var hasAudio = true
   var transcriptVersion: String?
   var recordedDuration: TimeInterval?
+  /// 读这份内容时会议的样子，`isCurrent` 拿它和当下的比。
+  var basis: Basis?
   var isCurrent: () -> Bool = { true }
+
+  nonisolated struct Basis: Equatable, Sendable {
+    let id: String
+    let transcriptVersion: String?
+    let excludedRanges: [ExcludedRange]
+    let excludedSpeakers: [String]
+    let speakerOverrides: [String: String]
+
+    init(_ item: MeetingLibraryItem) {
+      id = item.id
+      transcriptVersion = item.transcriptFingerprint
+      excludedRanges = item.excludedRanges
+      excludedSpeakers = item.excludedSpeakers
+      speakerOverrides = item.speakerOverrides
+    }
+  }
 
   func listen(_ line: TranscriptSpeechLine, single: Bool) {
     guard hasAudio, isCurrent() else { return }
@@ -298,6 +347,15 @@ struct OriginalQuoteContext {
       hit.canListen else { playback.stop(); return }
     playback.play(hit, meeting: paths, importedFormat: importedFormat,
       timeline: snapshot, singleSentence: single, lineKey: line.overrideKey)
+  }
+}
+
+/// 整页重算时会重建一份，闭包比不了。它们只用到 `basis` 里这些，都没变就算同一份，读它的列表不用跟着重算。
+extension OriginalQuoteContext: Equatable {
+  nonisolated static func == (old: Self, new: Self) -> Bool {
+    old.playback === new.playback && old.paths.directory == new.paths.directory && old.importedFormat == new.importedFormat
+      && old.hasAudio == new.hasAudio && old.transcriptVersion == new.transcriptVersion
+      && old.recordedDuration == new.recordedDuration && old.basis == new.basis
   }
 }
 
@@ -357,13 +415,12 @@ private struct OriginalQuotePlaybackHost: ViewModifier {
           open: { model.openOriginalQuote($0) }, hasAudio: item.hasAudio,
           transcriptVersion: item.transcriptFingerprint,
           recordedDuration: model.artifactCache[item.id]?.transcript.metadata.recordedDuration,
+          basis: .init(item),
           isCurrent: {
-            guard let current = model.selectedItem, current.id == item.id, current.hasAudio,
-              current.excludedRanges == item.excludedRanges, current.excludedSpeakers == item.excludedSpeakers,
-              current.speakerOverrides == item.speakerOverrides,
-              let version = item.transcriptFingerprint, current.transcriptFingerprint == version
+            guard let current = model.selectedItem, current.hasAudio, let version = item.transcriptFingerprint
             else { return false }
-            return model.artifactCache[item.id]?.transcript.transcriptFingerprint == version
+            return OriginalQuoteContext.Basis(current) == .init(item)
+              && model.artifactCache[item.id]?.transcript.transcriptFingerprint == version
           })
       })
       .onChange(of: item?.transcriptFingerprint) { _, _ in playback.stop() }
@@ -484,83 +541,5 @@ struct OriginalQuotePlayerBar: View {
       .buttonStyle(.v1Quiet)
       .accessibilityLabel(offset < 0 ? "后退十秒" : "前进十秒")
       .runtimeAccessibilityIdentifier(offset < 0 ? "playback.backward" : "playback.forward")
-  }
-}
-
-/// 当前核对的人说过的每一句，点了只听这一句。自己不滚，由所在的滚动区照 `onPlaying` 滚到正在播的那句。
-struct SpeakerPlaybackLines: View {
-  @Environment(\.originalQuoteContext) private var context
-  let lines: [TranscriptSpeechLine]
-  /// 和正文句旁按钮同一张权限表，逐句查，不为每一行重扫全场。
-  let permissions: OriginalQuoteLinePermissions
-  var onPlaying: (String) -> Void = { _ in }
-
-  var body: some View {
-    if let context {
-      LazyVStack(alignment: .leading, spacing: .zero) {
-        ForEach(lines, id: \.overrideKey) { line in
-          SpeakerPlaybackRow(context: context, permissions: permissions, line: line)
-        }
-      }
-      .padding(.horizontal, Tokens.V1.Space.xs)
-      .padding(.bottom, Tokens.V1.Space.xs)
-      // 换句才来一次，不跟着每 0.1 秒的进度走。
-      .onReceive(context.playback.$currentLineKey) { key in
-        guard let key, lines.contains(where: { $0.overrideKey == key }) else { return }
-        onPlaying(key)
-      }
-    }
-  }
-}
-
-/// 让 LazyVStack 只为进入视口的发言查回听权限。
-private struct SpeakerPlaybackRow: View {
-  let context: OriginalQuoteContext
-  let permissions: OriginalQuoteLinePermissions
-  let line: TranscriptSpeechLine
-  @Environment(\.meetingClockUsesHours) private var usesHours
-  @State private var isPlaying = false
-  @State private var isHovering = false
-
-  var body: some View {
-    if let seconds = TranscriptAnchor(timecode: line.timestamp).seconds, permissions.canListenToLine(at: seconds) {
-      VStack(alignment: .leading, spacing: .zero) {
-        Rectangle().fill(Tokens.V1.Color.rule)
-          .frame(height: Tokens.V1.Size.controlRuleWidth)
-          .padding(.horizontal, Tokens.V1.Space.xs)
-        Button { context.listen(line, single: true) } label: {
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-            HStack(spacing: Tokens.V1.Space.xs) {
-              Image(systemName: isPlaying ? "waveform" : "play.fill")
-                .font(Tokens.V1.Text.micro.font)
-                .frame(width: Tokens.V1.Space.md)
-              Text(MeetingClock.label(timecode: line.timestamp, usesHours: usesHours))
-                .font(Tokens.V1.Text.timecode.font)
-              Spacer(minLength: .zero)
-              Text("只听这句").font(Tokens.V1.Text.meta.font)
-            }
-            .foregroundStyle(Tokens.V1.Color.accent)
-            Text(line.text)
-              .font(Tokens.V1.Text.action.font)
-              .foregroundStyle(Tokens.V1.Color.content)
-              .lineLimit(2)
-              .multilineTextAlignment(.leading)
-          }
-          .padding(Tokens.V1.Space.xs)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .background(
-            isPlaying ? Tokens.V1.Color.accentSoft : isHovering ? V1SecondaryPanelRowSurface.hoverFill : .clear,
-            in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
-          )
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
-        .accessibilityAddTraits(isPlaying ? .isSelected : [])
-        .runtimeAccessibilityIdentifier(
-          "playback.review.\(line.index)", probeLabel: isPlaying ? "playing" : nil)
-      }
-      .onReceive(context.playback.$currentLineKey) { isPlaying = $0 == line.overrideKey }
-    }
   }
 }

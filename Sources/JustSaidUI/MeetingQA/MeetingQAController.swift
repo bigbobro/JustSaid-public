@@ -16,8 +16,9 @@ struct MeetingQATurn: Identifiable, Equatable {
   let askedAt: TimeInterval
   var state: State
   var recordedAt: Date?
-  var fingerprint: String?
+  var referenceKey: String?
   var webSearch: MeetingQAWebSearch = .ordinary
+  let imageRetry = QAImageRetry()
 }
 
 /// 线程里的一项:一问,或「新问题」分隔线。
@@ -57,6 +58,8 @@ final class MeetingQAController: ObservableObject {
   @Published private(set) var missingSetup: LLMRecoveryAdvice?
   /// 每一问取模型客户端的地方。验证程序换成离线桩,生产不改。
   var makeClient: ((ProviderSettingsStore) throws -> any LLMClient)?
+  /// 仅已替换文字客户端的离线验收可同时截获图片请求。
+  var offlineImages: (any OfflineNoteVisionTransport)?
   let focus = MeetingFocusController()
   /// 这场会的「存为补充记录」。知道是哪一场以后才有。
   @Published private(set) var savedNotes: SavedNotes?
@@ -64,6 +67,9 @@ final class MeetingQAController: ObservableObject {
   private var attempt: UInt64 = 0
 
   let meetingDirectory: URL?
+  private let imageDirectory: String?
+  /// 这一场的编号。会后的一开始就知道，会中的等 `attachNotes`。
+  private var meetingID: UUID?
   private var session = MeetingQASession()
   private var task: Task<Void, Never>?
   /// 读写会议目录用的 store。验证程序指向临时会议库,生产不改。
@@ -77,7 +83,9 @@ final class MeetingQAController: ObservableObject {
 
   init(meetingDirectory: URL?, finishedMeetingID: UUID? = nil) {
     self.meetingDirectory = meetingDirectory
+    imageDirectory = meetingDirectory.flatMap(NoteVision.qaDirectory)
     self.finishedMeetingID = finishedMeetingID
+    meetingID = finishedMeetingID
   }
 
   func restore(duration: TimeInterval, pastMeeting: (UUID) -> MeetingQAPastMeeting?) async {
@@ -91,7 +99,7 @@ final class MeetingQAController: ObservableObject {
       return .turn(MeetingQATurn(
         id: UUID(), question: record.question, askedAt: record.afterMeeting ? duration : record.askedAt,
         state: .answered(answer), recordedAt: record.afterMeeting ? record.recordedAt : nil,
-        fingerprint: record.fingerprint, webSearch: record.webOutcome.map { .fallback($0) } ?? .ordinary))
+        referenceKey: record.referenceKey, webSearch: record.webOutcome.map { .fallback($0) } ?? .ordinary))
     }
     if let failed = finishedRegistry?.failures[meetingDirectory], failed.id == id {
       items.append(contentsOf: failed.turns.map(MeetingQAThreadItem.turn))
@@ -123,6 +131,7 @@ final class MeetingQAController: ObservableObject {
   }
 
   func attachNotes(_ notes: NotesController?, meetingID: UUID?) {
+    if self.meetingID == nil { self.meetingID = meetingID }
     guard let notes, let meetingID, let meetingDirectory, savedNotes?.meetingID != meetingID else { return }
     let saved = SavedNotes(
       controller: notes, store: store, paths: MeetingPaths(directory: meetingDirectory), meetingID: meetingID)
@@ -177,7 +186,7 @@ final class MeetingQAController: ObservableObject {
     items.append(.divider(UUID()))
     if let directory = meetingDirectory {
       try? MeetingQALog.append(
-        .reset(at: elapsed(snapshot)), to: MeetingPaths(directory: directory), meetingID: finishedMeetingID)
+        .reset(at: elapsed(snapshot)), to: MeetingPaths(directory: directory), meetingID: meetingID)
     }
   }
 
@@ -205,7 +214,7 @@ final class MeetingQAController: ObservableObject {
 
   private func run(turn: MeetingQATurn, snapshot: MeetingQASnapshot, settings: ProviderSettingsStore)
   {
-    let input: MeetingQAQuestion
+    var input: MeetingQAQuestion
     if let finishedMeetingID, let meetingDirectory {
       input = MeetingQAQuestion(
         question: turn.question, finishedMeetingID: finishedMeetingID, paths: MeetingPaths(directory: meetingDirectory),
@@ -216,6 +225,7 @@ final class MeetingQAController: ObservableObject {
         segments: snapshot.segments, topics: snapshot.topics,
         meetingPaths: (snapshot.meetingDirectory ?? meetingDirectory).map(MeetingPaths.init(directory:)),
         allowsWebSearch: MeetingQASettings.allowsWebSearch(), speakerLabels: snapshot.speakerLabels)
+      input.liveMeetingID = meetingID
     }
     var context = settings.failureContext(feature: .meetingQA, lane: .meetingQA)
     let prepared: ProviderSettingsStore.PreparedLiveClient
@@ -236,6 +246,12 @@ final class MeetingQAController: ObservableObject {
     let turnID = turn.id
     attempt &+= 1
     let revision = attempt
+    input.imageAccess = QAImageAccess(settings: settings, turn: turnID, directory: imageDirectory,
+      expectedID: meetingID, retry: turn.imageRetry, online: makeClient == nil,
+      offline: makeClient == nil ? nil : offlineImages) { [weak self] in
+        guard let self else { return false }
+        return !self.invalidated && self.attempt == revision && self.task != nil
+      }
     setWebSearch(turnID: turnID, policy: MeetingQAWebSearch(
       question: input.question, enabled: input.allowsWebSearch, supportsWebSearch: prepared.supportsWebSearch))
     task = Task {
@@ -286,7 +302,7 @@ final class MeetingQAController: ObservableObject {
 
   private func finish(turnID: UUID, question: String, answer: MeetingQAAnswer) {
     guard let index = position(of: turnID), case .turn(var turn) = items[index] else { return }
-    turn.fingerprint = answer.transcriptFingerprint
+    turn.referenceKey = answer.referenceKey
     turn.state = .answered(answer)
     items[index] = .turn(turn)
     if finishedMeetingID != nil {
@@ -304,7 +320,7 @@ final class MeetingQAController: ObservableObject {
   ) {
     task = nil
     guard let index = position(of: turnID), case .turn(var turn) = items[index] else { return }
-    let advice = MeetingQAService.isSettingsChange(error)
+    let advice = MeetingQAService.isSettingsChange(error) || MeetingQAService.isMeetingReplaced(error)
       ? nil : LLMRecoveryAdvice.project(error, context: context)
     turn.state = .failed(
       advice: advice, message: advice?.message ?? error.localizedDescription)
@@ -401,11 +417,13 @@ final class FinishedMeetingQARegistry {
     return controller
   }
 
-  func deleted(_ paths: MeetingPaths) {
-    let key = paths.directory.standardizedFileURL as NSURL
-    sessions.object(forKey: key)?.cancel()
-    sessions.removeObject(forKey: key)
-    failures[key as URL] = nil
+  func deleted(_ directory: URL, meetingID: UUID) {
+    let key = directory as NSURL
+    if let controller = sessions.object(forKey: key), controller.finishedMeetingID == meetingID {
+      controller.cancel()
+      sessions.removeObject(forKey: key)
+    }
+    if failures[directory]?.id == meetingID { failures[directory] = nil }
   }
 }
 

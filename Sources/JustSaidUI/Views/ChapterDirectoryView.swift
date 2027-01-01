@@ -39,7 +39,7 @@ public struct ChapterDirectoryView: View {
         topicRows
       }
     }
-    .padding(.vertical, Tokens.Spacing.xs)
+    .padding(.vertical, Tokens.V1.Space.xs)
     .frame(width: Tokens.Layout.chapterDirectoryWidth)
     .runtimeAccessibilityIdentifier("chapter-directory")
   }
@@ -92,7 +92,7 @@ public struct ChapterDirectoryView: View {
   private func bullets(_ topic: SummaryTopic) -> some View {
     let lines = topic.bullets.prefix(3)
     if !lines.isEmpty {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         ForEach(lines) { bullet in
           Text(bullet.text.renderingSpeakers(names).plainText)
             .font(Tokens.V1.Text.meta.font)
@@ -108,8 +108,8 @@ public struct ChapterDirectoryView: View {
             .foregroundStyle(Tokens.V1.Color.ink3)
         }
       }
-      .padding(.leading, Tokens.Spacing.xl + Tokens.V1.Space.md)
-      .padding(.trailing, Tokens.Spacing.xl)
+      .padding(.leading, Tokens.V1.Space.xl)
+      .padding(.trailing, Tokens.V1.Space.md)
       .padding(.bottom, Tokens.V1.Space.xs)
       .runtimeAccessibilityIdentifier("chapter.bullets")
     }
@@ -121,14 +121,14 @@ public struct ChapterDirectoryView: View {
     hasVisualization: Bool,
     isAccent: Bool
   ) -> some View {
-    HStack(spacing: Tokens.Spacing.xsm) {
+    HStack(spacing: Tokens.V1.Space.xs) {
       // 章节不按颜色区分:一律 ink-3 描边圆环,当前那一章用强调色(ui-polish E-12)。
       Circle()
-        .strokeBorder(isAccent ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3, lineWidth: 1.5)
-        .frame(width: 8, height: 8)
+        .strokeBorder(isAccent ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3, lineWidth: Tokens.V1.Size.chapterRingWidth)
+        .frame(width: Tokens.V1.Size.chapterRingDiameter, height: Tokens.V1.Size.chapterRingDiameter)
       Text(title)
-        .font(.system(size: Tokens.FontSize.body, weight: isAccent ? .semibold : .regular))
-        .foregroundStyle(isAccent ? Tokens.Color.ac : Tokens.Color.ink)
+        .font(.system(size: Tokens.V1.Text.body.size, weight: isAccent ? .semibold : .regular))
+        .foregroundStyle(isAccent ? Tokens.V1.Color.accent : Tokens.V1.Color.ink)
         .lineLimit(1)
         .help(title)
       if hasVisualization {
@@ -136,11 +136,11 @@ public struct ChapterDirectoryView: View {
       }
       Spacer()
       Text(rangeLabel)
-        .font(.system(size: Tokens.FontSize.caption, design: .monospaced))
-        .foregroundStyle(Tokens.Color.ink3)
+        .font(.system(size: Tokens.V1.Text.micro.size, design: .monospaced))
+        .foregroundStyle(Tokens.V1.Color.ink3)
     }
-    .padding(.horizontal, Tokens.Spacing.xl)
-    .padding(.vertical, Tokens.Spacing.xs)
+    .padding(.horizontal, Tokens.V1.Space.md)
+    .padding(.vertical, Tokens.V1.Space.xs)
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
   }

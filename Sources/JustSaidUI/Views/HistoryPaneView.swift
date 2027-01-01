@@ -3,6 +3,17 @@ import SwiftUI
 
 private let liveStartID = "live-reading-start"
 
+private extension View {
+  /// 深色实时区铺满整栏，下面的节各自对齐同一条阅读线。仅图表可以占用额外的宽度。
+  func liveReadingSection(_ columns: LiveColumns, allowsWideFigures: Bool = false) -> some View {
+    frame(
+      maxWidth: allowsWideFigures && columns.organizerIsAlone ? .infinity : Tokens.V1.Size.readingMeasure,
+      alignment: .leading)
+      .padding(.horizontal, columns.summaryInset)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
 /// 实时小结、跨话题进展和分段小结使用同一条阅读轴。原话有独立的滚动位置。
 struct HistoryPaneView: View {
   let topics: [SummaryTopic]
@@ -87,7 +98,7 @@ struct HistoryPaneView: View {
 
   private func isExpanded(_ topic: UUID) -> Bool { folds[topic] ?? columns.opensTopics }
 
-  /// 当前话题的起点，取正在进行的那一段的。
+  /// 分段和实时小结各有自己的时间。只在分段与小结合并时补出段落起点。
   private var currentStart: TimeInterval? {
     topics.last(where: \.isInProgress)
       .flatMap { ExclusionUI.topicRangeSeconds($0.timeRangeLabel)?.lowerBound }
@@ -172,7 +183,7 @@ struct HistoryPaneView: View {
         if !atTop {
           Button {
             if showsReview { toggleReview() } else { closeDiagram() }
-            withAnimation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.scroll)) {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base)) {
               // 回看和整理切换时，旧列的标题会被移除。直接定位共同滚动区的顶部。
               readingPosition.scrollTo(edge: .top)
             }
@@ -208,7 +219,7 @@ struct HistoryPaneView: View {
         // 章节可以从回看页直接点。先把分段列表装回树里，再按稳定话题 ID 定位。
         await Task.yield()
         guard !Task.isCancelled, scrollRequest == request else { return }
-        withAnimation(reduceMotion ? nil : .easeInOut(duration: Tokens.Motion.scroll)) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: Tokens.V1.Motion.base)) {
           proxy.scrollTo(request, anchor: .top)
         }
         highlightedTopicID = request
@@ -267,7 +278,7 @@ struct HistoryPaneView: View {
       onToggleReview: moments.count > 1 ? { toggleReview() } : nil,
       onReturnFromChart: diagramTarget != nil ? { closeDiagram() } : nil,
       currentSource: moments.last?.transcriptAnchor,
-      since: currentStart,
+      since: repeatsCurrent ? currentStart : nil,
       initialStatus: repeatsCurrent || topics.isEmpty || diagramTarget != nil ? engineStatus : nil
     )
     .onGeometryChange(for: ReviewFrame?.self) { [reviewing = showsReview, textScale] geometry in
@@ -285,6 +296,7 @@ struct HistoryPaneView: View {
       readingPosition.scrollTo(y: max(0, new.height - old.maxY))
     }
     .onChange(of: textScale) { beforeResize = nil }
+    .anchorPreference(key: LaunchAnchors.self, value: .bounds) { [.summary: $0] }
     .runtimeAccessibilityIdentifier("dashboard.current")
     .runtimeAccessibilityIdentifier("cockpit.now-stage")
     .id(liveStartID)
@@ -302,11 +314,6 @@ struct HistoryPaneView: View {
             && !userScrolling && refolded == nil && scrollRequest == nil && diagramTarget == nil)
       }
     }
-    // 左右分时收起转写，整列放宽给表格和图，文字各自仍封顶。
-    .frame(
-      maxWidth: columns.organizerIsAlone ? .infinity : Tokens.V1.Size.readingMeasure,
-      alignment: .leading)
-    .padding(.horizontal, Tokens.V1.Size.pagePad)
     .padding(.bottom, Tokens.V1.Space.lg)
     .frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -320,15 +327,15 @@ struct HistoryPaneView: View {
           previous: history, selection: $selectedMoment,
           onJump: onJumpToTranscript, onSelectionFrame: { selectionFrame = $0 })
       }
+      .liveReadingSection(columns)
     }
-    .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
     .coordinateSpace(name: LiveMomentList.readingSpace)
   }
 
   private func discussionColumn(_ proxy: ScrollViewProxy) -> some View {
     LazyVStack(alignment: .leading, spacing: 0) {
       currentSummary
-        .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+        .padding(.bottom, columns.currentInset)
 
       if let target = diagramTarget, let selected = selectedChart {
         SummaryBlocksView(blocks: [selected.block], fontSize: textScale.size(Tokens.V1.Text.body.size),
@@ -336,6 +343,7 @@ struct HistoryPaneView: View {
           onJumpToTranscript: onJumpToTranscript)
           .environment(\.figureReading, nil)
           .environment(\.figureTopic, selected.topic.title)
+          .liveReadingSection(columns, allowsWideFigures: true)
           .runtimeAccessibilityIdentifier("cockpit.diagram.selected")
           .id(target)
         topicBlock(selected.topic, shownChart: selected.index)
@@ -349,17 +357,24 @@ struct HistoryPaneView: View {
               diagramTarget = target
               proxy.scrollTo(liveStartID, anchor: .top)
             })
-            .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+            .liveReadingSection(columns)
         }
         if case .generatingNewTopic = engineStatus {
           GeneratingTopicNode()
+            .liveReadingSection(columns)
         }
         sectionHeading
-          .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+          .liveReadingSection(columns)
         timeline
       }
     }
     .scrollTargetLayout()
+  }
+
+  private var showsSectionStatus: Bool {
+    // 已整理到的时间在实时小结里显示。尚无整理进度时仍保留引擎状态。
+    if case .idle = engineStatus { return organizedThrough == nil }
+    return true
   }
 
   private var sectionHeading: some View {
@@ -367,9 +382,9 @@ struct HistoryPaneView: View {
     return HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
       Text("分段小结")
         .readingText(Tokens.V1.Text.title, size: textScale.size(Tokens.V1.Text.title.size))
-        .foregroundStyle(Tokens.V1.Color.ink)
+        .foregroundStyle(Tokens.V1.Color.readInk)
         .fixedSize()
-      EngineStatusChip(status: engineStatus, through: organizedThrough)
+      if showsSectionStatus { EngineStatusChip(status: engineStatus) }
       Spacer(minLength: 0)
       LiveFoldButton(title: titlesOnly ? "展开全部" : "只看标题", isExpanded: !titlesOnly) {
         for topic in displayedTopics { folds[topic.id] = titlesOnly }
@@ -408,6 +423,7 @@ struct HistoryPaneView: View {
         openSourceBulletID = nil
       }
     )
+    .liveReadingSection(columns, allowsWideFigures: true)
   }
 }
 
@@ -426,7 +442,7 @@ private struct TopicCardEntranceModifier: ViewModifier {
   func body(content: Content) -> some View {
     content
       .opacity(progress)
-      .offset(y: (1 - progress) * 4)
+      .offset(y: (1 - progress) * Tokens.V1.Space.s2xs)
   }
 }
 
@@ -436,27 +452,21 @@ private struct TopicCardEntranceModifier: ViewModifier {
 /// 这里与上方横幅一起把它说成了不可用）。
 struct EngineStatusChip: View {
   let status: SummaryEngineStatus
-  let through: TimeInterval?
-  @Environment(\.meetingClockUsesHours) private var usesHours
-
+  var onCurrent = false
+  private var quiet: Color { onCurrent ? Tokens.V1.Color.nowQuiet : Tokens.V1.Color.quietInk }
+  private var warning: Color { onCurrent ? Tokens.V1.Color.wingWarning : Tokens.V1.Color.warn }
   var body: some View {
-    // 跟在「整理区」后面的一句元信息,不画胶囊:它是这一栏的状态,不是一颗能点的东西。
     Group {
-      if case .idle = status, let through {
-        Text("已整理到 \(MeetingClock.label(seconds: through, usesHours: usesHours))")
-          .monospacedDigit()
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .runtimeAccessibilityIdentifier(status.engineChipIdentifier)
-      } else if let text = status.organizerStatusText {
+      if let text = status.organizerStatusText {
         Text(text)
-          .foregroundStyle(status.isDegraded ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+          .foregroundStyle(status.isDegraded ? warning : quiet)
           .runtimeAccessibilityIdentifier(status.engineChipIdentifier)
       } else {
         HStack(spacing: Tokens.V1.Space.s2xs) {
-          BreathingDots()
+          BreathingDots(color: onCurrent ? Tokens.V1.Color.nowLink : Tokens.V1.Color.accent)
           Text("AI 分析中")
         }
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .foregroundStyle(quiet)
         .runtimeAccessibilityIdentifier("dashboard.engine-chip.analyzing")
       }
     }
@@ -484,12 +494,14 @@ private struct TopicExcludeContextMenu: ViewModifier {
 }
 
 struct SummaryTopicCardView: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.figureReading) private var reading
   @Environment(\.liveReferenceNames) private var names
   private var displayTitle: String {
-    MeetingTranscriptSnapshot.renderSpeakerReferences(topic.title, names: names)
+    titleOverride ?? MeetingTranscriptSnapshot.renderSpeakerReferences(topic.title, names: names)
   }
   let topic: SummaryTopic
+  var titleOverride: String? = nil
   let isHighlighted: Bool
   let fontSize: CGFloat
   /// 这场会的卡是否写小时(`TopicTimeRangeDisplay.usesHours`),由调用方按整场话题算好传入,
@@ -528,8 +540,7 @@ struct SummaryTopicCardView: View {
           isHighlighted ? Tokens.V1.Color.rowHover : .clear,
           in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
       if !isCollapsed {
-        // 要点和题名同一左缘。
-        content.padding(.leading, Self.titleInset)
+        content.transition(V1Disclosure.transition)
       }
     }
     .padding(.vertical, Tokens.V1.Space.sm)
@@ -540,9 +551,6 @@ struct SummaryTopicCardView: View {
         .frame(maxWidth: Tokens.V1.Size.readingMeasure)
     }
   }
-
-  /// 折叠箭头一格加时码一格。
-  private static let titleInset = Tokens.V1.Space.md + Tokens.V1.Size.meetingAnchorWidth
 
   /// 标题行只写起点，下一段的起点就是它的终点；读屏仍念整段。
   private var displayedStart: String {
@@ -602,10 +610,15 @@ struct SummaryTopicCardView: View {
     let annotations = topic.annotations.filter { $0.kind != .inProgress }
     return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       if let onToggle {
-        Button(action: onToggle) {
+        Button {
+          V1Disclosure.change(expanding: isCollapsed, reduceMotion: reduceMotion, onToggle)
+        } label: {
           flatHeading(annotations)
+            .hoverRowBackground(cornerRadius: Tokens.V1.Radius.sm)
         }
         .buttonStyle(.plain)
+        // 按钮连同箭头一起伸进页边距，保留箭头的命中范围。
+        .padding(.leading, -Tokens.V1.Space.md)
         .help(isCollapsed ? "展开这段小结" : "收起这段小结")
         .accessibilityLabel("\(displayTitle)，\(displayedTimeRange)，\(topic.isInProgress ? "进行中" : "已整理")")
         .accessibilityValue(isCollapsed ? "已收起" : "已展开")
@@ -617,7 +630,6 @@ struct SummaryTopicCardView: View {
       SummaryAnnotationMarksLine(
         annotations: annotations.filter { !$0.kind.isMarkType },
         onJumpToTranscript: onJumpToTranscript)
-        .padding(.leading, Self.titleInset)
     }
     .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
     // 没有回调就整条菜单不挂：空的右键菜单让人以为这里本该有东西、是坏了。
@@ -630,22 +642,20 @@ struct SummaryTopicCardView: View {
 
   private func flatHeading(_ annotations: [SummaryAnnotation]) -> some View {
     HStack(alignment: .firstTextBaseline, spacing: 0) {
-      Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
-        .font(Tokens.V1.Text.micro.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .opacity(onToggle == nil ? 0 : 1)
-        .accessibilityHidden(true)
-        .frame(width: Tokens.V1.Space.md, alignment: .leading)
-      Text(displayedStart)
-        .font(Tokens.V1.Text.timecode.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize()
-        .frame(width: Tokens.V1.Size.meetingAnchorWidth, alignment: .leading)
+      if onToggle != nil {
+        V1Disclosure.chevron(isExpanded: !isCollapsed)
+          .foregroundStyle(Tokens.V1.Color.quietInk)
+          .frame(width: Tokens.V1.Space.md)
+      }
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         topicHeading(annotations)
         if topic.isInProgress { RecapTypeTag(label: "当前") }
       }
-      Spacer(minLength: 0)
+      Spacer(minLength: Tokens.V1.Space.xs)
+      Text(displayedStart)
+        .font(Tokens.V1.Text.timecode.font)
+        .foregroundStyle(Tokens.V1.Color.quietInk)
+        .fixedSize()
     }
     .contentShape(Rectangle())
   }
@@ -656,18 +666,14 @@ struct SummaryTopicCardView: View {
       SummaryMarkerBadge(kind: annotation.kind, label: annotation.label)
     }
     Text(displayTitle)
-      .readingText(Tokens.V1.Text.heading, size: fontSize)
-      .foregroundStyle(Tokens.V1.Color.ink)
+      .readingText(
+        Tokens.V1.Text.heading, size: fontSize * Tokens.V1.Text.heading.size / Tokens.V1.Text.body.size)
+      .foregroundStyle(Tokens.V1.Color.readInk)
       .fixedSize(horizontal: false, vertical: true)
   }
 
 
-  private var bodyColor: Color { Tokens.V1.Color.content }
-
-  /// 会中要点缩进到题名下面，右缘仍和标题行对齐。
-  private var textMeasure: CGFloat {
-    Tokens.V1.Size.readingMeasure - (isFlat ? Self.titleInset : 0)
-  }
+  private var bodyColor: Color { isFlat ? Tokens.V1.Color.readInk : Tokens.V1.Color.content }
 
   /// 文字限宽，图形可以用整栏。
   @ViewBuilder private var content: some View {
@@ -675,7 +681,7 @@ struct SummaryTopicCardView: View {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
         SummaryBlocksView(
           blocks: blocks, fontSize: fontSize, textColor: bodyColor,
-          textMeasure: textMeasure,
+          textMeasure: Tokens.V1.Size.readingMeasure,
           openSourceID: $openSourceBulletID, hiddenChart: shownChart,
           onSaveSourceAsNote: onSaveSourceAsNote, onJumpToTranscript: onJumpToTranscript,
           onExcludeBullet: onExcludeBullet)
@@ -713,7 +719,7 @@ struct SummaryTopicCardView: View {
           onJumpToTranscript: onJumpToTranscript,
           onExcludeBullet: onExcludeBullet
         )
-        .frame(maxWidth: textMeasure, alignment: .leading)
+        .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
         .readingRow(bullet.id, enabled: reading != nil)
       }
 
@@ -769,7 +775,7 @@ struct BulletRow: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
           // 类型在行首(ui-polish E-06)。
           if let typeTag { RecapTypeTag(label: typeTag) }
@@ -846,9 +852,9 @@ private struct WrappingBulletText: View {
           } else {
             Button(action: onToggleSource) {
               Text(time)
-                .font(Tokens.V1.Text.timecode.font)
+                .font(Tokens.V1.Text.timecode.font.weight(isSourceOpen ? .semibold : .regular))
                 .foregroundStyle(Tokens.V1.Color.accent)
-                .underline(isSourceOpen)
+                .underline()
                 .fixedSize()
             }
             .buttonStyle(.plain)
@@ -912,7 +918,7 @@ struct SummaryAnnotationMarksLine: View {
   var body: some View {
     let ordered = annotations.filter(\.kind.isRemind) + annotations.filter { !$0.kind.isRemind }
     if !ordered.isEmpty || revisionToggle != nil {
-      RecapFlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s3xs) {
+      V1FlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s2xs) {
         ForEach(ordered) { annotation in
           HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
             SummaryMarkerBadge(kind: annotation.kind, label: annotation.label)

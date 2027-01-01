@@ -17,6 +17,8 @@ struct HomeView<Notices: View>: View {
   let preparationVisible: Bool
   let capabilityID: String?
   @State private var hasNotice = false
+  @State private var homePosition = ScrollPosition()
+  @State private var pendingFindOffset: CGFloat?
   @State private var microphoneHovered = false
   @FocusState private var titleFocused: Bool
   /// 进首页那一刻会是不是已经在录。只有「开着会、专门回来看一眼首页」才画录制态;
@@ -62,6 +64,7 @@ struct HomeView<Notices: View>: View {
           postMeetingTasks: coordinator.postMeetingTasks,
           dictionaryStore: dictionaryStore,
           initialMeetings: coordinator.libraryItemsCache)
+        model.noteDrafts = coordinator.notesController
         model.onSnapshotApplied = { [weak coordinator] items in
           coordinator?.libraryItemsCache = items
         }
@@ -73,25 +76,30 @@ struct HomeView<Notices: View>: View {
     GeometryReader { proxy in
       let layout = HomeLayout(size: proxy.size, hasNotice: hasNotice)
       VStack(spacing: 0) {
-        // 提示条钉住不随正文滚：「继续记录」只在这里。条自己上留 4、下留 8，从两边的间距里扣掉。
+        // 继续记录只在提示条里，保持在滚动区外。
         notices
           .onGeometryChange(for: Bool.self) { $0.size.height > 0 } action: { hasNotice = $0 }
           .runtimeAccessibilityIdentifier("home.notices")
-          .padding(.top, hasNotice ? layout.pagePadY - Tokens.V1.Space.s2xs : 0)
-          .padding(.horizontal, Tokens.V1.Size.pagePad)
+          .padding(.top, hasNotice ? (layout.short ? Tokens.V1.Space.xs : Tokens.V1.Space.md) : 0)
+          .padding(.horizontal, layout.inset)
           .background { WindowDragArea() }
         ScrollView {
           VStack(alignment: .leading, spacing: 0) {
-            WindowDragArea()
-              .frame(height: hasNotice ? layout.blockGap - Tokens.V1.Space.xs : layout.pagePadY)
+            if hasNotice {
+              WindowDragArea().frame(height: Tokens.V1.Space.xs)
+            }
             entryCard(layout)
             HomeMeetingsView(model: model, coordinator: coordinator, layout: layout)
-              .padding(.top, layout.blockGap)
+              .padding(.horizontal, layout.inset)
+              .padding(.top, layout.short ? Tokens.V1.Space.xs : layout.blockGap)
               .padding(.bottom, layout.pagePadY)
               .blocksWindowDrag()
           }
-          .padding(.horizontal, Tokens.V1.Size.pagePad)
         }
+        .rememberedScrollOffset(
+          Binding(get: { coordinator.homeFindScrollOffset }, set: { coordinator.homeFindScrollOffset = $0 }),
+          restoresOnAppear: coordinator.isLocalFindPresented && model.librarySearchQuery.isEmpty,
+          position: $homePosition)
       }
     }
     .foregroundStyle(Tokens.V1.Color.ink)
@@ -106,6 +114,12 @@ struct HomeView<Notices: View>: View {
     .accessibilityLabel("首页")
     .runtimeAccessibilityIdentifier("home")
     .onAppear {
+      if !coordinator.isLocalFindPresented {
+        coordinator.homeFindScrollOffset = 0
+      } else if !model.librarySearchQuery.isEmpty {
+        // 带词的首页先重扫再画列表，提前滚动会被空列表夹回页首。
+        pendingFindOffset = coordinator.homeFindScrollOffset
+      }
       // 客户、项目的候选含待办里的，进首页时重读。
       coordinator.todoPage.reloadSynchronously()
       model.reload()
@@ -116,7 +130,15 @@ struct HomeView<Notices: View>: View {
     .onDisappear { model.cancelViewScopedWork() }
     .onReceive(coordinator.tagRename.swaps) { model.follow($0) }
     .onReceive(coordinator.tagInbox.fills) { model.apply($0) }
-    .onChange(of: model.librarySearchQuery) { _, query in coordinator.homeSearchQuery = query }
+    .onChange(of: model.librarySearchQuery) { _, query in
+      pendingFindOffset = nil
+      coordinator.homeSearchQuery = query
+    }
+    .onChange(of: model.isLibrarySearching) { _, searching in
+      guard !searching, let offset = pendingFindOffset else { return }
+      pendingFindOffset = nil
+      homePosition.scrollTo(y: offset)
+    }
     .onChange(of: model.importLandings) { _, _ in
       guard let item = model.selectedItem else { return }
       coordinator.openImportedMeeting(directory: item.paths.directory)
@@ -150,100 +172,94 @@ struct HomeView<Notices: View>: View {
   // MARK: - 入口
 
   private func entryCard(_ layout: HomeLayout) -> some View {
-    HStack(alignment: isRecording ? .center : .top, spacing: Tokens.V1.Space.xl) {
-      Group {
-        if isRecording { recordingSummary(layout) } else { startForm(layout) }
+    Group {
+      if isRecording {
+        HStack(spacing: layout.columnGap) {
+          recordingSummary(layout)
+            .frame(maxWidth: .infinity, alignment: .leading)
+          returnButton.frame(width: layout.actionWidth)
+        }
+      } else {
+        HomeEntryLayout(layout: layout) {
+          meetingFields(layout)
+          captureOptions(layout)
+          startActions
+        }
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      Group {
-        if isRecording { returnButton } else { startActions }
-      }
-      .frame(width: Tokens.V1.Size.homeEntryWidth)
     }
-    // 两边等高，动作列的日期贴顶、按钮贴底。
     .fixedSize(horizontal: false, vertical: true)
-    .padding(.horizontal, Tokens.V1.Size.cardPadX)
+    .padding(.horizontal, layout.inset)
     .padding(.vertical, layout.cardPadY)
-    // 空白处能拖动窗口，拖动区垫在控件下面。
     .background { WindowDragArea() }
     .background { HomeCardBackdrop() }
-    .contentShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel))
     .runtimeAccessibilityIdentifier("home.start-card", tracksHitRegion: true)
     .runtimeAccessibilityIdentifier("home.entry")
   }
 
-  private func startForm(_ layout: HomeLayout) -> some View {
-    let fields = HStack(spacing: Tokens.V1.Space.sm) {
-      clientField.frame(width: layout.fieldWidth)
-      projectField.frame(width: layout.fieldWidth)
-      microphoneField.frame(width: layout.fieldWidth)
-    }
-    let options = HStack(spacing: Tokens.V1.Size.cardPadX) {
-      languagePicker
-      nameAlertOptions
-    }
-    .runtimeAccessibilityIdentifier("home.language-row")
-    return VStack(alignment: .leading, spacing: 0) {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-        HStack(spacing: Tokens.V1.Space.sm) {
-          Text("新会议")
-            .font(Tokens.V1.Text.label.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-          // 准备模型时动作列放不下日期。
-          if preparationVisible { dateText }
-        }
-        .frame(height: Tokens.V1.Text.label.lineHeight)
+  private func meetingFields(_ layout: HomeLayout) -> some View {
+    let fields = layout.compact
+      ? AnyLayout(VStackLayout(alignment: .leading, spacing: Tokens.V1.Space.s2xs))
+      : AnyLayout(HStackLayout(spacing: Tokens.V1.Space.md))
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      Text(ChineseDateText.dayWithWeekday())
+        .font(Tokens.V1.Text.label.font)
+        .foregroundStyle(Tokens.V1.Color.quietInk)
         .allowsHitTesting(false)
-        titleField
-      }
-      if layout.isWide {
-        HStack(spacing: Tokens.V1.Size.cardPadX) {
-          fields
-          options
+      fields {
+        titleField(layout)
+          .frame(maxWidth: .infinity, alignment: .leading)
+        HStack(spacing: layout.compact ? Tokens.V1.Space.sm : Tokens.V1.Space.md) {
+          clientField.frame(maxWidth: Tokens.V1.Size.homeSettingMaxWidth)
+          projectField.frame(maxWidth: Tokens.V1.Size.homeSettingMaxWidth)
         }
-        .padding(.top, Tokens.V1.Space.s2xl)
-      } else {
-        fields.padding(.top, layout.cardGap)
-        options.padding(.top, layout.cardGap)
+        .frame(width: layout.compact ? nil : 2 * Tokens.V1.Size.homeInlineField + Tokens.V1.Space.md)
       }
     }
   }
 
-  private var dateText: some View {
-    Text(ChineseDateText.dayWithWeekday())
-      .font(Tokens.V1.Text.meta.font)
-      .foregroundStyle(Tokens.V1.Color.ink3)
-      .allowsHitTesting(false)
+  private func captureOptions(_ layout: HomeLayout) -> some View {
+    VStack(alignment: .leading, spacing: layout.short ? Tokens.V1.Space.xs : Tokens.V1.Space.sm) {
+      Rectangle()
+        .fill(Tokens.V1.Color.matrix)
+        .frame(height: Tokens.V1.Size.controlRuleWidth)
+        .allowsHitTesting(false)
+      HStack(spacing: Tokens.V1.Space.md) {
+        microphoneField
+          .frame(maxWidth: Tokens.V1.Size.homeSettingMaxWidth, alignment: .leading)
+        HStack(spacing: Tokens.V1.Space.md) {
+          languagePicker
+          nameAlertOptions
+        }
+        .fixedSize()
+        .runtimeAccessibilityIdentifier("home.language-row")
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
   }
 
-  /// 动作列：日期贴顶靠右，按钮贴底。准备本机模型时，准备的内容占「开始记录」的位置。
+  /// 保持模型准备、开始记录和导入各自的可用条件。
   private var startActions: some View {
-    VStack(alignment: .trailing, spacing: 0) {
-      if !preparationVisible { dateText }
-      Spacer(minLength: 0)
-      VStack(spacing: Tokens.V1.Size.homeActionGap) {
-        if preparationVisible {
-          HomeModelPreparationView(
-            manager: modelManager, capabilityID: capabilityID, onStart: onStart,
-            onOpenSettings: { coordinator.showSettings(section: .providers) })
-        } else {
-          // ⌘R 由 app 菜单「会议 › 开始记录」持有,写进悬停提示。
-          HomeEntryButton(title: "开始记录", action: onStart)
-            .help("开始记录  ⌘R")
-            .disabled(isStartBlocked)
-            .runtimeAccessibilityIdentifier("home.start-recording")
-        }
-        Button(action: pickImportFile) {
-          Text("导入录音").frame(maxWidth: .infinity)
-        }
-        .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.homeField))
-        .help("选取录音，或直接拖入首页。支持 mp3、m4a、wav 等格式")
-        .runtimeAccessibilityIdentifier("home.import")
+    VStack(spacing: Tokens.V1.Size.homeActionGap) {
+      if preparationVisible {
+        HomeModelPreparationView(
+          manager: modelManager, capabilityID: capabilityID, onStart: onStart,
+          onOpenSettings: { coordinator.showSettings(section: .providers) })
+      } else {
+        HomeEntryButton(title: "开始记录", systemImage: "mic.fill", action: onStart)
+          .help("开始记录  ⌘R")
+          .disabled(isStartBlocked)
+          .runtimeAccessibilityIdentifier("home.start-recording")
       }
+      Button(action: pickImportFile) {
+        Label("导入录音", systemImage: "tray.and.arrow.down")
+          .frame(maxWidth: .infinity)
+      }
+      .buttonStyle(V1ButtonStyle.v1Quiet.height(Tokens.V1.Size.homeField).tint(Tokens.V1.Color.readInk))
+      .help("支持 mp3、m4a、wav")
+      .runtimeAccessibilityIdentifier("home.import")
     }
   }
 
-  /// 录制中这一屏唯一的动作。⌘L 由 app 菜单「会议 › 返回驾驶舱」持有,写进悬停提示。
   private var returnButton: some View {
     HomeEntryButton(title: "返回会议", systemImage: "arrow.uturn.backward") { coordinator.showCockpit() }
       .help("返回会议  ⌘L")
@@ -306,13 +322,15 @@ struct HomeView<Notices: View>: View {
         .suffix(2))
   }
 
-  private var titleField: some View {
-    HStack(spacing: Tokens.V1.Space.xs) {
+  private func titleField(_ layout: HomeLayout) -> some View {
+    let style = layout.compact || title.isEmpty ? Tokens.V1.Text.hero : Tokens.V1.Text.homeName
+    let font = title.isEmpty ? style.font.weight(.medium) : style.font
+    return HStack(spacing: Tokens.V1.Space.xs) {
       // 以实际会名测量输入宽度，编辑入口始终跟在标题末尾。
       Text(title.isEmpty ? "输入会议名称" : title)
         .lineLimit(1)
-        .font(Tokens.V1.Text.hero.font)
-        .foregroundStyle(title.isEmpty ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
+        .font(font)
+        .foregroundStyle(title.isEmpty ? Tokens.V1.Color.quietInk : Tokens.V1.Color.readInk)
         .opacity(titleFocused ? 0 : 1)
         .accessibilityHidden(true)
         .padding(.trailing, Tokens.V1.Space.s2xs)
@@ -320,7 +338,7 @@ struct HomeView<Notices: View>: View {
         .overlay {
           TextField("不填就叫「会议」", text: $title)
             .textFieldStyle(.plain)
-            .font(Tokens.V1.Text.hero.font)
+            .font(font)
             // 失焦用上面的 Text 省略长会名。文本框保留键盘焦点入口与无障碍节点。
             .foregroundStyle(titleFocused ? Tokens.V1.Color.ink : .clear)
             .opacity(title.isEmpty && !titleFocused ? 0 : 1)
@@ -334,13 +352,13 @@ struct HomeView<Notices: View>: View {
       if !titleFocused {
         Button { titleFocused = true } label: {
           Image(systemName: "square.and.pencil")
-            .foregroundStyle(Tokens.V1.Color.ink2)
+            .foregroundStyle(Tokens.V1.Color.accent)
         }
         .buttonStyle(.v1Icon)
         .accessibilityLabel("编辑会议名称")
       }
     }
-    .frame(height: Tokens.V1.Text.hero.lineHeight)
+    .frame(height: layout.compact ? Tokens.V1.Text.hero.lineHeight : Tokens.V1.Text.homeName.lineHeight)
     // 只有会名和铅笔点了进编辑，右边的空白留给拖动窗口。
     .contentShape(Rectangle())
     .onTapGesture { titleFocused = true }
@@ -414,7 +432,7 @@ struct HomeView<Notices: View>: View {
         )
       }
     }
-    .frame(height: Tokens.V1.Size.control)
+    .frame(height: Tokens.V1.Size.controlLg)
     .fixedSize()
   }
 
@@ -443,11 +461,6 @@ struct HomeView<Notices: View>: View {
   /// 暂停和麦克风的状态由上方提示条说，时长和电平在图标轨上。
   private func recordingSummary(_ layout: HomeLayout) -> some View {
     VStack(alignment: .leading, spacing: 0) {
-      Text(session.currentTitle ?? "会议")
-        .font(Tokens.V1.Text.hero.font)
-        .lineLimit(1)
-        .frame(height: Tokens.V1.Text.hero.lineHeight)
-        .help(session.currentTitle ?? "会议")
       HStack(spacing: Tokens.V1.Space.s2xs) {
         // 主动暂停中不写「正在记录」，从「几点开始」起。
         if !isManuallyPaused {
@@ -462,7 +475,13 @@ struct HomeView<Notices: View>: View {
       .foregroundStyle(Tokens.V1.Color.ink2)
       .lineLimit(1)
       .runtimeAccessibilityIdentifier("home.recording.subtitle")
-      .padding(.top, Tokens.V1.Space.s2xs)
+      Text(session.currentTitle ?? "会议")
+        .font(Tokens.V1.Text.hero.font)
+        .foregroundStyle(Tokens.V1.Color.readInk)
+        .padding(.top, Tokens.V1.Space.s2xs)
+        .lineLimit(1)
+        .frame(height: Tokens.V1.Text.hero.lineHeight)
+        .help(session.currentTitle ?? "会议")
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         let lines = recentTranscript
         if lines.isEmpty {

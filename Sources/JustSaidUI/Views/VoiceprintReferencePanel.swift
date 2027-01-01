@@ -173,7 +173,7 @@ struct VoiceprintReferencePanel: View {
             Button("采纳") { adopt(choice, summary.generation) }
               .buttonStyle(.v1Outline)
               .disabled(adoptDisabled)
-              .help("把这个编号命名为「\(choice.title)」，之后仍可改")
+              .help("命名为「\(choice.title)」")
               .accessibilityLabel("采纳声音参考：\(choice.title)")
               .runtimeAccessibilityIdentifier(
                 "voiceprint.reference.adopt.\(choice.id)" + (adoptDisabled ? ".disabled" : ""))
@@ -206,7 +206,7 @@ struct VoiceprintReferencePanel: View {
         .runtimeAccessibilityIdentifier("voiceprint.reference.usable")
       Spacer(minLength: Tokens.V1.Space.xs)
       if !summary.rows.isEmpty {
-        Text("相似度").help("可用片段与该档案的平均余弦相似度，不是概率")
+        Text("相似度").help("声音相似度")
       }
     }
     .font(Tokens.V1.Text.meta.font)

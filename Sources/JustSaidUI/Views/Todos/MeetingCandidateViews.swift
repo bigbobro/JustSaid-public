@@ -68,6 +68,7 @@ private struct MeetingCandidateReceiptToast: View {
 }
 
 struct MeetingCandidateEditorRail: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @ObservedObject var model: TodoPageModel
   var transcriptFingerprint: String?
@@ -159,7 +160,7 @@ struct MeetingCandidateEditorRail: View {
       }
     }
     .padding(.horizontal, Tokens.V1.Space.md)
-    .frame(height: Tokens.V1.Size.barHeight)
+    .frame(height: topHeight)
     .overlay(alignment: .bottom) {
       Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
     }
@@ -258,7 +259,7 @@ struct MeetingCandidateEditorRail: View {
   private var basis: TodoDeadlineBasis? {
     guard let context = model.candidateContext else { return nil }
     return TodoDeadlineBasis(
-      referenceDay: context.referenceDay, timeZoneIdentifier: context.timeZoneIdentifier,
+      timeZoneIdentifier: context.timeZoneIdentifier,
       timeZones: Self.zones(current: context.timeZoneIdentifier),
       onSelectTimeZone: { model.setCandidateTimeZone($0) })
   }
@@ -466,7 +467,7 @@ struct MeetingCandidateEditorRail: View {
                 .foregroundStyle(Tokens.V1.Color.ink2)
                 .runtimeAccessibilityIdentifier("meeting.reconcile.current.\(todo.id.uuidString)")
               choice(
-                "关联已有", detail: "追加本次来源，保留已有待办的字段。",
+                "关联已有",
                 identifier: "meeting.reconcile.link.\(todo.id.uuidString)"
               ) {
                 model.linkExisting(candidateID: comparison.candidateID, todoID: todo.id)
@@ -474,10 +475,10 @@ struct MeetingCandidateEditorRail: View {
             }
           }
         }
-        choice("另建一条", detail: "先打开表单，确认后再加。", identifier: "meeting.reconcile.create") {
+        choice("另建一条", identifier: "meeting.reconcile.create") {
           model.beginSeparateClean(comparison.candidateID)
         }
-        choice("忽略这个候选", detail: "保留这次忽略决定，可在已忽略中恢复。", identifier: "meeting.reconcile.ignore") {
+        choice("忽略这个候选", identifier: "meeting.reconcile.ignore") {
           model.ignoreCandidate(comparison.candidateID)
         }
       }
@@ -515,18 +516,12 @@ struct MeetingCandidateEditorRail: View {
 
   /// 按钮本身就是选择；说明放在按钮下一行（C-24）。
   private func choice(
-    _ title: String, detail: String, identifier: String, action: @escaping () -> Void
+    _ title: String, identifier: String, action: @escaping () -> Void
   ) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      Button(title, action: action)
-        .buttonStyle(.v1Outline)
-        .disabled(!model.candidateWritable)
-        .runtimeAccessibilityIdentifier(identifier)
-      Text(detail)
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
-    }
+    Button(title, action: action)
+      .buttonStyle(.v1Outline)
+      .disabled(!model.candidateWritable)
+      .runtimeAccessibilityIdentifier(identifier)
   }
 
   /// 元信息用空格分隔，同待办清单行（C-05）。

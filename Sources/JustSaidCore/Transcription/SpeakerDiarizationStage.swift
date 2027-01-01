@@ -31,7 +31,7 @@ struct SpeakerPause: Sendable {
 final class SpeakerDiarizationStage: Sendable {
   fileprivate let input: SpeakerInput
   private let output: SpeakerOutput
-  private let file: URL
+  private let file: SpeakerTimelineFile
   private let result: Task<SpeakerWorker?, Never>
   // 只保留上一段的时间线和计数。重载未完就结束时，不读仍在加载的后台任务。
   private let sealed: SpeakerWorker?
@@ -44,15 +44,16 @@ final class SpeakerDiarizationStage: Sendable {
   var progress: AsyncStream<SpeakerTimeline> { output.progress.stream }
 
   init(
-    plan: SpeakerDiarizationPlan, paths: MeetingPaths, ledger: DiagnosticEventLedger,
+    plan: SpeakerDiarizationPlan, paths: MeetingPaths, meetingID: UUID, ledger: DiagnosticEventLedger,
     meetingHash: String, resuming pause: SpeakerPause? = nil, input: SpeakerInput = SpeakerInput()
   ) {
     let output = SpeakerOutput(ledger: ledger, meetingHash: meetingHash, resuming: pause)
+    let file = SpeakerTimelineFile(paths: paths, meetingID: meetingID)
     let initial = SpeakerWorker(
       timeline: pause?.timeline ?? SpeakerTimeline(model: .init(assetRevision: plan.assetRevision)),
-      output: output, file: paths.liveSpeakers, resuming: pause)
+      output: output, file: file, resuming: pause)
     sealed = pause == nil ? nil : initial
-    file = paths.liveSpeakers
+    self.file = file
     self.input = input
     self.output = output
     result = Task.detached(executorPreference: SpeakerExecutor(), priority: .utility) {
@@ -138,7 +139,7 @@ final class SpeakerDiarizationStage: Sendable {
     let file = file
     // 后台任务已经结束，这里是唯一的写者。不在主线程做 I/O。
     await Task.detached(priority: .utility) {
-      try? JSONEncoder().encode(timeline).write(to: file, options: .atomic)
+      try? file.write(timeline)
     }.value
   }
 
@@ -154,6 +155,18 @@ final class SpeakerDiarizationStage: Sendable {
   func cancel() {
     result.cancel()
     input.disable()
+  }
+}
+
+/// 会中分人时间线落盘。每次整份覆盖前核对目录里仍是开录时那一场，换成了另一场就抛错不写。
+struct SpeakerTimelineFile: Sendable {
+  let paths: MeetingPaths
+  let meetingID: UUID
+
+  func write(_ timeline: SpeakerTimeline) throws {
+    let data = try JSONEncoder().encode(timeline)
+    try MeetingIdentity.verify(directory: paths.directory, expected: meetingID)
+    try data.write(to: paths.liveSpeakers, options: .atomic)
   }
 }
 
@@ -175,7 +188,7 @@ extension SpeakerDiarizationPlan {
   }
 }
 
-private struct SpeakerBlock: Sendable {
+struct SpeakerBlock: Sendable {
   let samples: [Float]
   let time: Double
   let duration: Double
@@ -248,7 +261,7 @@ final class SpeakerInput: Sendable {
     }
   }
 
-  fileprivate func next() -> (SpeakerBlock, Double?)? {
+  func next() -> (SpeakerBlock, Double?)? {
     pending.withLock { state in
       guard !state.blocks.isEmpty else { return nil }
       defer { state.firstDropped = nil }
@@ -371,7 +384,7 @@ private struct SpeakerWorker: Sendable {
   }
 
   let output: SpeakerOutput
-  let file: URL
+  let file: SpeakerTimelineFile
   private var clock = SpeakerStreamClock()
   private var lastWrite: ContinuousClock.Instant?
   private var gapFlushes = 0
@@ -381,7 +394,7 @@ private struct SpeakerWorker: Sendable {
   private var slots: [Int]?
   private let firstNewInterval: Int
 
-  init(timeline: SpeakerTimeline, output: SpeakerOutput, file: URL, resuming pause: SpeakerPause?) {
+  init(timeline: SpeakerTimeline, output: SpeakerOutput, file: SpeakerTimelineFile, resuming pause: SpeakerPause?) {
     sampleCount = pause?.samples ?? 0
     gapFlushes = pause?.gapFlushes ?? 0
     slots = pause?.slots
@@ -499,7 +512,7 @@ private struct SpeakerWorker: Sendable {
     operation = "write"
     raw.numbers = output.numbers
     raw.finalLabels = output.finalLabels
-    try JSONEncoder().encode(timeline).write(to: file, options: .atomic)
+    try file.write(timeline)
     lastWrite = .now
     operation = "inference"
   }

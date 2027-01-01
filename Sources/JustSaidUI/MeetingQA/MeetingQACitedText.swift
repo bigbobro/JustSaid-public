@@ -6,13 +6,14 @@ import SwiftUI
 ///
 /// SwiftUI 的 `Text` 给不了每个角标各自的悬停提示、Tab 焦点和朗读名，所以这一段用 TextKit 画：
 /// 角标是 `type-micro`、`color-accent` 的上标编号，比正文基线上移 `space-2xs`，左右各留
-/// `space-3xs` 点击余量；悬停加下划线、指针变手形、提示网页标题；点了交给 `openURL`
+/// `space-2xs` 点击余量；悬停加下划线、指针变手形、提示网页标题；点了交给 `openURL`
 /// （默认是系统浏览器）。Tab 按正文顺序走过每个角标，焦点是外扩 2px 的 `color-focus` 环；
 /// 朗读名是编号加网页标题（prd §3.9 W2c）。没有角标的回答不走这里，照旧用 `Text`。
 struct MeetingQACitedText: NSViewRepresentable {
   let answer: MeetingQAAnswer
   let dimmed: Bool
   let identifier: String
+  var style = Tokens.V1.Text.body
 
   func makeNSView(context: Context) -> MeetingQACitationTextView {
     MeetingQACitationTextView()
@@ -24,7 +25,8 @@ struct MeetingQACitedText: NSViewRepresentable {
     view.identifier = NSUserInterfaceItemIdentifier(identifier)
     view.configure(
       answer: answer, dimmed: dimmed, names: context.environment.liveReferenceNames,
-      bodySize: context.environment.textScale.size(Tokens.V1.Text.body.size))
+      bodySize: context.environment.textScale.size(style.size),
+      lineHeight: context.environment.textScale.size(style.lineHeight))
   }
 
   func sizeThatFits(
@@ -55,6 +57,7 @@ final class MeetingQACitationTextView: NSTextView {
   private var configuredAnswer: MeetingQAAnswer?
   private var configuredDimmed = false
   private var configuredBodySize: CGFloat?
+  private var configuredLineHeight: CGFloat?
   private var configuredNames: [String: String]?
   private var pressedLink: Int?
   private var linkElements: [MeetingQACitationAccessibilityElement] = []
@@ -91,17 +94,18 @@ final class MeetingQACitationTextView: NSTextView {
 
   func configure(
     answer: MeetingQAAnswer, dimmed: Bool, names: [String: String]? = nil,
-    bodySize: CGFloat = Tokens.V1.Text.body.size
+    bodySize: CGFloat = Tokens.V1.Text.body.size, lineHeight: CGFloat? = nil
   ) {
     guard answer != configuredAnswer || dimmed != configuredDimmed || names != configuredNames
-      || configuredBodySize != bodySize
+      || configuredBodySize != bodySize || configuredLineHeight != lineHeight
     else { return }
     configuredBodySize = bodySize
+    configuredLineHeight = lineHeight
     configuredNames = names
     configuredAnswer = answer
     configuredDimmed = dimmed
     let (text, links) = Self.attributedBody(
-      answer: answer, dimmed: dimmed, names: names, bodySize: bodySize)
+      answer: answer, dimmed: dimmed, names: names, bodySize: bodySize, lineHeight: lineHeight)
     textStorage?.setAttributedString(text)
     self.links = links
     focusedLink = nil
@@ -115,7 +119,7 @@ final class MeetingQACitationTextView: NSTextView {
   /// 挪到这个字形簇之后，不把字拆开。
   static func attributedBody(
     answer: MeetingQAAnswer, dimmed: Bool, names: [String: String]? = nil,
-    bodySize: CGFloat = Tokens.V1.Text.body.size
+    bodySize: CGFloat = Tokens.V1.Text.body.size, lineHeight: CGFloat? = nil
   ) -> (NSAttributedString, [Link]) {
     // 按原始码位切片后再渲染，昵称长度变化不移动正文角标的切点。
     func render(_ slice: Substring) -> String {
@@ -125,7 +129,7 @@ final class MeetingQACitationTextView: NSTextView {
     let bodyFont = NSFont.systemFont(ofSize: bodySize)
     let paragraph = NSMutableParagraphStyle()
     let style = Tokens.V1.Text.body
-    paragraph.minimumLineHeight = style.lineHeight * bodySize / style.size
+    paragraph.minimumLineHeight = lineHeight ?? (style.lineHeight * bodySize / style.size)
     let bodyAttributes: [NSAttributedString.Key: Any] = [
       .font: bodyFont,
       .foregroundColor: NSColor(dimmed ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink),
@@ -162,8 +166,8 @@ final class MeetingQACitationTextView: NSTextView {
           number: number, url: citation.url,
           title: title.isEmpty ? Self.domain(of: citation.url) : title,
           range: NSRange(location: result.length, length: String(number).utf16.count))
-        // 左右各 space-3xs：前一个字（或前一个角标）后面加，编号最后一位后面加。
-        Self.addKern(Tokens.V1.Space.s3xs, toLastCharacterOf: result)
+        // 左右各 space-2xs：前一个字（或前一个角标）后面加，编号最后一位后面加。
+        Self.addKern(Tokens.V1.Space.s2xs, toLastCharacterOf: result)
         result.append(
           NSAttributedString(
             string: String(number),
@@ -174,7 +178,7 @@ final class MeetingQACitationTextView: NSTextView {
               .toolTip: link.title,
               .meetingQACitationURL: citation.url,
             ]))
-        Self.addKern(Tokens.V1.Space.s3xs, toLastCharacterOf: result)
+        Self.addKern(Tokens.V1.Space.s2xs, toLastCharacterOf: result)
         links.append(link)
       }
     }
@@ -209,9 +213,9 @@ final class MeetingQACitationTextView: NSTextView {
 
   // MARK: 位置
 
-  /// 角标的可点区域（视图坐标）：编号字形加左右各 space-3xs。
+  /// 角标的可点区域（视图坐标）：编号字形加左右各 space-2xs。
   func linkRect(_ index: Int) -> NSRect {
-    glyphRect(index).insetBy(dx: -Tokens.V1.Space.s3xs, dy: 0)
+    glyphRect(index).insetBy(dx: -Tokens.V1.Space.s2xs, dy: 0)
   }
 
   /// 编号字形本身（焦点环外扩的基准）。
@@ -223,7 +227,7 @@ final class MeetingQACitationTextView: NSTextView {
     rect.origin.x += textContainerOrigin.x
     rect.origin.y += textContainerOrigin.y
     // 最后一位带着右侧余量的字距，字形框不算它。
-    rect.size.width = max(0, rect.width - Tokens.V1.Space.s3xs)
+    rect.size.width = max(0, rect.width - Tokens.V1.Space.s2xs)
     return rect
   }
 

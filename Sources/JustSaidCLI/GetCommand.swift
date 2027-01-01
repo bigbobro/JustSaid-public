@@ -192,7 +192,7 @@ enum GetCommand {
       }
 
     case .notes:
-      switch content.notes(includingExcluded: includingExcluded) {
+      switch content.notes(includingExcluded: includingExcluded, addressesAt: reading.paths) {
       case .missing: return .notGiven("这场会没有补充记录。")
       case .allExcluded: return .notGiven("补充记录全在排除的时间里。")
       case .given(let text, let version):
@@ -204,7 +204,7 @@ enum GetCommand {
   }
 
   private static func dictionary() -> Extract {
-    // 和发给云端的是同一份：用户在名册里关掉的名字，也不从这里交出去。
+    // 与云端精转共用热词名单，自动保留的客户和项目旧名不单独加入。
     let names = OutboundNames(dictionary: DictionaryStore(), roster: .shared)
     guard let words = try? names.lines() else { return .notGiven("词典读不出。") }
     guard !words.isEmpty else { return .notGiven("词典是空的。") }

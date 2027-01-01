@@ -280,7 +280,9 @@ public final class MeetingPresenceController: ObservableObject {
       summaryFeed.attach(meetingDirectory: directory)
     }
     overlayModel.update(from: summaryFeed.now, names: recordingSession.voiceprintReferences)
-    overlayModel.isMicrophonePaused = recordingSession.isMicrophonePaused
+    overlayModel.sleepPausedDuration = { [weak recordingSession] start, end in
+      recordingSession?.sleepPausedDuration(from: start, to: end) ?? 0
+    }
     overlayModel.meetingClock = { [weak recordingSession] date in
       recordingSession?.meetingElapsed(at: date) ?? 0
     }
@@ -337,7 +339,7 @@ public final class MeetingPresenceController: ObservableObject {
     recordingSession.$isMicrophonePaused
       .removeDuplicates()
       .sink { [weak self] paused in
-        self?.overlayModel.isMicrophonePaused = paused
+        self?.overlayModel.microphonePausedAt = paused ? .now : nil
       }
       .store(in: &cancellables)
     // 录音没存上:胶囊不分主窗前后台,点「知道了」或录音结束才收起。

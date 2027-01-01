@@ -8,11 +8,13 @@ import SwiftUI
 /// 纯函数;public 仅为该纯函数的规则矩阵可被验证程序直接驱动,呈现形态不变。
 public enum SpeakerNamingSuggestionRow: Identifiable, Equatable {
   case prefill(SpeakerNameSuggestion)
+  /// 保留原话跳转和拒绝入口，不计入待采纳数。
+  case corrected(SpeakerNameSuggestion)
   case conflict(label: String, evidences: [SpeakerNameSuggestion])
 
   public var id: String {
     switch self {
-    case .prefill(let suggestion):
+    case .prefill(let suggestion), .corrected(let suggestion):
       return "prefill|\(suggestion.label)|\(suggestion.name)"
     case .conflict(let label, _):
       return "conflict|\(label)"
@@ -80,7 +82,9 @@ struct SpeakerNamingSuggestionBanner: View {
         ForEach(rows) { row in
           switch row {
           case .prefill(let suggestion):
-            prefillRow(suggestion)
+            prefillRow(suggestion, corrected: false)
+          case .corrected(let suggestion):
+            prefillRow(suggestion, corrected: true)
           case .conflict(let label, let evidences):
             conflictRow(label: label, evidences: evidences)
           }
@@ -90,38 +94,40 @@ struct SpeakerNamingSuggestionBanner: View {
     }
   }
 
-  private func prefillRow(_ suggestion: SpeakerNameSuggestion) -> some View {
+  private func prefillRow(_ suggestion: SpeakerNameSuggestion, corrected: Bool) -> some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       // 问句本身要看得全。长名字必须能折行,不能截成「发言人 2 →…」。
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Text("\(suggestion.label) → \(suggestion.name)？")
-          .font(Tokens.V1.Text.label.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
+          .readingText(Tokens.V1.Text.strong)
+          .foregroundStyle(Tokens.V1.Color.readInk)
           .fixedSize(horizontal: false, vertical: true)
           .frame(maxWidth: .infinity, alignment: .leading)
         if let source {
           Text(source)
             .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
+            .foregroundStyle(Tokens.V1.Color.quietInk)
             .fixedSize()
         }
       }
       evidenceChip(suggestion)
       HStack(spacing: Tokens.V1.Space.xs) {
-        Button("采纳") {
-          onAdopt(suggestion)
+        if !corrected {
+          Button("采纳") {
+            onAdopt(suggestion)
+          }
+          .buttonStyle(.v1Outline)
+          .disabled(adoptDisabled)
+          .help("命名为「\(suggestion.name)」")
+          .accessibilityLabel("采纳建议：\(suggestion.label) 是 \(suggestion.name)")
+          .runtimeAccessibilityIdentifier(
+            "library.transcript.naming-suggestion.adopt" + (adoptDisabled ? ".disabled" : ""))
         }
-        .buttonStyle(.v1Outline)
-        .disabled(adoptDisabled)
-        .help("把「\(suggestion.label)」命名为「\(suggestion.name)」(与手动改名同一通道)")
-        .accessibilityLabel("采纳建议：\(suggestion.label) 是 \(suggestion.name)")
-        .runtimeAccessibilityIdentifier(
-          "library.transcript.naming-suggestion.adopt" + (adoptDisabled ? ".disabled" : ""))
         Button("不是") {
           onDismiss(suggestion)
         }
         .buttonStyle(.v1Quiet)
-        .help("拒绝这条建议，本场不再提示")
+        .help("不再提示")
         .accessibilityLabel("拒绝建议：\(suggestion.label) 不是 \(suggestion.name)")
         .runtimeAccessibilityIdentifier("library.transcript.naming-suggestion.dismiss")
         Spacer(minLength: .zero)
@@ -150,17 +156,17 @@ struct SpeakerNamingSuggestionBanner: View {
       } label: {
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
           Image(systemName: "questionmark.circle")
-            .font(.system(size: Tokens.V1.Text.meta.size))
+            .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.warn)
           Text(title)
-            .font(Tokens.V1.Text.label.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
+            .readingText(Tokens.V1.Text.strong)
+            .foregroundStyle(Tokens.V1.Color.readInk)
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
           Image(systemName: showsConflictEvidence ? "chevron.down" : "chevron.right")
             .font(Tokens.V1.Text.micro.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
+            .foregroundStyle(Tokens.V1.Color.quietInk)
         }
         .contentShape(Rectangle())
       }
@@ -168,12 +174,9 @@ struct SpeakerNamingSuggestionBanner: View {
       .accessibilityLabel(title)
       .accessibilityValue(showsConflictEvidence ? "已展开" : "已收起")
       .runtimeAccessibilityIdentifier("library.transcript.naming-suggestion.conflict.toggle")
-      Text(
-        "会上有人这么叫过他：\(names.joined(separator: "、"))。"
-          + (showsConflictEvidence ? "自己挑一个填进上面的名字框。" : "")
-      )
+      Text("会上叫过：\(names.joined(separator: "、"))")
       .font(Tokens.V1.Text.meta.font)
-      .foregroundStyle(Tokens.V1.Color.ink3)
+      .foregroundStyle(Tokens.V1.Color.quietInk)
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, alignment: .leading)
       if showsConflictEvidence {
@@ -204,24 +207,27 @@ struct SpeakerNamingSuggestionBanner: View {
     return Button {
       if let seconds { onJump(seconds) }
     } label: {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
           Text(suggestion.name)
-            .font(Tokens.V1.Text.label.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
+            .readingText(Tokens.V1.Text.strong)
+            .foregroundStyle(Tokens.V1.Color.readInk)
           Text(evidence.howLabel)
             .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
+            .foregroundStyle(Tokens.V1.Color.quietInk)
           Spacer(minLength: .zero)
           if let timecode = suggestion.anchor.map({ MeetingClock.label($0) }) {
             Text(timecode)
               .font(Tokens.V1.Text.timecode.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
+              .foregroundStyle(Tokens.V1.Color.accent)
+              .underline()
+              .fixedSize()
           }
         }
         Text("「\(evidence.quote)」")
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+          .readingText(Tokens.V1.Text.label)
+          .fontWeight(.regular)
+          .foregroundStyle(Tokens.V1.Color.content)
           .lineLimit(3)
           .multilineTextAlignment(.leading)
           .fixedSize(horizontal: false, vertical: true)
@@ -229,22 +235,22 @@ struct SpeakerNamingSuggestionBanner: View {
         if let spokenBy = evidence.spokenBy, spokenBy != suggestion.label {
           Text("这句是「\(spokenBy)」说的")
             .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
+            .foregroundStyle(Tokens.V1.Color.quietInk)
         }
         // 拿转写核对这条归属的结论。只报告,不替它改数据——归属是推理那一层的事。
         if let note = evidence.verdictNote {
           Text(note)
             .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(
-              evidence.verdictIsBad ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+              evidence.verdictIsBad ? Tokens.V1.Color.warn : Tokens.V1.Color.quietInk)
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         if evidence.nameMissingFromQuote {
           Text(
             evidence.fromTranscript
-              ? "原话里没有「\(suggestion.name)」，这条不一定靠谱"
-              : "在原文里没找到这一句，下面是模型写的引文"
+              ? "原话里没有「\(suggestion.name)」"
+              : "原文里没找到"
           )
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.warn)
@@ -273,15 +279,18 @@ struct SpeakerNamingSuggestionBanner: View {
         onJump(seconds)
       }
     } label: {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         if let timecode {
           Text(timecode)
             .font(Tokens.V1.Text.timecode.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
+            .foregroundStyle(Tokens.V1.Color.accent)
+            .underline()
+            .fixedSize()
         }
         Text("「\(suggestion.evidenceQuote)」")
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+          .readingText(Tokens.V1.Text.label)
+          .fontWeight(.regular)
+          .foregroundStyle(Tokens.V1.Color.content)
           .lineLimit(2)
           .multilineTextAlignment(.leading)
           .fixedSize(horizontal: false, vertical: true)

@@ -7,6 +7,7 @@ struct TodoRowView: View {
   /// 四象限的窄格：操作放在事项右边会让事项不足 200，选中时改到事项下面靠右；事项最多三行，
   /// 操作才留在矮格子里。
   var narrow = false
+  var inMatrix = false
   /// 四象限的格子已经说明了重要与否，格里的行不写优先级（ui-polish C-13）。
   var showsPriority = true
   /// 四象限底带的标题就是「截止待确认」，带里的行不再写。
@@ -22,12 +23,13 @@ struct TodoRowView: View {
 
   /// 窄行没选中时右边没有操作，行高仍和别的行一样。
   private static let contentMinHeight =
-    Tokens.V1.Size.controlSm + Tokens.V1.Space.s2xs + Tokens.V1.Text.meta.lineHeight
+    Tokens.V1.Text.title.lineHeight + Tokens.V1.Space.s2xs + Tokens.V1.Text.meta.lineHeight
 
   static func isNarrow(_ width: CGFloat) -> Bool {
     // 快速编辑、图钉、「⋯」。
     let actions = Tokens.V1.Size.control * 2 + Tokens.V1.Size.controlSm + Tokens.V1.Space.s2xs * 2
-    return width - Tokens.V1.Space.sm * 2 - Tokens.V1.Space.lg - Tokens.V1.Space.xs * 2 - actions < 200
+    let marginsAndGaps = Tokens.V1.Space.sm * 4
+    return width - marginsAndGaps - Tokens.V1.Size.controlSm - actions < 200
   }
 
   private var selected: Bool { model.selectedID == item.id }
@@ -40,31 +42,45 @@ struct TodoRowView: View {
   private var actionsBelow: Bool { narrow && showsActions }
 
   var body: some View {
-    HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
+    HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
       completeButton
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
+        let arrangement = actionsBelow
+          ? AnyLayout(VStackLayout(alignment: .trailing, spacing: Tokens.V1.Space.s2xs))
+          : AnyLayout(HStackLayout(alignment: .top, spacing: Tokens.V1.Space.sm))
+        arrangement {
           title
-          if !actionsBelow { actions }
+          actions
         }
-        if actionsBelow { actions.frame(maxWidth: .infinity, alignment: .trailing) }
         metadata.runtimeAccessibilityIdentifier("todos.row.metadata.\(item.id.uuidString)")
         // 来源会名命中直接高亮在会名上，只有备注命中才多一行摘录（ui-polish C-04）。
         if model.searchMatch(for: item)?.fields.contains(.note) == true {
           TodoHighlightedText(text: item.note, query: model.query)
-            .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+            .readingText(Tokens.V1.Text.meta).foregroundStyle(Tokens.V1.Color.quietInk)
             .fixedSize(horizontal: false, vertical: true)
             .runtimeAccessibilityIdentifier("todos.match.note.\(item.id.uuidString)")
         }
       }
       .frame(minHeight: Self.contentMinHeight, alignment: .top)
     }
-    .padding(.vertical, Tokens.V1.Space.xs)
-    .padding(.horizontal, Tokens.V1.Space.sm)
-    .background(
-      selected ? Tokens.V1.Color.accentSoft : (hovering ? Tokens.V1.Color.rowHover : .clear),
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
-    )
+    .padding(Tokens.V1.Space.sm)
+    .background {
+      // 选中与换栏可能发生在同一帧。选中范围立刻跟随行布局，悬停只过渡透明度。
+      if selected {
+        (inMatrix ? Tokens.V1.Color.accentSoft : Tokens.V1.Color.fieldTint)
+          .overlay(alignment: .leading) {
+            Rectangle().fill(Tokens.V1.Color.accent)
+              .frame(width: Tokens.V1.Size.selectionEdge)
+          }
+          .allowsHitTesting(false)
+      } else {
+        Tokens.V1.Color.rowHover
+          .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast)) {
+            $0.opacity(hovering ? 1 : 0)
+          }
+          .allowsHitTesting(false)
+      }
+    }
     .opacity(placeholder ? 0 : (confirming ? Tokens.V1.Feedback.disabledOpacity : 1))
     .overlay {
       if placeholder {
@@ -82,20 +98,13 @@ struct TodoRowView: View {
           .runtimeAccessibilityIdentifier("todos.move.source-dim.\(item.id.uuidString)")
       }
     }
-    .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-        .allowsHitTesting(false)
-    }
     .onGeometryChange(for: CGFloat.self) {
       $0.size.width
     } action: {
       rowWidth = $0
     }
-    .animation(.easeOut(duration: Tokens.V1.Motion.fast), value: placeholder)
-    .animation(
-      .easeOut(duration: reduceMotion ? Tokens.V1.Motion.fast : Tokens.V1.Motion.base),
-      value: confirming
-    )
+    .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: placeholder)
+    .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base), value: confirming)
     .contentShape(Rectangle())
     .onTapGesture(count: 2) { model.showDetail(item.id) }
     .onTapGesture { select() }
@@ -135,14 +144,13 @@ struct TodoRowView: View {
 
   private var title: some View {
     TodoHighlightedText(text: model.displayTitle(item), query: model.query)
-      .font(Tokens.V1.Text.body.font)
-      .foregroundStyle(item.status == .done ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink)
+      .todoTitle(selected: selected, completed: item.status == .done, inMatrix: inMatrix)
       .strikethrough(item.status == .done)
       .multilineTextAlignment(.leading)
       .lineLimit(narrow ? 3 : nil)
       .fixedSize(horizontal: false, vertical: true)
       .help(narrow ? model.displayTitle(item) : "")
-      .frame(maxWidth: .infinity, minHeight: Tokens.V1.Space.lg, alignment: .leading)
+      .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.controlSm, alignment: .leading)
       .focusable()
       .focused($focus, equals: .row)
       .onKeyPress(.return) {
@@ -183,7 +191,7 @@ struct TodoRowView: View {
       Image(systemName: item.status == .done ? "checkmark.circle.fill" : "circle")
         .font(.system(size: Tokens.V1.Text.title.size))
         .foregroundStyle(.control(item.status == .done ? Tokens.V1.Color.ink3 : Tokens.V1.Color.controlRule))
-        .frame(width: Tokens.V1.Space.lg, height: Tokens.V1.Space.lg)
+        .frame(width: Tokens.V1.Size.controlSm, height: Tokens.V1.Size.controlSm)
         .contentShape(Rectangle())
     }
     .buttonStyle(V1PlainButtonStyle())
@@ -311,46 +319,47 @@ struct TodoRowMetadata<SourceView: View>: View {
 
   var body: some View {
     let due = TodoText.due(of: item, now: now)
-    TodoMetadataFlow {
+    V1FlowLayout(spacing: Tokens.V1.Space.md, lineSpacing: Tokens.V1.Space.s2xs) {
       if due.emphasized {
         Text(due.secondary.map { "\(due.primary) · \($0)" } ?? due.primary)
-          .foregroundStyle(Tokens.V1.Color.warn)
+          .fontWeight(.medium).foregroundStyle(Tokens.V1.Color.warn)
       }
       if item.assignee == .pending {
         TodoHighlightedText(text: "负责人待确认", query: query)
-          .foregroundStyle(Tokens.V1.Color.warn)
+          .fontWeight(.medium).foregroundStyle(Tokens.V1.Color.warn)
       }
       if item.due == .pending, showsPendingDue {
-        Text(due.primary).foregroundStyle(Tokens.V1.Color.warn)
+        Text(due.primary).fontWeight(.medium).foregroundStyle(Tokens.V1.Color.warn)
       }
       if item.assignee != .pending {
-        TodoHighlightedText(text: assignee, query: query).foregroundStyle(Tokens.V1.Color.ink3)
+        TodoHighlightedText(text: assignee, query: query).foregroundStyle(Tokens.V1.Color.quietInk)
       }
       if !due.emphasized, item.due != .pending, !Self.deadlineIsCompletionDay(item) {
-        Text(due.primary).foregroundStyle(Tokens.V1.Color.ink3)
+        Text(due.primary).foregroundStyle(Tokens.V1.Color.quietInk)
       }
       if showsPriority, item.priority != .normal {
         Text(TodoText.priorityPhrase(item.priority))
           .fontWeight(
             item.priority == .high ? Tokens.V1.Text.strong.weight : Tokens.V1.Text.body.weight
           )
-          .foregroundStyle(item.priority == .high ? Tokens.V1.Color.ink : Tokens.V1.Color.ink3)
+          .foregroundStyle(item.priority == .high ? Tokens.V1.Color.readInk : Tokens.V1.Color.quietInk)
       }
       if let project = TodoText.clientProject(item) {
-        Text(project).foregroundStyle(Tokens.V1.Color.ink3)
+        Text(project).foregroundStyle(Tokens.V1.Color.quietInk)
       }
       if item.status == .done {
         Text(
           item.completedAt.map { "完成于 \(ChineseDateText.dayWithWeekday($0))" } ?? "完成时间未知"
         )
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .foregroundStyle(Tokens.V1.Color.quietInk)
       }
       if let source {
         sourceView(TodoHighlightedText(text: TodoRowSource.title(source), query: query))
-        .lineLimit(1).truncationMode(.tail)
+          .lineLimit(1).truncationMode(.tail)
       }
     }
-    .font(Tokens.V1.Text.meta.font)
+    .readingText(Tokens.V1.Text.meta)
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   /// 已完成行的原截止和完成是同一天时只写「完成于」（ui-polish C-05）。按「完成于」显示用的

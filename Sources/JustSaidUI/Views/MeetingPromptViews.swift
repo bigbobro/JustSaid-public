@@ -167,7 +167,7 @@ struct MeetingPromptCapsule: View {
         // 最不醒目、排在最后：删的是真录音，点了先走主窗的废弃确认。
         Button("废弃", action: onDiscard)
           .buttonStyle(PromptCapsuleButtonStyle(role: .quiet))
-          .help("这场不需要：停止录音并删除，不生成纪要")
+          .help("停止并删除录音")
           .runtimeAccessibilityIdentifier("meeting-prompt.discard")
       }
     }

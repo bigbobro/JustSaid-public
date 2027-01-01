@@ -5,7 +5,7 @@ import SwiftUI
 struct TodoComposeSource {
   /// 纪要整理出的原句。
   var text: String
-  /// 会上原来的负责人和时限，缺了写「负责人待确认」「时限未提及」。
+  /// 会上原来的负责人和时限。缺负责人时写「负责人待确认」，没有时限就省去。
   var owner: String?
   var deadline: String?
   var topicTitle: String? = nil
@@ -160,8 +160,8 @@ private struct TodoComposeSourceLine: View {
   private var facts: [(text: String, color: Color)] {
     var facts = [
       source.owner.map { ($0, Tokens.V1.Color.ink2) } ?? ("负责人待确认", Tokens.V1.Color.warn),
-      source.deadline.map { ($0, Tokens.V1.Color.ink2) } ?? ("时限未提及", Tokens.V1.Color.ink3),
     ]
+    if let deadline = source.deadline, !deadline.isEmpty { facts.append((deadline, Tokens.V1.Color.ink2)) }
     if let topic = source.topicTitle { facts.append((topic, Tokens.V1.Color.ink2)) }
     return facts
   }
@@ -325,7 +325,7 @@ struct TodoAssigneeComboBox: View {
       draft.setAssignee(fromComboValue: value)
       onCommit()
     }
-    .help("点开选人；列表里没有就直接输入名字，回车就用")
+    .help("选人或输入名字")
   }
 }
 

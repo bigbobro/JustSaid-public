@@ -145,7 +145,7 @@ struct ChatGPTAccountSection: View {
         }
       }
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        Text("使用此渠道总结、问答或生成纪要，会消耗 ChatGPT 计划用量。")
+        Text("消耗 ChatGPT 用量")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)

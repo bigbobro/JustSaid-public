@@ -30,6 +30,7 @@ public struct TodoSourceSession: Equatable, Sendable {
 /// 会议页的返回去哪：从哪来，回哪去。待办的会议页由 `TodoDestinationView` 挂，来处记在 `todoSourceSession`。
 public enum MeetingReturn: Equatable, Sendable {
   case home, library, dictionary, cockpit, todos
+  case localFind
   /// 从一场会的问答来源点开的，回那一场。会议页自己退，不经过协调者。
   case previousMeeting
 }
@@ -57,11 +58,39 @@ private struct WorkspacePlace {
   var isUnderDictionary: Bool { mode == .dictionary || (meeting != nil && origin == .dictionary) }
 }
 
+/// 待办出处有自己的会议页。查找离开时保留同一份记忆，接住卸载时才写回的阅读位置。
+@MainActor
+final class TodoSourceReading {
+  var selectedID: String?
+  var tab: MeetingDetailTab = .onePage
+  var tabOffsets: [MeetingDetailTab: Double] = [:]
+  let page = MeetingPageMemory()
+  var jumpSettled = false
+}
+
+/// 查找可以从一场会打开另一场，也可以从一条待办去看另一条。
+/// 普通切页只保留一份页面状态，这里在结果打开期间保留出发处那一份。
+private struct LocalFindOrigin {
+  let place: WorkspacePlace
+  let selectedID: String?
+  let tab: MeetingDetailTab
+  let tabOffsets: [MeetingDetailTab: Double]
+  let reading: MeetingPageMemory
+  let todoSource: TodoSourceSession?
+  let todoMeeting: URL?
+  let todoReading: TodoSourceReading
+  var todos: TodoPageModel.FindPlace?
+}
+
 /// 应用级协调者(拍板 T11):安装菜单栏常驻入口、维持"关主窗不退出、录音继续"、
 /// 支持从菜单栏直接开始会议录音(未在录制时),并统一主窗的驾驶舱/会议库导航。
 @MainActor
 public final class AppCoordinator: ObservableObject {
   @Published public private(set) var workspaceMode: WorkspaceMode = .home
+  let localFind = LocalFindModel()
+  let localFindFocus = LocalFindField.Focus()
+  @Published var isLocalFindPresented = false
+  private var localFindOrigin: LocalFindOrigin?
   /// 进设置、进词典之前停在哪，Esc 按原路回去，开着的会也还在。从对方那一页折回来时不改写，
   /// 否则两页互相记成来处，Esc 只在它们之间来回跳。
   private var placeBeforeSettings = WorkspacePlace()
@@ -88,6 +117,8 @@ public final class AppCoordinator: ObservableObject {
   /// 首页的搜索词和筛选。从会议页、设置、词典回来还在；从左侧栏重新进首页时清掉。
   var homeSearchQuery = ""
   @Published var homeMeetingFilter = HomeMeetingFilter.all
+  /// 首页只有从查找结果返回时恢复滚动，普通入口仍从页首开始。
+  var homeFindScrollOffset: CGFloat = 0
   /// 离屏验证关掉前台激活。产品路径仍调用 `activateMainWindow()`，只是不把窗口拉到前面。
   public var suppressesMainWindowActivation = false
   @Published public private(set) var libraryRefreshGeneration = 0
@@ -108,7 +139,7 @@ public final class AppCoordinator: ObservableObject {
   /// contentOffset 让主窗与菜单根视图广播失效。
   public var libraryTabScrollOffsets: [MeetingDetailTab: Double] = [:]
   /// 「这场会」跨宿主恢复必须带实际稿件身份，不复用只有页签的偏移。
-  let meetingPageMemory = MeetingPageMemory()
+  private(set) var meetingPageMemory = MeetingPageMemory()
   /// 全库搜索关键词(08-17 #1):与选中/页签同级的用户上下文。remount 后由新 model
   /// 恢复并按当下磁盘重扫——保留的是 query,不缓存旧结果。
   @Published public var libraryGlobalSearchQuery: String = ""
@@ -229,11 +260,13 @@ public final class AppCoordinator: ObservableObject {
   @Published public var todoSourceSession: TodoSourceSession? {
     didSet {
       todoOpenedMeeting = nil
+      todoSourceReading = TodoSourceReading()
       meetingTrail = []
     }
   }
   /// 待办的会议页里从问答来源换过的那场；没换过是 nil。去设置再回来按它恢复。
   var todoOpenedMeeting: URL?
+  private(set) var todoSourceReading = TodoSourceReading()
   /// 「结束会议」收尾(停止录制 → 补充记录落盘 → 启动会后处理)进行中的次数。应用更新的
   /// 退出守卫只读,覆盖补充记录写完到会后任务登记之间的交接;两条收尾入口各自成对增减。
   public private(set) var finishingMeetingCount = 0
@@ -250,6 +283,10 @@ public final class AppCoordinator: ObservableObject {
   /// 跨文件扩展(`AppCoordinator+SleepPause`)也要读,所以不是 private。
   weak var recordingSession: RecordingSession?
   private weak var mainWindow: NSWindow?
+
+  var hasKeyMeetingWindow: Bool {
+    NSApp.isActive && mainWindow?.isKeyWindow == true && mainWindow?.isVisible == true
+  }
   /// 会议提醒胶囊「结束记录」路由到的直接结束(08-14 捎带):主窗存活时由 MainWorkspaceView
   /// 注册自己的 `endMeetingClosingChatIfNeeded`(含「闲聊未封口」兜底确认);nil = 主窗不在。
   /// 08-15 G9/F-C4 起,nil 分支先查未封口闲聊:有则唤起主窗挂起请求走既有确认流,
@@ -878,12 +915,14 @@ public final class AppCoordinator: ObservableObject {
   public func requestChapterDirectory() {
     let phase = recordingSession?.phase
     guard phase == .recording || phase == .stopping else { return }
+    isLocalFindPresented = false
     pendingChapterDirectoryRequest = true
   }
 
   /// 「显示」菜单 ⌃⌘S：请外壳开合侧栏。主窗没开着时没有侧栏可开合。
   public func requestRailToggle() {
     guard isRailExpanded != nil else { return }
+    isLocalFindPresented = false
     pendingRailToggleRequest = true
   }
 
@@ -896,6 +935,129 @@ public final class AppCoordinator: ObservableObject {
       return false
     }
     return ExclusionUI.openRange(in: metadata.excludedRanges ?? []) != nil
+  }
+
+  /// 查找面板本身不提交表单。要离开原页时才检查，新增待办尤其不能因切页自动加入。
+  private func localFindBlocker(openingTodo: Bool) -> String? {
+    if workspaceMode == .dictionary {
+      if rosterPage.isReading { return "请先完成或取消声音登记" }
+      if rosterPage.hasPendingTermMoves { return "请先完成或取消术语分类" }
+    }
+    if workspaceMode == .library || (workspaceMode == .todos && todoSourceSession != nil),
+      todoPage.candidateSurface != .meeting
+    {
+      return "请先完成或取消待办编辑"
+    }
+    guard openingTodo || (workspaceMode == .todos && todoSourceSession == nil) else { return nil }
+    return todoPage.localFindBlocker
+  }
+
+  /// 调用方刚在后台核实过来源。连续从查找打开别处，只保留第一次离开的页面。
+  func openLocalFindResult(_ destination: LocalFindDestination) -> String? {
+    switch destination {
+    case .meeting(let directory, let hit):
+      if let blocker = localFindBlocker(openingTodo: false) { return blocker }
+      rememberLocalFindOrigin()
+      // 新结果用自己的阅读位置。同一场重新进也按默认页或命中原话打开。
+      let reading = MeetingPageMemory()
+      reading.contentsCollapsed = meetingPageMemory.contentsCollapsed
+      reading.railCollapsed = meetingPageMemory.railCollapsed
+      meetingPageMemory = reading
+      librarySelectedMeetingID = nil
+      librarySelectedTab = .onePage
+      libraryTabScrollOffsets = [:]
+      let seconds = hit.flatMap { TranscriptAnchor(timecode: $0.timestamp).seconds }
+      let key = hit.map { TranscriptSpeakerNaming.overrideKey(timestamp: $0.timestamp, index: $0.lineIndex) }
+      openLibrary(
+        focus: directory, from: .localFind, transcriptSeconds: seconds,
+        transcriptLineKey: seconds == nil ? nil : key, opensTranscript: hit != nil)
+    case .todo(let id, let snapshot):
+      if let blocker = localFindBlocker(openingTodo: true) { return blocker }
+      guard let item = snapshot.state.todos.first(where: { $0.id == id && $0.removedAt == nil }) else {
+        return "这条待办已移走"
+      }
+      rememberLocalFindOrigin()
+      if localFindOrigin?.todos == nil { localFindOrigin?.todos = todoPage.findPlace }
+      todoPage.openFindItem(item, snapshot: snapshot)
+      todoSourceSession = nil
+      workspaceMode = .todos
+    case .missing, .changed, .unavailable:
+      return "请重新查找"
+    }
+    return nil
+  }
+
+  func openLocalFindRecording() -> String? {
+    if let blocker = localFindBlocker(openingTodo: false) { return blocker }
+    guard let expected = localFind.recording, let recordingSession, recordingSession.phase.isBusy,
+      recordingSession.currentMeetingDirectory?.standardizedFileURL == expected.standardizedFileURL
+    else { return "这场会已结束，请重新查找。" }
+    // 走原有的会中入口。selectCockpit 同时关闭面板，清掉上次结果的来处。
+    returnToMeeting()
+    return nil
+  }
+
+  func openLocalFindAllQuotes(query: String) -> String? {
+    if let blocker = localFindBlocker(openingTodo: false) { return blocker }
+    libraryGlobalSearchQuery = query
+    openLibrary()
+    return nil
+  }
+
+  func openLocalFindAllTodos(query: String) -> String? {
+    if let blocker = localFindBlocker(openingTodo: true) { return blocker }
+    todoPage.openFindSearch(query)
+    showTodos()
+    return nil
+  }
+
+  private func rememberLocalFindOrigin() {
+    isLocalFindPresented = false
+    guard localFindOrigin == nil else { return }
+    localFindOrigin = LocalFindOrigin(
+      place: place, selectedID: librarySelectedMeetingID, tab: librarySelectedTab,
+      tabOffsets: libraryTabScrollOffsets,
+      reading: meetingPageMemory, todoSource: todoSourceSession, todoMeeting: todoOpenedMeeting,
+      todoReading: todoSourceReading)
+  }
+
+  var canReturnFromTodoToFind: Bool { localFindOrigin?.todos != nil }
+
+  func returnToLocalFind() {
+    guard let origin = localFindOrigin else { return }
+    if let todos = origin.todos {
+      if let blocker = todoPage.localFindBlocker {
+        todoPage.actionError = blocker
+        return
+      }
+      todoPage.restoreFindPlace(todos)
+    }
+    localFindOrigin = nil
+    clearLibraryJump()
+    openedMeetingDirectory = nil
+    librarySelectedMeetingID = origin.selectedID
+    librarySelectedTab = origin.tab
+    libraryTabScrollOffsets = origin.tabOffsets
+    meetingPageMemory = origin.reading
+    libraryRefreshGeneration &+= 1
+    todoSourceSession = origin.todoSource
+    todoOpenedMeeting = origin.todoMeeting
+    // 两个来源属性的 didSet 都会清空问答回程，最后才恢复 place。
+    if origin.place.mode == .cockpit, recordingSession?.phase.isBusy != true {
+      restore(WorkspacePlace(mode: .library))
+    } else {
+      restore(origin.place, todoReading: origin.todoReading)
+    }
+    localFind.returning = true
+    isLocalFindPresented = true
+  }
+
+  /// 改走侧栏、⌘L 或外部入口，不让旧结果在下次返回时重新冒出来。
+  private func leaveLocalFind() {
+    localFind.close()
+    if isLocalFindPresented { isLocalFindPresented = false }
+    localFindOrigin = nil
+    if meetingOrigin == .localFind { meetingOrigin = .library }
   }
 
   /// 打开主窗内的会议库。`focus` 选中一场会议，`origin` 是从哪点开的，返回就回那里。
@@ -942,6 +1104,7 @@ public final class AppCoordinator: ObservableObject {
   }
 
   private func selectLibrary(focus: URL? = nil, from origin: MeetingReturn = .library) {
+    if origin != .localFind { leaveLocalFind() }
     libraryImportHandler = nil
     libraryRescanHandler = nil
     reconcileInterruptedMeetingsIfNeeded()
@@ -966,6 +1129,7 @@ public final class AppCoordinator: ObservableObject {
     case .dictionary: workspaceMode = .dictionary
     case .cockpit: showCockpit()
     case .todos: closeTodoSource()
+    case .localFind: returnToLocalFind()
     case .library, .previousMeeting: break
     }
   }
@@ -976,7 +1140,11 @@ public final class AppCoordinator: ObservableObject {
       mode: .library, meeting: openedMeetingDirectory, origin: meetingOrigin, trail: meetingTrail)
   }
 
-  private func restore(_ place: WorkspacePlace) {
+  private func restore(_ place: WorkspacePlace, todoReading: TodoSourceReading? = nil) {
+    if place.mode == .todos, todoSourceSession != nil {
+      // 只有从查找回来才恢复刚读到的那句。从设置或名册返回，仍按原出处打开。
+      todoSourceReading = todoReading ?? TodoSourceReading()
+    }
     if place.mode == .library {
       clearLibraryJump()
       openedMeetingDirectory = place.meeting
@@ -989,6 +1157,7 @@ public final class AppCoordinator: ObservableObject {
 
   /// 进首页。从别的页重新进来是干净的，不带上次的搜索和筛选。
   public func showHome() {
+    leaveLocalFind()
     HangSentinel.shared.note("workspace:home")
     if workspaceMode != .home {
       homeSearchQuery = ""
@@ -1000,6 +1169,7 @@ public final class AppCoordinator: ObservableObject {
 
   /// 打开我的待办。再点这一格时收起来源会议,回到列表。
   public func showTodos() {
+    leaveLocalFind()
     HangSentinel.shared.note("workspace:todos")
     todoSourceSession = nil
     workspaceMode = .todos
@@ -1035,6 +1205,7 @@ public final class AppCoordinator: ObservableObject {
   }
 
   public func showSettings(section: SettingsSection? = nil) {
+    leaveLocalFind()
     if let section { settingsSection = section }
     let isReturning = workspaceMode == .dictionary && placeBeforeDictionary.mode == .settings
     if workspaceMode != .settings, !isReturning {
@@ -1050,6 +1221,7 @@ public final class AppCoordinator: ObservableObject {
   }
 
   public func showDictionary() {
+    leaveLocalFind()
     // 从词典点开的会里再点「词典」也是折回来。
     let isReturning =
       place.isUnderDictionary || (workspaceMode == .settings && placeBeforeSettings.isUnderDictionary)
@@ -1072,6 +1244,7 @@ public final class AppCoordinator: ObservableObject {
   /// 只把主窗内容切到驾驶舱,不唤起任何窗口。主窗自己挂载时用它:此时新窗还没登记,
   /// 唤起会把登记着的旧窗(关闭后仍被持有)重新前置。
   public func selectCockpit() {
+    leaveLocalFind()
     workspaceMode = .cockpit
   }
 
@@ -1278,11 +1451,14 @@ public final class AppCoordinator: ObservableObject {
   private func closeOpenChatRangeAtPause(recordingSession: RecordingSession) {
     guard let directory = recordingSession.currentMeetingDirectory else { return }
     let paths = MeetingPaths(directory: directory)
-    guard let metadata = try? meetingStore.read(from: paths),
+    guard let id = recordingSession.currentMeetingID,
+      let metadata = try? meetingStore.read(from: paths),
       let open = ExclusionUI.openRange(in: metadata.excludedRanges ?? [])
     else { return }
-    _ = try? meetingStore.closeExcludedRange(
-      id: open.id, end: recordingSession.meetingElapsed(), at: paths)
+    // 目录可能已换成另一场,那时读到的是那一场的闲聊,不替它封口。
+    _ = try? meetingStore.writeIfSameMeeting(id, at: paths) {
+      try meetingStore.closeExcludedRange(id: open.id, end: recordingSession.meetingElapsed(), at: paths)
+    }
     isChatExclusionOpen = false
   }
 
@@ -1364,8 +1540,11 @@ public final class JustSaidAppDelegate: NSObject, NSApplicationDelegate {
   /// 应用更新器(App 层)安装的最终退出守卫;nil = 更新器未启用,只剩下面的退出确认。
   /// 守卫只对当前这次由 Sparkle Updater 发出的退出请求读取忙碌状态。
   @MainActor public static var terminationGuard: (() -> NSApplication.TerminateReply)?
-  /// 录制中或会议还在收尾时的退出确认(`QuitConfirmation.install`);nil = 未安装,直接退出。
-  @MainActor public static var quitConfirmation: (() -> NSApplication.TerminateReply)?
+  /// 普通退出只有返回 terminateLater 时才经回调交付最终选择。
+  @MainActor public static var quitConfirmation:
+    (@MainActor (@escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply)?
+  @MainActor var cancelVoiceprintImports: @MainActor () -> Void = { VoiceprintImportQueue.shared.cancelAll() }
+  @MainActor var replyToTermination: @MainActor (Bool) -> Void = { NSApp.reply(toApplicationShouldTerminate: $0) }
 
   public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     false
@@ -1378,10 +1557,12 @@ public final class JustSaidAppDelegate: NSObject, NSApplicationDelegate {
     let updaterReply = Self.terminationGuard?() ?? .terminateNow
     guard updaterReply == .terminateNow else { return updaterReply }
     _ = AppUpdateInteraction.endEditing(in: sender.windows)
-    let reply = Self.quitConfirmation?() ?? .terminateNow
-    if VoiceprintMode.current.includesSelf, reply != .terminateCancel {
-      VoiceprintImportQueue.shared.cancelAll()
-    }
+    // 等答复时仍可能取消退出。队列取消后不补跑，只在普通退出确定时清理。
+    let reply = Self.quitConfirmation?({ [self] accepted in
+      if accepted, VoiceprintMode.current.includesSelf { cancelVoiceprintImports() }
+      replyToTermination(accepted)
+    }) ?? .terminateNow
+    if reply == .terminateNow, VoiceprintMode.current.includesSelf { cancelVoiceprintImports() }
     return reply
   }
 }

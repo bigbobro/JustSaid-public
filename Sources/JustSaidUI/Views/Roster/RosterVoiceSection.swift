@@ -23,34 +23,67 @@ struct RosterVoiceSection: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      HStack(spacing: Tokens.V1.Space.xs) {
-        Text("声音").font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.ink)
-        RecapTypeTag(label: "实验")
-      }
       if model.pendingRecovery {
+        heading()
         if model.blockedField != .voice { text("上次合成两个人没存完，现在还不能做这一步。", warns: true) }
       } else if model.voicesDamaged {
+        heading()
         text("声音档案坏了，见上面的提示。", warns: true).runtimeAccessibilityIdentifier("roster.voice.damaged")
+      } else if row.isMe {
+        enrollment
       } else {
-        status
-        if let models, !models.isReady, models.status != .checking {
-          VStack(alignment: .leading, spacing: 0) {
-            text("声纹模型没装好，下载后才能登记和识别。", warns: true)
-              .runtimeAccessibilityIdentifier("voiceprint.model-missing")
-            link("去本机模型 ›", identifier: "roster.voice.to-models") { model.showSettings(.providers) }
-          }
-        }
-        if showsMeetings, let profile { meetings(profile) }
-        if row.isMe { enrollment } else if profile != nil { HStack(spacing: Tokens.V1.Space.xs) { actions } }
+        introduction()
+        if profile != nil { HStack(spacing: Tokens.V1.Space.xs) { actions } }
       }
       RosterFailure(model: model, field: .voice)
     }
     .runtimeAccessibilityIdentifier("roster.voice.\(row.voice)")
   }
 
+  /// 只把本人的短状态放到题头。故障原因、来源场次和「查看」仍占自己的一行。
+  private var inlineStatus: String? {
+    guard row.isMe, sources.isEmpty else { return nil }
+    switch row.voice {
+    case .none: return "未登记"
+    case .enrolled: return "已登记"
+    case .paused: return "已暂停识别"
+    default: return nil
+    }
+  }
+
+  private func heading(state: String? = nil, replacement: String? = nil) -> some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      Text("声音").font(Tokens.V1.Text.heading.font).foregroundStyle(Tokens.V1.Color.readInk)
+        .fixedSize().accessibilityAddTraits(.isHeader)
+      RecapTypeTag(label: "实验")
+      Spacer(minLength: 0)
+      if let state { text(state).fixedSize() }
+      if let replacement {
+        Text(replacement).font(Tokens.V1.Text.meta.font.weight(.medium))
+          .foregroundStyle(Tokens.V1.Color.warn).fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .frame(minHeight: Tokens.V1.Text.heading.lineHeight)
+  }
+
+  private func introduction(replacement: String? = nil) -> some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      heading(state: inlineStatus, replacement: replacement)
+      if inlineStatus == nil { status }
+      if let models, !models.isReady, models.status != .checking {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+          text("声纹模型没装好，下载后才能登记和识别。", warns: true)
+            .runtimeAccessibilityIdentifier("voiceprint.model-missing")
+          link("去本机模型 ›", identifier: "roster.voice.to-models") { model.showSettings(.providers) }
+        }
+      }
+      if showsMeetings, let profile { meetings(profile) }
+    }
+  }
+
   private func text(_ text: String, warns: Bool = false) -> some View {
     Text(text)
-      .font(Tokens.V1.Text.meta.font).foregroundStyle(warns ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+      .readingText(Tokens.V1.Text.meta).foregroundStyle(warns ? Tokens.V1.Color.warn : Tokens.V1.Color.quietInk)
       .fixedSize(horizontal: false, vertical: true)
   }
 
@@ -68,13 +101,13 @@ struct RosterVoiceSection: View {
     HStack(spacing: Tokens.V1.Space.s2xs) {
       switch row.voice {
       case .none:
-        text(row.isMe ? "还没登记。" : "还没记住。在一场会的「发言人核对」里勾选「记住此人的声音」。")
+        text(row.isMe ? "还没登记。" : "还没记住")
       case .unknown: EmptyView()
       case .deleting: text("声音没删完。", warns: true)
       case .outdated:
         text(
           row.isMe
-            ? "你的声音是旧版本登记的，需要重新登记。" : "这个人的声音是旧版本记的，已经认不出来。先忘记声音，再到一场会的「发言人核对」里重新勾选「记住此人的声音」。",
+            ? "你的声音是旧版本登记的，需要重新登记。" : "需要重新记住",
           warns: true)
       case .insufficient:
         text(
@@ -125,10 +158,12 @@ struct RosterVoiceSection: View {
     view.modelReady = isModelReady
     view.isReading = $model.isReading
     view.actions = profile == nil ? nil : AnyView(actions)
+    view.introduction = { replacement in AnyView(introduction(replacement: replacement)) }
+    view.deletionInProgress = row.voice == .deleting && model.isBusy
     #if DEBUG
       view.verificationMenu = dependencies.verificationMenu
     #endif
-    return view.disabled(row.voice == .deleting && model.isBusy)
+    return view
   }
 
   @ViewBuilder private var actions: some View {

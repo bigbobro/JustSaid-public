@@ -3,13 +3,14 @@ import JustSaidCore
 import SwiftUI
 
 extension MeetingReturn {
-  fileprivate var actionTitle: String {
+  var actionTitle: String {
     switch self {
     case .home: "返回首页"
     case .library: "返回会议库"
     case .dictionary: "返回名册"
     case .cockpit: "返回会中"
     case .todos: "返回我的待办"
+    case .localFind: "返回查找结果"
     case .previousMeeting: "返回上一场会"
     }
   }
@@ -21,6 +22,7 @@ extension MeetingReturn {
     case .dictionary: "meeting.back-to-dictionary"
     case .cockpit: "meeting.back-to-cockpit"
     case .todos: "meeting.back-to-todos"
+    case .localFind: "meeting.back-to-find"
     case .previousMeeting: "meeting.back-to-previous"
     }
   }
@@ -29,7 +31,7 @@ extension MeetingReturn {
 extension MeetingLibraryView {
   /// 点不了时说为什么。
   private func copyHelp(_ item: MeetingLibraryItem) -> String {
-    if model.tab == .transcript { return "复制整份应用人名和排除规则的转写，不受当前搜索或只看范围限制" }
+    if model.tab == .transcript { return "复制完整转写" }
     let document = model.document(for: item, tab: model.tab)
     if document.body != nil { return "复制当前页全文" }
     return model.tab == .minutes && document.emptyHint.isEmpty ? "英文版纪要未生成" : document.emptyHint
@@ -50,7 +52,7 @@ extension MeetingLibraryView {
     .runtimeAccessibilityIdentifier(target.buttonIdentifier, probeLabel: target.actionTitle)
   }
 
-  /// 返回箭头放在会名左边的页边距里，和红绿灯同一中线。
+  /// 返回箭头占会名左侧页边距，位置由首行和吸顶布局决定。
   var backButtonInMargin: some View {
     meetingBackButton.frame(width: Tokens.V1.Size.pagePad, height: Tokens.V1.Size.barHeight)
   }
@@ -64,7 +66,15 @@ extension MeetingLibraryView {
     let header = meetingPageMemory.header
     let isEditingTitle = focusedMeetingTitleID != nil
     WindowDragArea().meetingDetailPart(.dragArea)
-    backButtonInMargin.meetingDetailPart(.back)
+    // 返回查找会重新挂载原会。先由用户在右栏完成或取消，避免换会清空补全草稿。
+    // meetingHasChapters 在资料未读完时暂按有目录布局。临时列不能作为落点。
+    let resolved = model.hasLoadedArtifacts(for: item) && !isEditingTitle
+    backButtonInMargin
+      .anchorPreference(key: LaunchAnchors.self, value: .bounds) {
+        resolved ? [.backButton(item.meetingID): $0, .resolved: $0] : [.backButton(item.meetingID): $0]
+      }
+      .disabled(columns.mode == .form && returnTarget == .localFind && previousStop == nil)
+      .meetingDetailPart(.back)
     MeetingHeaderTitle(
       id: item.id, title: item.title, isNarrow: columns.bodyWidth < MeetingHeaderMetrics.narrowBody,
       focus: $focusedMeetingTitleID, onExit: focusMeetingPage, onCommit: { model.rename(item, to: $0) }
@@ -73,7 +83,7 @@ extension MeetingLibraryView {
     .meetingDetailPart(.title)
     headerNextStep(item, columns: columns)
     headerActions(item, parts: parts, columns: columns).meetingDetailPart(.actions)
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       meetingMetadata(item)
       if let titleError = model.titleError {
         Text(titleError)
@@ -207,6 +217,7 @@ extension MeetingLibraryView {
     .font(Tokens.V1.Text.meta.font)
     .foregroundStyle(Tokens.V1.Color.ink3)
     .id(item.id)
+    .anchorPreference(key: LaunchAnchors.self, value: .bounds) { [.facts: $0] }
     .runtimeAccessibilityIdentifier("library.metadata-row")
   }
 
@@ -583,7 +594,7 @@ extension MeetingLibraryView {
     progress: MeetingArtifactProgress,
     help: String?
   ) -> some View {
-    HStack(spacing: Tokens.V1.Space.s3xs) {
+    HStack(spacing: Tokens.V1.Space.s2xs) {
       if progress != .notStarted {
         Image(systemName: pipelineGlyph(progress).systemImage)
           .accessibilityHidden(true)
@@ -683,7 +694,7 @@ extension MeetingLibraryView {
     }
     return NoticeShell(
       level: .hint, systemImage: "icloud", text: text,
-      detail: pending && !transcriptionSettings.checkingStorageCredentials ? "暂时无法确认凭证" : nil
+      detail: pending && !transcriptionSettings.checkingStorageCredentials ? "读不到密钥" : nil
     ) {
       switch action {
       case .retryNow:
@@ -760,7 +771,7 @@ extension MeetingLibraryView {
             .disabled(!model.canStart(retry, for: item))
             .runtimeAccessibilityIdentifier("meeting.failure.retry")
           }
-          if !advice.mixedMeetings {
+          if !advice.mixedMeetings && !advice.compositionFailed {
             Button(expanded ? "收起建议" : "处理建议") {
               expandedFailureAdviceID = expanded ? nil : item.id
             }
@@ -771,7 +782,7 @@ extension MeetingLibraryView {
         .fixedSize()
       }
       .runtimeAccessibilityIdentifier(usable ? "meeting.failure.cloud-upgrade-usable" : "meeting.failure.text")
-      if expanded {
+      if expanded && !advice.compositionFailed {
         // 展开的办法写在同一块底色里,不另起一条。
         VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
           ForEach(advice.steps, id: \.self) {

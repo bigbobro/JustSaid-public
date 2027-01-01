@@ -66,6 +66,7 @@ extension MeetingLibraryView {
     let isCurrentContext = {
       model.isCurrentTranscriptUIContext(for: selected, revision: contextRevision)
     }
+    let actions = transcriptLineActions(selected)
     TranscriptDocumentView(
       rows: presentation.rows,
       recognitionFlagIndexes: presentation.recognitionFlagIndexes,
@@ -74,30 +75,15 @@ extension MeetingLibraryView {
       speakers: presentation.displaySpeakers,
       nameableLabels: presentation.speakerLabels,
       onSelectSpeaker: { model.toggleSpeakerFilter($0) },
-      onOverride: { line, name in
-        guard isCurrentContext() else { return }
-        model.setSpeakerOverride(name, for: line, of: selected, selectedLabel: true)
-      },
-      onRequestNewName: { line in
-        guard isCurrentContext() else { return }
-        model.requestSpeakerOverride(for: line, of: selected)
-      },
+      onOverride: actions.onOverride,
+      onRequestNewName: actions.onRequestNewName,
       excludedRanges: selected.excludedRanges,
       excludedSpeakers: selected.excludedSpeakers,
       sleepPauses: selected.sleepPauses,
       captureGapNotes: selected.transcriptGapNotes,
-      onExcludeLine: { line in
-        guard isCurrentContext() else { return }
-        model.excludeTranscriptLine(line, of: selected)
-      },
-      onRemoveExclusion: { id in
-        guard isCurrentContext() else { return }
-        model.removeExclusion(id: id, of: selected)
-      },
-      onSetSpeakerExcluded: { label, excluded in
-        guard isCurrentContext() else { return }
-        model.setSpeakerExcluded(label, excluded: excluded, of: selected)
-      },
+      onExcludeLine: actions.onExcludeLine,
+      onRemoveExclusion: actions.onRemoveExclusion,
+      onSetSpeakerExcluded: actions.onSetSpeakerExcluded,
       // 点正文里的名字 → 右栏认名面板;⌥点仍是「只看此人」。
       onRequestNamingLine: { line in
         guard isCurrentContext() else { return }
@@ -120,14 +106,64 @@ extension MeetingLibraryView {
         ? .constant(nil) : $model.transcriptJumpRequest,
       notice: notice
     )
-    .offering(model.rosterChoices(for: selected)) { line, person in
-      guard isCurrentContext() else { return }
-      model.setSpeakerOverride(person, for: line, of: selected)
-    }
+    .editingWords(actions.words, unusable: model.artifactCache[selected.id]?.transcript.unusableSpanLines ?? [])
+    .offering(actions.rosterChoices, onChoose: actions.onChoosePerson)
+    .reviewing(transcriptRail.navigation.listening, speaker: inspectedTranscriptSpeaker(selected))
+    .modifier(SpeakerWordsDialog(model: model))
     // Esc 先退搜索,再沿用 0.7 的“清选段 → 清高亮”顺序。
     // 输入框内的 Esc 在字段级先行消费。
     .onExitCommand {
       handleLibraryExitCommand()
     }
+  }
+
+  /// 改一段是谁说的、进不进纪要。正文和核对栏的菜单都从这里写，晚到的点按不会落到别的会、别的稿上。
+  func transcriptLineActions(_ item: MeetingLibraryItem) -> TranscriptLineMenu.Actions {
+    let revision = model.transcriptContextRevision
+    let isCurrent = { model.isCurrentTranscriptUIContext(for: item, revision: revision) }
+    return .init(
+      onOverride: { line, name in
+        guard isCurrent() else { return }
+        model.setSpeakerOverride(name, for: line, of: item, selectedLabel: true)
+      },
+      onChoosePerson: { line, person in
+        guard isCurrent() else { return }
+        model.setSpeakerOverride(person, for: line, of: item)
+      },
+      onRequestNewName: { line in
+        guard isCurrent() else { return }
+        model.requestSpeakerOverride(for: line, of: item)
+      },
+      rosterChoices: model.rosterChoices(for: item),
+      onExcludeLine: { line in
+        guard isCurrent() else { return }
+        model.excludeTranscriptLine(line, of: item)
+      },
+      onRemoveExclusion: { id in
+        guard isCurrent() else { return }
+        model.removeExclusion(id: id, of: item)
+      },
+      onSetSpeakerExcluded: { label, excluded in
+        guard isCurrent() else { return }
+        model.setSpeakerExcluded(label, excluded: excluded, of: item)
+      },
+      words: wordsEditing(item, edits: model.artifactCache[item.id]?.transcript.handEdits, isCurrent: isCurrent))
+  }
+
+  /// `edits` 是画出这份正文时的手改，和选区一起交回去核对。
+  private func wordsEditing(
+    _ item: MeetingLibraryItem, edits: SpeakerHandEdits?, isCurrent: @escaping () -> Bool
+  ) -> TranscriptWordsEditing {
+    func act(_ body: @escaping (SpeakerWordsEdit) -> Void) -> (TranscriptWords) -> Void {
+      { words in
+        guard isCurrent(), let edits else { return }
+        body(SpeakerWordsEdit(words: words, item: item, edits: edits))
+      }
+    }
+    return TranscriptWordsEditing(
+      isEnabled: edits != nil && model.canEditTranscript(for: item) && !transcriptRail.navigation.registration,
+      onAssign: { words, target in act { model.assignSpeakerWords($0, to: target) }(words) },
+      onRequestName: act(model.requestSpeakerWordsName),
+      onClearUnusable: { line in act(model.clearUnusableSpans)(.whole(line)) })
   }
 }

@@ -75,10 +75,14 @@ public struct RecordingSaveFailure: Equatable, Sendable {
     return "从 \(time) 起\(lost)，结束后再开一场"
   }
 
+  /// 这场的文件夹被换成了另一场，会议库里也找不到这场。录音在哪不知道，不猜。
+  private static let missingMessage = "这场会的文件夹被换成了另一场，会议库里找不到这场。请找到原来的文件夹，放回原处。"
+
   /// 结束时两路都没存全。
-  var endedIssue: RecordingSessionIssue {
+  func endedIssue(missing: Bool) -> RecordingSessionIssue {
     let message =
       switch reason {
+      case _ where missing: Self.missingMessage
       case .diskDisconnected: "存放会议的磁盘断开了。接回后，存下的录音在会议库里，可以转写。"
       case .diskFull: "磁盘空间不足。存下的录音在会议库里，清理出空间后可以转写。"
       case .other: "存下的录音在会议库里。"
@@ -89,9 +93,20 @@ public struct RecordingSaveFailure: Equatable, Sendable {
   }
 
   /// 录音写完了,只是会议信息没写进去。
-  static var endingNotSavedIssue: RecordingSessionIssue {
+  static func endingNotSavedIssue(missing: Bool) -> RecordingSessionIssue {
     RecordingSessionIssue(
-      title: "会议信息没存完整", message: "录音已经结束，存下的录音在会议库里。",
+      title: "会议信息没存完整", message: "录音已经结束，" + (missing ? missingMessage : "存下的录音在会议库里。"),
+      settingsDestination: nil, cause: .session)
+  }
+
+  /// 点了废弃，文件夹却已是另一场：什么都没删。
+  static func notDiscardedIssue(missing: Bool) -> RecordingSessionIssue {
+    RecordingSessionIssue(
+      title: "这场会没有废弃",
+      message: "录音已经结束，但这场会的文件夹被换成了另一场，JustSaid 没有删除任何文件。"
+        + (missing
+          ? "要废弃，请在 Finder 里找到原来的文件夹再删除。"
+          : "这场还在会议库里，重新打开 JustSaid 后可以在会议库里删除。"),
       settingsDestination: nil, cause: .session)
   }
 

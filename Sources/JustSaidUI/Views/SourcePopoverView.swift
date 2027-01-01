@@ -123,7 +123,7 @@ private struct QuotedLineRow: View {
 
   /// 引文行与「这场会」原话弹层(`OriginalQuoteLine`)同一画法:说话人加粗、时间 ink-3,不画小圆点。
   var body: some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Text(speaker)
           .font(Tokens.V1.Text.strong.font)

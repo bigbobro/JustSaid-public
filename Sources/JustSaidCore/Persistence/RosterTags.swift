@@ -42,10 +42,7 @@ struct RosterTagChange: Equatable, Sendable {
 /// 名册记的一个客户或项目。改名、合并和撤销对两种是同一套。
 private protocol TagRecord: Equatable, SpelledEntry {
   var tag: MeetingTag { get }
-  var name: String { get set }
-  var aliases: [String] { get set }
-  var helpsSpelling: Bool { get set }
-  var terms: [Roster.ClaimedTerm] { get set }
+  var referenceOnly: Bool? { get set }
 }
 
 extension Roster.Client: TagRecord {
@@ -73,21 +70,33 @@ extension Roster {
     }
   }
 
-  /// 还没有记录就建一条。
+  /// 为了搜到合并前的名字而自动保留的记录。
+  package func isReferenceOnly(_ tag: MeetingTag) -> Bool {
+    switch tag {
+    case .client: clients.first { $0.tag == tag }?.referenceOnly == true
+    case .project: projects.first { $0.tag == tag }?.referenceOnly == true
+    }
+  }
+
+  /// 手动加了叫法就算单独建立。只删掉旧叫法时保持原来的来源。
   package mutating func setAliases(_ aliases: [String], of tag: MeetingTag) {
-    add(tag)
+    let previous = self.aliases(of: tag)
+    if aliases.contains(where: { !previous.contains($0) }) { add(tag) }
     switch tag {
     case .client: for index in clients.indices where clients[index].tag == tag { clients[index].aliases = aliases }
     case .project: for index in projects.indices where projects[index].tag == tag { projects[index].aliases = aliases }
     }
   }
 
-  /// 手动新建。已经有的不动。
+  /// 手动新增同名时沿用原记录，保留历史叫法。
   package mutating func add(_ tag: MeetingTag) {
     switch tag {
-    case .client(let name): if !clients.contains(where: { $0.tag == tag }) { clients.append(Client(name: name)) }
+    case .client(let name):
+      if let index = clients.firstIndex(where: { $0.tag == tag }) { clients[index].referenceOnly = nil }
+      else { clients.append(Client(name: name)) }
     case .project(let name, let client):
-      if !projects.contains(where: { $0.tag == tag }) { projects.append(Project(name: name, client: client)) }
+      if let index = projects.firstIndex(where: { $0.tag == tag }) { projects[index].referenceOnly = nil }
+      else { projects.append(Project(name: name, client: client)) }
     }
   }
 
@@ -124,48 +133,29 @@ extension Roster {
 
   // MARK: 改名、合并、去掉
 
-  /// 两边只有一边开着，合成时先问另一边的名字和叫法。客户名下的同名项目也会合并。
-  func additionalNames(merging tag: MeetingTag, into name: String) -> [String] {
-    func additions(_ first: MeetingTag, _ second: MeetingTag) -> [String] {
-      guard let a = details(.tag(first)), let b = details(.tag(second)), a.enabled != b.enabled else { return [] }
-      let (on, off) = a.enabled ? (a, b) : (b, a)
-      let existing = Set([on.name] + on.aliases)
-      return ([off.name] + off.aliases).filter { !existing.contains($0) }
-    }
-    var result = additions(tag, tag.renamed(to: name))
-    if tag.isClient {
-      for project in projects where project.tag.owner == tag.name {
-        let target = MeetingTag.project(project.name, client: name)
-        if lists(target) { result += additions(project.tag, target) }
-      }
-    }
-    var seen = Set<String>()
-    return result.filter { seen.insert($0).inserted }
-  }
-
   /// 会议和待办上的名字换了，名册跟着换：它的记录、它名下的项目、属于它的人、点过的「不是」。
   /// `newName` 是 nil 就是删掉，它的项目和人留下，不再属于任何客户。
   /// `keepsAlias` 时旧名字也成为叫法。没有要记的就什么都不变。
-  package mutating func moveTag(_ tag: MeetingTag, to newName: String?, keepsAlias: Bool, sendMerged: Bool? = nil) {
+  package mutating func moveTag(_ tag: MeetingTag, to newName: String?, keepsAlias: Bool) {
     let target = newName.map { tag.renamed(to: $0) }
     switch tag {
     case .client(let name):
-      Self.move(&clients, tag, to: target, keepsAlias: keepsAlias, sendMerged: sendMerged) { Client(name: $0.name) }
+      Self.move(&clients, tag, to: target, keepsAlias: keepsAlias) { Client(name: $0.name) }
       for project in projects.map(\.tag) where project.owner == name {
-        Self.move(&projects, project, to: .project(project.name, client: newName), keepsAlias: false, sendMerged: sendMerged) {
+        Self.move(&projects, project, to: .project(project.name, client: newName), keepsAlias: false) {
           Project(name: $0.name, client: $0.owner)
         }
       }
       for index in people.indices where MeetingTag.clean(people[index].client) == name { people[index].client = newName }
     case .project:
-      Self.move(&projects, tag, to: target, keepsAlias: keepsAlias, sendMerged: sendMerged) { Project(name: $0.name, client: $0.owner) }
+      Self.move(&projects, tag, to: target, keepsAlias: keepsAlias) { Project(name: $0.name, client: $0.owner) }
     }
     moveDistinct(tag, to: newName)
   }
 
   /// 目标已经有记录就并进去：叫法放一起，归它的词典行也过去。
   private static func move<Record: TagRecord>(
-    _ records: inout [Record], _ tag: MeetingTag, to target: MeetingTag?, keepsAlias: Bool, sendMerged: Bool?, make: (MeetingTag) -> Record
+    _ records: inout [Record], _ tag: MeetingTag, to target: MeetingTag?, keepsAlias: Bool, make: (MeetingTag) -> Record
   ) {
     let old = records.first { $0.tag == tag }
     guard let target else { return records.removeAll { $0.tag == tag } }
@@ -175,12 +165,9 @@ extension Roster {
     let names = (kept?.aliases ?? []) + (keepsAlias ? [tag.name] : []) + (old?.aliases ?? [])
     next.aliases = names.filter { seen.insert($0).inserted }
     next.terms = (kept?.terms ?? []) + (old?.terms ?? [])
-    if kept == nil && !keepsAlias {
-      next.helpsSpelling = old?.helpsSpelling == true
-    } else {
-      let either = kept?.helpsSpelling == true || old?.helpsSpelling == true
-      next.helpsSpelling = either && (sendMerged ?? (kept?.helpsSpelling == true && old?.helpsSpelling == true))
-    }
+    // 没有记录的那一边只有引用。改名延续来源，合并时任一边手建过就算手建。
+    let registered = [old, kept].compactMap { $0 }.contains { $0.referenceOnly != true }
+    next.referenceOnly = registered ? nil : true
     if let index = records.firstIndex(where: { $0.tag == target }) { records[index] = next } else {
       if !keepsAlias, let index = records.firstIndex(where: { $0.tag == tag }) { records[index] = next } else { records.append(next) }
     }

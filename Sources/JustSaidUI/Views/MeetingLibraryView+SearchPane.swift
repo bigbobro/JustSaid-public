@@ -19,11 +19,11 @@ extension MeetingLibraryView {
   var librarySearchRow: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
       Image(systemName: "magnifyingglass")
-        .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
+        .font(Tokens.V1.Text.stageBody.font.weight(.medium))
         .accessibilityHidden(true)
       TextField("搜索全部会议的原话", text: $model.librarySearchQuery)
         .textFieldStyle(.plain)
-        .font(Tokens.V1.Text.label.font)
+        .font(Tokens.V1.Text.label.font.weight(.regular))
         .foregroundStyle(Tokens.V1.Color.ink)
         .focused($isLibrarySearchFocused)
         .onFieldEscape { clearLibrarySearch() }
@@ -37,9 +37,9 @@ extension MeetingLibraryView {
           clearLibrarySearch()
         } label: {
           Image(systemName: "xmark")
-            .font(.system(size: Tokens.V1.Text.micro.size, weight: .bold))
+            .font(Tokens.V1.Text.micro.font)
         }
-        .buttonStyle(.iconHover)
+        .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
         .accessibilityLabel("清空全库搜索")
         .runtimeAccessibilityIdentifier("library.search.clear")
       }
@@ -83,6 +83,7 @@ extension MeetingLibraryView {
               .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
               .foregroundStyle(Tokens.V1.Color.ink3)
               .fixedSize(horizontal: false, vertical: true)
+              .padding(.horizontal, Tokens.V1.Space.md)
               .padding(.top, Tokens.V1.Space.lg)
               .runtimeAccessibilityIdentifier("library.search.empty")
           }
@@ -101,7 +102,7 @@ extension MeetingLibraryView {
               .runtimeAccessibilityIdentifier("library.search.filtered-out.clear")
             }
             // 和上面发言人的名字、有命中时的会名同一条左缘。
-            .padding(.horizontal, Tokens.V1.Space.sm)
+            .padding(.horizontal, Tokens.V1.Space.md)
             .padding(.top, Tokens.V1.Space.lg)
             .runtimeAccessibilityIdentifier("library.search.filtered-out")
           }
@@ -118,7 +119,7 @@ extension MeetingLibraryView {
   /// 占表头的位置:「N 场 · M 条」、「只看这场」的胶囊、发言人。都被挡掉时不写计数，下面那句已经说了。
   private var librarySearchSummaryRow: some View {
     let shown = shownSearchResults
-    return HStack(spacing: Tokens.V1.Space.sm) {
+    return HStack(spacing: Tokens.V1.Space.md) {
       if !shown.isEmpty {
         V1CountText("\(shown.count) 场 · \(shown.reduce(0) { $0 + visibleSearchHits($1).count }) 条")
           .runtimeAccessibilityIdentifier("library.search.count")
@@ -132,9 +133,9 @@ extension MeetingLibraryView {
       Spacer(minLength: 0)
     }
     // 没有计数时行首是带内边距的按钮，让出它，字才对齐。
-    .padding(.leading, Tokens.V1.Size.pagePad + Tokens.V1.Space.sm - (shown.isEmpty ? Tokens.V1.Space.xs : 0))
-    .padding(.trailing, Tokens.V1.Size.pagePad + Tokens.V1.Space.sm)
-    .frame(height: Tokens.V1.Size.control)
+    .padding(.leading, Tokens.V1.Size.pagePad + (shown.isEmpty ? Tokens.V1.Space.s2xs : Tokens.V1.Space.md))
+    .padding(.trailing, Tokens.V1.Size.pagePad + Tokens.V1.Space.md)
+    .frame(height: Tokens.V1.Space.s2xl)
   }
 
   /// 画得出来的结果组:过左侧筛选、「只看这场」和发言人,计数、空态和列表用同一份。
@@ -152,8 +153,8 @@ extension MeetingLibraryView {
     var seen = Set<String>()
     var ordered: [String] = []
     for result in model.librarySearchResults {
-      for hit in result.hits where seen.insert(hit.speaker).inserted {
-        ordered.append(hit.speaker)
+      for speaker in result.hits.flatMap(\.speakers) where seen.insert(speaker).inserted {
+        ordered.append(speaker)
       }
     }
     return ordered
@@ -179,10 +180,11 @@ extension MeetingLibraryView {
                     .foregroundStyle(isActive ? Tokens.V1.Color.accent : Tokens.V1.Color.ink2)
                 }
                 .lineLimit(1)
-                .padding(.horizontal, Tokens.V1.Space.xs)
-                .frame(height: Tokens.V1.Size.controlSm)
+                .padding(.horizontal, Tokens.V1.Space.sm)
+                .frame(height: Tokens.V1.Size.control)
                 .modifier(
-                  LibraryRowHover(fill: isActive ? Tokens.V1.Color.accentSoft : nil))
+                  LibraryRowHover(
+                    fill: isActive ? Tokens.V1.Color.accentSoft : nil, radius: Tokens.V1.Radius.sm))
             }
             .buttonStyle(.plain)
             .accessibilityAddTraits(isActive ? .isSelected : [])
@@ -200,7 +202,7 @@ extension MeetingLibraryView {
   /// chip 过滤后该场仍可见的命中;未开 chip 即全量。
   private func visibleSearchHits(_ result: LibrarySearchResult) -> [LibrarySearchHit] {
     guard let filter = librarySearchSpeakerFilter else { return result.hits }
-    return result.hits.filter { $0.speaker == filter }
+    return result.hits.filter { $0.speakers.contains(filter) }
   }
 
   /// 一场会议的结果组:标题 + 日期 + 该场命中数,组内命中行按行序;
@@ -223,13 +225,12 @@ extension MeetingLibraryView {
           .buttonStyle(.textAction)
           .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
           .foregroundStyle(Tokens.V1.Color.accent)
-          .padding(.horizontal, Tokens.V1.Space.sm)
+          .padding(.horizontal, Tokens.V1.Space.md)
           .padding(.vertical, Tokens.V1.Space.xs)
           .runtimeAccessibilityIdentifier("library.search.more")
         }
-        Rectangle().fill(Tokens.V1.Color.rule)
+        Rectangle().fill(Tokens.V1.Color.matrix)
           .frame(height: Tokens.V1.Size.controlRuleWidth)
-          .padding(.top, Tokens.V1.Space.xs)
       } header: {
         LibrarySearchGroupHeader(
           title: item.title,
@@ -257,9 +258,9 @@ extension MeetingLibraryView {
       let layout =
         stacked
         ? AnyLayout(VStackLayout(alignment: .leading, spacing: Tokens.V1.Space.s2xs))
-        : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm))
+        : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.md))
       layout {
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
+        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.md) {
           Text(hit.timestamp)
             .font(Tokens.V1.Text.timecode.font)
             .fixedSize()
@@ -270,15 +271,19 @@ extension MeetingLibraryView {
             .lineLimit(stacked ? 1 : 2)
             .frame(width: stacked ? nil : Tokens.V1.Size.transcriptColName, alignment: .leading)
         }
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        librarySearchSnippet(hit.text)
-          .font(.system(size: textScale.size(Tokens.V1.Text.body.size)))
-          .foregroundStyle(Tokens.V1.Color.content)
+        .foregroundStyle(Tokens.V1.Color.quietInk)
+        SearchSnippet.text(hit.text, query: normalizedLibrarySearchQuery)
+          .fontWeight(.medium)
+          .readingText(Tokens.V1.Text.chapter, size: textScale.size(Tokens.V1.Text.chapter.size))
+          .foregroundStyle(Tokens.V1.Color.readInk)
           .multilineTextAlignment(.leading)
           .fixedSize(horizontal: false, vertical: true)
-          .frame(maxWidth: Tokens.V1.Size.readingMeasure, alignment: .leading)
+          .frame(
+            maxWidth: textScale.percentage >= 130
+              ? Tokens.V1.Size.readingMeasureLarge : Tokens.V1.Size.readingMeasure,
+            alignment: .leading)
       }
-      .padding(.horizontal, Tokens.V1.Space.sm)
+      .padding(.horizontal, Tokens.V1.Space.md)
       .padding(.vertical, Tokens.V1.Space.xs)
       .frame(maxWidth: .infinity, alignment: .leading)
       .modifier(LibraryRowHover())
@@ -289,17 +294,20 @@ extension MeetingLibraryView {
     .runtimeAccessibilityIdentifier("library.search.hit")
   }
 
-  /// 命中片段:关键词前后各约 30 字符,行首行尾截断加 …;命中词垫 search-hit 底。
+}
+
+enum SearchSnippet {
+  /// 会议库和全局查找共用。关键词前后各约 30 字符,行首行尾截断加 …;命中词垫 search-hit 底。
   /// 纯呈现截断,原文一字不改;整行匹配不到(理论不可达)时原样显示全行。
-  private func librarySearchSnippet(_ text: String) -> Text {
-    let query = normalizedLibrarySearchQuery
+  static func text(
+    _ text: String, query: String, radius: Int = 30, options: String.CompareOptions = .caseInsensitive
+  ) -> Text {
     guard
       !query.isEmpty,
-      let match = text.range(of: query, options: [.caseInsensitive])
+      let match = text.range(of: query, options: options)
     else {
       return Text(text)
     }
-    let radius = 30
     let start =
       text.index(match.lowerBound, offsetBy: -radius, limitedBy: text.startIndex)
       ?? text.startIndex
@@ -310,7 +318,7 @@ extension MeetingLibraryView {
     let trailing = String(text[match.upperBound..<end]) + (end < text.endIndex ? "…" : "")
     var hit = AttributedString(text[match])
     hit.backgroundColor = Tokens.V1.Color.searchHit
-    hit.foregroundColor = Tokens.V1.Color.ink
+    hit.foregroundColor = Tokens.V1.Color.readInk
     return Text(leading) + Text(hit).fontWeight(.semibold) + Text(trailing)
   }
 }
@@ -318,12 +326,18 @@ extension MeetingLibraryView {
 /// 搜索里可点的行和格:悬停垫 row-hover,有自己的底时不变。
 private struct LibraryRowHover: ViewModifier {
   var fill: Color?
+  var radius: CGFloat = 0
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var hovering = false
 
   func body(content: Content) -> some View {
-    let shape = RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
+    let shape = RoundedRectangle(cornerRadius: radius)
+    let color = fill ?? (hovering ? Tokens.V1.Color.rowHover : .clear)
     content
-      .background(fill ?? (hovering ? Tokens.V1.Color.rowHover : .clear), in: shape)
+      .background {
+        shape.fill(color)
+          .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: color)
+      }
       .contentShape(shape)
       .onHover { hovering = $0 }
   }
@@ -340,10 +354,10 @@ private struct LibrarySearchGroupHeader: View {
   @FocusState private var buttonFocused: Bool
 
   var body: some View {
-    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
       Text(title)
         .font(Tokens.V1.Text.heading.font)
-        .foregroundStyle(Tokens.V1.Color.ink)
+        .foregroundStyle(Tokens.V1.Color.quietInk)
         .lineLimit(1)
         .truncationMode(.tail)
         .help(title)
@@ -360,8 +374,8 @@ private struct LibrarySearchGroupHeader: View {
           .runtimeAccessibilityIdentifier("library.search.only-meeting")
       }
     }
-    .padding(.horizontal, Tokens.V1.Space.sm)
-    .padding(.top, Tokens.V1.Space.sm)
+    .padding(.horizontal, Tokens.V1.Space.md)
+    .padding(.top, Tokens.V1.Space.lg)
     .padding(.bottom, Tokens.V1.Space.s2xs)
     // 钉在顶上时盖住底下滚过去的句子，也挡住点到它们。
     .background(Tokens.V1.Color.paper)

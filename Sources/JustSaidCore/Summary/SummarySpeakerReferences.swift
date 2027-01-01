@@ -86,9 +86,24 @@ extension SummaryVisualization {
 }
 
 extension MeetingTranscriptSnapshot {
+  /// 会后问答的回答照哪份稿子、哪一套发言人写的。
+  package static func referenceKey(_ fingerprint: String, attribution: String?) -> String {
+    attribution.map { "\(fingerprint)/\($0)" } ?? fingerprint
+  }
+
+  /// 照现在这套发言人写的回答可以换上的名字。以前的回答没记归属，按原编号认。
+  package var answerReferences: [String: [String: String]] {
+    guard let transcriptFingerprint else { return [:] }
+    let recorded = Self.referenceKey(transcriptFingerprint, attribution: modelAttribution.digest)
+    var result = [recorded: modelAttribution.names]
+    if modelAttribution.matches(nil) { result[transcriptFingerprint] = speakerNames(attribution: nil) }
+    return result
+  }
+
   /// 会中写下的编号只和会中速记稿是同一套。换成云端稿后编号重新排过，不能套那份稿的昵称。
   package func liveReferenceNames(_ names: [String: String]) -> [String: String] {
-    verifiedSource == .liveTranscript ? names : [:]
+    // 纪要用的名字按现在的归属算，会中写的不知道后来的更正，用原编号那一套。
+    verifiedSource == .liveTranscript && !names.isEmpty ? referenceNames : [:]
   }
 
   /// 纪要末尾的章节视图是会中话题，编号按会中那一套认，前面的正文按当前转写认。

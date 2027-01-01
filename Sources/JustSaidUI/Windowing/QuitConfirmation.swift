@@ -8,8 +8,13 @@ import OSLog
 public struct QuitConfirmation: Equatable, Sendable {
   public let title: String
   public let message: String
-  /// 默认按钮(回车,Esc 也是它),点了不退出。另一颗固定是「退出」。
+  /// 默认按钮(回车,Esc 也是它),点了不退出。
   public let keepButton: String
+  private var quitButton = "退出"
+
+  private static let unsaved = QuitConfirmation(
+    title: "有补充记录未保存。", message: "现在退出，未保存的截图和配文会丢失。",
+    keepButton: "取消", quitButton: "放弃并退出")
 
   /// 正在开始或录制时按录音问;正在停止、「结束会议」收尾或补充记录还在写时按保存问;其余不问。
   public static func needed(phase: RecordingSessionPhase, savingMeeting: Bool) -> QuitConfirmation?
@@ -37,17 +42,50 @@ public struct QuitConfirmation: Equatable, Sendable {
   @MainActor
   public static func install(recordingSession: RecordingSession, appCoordinator: AppCoordinator) {
     guard JustSaidAppDelegate.quitConfirmation == nil else { return }
-    JustSaidAppDelegate.quitConfirmation = {
-      let phase = recordingSession.phase
-      let saving = appCoordinator.finishingMeetingCount > 0 || NotesController.pendingWriteTotal > 0
-      guard let confirmation = needed(phase: phase, savingMeeting: saving) else {
-        return .terminateNow
-      }
-      logger.info(
-        "quit confirmation shown: phase=\(phase.rawValue, privacy: .public) saving=\(saving, privacy: .public)"
-      )
-      return confirmation.ask()
+    JustSaidAppDelegate.quitConfirmation = { reply in
+      request(notes: appCoordinator.notesController, current: {
+        needed(phase: recordingSession.phase,
+          savingMeeting: appCoordinator.finishingMeetingCount > 0 || NotesController.pendingWriteTotal > 0)
+      }, present: { prompt, answer in
+        let phase = recordingSession.phase
+        let saving = appCoordinator.finishingMeetingCount > 0 || NotesController.pendingWriteTotal > 0
+        logger.info(
+          "quit confirmation shown: phase=\(phase.rawValue, privacy: .public) saving=\(saving, privacy: .public)"
+        )
+        _ = prompt.ask(reply: answer)
+      }, reply: reply)
     }
+  }
+
+  /// 更新器在应用代理的前一道守卫处理。普通退出先沿用录音和保存确认，再查失败项。
+  /// 弹窗期间主线程仍在工作。只允许放弃本次看到的失败项，不预先清空任何草稿。
+  @MainActor
+  static func request(
+    notes: NotesController, current: @escaping @MainActor () -> QuitConfirmation?,
+    present: @escaping @MainActor (QuitConfirmation, @escaping @MainActor (Bool) -> Void) -> Void,
+    reply: @escaping @MainActor (Bool) -> Void
+  ) -> NSApplication.TerminateReply {
+    let initial = current()
+    guard initial != nil || !notes.failedImages.isEmpty else { return .terminateNow }
+
+    @MainActor func stillCovered() -> Bool {
+      guard let active = current() else { return true }
+      return active == initial
+    }
+    @MainActor func confirmImages(_ proceed: Bool) {
+      guard proceed, stillCovered() else { reply(false); return }
+      let ids = Set(notes.failedImages.values.map { $0.record.id })
+      guard !ids.isEmpty else { reply(true); return }
+      present(unsaved) { discard in
+        reply(discard && stillCovered() && notes.failedImages.values.allSatisfy { ids.contains($0.record.id) })
+      }
+    }
+    if let initial {
+      present(initial, confirmImages)
+    } else {
+      confirmImages(true)
+    }
+    return .terminateLater
   }
 
   /// 弹确认并返回 `terminateLater`,选完再回复 AppKit。提示在 run loop 上打开,不在主队列块里,
@@ -70,7 +108,7 @@ public struct QuitConfirmation: Equatable, Sendable {
     return .terminateLater
   }
 
-  /// 第一颗是不退出的按钮,占回车键;「退出」排第二、标成破坏性。
+  /// 第一颗是不退出的按钮,占回车键;退出动作排第二、标成破坏性。
   @MainActor
   func makeAlert() -> NSAlert {
     let alert = NSAlert()
@@ -78,7 +116,7 @@ public struct QuitConfirmation: Equatable, Sendable {
     alert.messageText = title
     alert.informativeText = message
     alert.addButton(withTitle: keepButton)
-    alert.addButton(withTitle: "退出").hasDestructiveAction = true
+    alert.addButton(withTitle: quitButton).hasDestructiveAction = true
     return alert
   }
 

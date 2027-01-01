@@ -4,6 +4,27 @@ import SwiftUI
 
 import Combine
 
+struct OutdatedVoiceNotice: View {
+  let person: UUID?
+  @Environment(RosterPageModel.self) private var roster: RosterPageModel?
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      Text("这个人的声音是旧版本记的，用不了了。先到名册里忘记声音，再回来勾选。")
+        .foregroundStyle(Tokens.V1.Color.ink2)
+        .fixedSize(horizontal: false, vertical: true)
+      if let person, let roster {
+        Button("去名册 ›") { roster.openPeople(selecting: person) }
+          .buttonStyle(.textAction)
+          .foregroundStyle(Tokens.V1.Color.accent)
+          .runtimeAccessibilityIdentifier("voiceprint.outdated.roster")
+      }
+    }
+    .font(Tokens.V1.Text.meta.font)
+    .runtimeAccessibilityIdentifier("voiceprint.outdated")
+  }
+}
+
 package struct RememberVoiceToggle: View {
   @Binding var selected: Bool
   let audioAvailable: Bool
@@ -16,15 +37,30 @@ package struct RememberVoiceToggle: View {
   package var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       Toggle("记住此人的声音，下次自动识别", isOn: $selected)
-        .toggleStyle(.checkbox).disabled(!audioAvailable)
+        .toggleStyle(VoiceConsentStyle()).disabled(!audioAvailable)
         .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.ink)
         .runtimeAccessibilityIdentifier("voiceprint.remember")
       if !audioAvailable || selected {
-        Text(audioAvailable ? "保存前请确认对方知情。" : "录音已删除，无法记住声音。")
+        Text(audioAvailable ? "需对方同意" : "录音已删除，无法记住声音。")
           .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink2)
           .runtimeAccessibilityIdentifier("voiceprint.remember.note")
       }
+    }
+  }
+}
+
+private struct VoiceConsentStyle: ToggleStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    Button { configuration.isOn.toggle() } label: {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        V1CheckboxMark(isOn: configuration.isOn)
+        configuration.label
+      }.contentShape(Rectangle())
+    }
+    .buttonStyle(V1PlainButtonStyle())
+    .accessibilityRepresentation {
+      Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.checkbox)
     }
   }
 }
@@ -48,6 +84,7 @@ struct AcquaintanceView: View {
   var textNames: Set<String> = []
   /// 昵称框有未提交草稿：两种采纳都不能点，免得悄悄盖掉正在输入的名字。
   var draftPending = false
+  var openEnrollment: (() -> Void)?
   /// 采纳声音参考，等同明确命名。参数是档案 ID、查看时的档案库代次和当前生效的档案库。
   /// 最后一个参数是查询时冻结的上下文，提交时用同一份复核；验证注入时为 nil。
   /// 最后一个参数只在 DEBUG 显式注入比对结果时为 true，允许无上下文的编号层复核。
@@ -62,7 +99,6 @@ struct AcquaintanceView: View {
   /// 勾自动去掉以后，说明结果的那句留着，到重新勾上为止。
   @State private var keepsMessage = false
   @Environment(\.voiceprintTrialBusy) private var busy
-  @Environment(RosterPageModel.self) private var roster: RosterPageModel?
   /// 选的这个人的声音是旧版本记的，加不进去。
   @State private var isOutdated = false
   #if DEBUG
@@ -78,7 +114,13 @@ struct AcquaintanceView: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
       suggestionGroup
-      enrollment.disabled(isReferenceLoading || busy)
+      if let openEnrollment {
+        RememberVoiceToggle(selected: Binding(get: { false }, set: { if $0 { openEnrollment() } }),
+          audioAvailable: item.hasAudio)
+          .disabled(isReferenceLoading || busy || adopting || label == "其他人")
+      } else {
+        enrollment.disabled(isReferenceLoading || busy)
+      }
     }
     .disabled(save != nil)
     .task(id: taskKey) {
@@ -140,19 +182,7 @@ struct AcquaintanceView: View {
   @ViewBuilder private var enrollment: some View {
     RememberVoiceToggle(selected: $selected, audioAvailable: item.hasAudio)
     if selected, isOutdated {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        Text("这个人的声音是旧版本记的，用不了了。先到名册里忘记声音，再回来勾选。")
-          .foregroundStyle(Tokens.V1.Color.ink2)
-          .fixedSize(horizontal: false, vertical: true)
-        if let person, let roster {
-          Button("去名册 ›") { roster.openPeople(selecting: person) }
-            .buttonStyle(.textAction)
-            .foregroundStyle(Tokens.V1.Color.accent)
-            .runtimeAccessibilityIdentifier("voiceprint.outdated.roster")
-        }
-      }
-      .font(Tokens.V1.Text.meta.font)
-      .runtimeAccessibilityIdentifier("voiceprint.outdated")
+      OutdatedVoiceNotice(person: person)
     }
     if selected, let source, let snapshot {
       HStack(spacing: Tokens.V1.Space.xs) {
@@ -433,14 +463,14 @@ extension AcquaintanceView {
     return "暂时无法比对，请稍后重试。"
   }
 
-  private static func screeningFailure(_ error: Error) -> String {
+  static func screeningFailure(_ error: Error) -> String {
     if error is TrialFailure { return "本机声音模型不可用，请到设置里下载。" }
     if let refusal = error as? AcquaintanceEnrollment.Refusal {
       switch refusal {
-      case .noLongSpeech: return "没记住：没有一段够长的单独说话。换一场会再试。"
-      case .referenceOverlap: return "没记住：每段都和电脑里的人声重叠。换一场会再试。"
-      case .unclear: return "没记住：挑不出能用的片段，可能有杂音或别人插话。换一场会再试。"
-      case .mixed: return "没记住：这个编号里可能混了几个人。换一场会再试。"
+      case .noLongSpeech: return "没记住：单独说话太短"
+      case .referenceOverlap: return "没记住：声音重叠"
+      case .unclear: return "没记住：声音不清楚"
+      case .mixed: return "没记住：可能混了几个人"
       }
     }
     if case .audioDeleted? = error as? MeetingStoreError { return "录音已删除，无法记住声音。" }

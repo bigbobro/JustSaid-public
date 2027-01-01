@@ -259,7 +259,8 @@
       self.analyzer = analyzer
       rawInputContinuation = rawInputs.continuation
 
-      let converter = PCMBufferConverter(outputFormat: analyzerFormat)
+      let converter = PCMBufferConverter(
+        outputFormat: analyzerFormat, downmix: source == .me ? .firstChannel : .bothSides)
       processingTask = Task {
         do {
           for await input in rawInputs.stream {

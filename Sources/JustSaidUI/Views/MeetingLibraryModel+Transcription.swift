@@ -60,10 +60,27 @@ extension EnvironmentValues {
   }
 }
 
-struct PendingTranscriptionConfirmation: Identifiable {
+struct PendingTranscriptionConfirmation: Identifiable, Sendable {
   let item: MeetingLibraryItem
   let action: TranscriptionAction
+  var cloudLanguage: BatchLanguageDecision?
+  var chargesTwice: Bool { cloudLanguage == .autoLang }
   var id: String { item.id + "#" + action.rawValue }
+
+  /// 按提交路径核对。核实原任务沿用保存的语种，继续和重新提交一样按速记重判。
+  /// 不为费用提示读取纪要、历史版本和完整转写。
+  @concurrent
+  static func cloud(
+    for item: MeetingLibraryItem, action: TranscriptionAction, store: MeetingStore
+  ) async throws -> Self {
+    let metadata = try store.read(from: item.paths)
+    guard metadata.id == item.meetingID else { throw PostMeetingStartRejection.meetingChanged }
+    let needsTranscript = action != .verifyCloudTask || metadata.batchLanguageDecision == nil
+    let live = needsTranscript ? (try? LiveTranscriptWriter.read(from: item.paths.liveTranscript)) ?? [] : []
+    let language = PostMeetingInput.resolvedBatchLanguage(
+      stored: metadata.batchLanguageDecision, liveTranscript: live, redetectingLanguage: action != .verifyCloudTask)
+    return Self(item: item, action: action, cloudLanguage: language)
+  }
 }
 
 extension MeetingLibraryModel {
@@ -252,12 +269,79 @@ extension MeetingLibraryModel {
   /// 点击:要计费确认的先开确认框,其余直接交协调者。
   func request(_ option: TranscriptionActionOption, for item: MeetingLibraryItem) {
     guard canStart(option, for: item) else { return }
+    cloudConfirmationTask?.cancel()
+    cloudConfirmationGeneration &+= 1
     if option.action.isLocalOffline && !item.isImportedRecording {
       showLocalConfirmation(for: item)
+    } else if option.needsBillingConfirmation && option.action.isCloud {
+      prepareCloudConfirmation(for: item, action: option.action)
     } else if option.needsBillingConfirmation {
       pendingTranscriptionConfirmation = PendingTranscriptionConfirmation(item: item, action: option.action)
+    } else if option.action == .verifyCloudTask {
+      perform(.verifyCloudTask, for: item, limit: .queryOnly)
     } else {
       perform(option.action, for: item)
+    }
+  }
+
+  func confirmTranscription(_ pending: PendingTranscriptionConfirmation) {
+    pendingTranscriptionConfirmation = nil
+    guard cockpitRetry?.isCurrent() != false else { return }
+    perform(
+      pending.action, for: pending.item, limit: pending.chargesTwice ? .twice : .once,
+      language: pending.cloudLanguage)
+  }
+
+  func requestCockpitRetry(_ target: LiveSummaryFeed.CloudRetry) {
+    guard target.isCurrent() else { return }
+    cockpitRetry = target
+    prepareCloudConfirmation()
+  }
+
+  /// 首次读完再开框。输入变化后重新投影动作，只展示最新确认，不自动执行。
+  private func prepareCloudConfirmation(for item: MeetingLibraryItem? = nil, action: TranscriptionAction? = nil) {
+    cloudConfirmationTask?.cancel()
+    cloudConfirmationTask = Task { [weak self, meetingStore] in
+      let current: MeetingLibraryItem
+      let choice: TranscriptionAction
+      if let action, let item {
+        current = item
+        choice = action
+      } else {
+        guard let self else { return }
+        let fresh: MeetingLibraryItem
+        if let target = cockpitRetry {
+          let latest = await MeetingLibrarySnapshotLoader.item(at: target.paths, from: meetingStore)
+          guard !Task.isCancelled, target.isCurrent() else { return }
+          guard let latest, latest.meetingID == target.meetingID else {
+            localPromptError = "未能读取这场会议。"
+            return
+          }
+          fresh = latest
+        } else {
+          guard let item else { return }
+          reload()
+          await waitForCloudActionReload()
+          guard !Task.isCancelled,
+            let latest = meetings.first(where: { $0.id == item.id && $0.meetingID == item.meetingID })
+          else { return }
+          fresh = latest
+        }
+        let options = transcriptionActions(for: fresh)
+        guard let option = ([options.primary].compactMap { $0 } + options.menu).first(where: {
+          $0.action.isCloud && $0.needsBillingConfirmation && canStart($0, for: fresh)
+        }) else { return }
+        current = fresh
+        choice = option.action
+      }
+      do {
+        let prompt = try await PendingTranscriptionConfirmation.cloud(for: current, action: choice, store: meetingStore)
+        guard !Task.isCancelled, self?.cockpitRetry?.isCurrent() != false else { return }
+        self?.pendingTranscriptionConfirmation = prompt
+      } catch {
+        guard !Task.isCancelled else { return }
+        self?.localPromptError = "未能读取这场会议。"
+      }
     }
   }
 
@@ -316,21 +400,44 @@ extension MeetingLibraryModel {
     }
   }
 
-  /// 协调者按同一规则复核。被拒、作业已结束、换代或类型变了时只刷新界面,
-  /// 绝不落到通用重转入口的全量付费分支(F4b)。
-  func perform(_ action: TranscriptionAction, for item: MeetingLibraryItem) {
+  private func perform(
+    _ action: TranscriptionAction, for item: MeetingLibraryItem, limit: CloudTranscriptionApproval.Limit? = nil,
+    language: BatchLanguageDecision? = nil
+  ) {
     pendingTranscriptionConfirmation = nil
     switch action {
     case .useLiveTranscript:
       if case .started = postMeetingTasks.startLiveTranscript(at: item.paths) { return }
       reload()
-    case .cloudTranscribe, .cloudUpgrade, .cloudRerun:
-      // 渲染之后出现了待恢复任务:只刷新,由对应的云端入口接管。
-      guard item.pendingRecovery == nil else {
-        reload()
-        return
+    case .cloudTranscribe, .cloudUpgrade, .cloudRerun, .continueCloud, .verifyCloudTask:
+      guard let limit else { return }
+      let intent: CloudTranscriptionApproval.Action
+      switch action {
+      case .cloudTranscribe: intent = .first
+      case .cloudUpgrade: intent = .replace
+      case .cloudRerun: intent = .rerun
+      default:
+        guard let binding = item.pendingRecovery,
+          binding.action == (action == .continueCloud ? .resubmit : .verifySubmission)
+        else { reload(); return }
+        intent = .recovery(binding)
       }
-      if !postMeetingTasks.startRetranscription(at: item.paths) { reload() }
+      let approval = CloudTranscriptionApproval(
+        meetingID: item.meetingID, action: intent, limit: limit, language: language)
+      let generation = cloudConfirmationGeneration
+      let changed: @MainActor @Sendable () -> Void = { [weak self] in
+        guard let self, self.cloudConfirmationGeneration == generation, self.cockpitRetry?.isCurrent() != false
+        else { return }
+        self.cockpitRetry?.restore()
+        self.prepareCloudConfirmation(for: item)
+      }
+      switch postMeetingTasks.startManualCloudTranscription(at: item.paths, approval: approval, onChange: changed) {
+      case .started: return
+      case .changed: changed()
+      default:
+        cockpitRetry?.restore()
+        reload()
+      }
     case .localTranscribe, .localRerun:
       // 探测结果交给协调者核对同一份文件;读不了或文件变了就丢掉这一项，刷新时重读。
       let audio = localOfflineAudio[item.id] ?? nil
@@ -340,7 +447,7 @@ extension MeetingLibraryModel {
       default: break
       }
       reload()
-    case .continueQuery, .continueCloud, .verifyCloudTask:
+    case .continueQuery:
       guard let binding = item.pendingRecovery else {
         reload()
         return
@@ -386,19 +493,24 @@ extension MeetingLibraryModel {
 
   /// 正式纪要页:中文、英文各自判定;翻到历史版本时不标(判的是当前那份)。
   func minutesFreshnessNotice(for item: MeetingLibraryItem) -> String? {
-    guard minutesRevisionID == nil, let freshness = artifactCache[item.id]?.minutesFreshness else { return nil }
-    return (minutesVariant == .english ? freshness.english : freshness.displayedChinese).notice
-  }
-
-  /// 会议库状态浮层「全部完成」那句后面接 M25(中文那份;详情还没读时先排读取,读完再显示)。
-  func popoverFreshnessNotice(for item: MeetingLibraryItem) -> String? {
-    _ = artifacts(for: item)
-    return artifactCache[item.id]?.minutesFreshness.displayedChinese.notice
+    minutesFreshness(for: item, onePager: false)?.notice
   }
 
   /// 一页纸跟随它所依据的那份中文产物。
-  func onePagerFreshnessNotice(for item: MeetingLibraryItem) -> String? {
-    artifactCache[item.id]?.minutesFreshness.onePager.notice
+  func minutesFreshness(for item: MeetingLibraryItem, onePager: Bool) -> MinutesInputFreshness? {
+    guard let freshness = artifactCache[item.id]?.minutesFreshness else { return nil }
+    if onePager { return freshness.onePager }
+    guard minutesRevisionID == nil else { return nil }
+    return minutesVariant == .english ? freshness.english : freshness.displayedChinese
+  }
+
+  /// 会议库「已有纪要」浮层单独一行显示 M25（中文那份，详情读完再显示）。
+  func popoverFreshnessNotice(for item: MeetingLibraryItem) -> String? {
+    _ = artifacts(for: item)
+    // 这里只说转写换没换。排除、「我」和发言人变了，在纪要页上说。
+    guard let freshness = artifactCache[item.id]?.minutesFreshness.displayedChinese, freshness != .speakersChanged
+    else { return nil }
+    return freshness.notice
   }
 
   /// 眼前这份纪要写好以后，排除的句子变了。换过转写的已经由上面两句说了，这里不会再有。
@@ -431,34 +543,38 @@ extension MeetingLibraryModel {
     }
   }
 
-  func confirmationButton(_ action: TranscriptionAction) -> String {
-    switch action {
+  func confirmationButton(_ pending: PendingTranscriptionConfirmation) -> String {
+    switch pending.action {
     case .cloudUpgrade: return "上传并精转"
-    case .cloudTranscribe: return "云端精转（按全长计费）"
-    case .cloudRerun: return "重新精转（按全长计费）"
+    case .cloudTranscribe: return pending.chargesTwice ? "云端精转（计费两遍）" : "云端精转（按全长计费）"
+    case .cloudRerun: return pending.chargesTwice ? "重新精转（计费两遍）" : "重新精转（按全长计费）"
     case .continueCloud: return "继续云端精转"
     case .verifyCloudTask: return "核实云端任务"
     case .localRerun: return "重新转写"
-    case .useLiveTranscript, .continueQuery, .localTranscribe: return action.primaryTitle
+    case .useLiveTranscript, .continueQuery, .localTranscribe: return pending.action.primaryTitle
     }
   }
 
-  func confirmationMessage(_ action: TranscriptionAction, detailed: Bool) -> String {
-    switch action {
+  func confirmationMessage(_ pending: PendingTranscriptionConfirmation, detailed: Bool) -> String {
+    let fee = pending.chargesTwice ? "。这场要转两遍，按全长计费两遍。" : "，按全长计费。"
+    switch pending.action {
     case .cloudUpgrade:
-      return "将上传录音，按全长计费。替换后需复核人物和排除范围，已有纪要不会自动更新。"
+      return "将上传录音" + fee + "替换后需复核人物和排除范围，已有纪要不会自动更新。"
     case .cloudTranscribe:
-      return "会上传录音做精转，按全长计费。结果替换现有转写时会先备份；新转写的人物标注需要确认。"
+      return "会上传录音做精转" + fee + "结果替换现有转写时会先备份；新转写的人物标注需要确认。"
     case .cloudRerun:
-      return detailed
-        ? "会重新上传录音，按全长计费。重跑结果可能与上次不同(包括数字与措辞)。"
-          + "新结果替换时会备份旧转写和人物标注；替换后需复核人物和排除范围。"
-          + "若只是改了发言人名字，请改用「生成纪要」(不重新精转)。"
-        : "将重新上传录音并按全长计费。新结果替换时会备份旧转写和人物标注；替换后需复核人物和排除范围。"
+      let backup = "新结果替换时会备份旧转写和人物标注；替换后需复核人物和排除范围。"
+      if !detailed {
+        return (pending.chargesTwice ? "将重新上传录音" + fee : "将重新上传录音并按全长计费。") + backup
+      }
+      return "会重新上传录音" + fee + "重跑结果可能与上次不同(包括数字与措辞)。" + backup
+        + "若只是改了发言人名字，请改用「生成纪要」(不重新精转)。"
     case .continueCloud:
-      return "会重新上传并提交，按全长计费。"
+      return "会重新上传并提交" + fee
     case .verifyCloudTask:
-      return "先查原任务；查不到会重新上传，按全长计费。"
+      return pending.chargesTwice
+        ? "先查原任务；查不到会重新上传。这场要转两遍，重新上传后按全长计费两遍。"
+        : "先查原任务；查不到会重新上传，按全长计费。"
     case .localRerun:
       return "重新转写会替换现有转写，发言人名字要重新确认。"
     case .useLiveTranscript, .continueQuery, .localTranscribe:
@@ -483,13 +599,13 @@ struct TranscriptionConfirmationDialog: ViewModifier {
       titleVisibility: .visible,
       presenting: model.pendingTranscriptionConfirmation
     ) { pending in
-      Button(model.confirmationButton(pending.action), role: .destructive) {
-        model.perform(pending.action, for: pending.item)
+      Button(model.confirmationButton(pending), role: .destructive) {
+        model.confirmTranscription(pending)
       }
       .runtimeAccessibilityIdentifier("meeting.transcription.confirm.\(pending.action.rawValue)")
       Button("取消", role: .cancel) {}
     } message: { pending in
-      Text(model.confirmationMessage(pending.action, detailed: detailed))
+      Text(model.confirmationMessage(pending, detailed: detailed))
     }
     .sheet(isPresented: Binding(get: { model.localPrompt != nil }, set: { if !$0 { model.localPrompt = nil } })) {
       if let prompt = model.localPrompt {

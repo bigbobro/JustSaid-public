@@ -32,7 +32,7 @@ struct MeetingDiagramMetrics {
         let titleLines = lines(title, width - padding), let detailLines = lines(detail, width - padding)
       else { return nil }
       let h = titleLines * ceil(scale.size(V1.Text.strong.lineHeight)) + detailLines * line
-        + (detailLines > 0 ? V1.Space.s3xs : 0) + 2 * V1.Space.s2xs
+        + (detailLines > 0 ? V1.Space.s2xs : 0) + 2 * V1.Space.s2xs
       sizes[node.nodeID] = CGSize(width: width, height: max(scale.size(38), h))
     }
     for (i, edge) in edges.enumerated() {

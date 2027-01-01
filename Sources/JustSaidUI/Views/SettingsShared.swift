@@ -192,7 +192,7 @@ struct SecretRow: View {
         }
       }
       if summary != .loading && (!isSaved || isEditing) {
-        if summary == .unconfirmed { HintText(text: "暂时无法确认凭证") }
+        if summary == .unconfirmed { HintText(text: "读不到密钥") }
         HStack(spacing: Tokens.V1.Space.xs) {
           SecureField("粘贴密钥", text: $draft)
             .focused($isKeyFocused)
@@ -308,8 +308,7 @@ public enum ConnectionTestKind: Equatable, Sendable {
   }
 }
 
-/// 「测试连接」的结果,各处同一种画法。一律靠左,左缘和行名对齐,换状态不左右跳:
-/// 组头按钮的放组说明下、第一行上,行内按钮的放那一行的说明下。没测过什么都不画。
+/// 「测试连接」的结果与所在列左缘对齐，组头测试跟随组头，行内测试跟随所在行。
 struct ConnectionTestResult: View {
   let state: ConnectionTestState
   let kind: ConnectionTestKind

@@ -168,9 +168,9 @@ struct OnePagerView<Trailing: View>: View {
     } else if isQuickDraft {
       text = empty
         ? "正式纪要还没生成，会中也没有记下要点。"
-        : "正式纪要还没生成，下面是会中速记拼出的要点。"
+        : "会中速记的要点"
     } else {
-      text = "这场旧会议没有类型化骨架，已退化为纪要要点；原文没有被改写。"
+      text = "旧会议，只有纪要要点"
     }
     return NoticeShell(level: .info, systemImage: "list.bullet.rectangle", text: text) { EmptyView() }
       .runtimeAccessibilityIdentifier(
@@ -186,11 +186,10 @@ struct OnePagerView<Trailing: View>: View {
             identifier: "one-page.conclusion-copy"
           ) {
             HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-              RecapTypeTag(label: conclusion.kind.recapLabel, emphasized: conclusion.kind == .decision)
-                .accessibilityLabel("结论类型：\(conclusion.kind.recapLabel)")
-              VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-                bodyText(conclusion.content.text, isStrong: true)
-                EvidenceText(mark: conclusion.content.evidence)
+              VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+                bodyText(conclusion.content.text, isStrong: conclusion.kind == .decision)
+                  .accessibilityValue(conclusion.content.evidence == .confirmed ? "已确认" : "")
+                itemNotes(conclusion.kind.overviewMeaning, evidence: conclusion.content.evidence)
               }
               .frame(maxWidth: .infinity, alignment: .leading)
               anchorColumn(conclusion.content.anchor)
@@ -287,7 +286,7 @@ struct OnePagerView<Trailing: View>: View {
           ) {
             HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
               RecapTypeTag(label: item.ownership == .me ? "我的" : "行动", emphasized: item.ownership == .me)
-              VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+              VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
                 bodyText(item.text)
                 HStack(spacing: Tokens.V1.Space.xs) {
                   Text(item.displayOwner)
@@ -325,31 +324,32 @@ struct OnePagerView<Trailing: View>: View {
 
   private var openWorkSection: some View {
     section(.openWork, identifier: "one-page.open-work", count: document.openQuestions.count) {
-      // 没有内容的那一类整块不画，不留一块写着「无」的空栏（README「整块没内容不画」）。
-      let kinds = [MeetingOpenItemKind.toVerify, .disagreement].filter { kind in
-        document.openQuestions.contains { $0.kind == kind }
-      }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-        ForEach(kinds, id: \.self) { openWorkGroup(kind: $0) }
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+        ForEach(document.openQuestions) { item in
+          HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+              bodyText(item.content.text, color: Tokens.V1.Color.ink2)
+              itemNotes(item.disagreementMeaning, evidence: item.content.evidence)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            anchorColumn(item.content.anchor)
+          }
+        }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 
-  private func openWorkGroup(kind: MeetingOpenItemKind) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      Text(kind == .toVerify ? "待核" : "⚑ 尚有分歧")
-        .font(Tokens.V1.Text.micro.font)
-        .foregroundStyle(kind == .toVerify ? Tokens.V1.Color.warn : Tokens.V1.Color.disagreement)
-      ForEach(document.openQuestions.filter { $0.kind == kind }) { item in
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-            bodyText(item.content.text, color: Tokens.V1.Color.ink2)
-            EvidenceText(mark: item.content.evidence)
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          anchorColumn(item.content.anchor)
+  @ViewBuilder
+  private func itemNotes(_ meaning: String?, evidence: SummaryEvidenceMark?) -> some View {
+    if meaning != nil || evidence == .toVerify || evidence == .corrected {
+      V1FlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s2xs) {
+        if let meaning {
+          Text(meaning)
+            .font(Tokens.V1.Text.meta.font(at: textScale.size(Tokens.V1.Text.meta.size)))
+            .foregroundStyle(Tokens.V1.Color.ink2)
         }
+        EvidenceText(mark: evidence)
       }
     }
   }
@@ -640,7 +640,7 @@ enum OnePagerCopyText {
     return body.hasPrefix("1. ") ? "\(index + 1). " + body.dropFirst(3) : body
   }
 
-  /// 结论正文。拍板/共识/方向与 [待核]/已修正/已确认不混入。
+  /// 结论正文。只复制内容，省略结论类型与证据状态。
   static func conclusion(_ conclusion: MeetingConclusion) -> String {
     conclusion.content.text
   }
@@ -658,7 +658,7 @@ enum OnePagerCopyText {
   }
 }
 
-/// 行 hover 出复制小钮。钮走 overlay，不挤既有布局；成功反馈对齐 G2：
+/// 行悬停或复制按钮聚焦时显示复制按钮，始终预留位置。
 /// 仅 pasteboard 写入成功后亮「已复制 ✓」，1.5 秒后熄。
 private struct OnePagerHoverCopyRow<Content: View>: View {
   let copyText: String
@@ -666,6 +666,7 @@ private struct OnePagerHoverCopyRow<Content: View>: View {
   let content: Content
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @FocusState private var copyFocused: Bool
   @State private var isHovering = false
   @State private var didCopy = false
   @State private var resetTask: Task<Void, Never>?
@@ -698,9 +699,9 @@ private struct OnePagerHoverCopyRow<Content: View>: View {
       .accessibilityLabel(didCopy ? "已复制" : "复制")
       .runtimeAccessibilityIdentifier(identifier)
       .frame(width: Tokens.V1.Size.control, alignment: .trailing)
-      .opacity(isHovering || didCopy ? 1 : 0)
+      .focused($copyFocused)
+      .opacity(isHovering || copyFocused || didCopy ? 1 : 0)
       .allowsHitTesting(isHovering || didCopy)
-      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: isHovering)
       .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: didCopy)
     }
     .onHover { hovering in

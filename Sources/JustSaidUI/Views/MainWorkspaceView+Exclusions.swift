@@ -11,6 +11,24 @@ extension MainWorkspaceView {
     recordingSession.currentMeetingDirectory.map { MeetingPaths(directory: $0) }
   }
 
+  /// 会中写排除都经这里:目录可能已换成另一场,核对编号和写入在同一把锁里,不符就不写。
+  private func writeExclusion<T>(_ write: (MeetingStore, MeetingPaths) throws -> T) throws -> T? {
+    guard let paths = currentMeetingPaths(), let id = recordingSession.currentMeetingID else { return nil }
+    let store = appCoordinator.meetingStore
+    return try store.writeIfSameMeeting(id, at: paths) { try write(store, paths) }
+  }
+
+  private var isMeetingReplaced: Bool {
+    guard let paths = currentMeetingPaths(), let id = recordingSession.currentMeetingID else { return false }
+    return MeetingIdentity.isReplaced(directory: paths.directory, expected: id)
+  }
+
+  private func exclusionFailure(_ error: any Error, what: String) -> String {
+    isMeetingReplaced
+      ? "这场会的文件夹被换成了另一场。录音没有停，把原来的文件夹放回原处后再试。"
+      : FailureReason.meetingInfo(error, what: what)
+  }
+
   /// 当前会议时刻(会议时间轴秒)。以 `RecordingSession.startedAt` 为权威起点、扣掉睡眠暂停,
   /// 与母带、转写 `[HH:MM:SS]` 同轴;计时器同一基准。
   private func meetingElapsed() -> TimeInterval? {
@@ -24,6 +42,8 @@ extension MainWorkspaceView {
 
   /// 追标与撤销可发生在静默或暂停中，立即同步小结的依据，不能等下一句话。
   func reloadExclusionState() {
+    // 盘上已是另一场时留着本场最后读到的,不把那一场的排除当成本场的。
+    guard !isMeetingReplaced else { return }
     guard
       let paths = currentMeetingPaths(),
       let metadata = try? appCoordinator.meetingStore.read(from: paths)
@@ -71,17 +91,11 @@ extension MainWorkspaceView {
   }
 
   private func addChatExclusion(start: TimeInterval, origin: String) {
-    guard let paths = currentMeetingPaths() else { return }
     do {
-      _ = try appCoordinator.meetingStore.addExcludedRange(
-        start: start,
-        end: nil,
-        origin: origin,
-        at: paths
-      )
+      _ = try writeExclusion { try $0.addExcludedRange(start: start, end: nil, origin: origin, at: $1) }
       exclusionError = nil
     } catch {
-      exclusionError = "闲聊范围没存上：\(FailureReason.meetingInfo(error, what: "标闲聊"))"
+      exclusionError = "闲聊范围没存上：\(exclusionFailure(error, what: "标闲聊"))"
     }
     reloadExclusionState()
   }
@@ -89,29 +103,23 @@ extension MainWorkspaceView {
   func closeChatExclusion() {
     guard
       let range = openChatRange,
-      let paths = currentMeetingPaths(),
       let elapsed = meetingElapsed()
     else { return }
     do {
-      _ = try appCoordinator.meetingStore.closeExcludedRange(
-        id: range.id,
-        end: elapsed,
-        at: paths
-      )
+      _ = try writeExclusion { try $0.closeExcludedRange(id: range.id, end: elapsed, at: $1) }
       exclusionError = nil
     } catch {
-      exclusionError = "闲聊封口没能保存：\(FailureReason.meetingInfo(error, what: "闲聊封口"))"
+      exclusionError = "闲聊封口没能保存：\(exclusionFailure(error, what: "闲聊封口"))"
     }
     reloadExclusionState()
   }
 
   func removeExclusion(id: UUID) {
-    guard let paths = currentMeetingPaths() else { return }
     do {
-      _ = try appCoordinator.meetingStore.removeExcludedRange(id: id, at: paths)
+      _ = try writeExclusion { try $0.removeExcludedRange(id: id, at: $1) }
       exclusionError = nil
     } catch {
-      exclusionError = "撤销排除没能保存：\(FailureReason.meetingInfo(error, what: "撤销排除"))"
+      exclusionError = "撤销排除没能保存：\(exclusionFailure(error, what: "撤销排除"))"
     }
     reloadExclusionState()
   }
@@ -132,7 +140,7 @@ extension MainWorkspaceView {
   func excludeBullet(_ id: UUID) {
     exclude(
       ExcludedTopic(item: id, in: summaryFeed.topics, segments: recordingSession.liveSegments),
-      failure: { "这段排除没能保存：\(FailureReason.meetingInfo($0, what: "排除"))" })
+      failure: { "这段排除没能保存：\(exclusionFailure($0, what: "排除"))" })
   }
 
   /// 话题块整体排除(bulletMark):只少这一个话题,和别的话题共用的原话留着。
@@ -141,14 +149,14 @@ extension MainWorkspaceView {
       ExcludedTopic(
         topic, others: summaryFeed.topics.filter { $0.id != topic.id }, segments: recordingSession.liveSegments,
         organizedThrough: summaryFeed.organizedThrough, current: ExclusionPolicy(excludedRanges: exclusionRanges)),
-      failure: { "这个话题的排除没能保存：\(FailureReason.meetingInfo($0, what: "排除话题"))" })
+      failure: { "这个话题的排除没能保存：\(exclusionFailure($0, what: "排除话题"))" })
   }
 
   private func exclude(_ excluded: ExcludedTopic?, failure: (any Error) -> String) {
-    guard let paths = currentMeetingPaths(), let excluded else { return }
+    guard let excluded else { return }
     exclusionReceipt = nil
     do {
-      exclusionReceipt = try appCoordinator.meetingStore.addExcludedTopic(excluded, at: paths).id
+      exclusionReceipt = try writeExclusion { try $0.addExcludedTopic(excluded, at: $1).id }
       exclusionError = nil
     } catch {
       exclusionError = failure(error)

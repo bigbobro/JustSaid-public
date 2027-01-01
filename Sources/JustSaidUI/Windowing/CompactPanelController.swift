@@ -500,7 +500,7 @@ final class CompactPanelController {
     }
     frameTargets[key] = frame
     NSAnimationContext.runAnimationGroup { context in
-      context.duration = Tokens.Motion.presenceTransition
+      context.duration = Tokens.V1.Motion.presenceTransition
       context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
       panel.animator().setFrame(frame, display: true)
     } completionHandler: { [weak self] in
@@ -538,7 +538,7 @@ final class CompactPanelController {
     alphaTargets[key] = 1
     NSAnimationContext.runAnimationGroup { context in
       context.duration =
-        Self.reduceMotion ? Tokens.Motion.presenceReducedFade : Tokens.Motion.presenceTransition
+        Self.reduceMotion ? Tokens.V1.Motion.presenceReducedFade : Tokens.V1.Motion.presenceTransition
       panel.animator().alphaValue = 1
     }
   }
@@ -550,7 +550,7 @@ final class CompactPanelController {
     alphaTargets[key] = 0
     NSAnimationContext.runAnimationGroup { context in
       context.duration =
-        Self.reduceMotion ? Tokens.Motion.presenceReducedFade : Tokens.Motion.presenceTransition
+        Self.reduceMotion ? Tokens.V1.Motion.presenceReducedFade : Tokens.V1.Motion.presenceTransition
       panel.animator().alphaValue = 0
     } completionHandler: { [weak self] in
       MainActor.assumeIsolated {

@@ -993,6 +993,13 @@ enum MeetingClock {
   static func label(timecode: String, usesHours: Bool = false) -> String {
     label(TranscriptAnchor(timecode: timecode), usesHours: usesHours)
   }
+
+  /// 读屏念的时间，如「1 分 5 秒」。
+  static func spoken(timecode: String) -> String {
+    guard let seconds = TranscriptAnchor(timecode: timecode).seconds.map(Int.init) else { return timecode }
+    let parts = [(seconds / 3_600, "小时"), (seconds / 60 % 60, "分"), (seconds % 60, "秒")].filter { $0.0 > 0 }
+    return parts.isEmpty ? "0 秒" : parts.map { "\($0.0) \($0.1)" }.joined(separator: " ")
+  }
 }
 
 private struct MeetingClockUsesHoursKey: EnvironmentKey {

@@ -23,9 +23,9 @@ struct TermHarvestActions: View {
   var body: some View {
     ViewThatFits(in: .horizontal) {
       HStack(spacing: Tokens.V1.Space.xs) {
-        kinds
+        kinds.fixedSize()
         otherActions
-      }.fixedSize()
+      }
       VStack(alignment: .leading, spacing: .zero) {
         kinds
         otherActions
@@ -50,7 +50,7 @@ struct TermHarvestActions: View {
 
   private var kinds: some View {
     HStack(spacing: Tokens.V1.Space.s2xs) {
-      Text("收成").foregroundStyle(Tokens.V1.Color.ink3)
+      Text("收成").foregroundStyle(Tokens.V1.Color.quietInk)
       ForEach(TermKind.allCases, id: \.self) { kind in
         let id = kind == .term ? "new" : kind.rawValue
         Button {
@@ -67,24 +67,27 @@ struct TermHarvestActions: View {
   }
 
   private var otherActions: some View {
-    HStack(spacing: Tokens.V1.Space.sm) {
+    HStack(spacing: Tokens.V1.Space.xs) {
       Button {
         merging = true
       } label: {
         Text("并入已有…").frame(minHeight: Tokens.V1.Size.controlSm).contentShape(Rectangle())
       }
+      .fixedSize()
       .disabled(model.words.isEmpty && !model.owners.contains {
         model.roster.details($0)?.name.isEmpty == false
       })
       .accessibilityLabel("把「\(adopted)」并入已有名字或术语")
       .runtimeAccessibilityIdentifier("settings.dictionary.harvest.merge.\(item.text)")
+      Spacer(minLength: .zero)
       Button {
         model.harvestIgnore(item.forms)
       } label: {
         Text("忽略").frame(minHeight: Tokens.V1.Size.controlSm).contentShape(Rectangle())
       }
-      .foregroundStyle(Tokens.V1.Color.ink3)
-      .help("从新词候选移除「\(adopted)」的全部写法，可在已忽略里恢复")
+      .fixedSize()
+      .foregroundStyle(Tokens.V1.Color.quietInk)
+      .help("忽略")
       .accessibilityLabel("忽略「\(adopted)」")
       .runtimeAccessibilityIdentifier("settings.dictionary.harvest.ignore.\(item.text)")
     }

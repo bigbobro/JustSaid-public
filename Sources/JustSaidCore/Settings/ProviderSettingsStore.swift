@@ -2996,19 +2996,21 @@ public final class ProviderSettingsStore: ObservableObject {
     return try client.get()
   }
 
-  /// 已有权威转写的纯文本纪要入口；不要求配置 ASR、上传存储或认名渠道。
+  /// 已有权威转写的纪要入口；不要求配置 ASR、上传存储或认名渠道。
   public func makeMinutesOnlyPipeline(
     transport: any HTTPTransport = URLSessionHTTPTransport(),
     meetingStore: MeetingStore = MeetingStore(),
     configuration: PostMeetingPipelineConfiguration = PostMeetingPipelineConfiguration(),
     outboundNames: OutboundNames
   ) async throws -> PostMeetingPipeline {
-    PostMeetingPipeline(
+    var pipeline = PostMeetingPipeline(
       minutesClient: try await postMeetingClient(.minutes, transport: transport),
       meetingStore: meetingStore,
       configuration: configuration,
       outboundNames: outboundNames
     )
+    pipeline.minutesVision = MinutesVision(self, transport: transport)
+    return pipeline
   }
 
   public func makeDefaultPostMeetingPipeline(

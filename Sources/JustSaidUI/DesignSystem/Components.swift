@@ -140,11 +140,13 @@ public enum NoticeDensity: Sendable {
 /// 动作都是 26 高，调用处只选描边（第一个）或安静（第二个）。打断级是标题和原因两行。
 /// 紧凑档不换行、最宽 `notice-max-w`，栏内可用 `actionsBelowText` 将操作移到正文下方，与正文左缘对齐。
 public struct NoticeShell<Trailing: View>: View {
+  @Environment(\.toolbarNotice) private var toolbarNotice
   let level: NoticeLevel
   let systemImage: String
   let text: String
   let detail: String?
   let density: NoticeDensity
+  let emphasizeMessage: Bool
   let actionsBelowText: Bool
   let actionsAtEdge: Bool
   let edgeToEdge: Bool
@@ -160,6 +162,7 @@ public struct NoticeShell<Trailing: View>: View {
     text: String,
     detail: String? = nil,
     density: NoticeDensity = .regular,
+    emphasizeMessage: Bool = false,
     actionsBelowText: Bool = false,
     actionsAtEdge: Bool = false,
     edgeToEdge: Bool = false,
@@ -171,6 +174,7 @@ public struct NoticeShell<Trailing: View>: View {
     self.text = text
     self.detail = detail
     self.density = density
+    self.emphasizeMessage = emphasizeMessage
     self.actionsBelowText = actionsBelowText
     self.actionsAtEdge = actionsAtEdge
     self.edgeToEdge = edgeToEdge
@@ -179,12 +183,17 @@ public struct NoticeShell<Trailing: View>: View {
   }
 
   public var body: some View {
-    Group {
-      if density == .compact { compactRow } else { regularRow }
+    if let toolbarNotice {
+      ToolbarNoticeLabel(
+        style: toolbarNotice, level: level, systemImage: systemImage, text: text, trailing: trailing)
+    } else {
+      Group {
+        if density == .compact { compactRow } else { regularRow }
+      }
+      .background(level.background, in: RoundedRectangle(cornerRadius: cornerRadius))
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .accessibilityElement(children: .contain)
     }
-    .background(level.background, in: RoundedRectangle(cornerRadius: cornerRadius))
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .contain)
   }
 
   private var cornerRadius: CGFloat {
@@ -200,13 +209,13 @@ public struct NoticeShell<Trailing: View>: View {
       // 打断级的标题和原因是一件，动作跟在它后面。
       NoticeFlow(messageCount: level == .interrupt || detail == nil ? 1 : 2) {
         if level == .interrupt {
-          VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+          VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
             Text(text).font(Tokens.V1.Text.strong.font)
             if let detail { Text(detail).font(Tokens.V1.Text.meta.font) }
           }
           .padding(.vertical, Tokens.V1.Space.s2xs)
         } else {
-          Text(text)
+          message
           if let detail {
             Text(detail).font(Tokens.V1.Text.meta.font).foregroundStyle(level.textColor.opacity(0.7))
           }
@@ -263,10 +272,15 @@ public struct NoticeShell<Trailing: View>: View {
       alignment: .leading)
   }
 
-  @ViewBuilder private var compactMessage: some View {
+  /// 麦克风暂停满三分钟，提醒在原位加重，读屏仍能读到整句。
+  private var message: some View {
     Text(text)
-      .foregroundStyle(level.textColor)
-      .fixedSize(horizontal: false, vertical: true)
+      .fontWeight(emphasizeMessage ? .semibold : nil)
+      .foregroundStyle(emphasizeMessage ? level.iconColor : level.textColor)
+  }
+
+  @ViewBuilder private var compactMessage: some View {
+    message.fixedSize(horizontal: false, vertical: true)
     if let detail {
       Text(detail)
         .foregroundStyle(level.textColor.opacity(0.7))
@@ -495,17 +509,17 @@ struct ShimmerLine: View {
     GeometryReader { geometry in
       let width = geometry.size.width * widthFraction
       ZStack(alignment: .leading) {
-        RoundedRectangle(cornerRadius: Tokens.Radius.chip).fill(Tokens.Color.line2)
+        RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs).fill(Tokens.V1.Color.paper3)
         if !reduceMotion {
           TimelineView(.animation(minimumInterval: loopAnimationFrameInterval)) { context in
-            let period = Tokens.Motion.shimmer
+            let period = Tokens.V1.Motion.shimmer
             let phase =
               context.date.timeIntervalSinceReferenceDate
               .truncatingRemainder(dividingBy: period) / period
-            RoundedRectangle(cornerRadius: Tokens.Radius.chip)
+            RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs)
               .fill(
                 LinearGradient(
-                  colors: [.clear, Tokens.Color.shimmer.opacity(0.85), .clear],
+                  colors: [.clear, Tokens.V1.Color.shimmer.opacity(0.85), .clear],
                   startPoint: .leading,
                   endPoint: .trailing
                 )
@@ -516,9 +530,9 @@ struct ShimmerLine: View {
         }
       }
       .frame(width: width, alignment: .leading)
-      .clipShape(RoundedRectangle(cornerRadius: Tokens.Radius.chip))
+      .clipShape(RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs))
     }
-    .frame(height: 10)
+    .frame(height: Tokens.V1.Size.skeletonLineHeight)
     .accessibilityHidden(true)
   }
 }
@@ -561,7 +575,7 @@ struct PulsingDot: View {
         }
         .opacity(
           animates
-            ? 1 - 0.7 * loopPingPongProgress(at: context.date, duration: Tokens.Motion.pulse) : 1)
+            ? 1 - 0.7 * loopPingPongProgress(at: context.date, duration: Tokens.V1.Motion.pulse) : 1)
     }
     .accessibilityHidden(true)
   }
@@ -569,25 +583,25 @@ struct PulsingDot: View {
 
 /// 「AI 分析中」三点呼吸：`Motion.breath` 循环，依次延迟 `Motion.breathStagger`。
 struct BreathingDots: View {
-  var color: Color = Tokens.Color.ac
+  var color: Color = Tokens.V1.Color.accent
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
     TimelineView(.animation(minimumInterval: loopAnimationFrameInterval, paused: reduceMotion)) {
       context in
-      HStack(spacing: Tokens.Spacing.hairline) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
         ForEach(0..<3, id: \.self) { index in
           let lift =
             reduceMotion
             ? 1
             : loopPingPongProgress(
-              at: context.date, duration: Tokens.Motion.breath,
-              delay: Double(index) * Tokens.Motion.breathStagger)
+              at: context.date, duration: Tokens.V1.Motion.breath,
+              delay: Double(index) * Tokens.V1.Motion.breathStagger)
           Circle()
             .fill(color)
-            .frame(width: 3.5, height: 3.5)
+            .frame(width: Tokens.V1.Size.breathDotDiameter, height: Tokens.V1.Size.breathDotDiameter)
             .opacity(reduceMotion ? 1 : 0.3 + 0.7 * lift)
-            .offset(y: reduceMotion ? 0 : -2.5 * lift)
+            .offset(y: reduceMotion ? 0 : -Tokens.V1.Size.breathRise * lift)
         }
       }
     }
@@ -618,7 +632,7 @@ struct TextActionHoverStyle: ButtonStyle {
         .opacity(configuration.isPressed ? 0.7 : 1)
         .onHover { isHovering = $0 }
         .animation(
-          reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHighlighted)
+          reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: isHighlighted)
     }
   }
 }
@@ -630,8 +644,8 @@ extension ButtonStyle where Self == TextActionHoverStyle {
 /// 图标按钮悬停态:扫过颜色加深一档(ink3→ink,DictionarySettingsView 手写先例的
 /// 组件化),120ms easeOut;禁用态不加亮——不可点的东西亮起来是撒谎。
 struct IconHoverButtonStyle: ButtonStyle {
-  var base: Color = Tokens.Color.ink3
-  var hover: Color = Tokens.Color.ink
+  var base: Color = Tokens.V1.Color.ink3
+  var hover: Color = Tokens.V1.Color.ink
 
   func makeBody(configuration: Configuration) -> some View {
     HoverBody(configuration: configuration, base: base, hover: hover)
@@ -654,7 +668,7 @@ struct IconHoverButtonStyle: ButtonStyle {
         .opacity(configuration.isPressed ? 0.7 : 1)
         .onHover { isHovering = $0 }
         .animation(
-          reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHighlighted)
+          reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: isHighlighted)
     }
   }
 }
@@ -666,7 +680,7 @@ extension ButtonStyle where Self == IconHoverButtonStyle {
 /// 行级悬停底洗(列表行/目录行):扫过铺一层 line2 底,120ms easeOut。
 /// 只加背景、不动内容布局;行内 padding 由行自己持有。
 private struct HoverRowBackgroundModifier: ViewModifier {
-  var cornerRadius: CGFloat = Tokens.Radius.widget
+  var cornerRadius: CGFloat = Tokens.V1.Radius.md
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var isHovering = false
@@ -675,15 +689,15 @@ private struct HoverRowBackgroundModifier: ViewModifier {
     content
       .background(
         RoundedRectangle(cornerRadius: cornerRadius)
-          .fill(isHovering ? Tokens.Color.line2 : .clear)
+          .fill(isHovering ? Tokens.V1.Color.paper3 : .clear)
+          .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: isHovering)
       )
       .onHover { isHovering = $0 }
-      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
   }
 }
 
 extension View {
-  func hoverRowBackground(cornerRadius: CGFloat = Tokens.Radius.widget) -> some View {
+  func hoverRowBackground(cornerRadius: CGFloat = Tokens.V1.Radius.md) -> some View {
     modifier(HoverRowBackgroundModifier(cornerRadius: cornerRadius))
   }
 }
@@ -702,15 +716,15 @@ private struct HoverStrokeOutlineModifier: ViewModifier {
     content
       .overlay(
         RoundedRectangle(cornerRadius: cornerRadius)
-          .stroke(isHovering ? Tokens.Color.hoverStroke : Color.clear, lineWidth: 1)
+          .stroke(isHovering ? Tokens.V1.Color.hoverRule : Color.clear, lineWidth: Tokens.V1.Size.controlRuleWidth)
+          .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: isHovering)
       )
       .onHover { isHovering = $0 }
-      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
   }
 }
 
 extension View {
-  func hoverStrokeOutline(cornerRadius: CGFloat = Tokens.Radius.control) -> some View {
+  func hoverStrokeOutline(cornerRadius: CGFloat = Tokens.V1.Radius.sm) -> some View {
     modifier(HoverStrokeOutlineModifier(cornerRadius: cornerRadius))
   }
 }
@@ -757,32 +771,25 @@ public enum HorizontalOverflowGeometry {
 /// 「图表」章节标记（`.vzt`）。
 struct ChapterVisualizationTag: View {
   var body: some View {
+    let outline = RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs)
     Text("图表")
-      .font(.system(size: Tokens.FontSize.micro, weight: .semibold))
-      .foregroundStyle(Tokens.Color.ac)
-      .padding(.horizontal, Tokens.Spacing.xxs)
-      .background(Tokens.Color.acSoft)
-      .overlay(RoundedRectangle(cornerRadius: 3).stroke(Tokens.Color.acLine, lineWidth: 1))
-      .clipShape(RoundedRectangle(cornerRadius: 3))
+      .font(Tokens.V1.Text.micro.font)
+      .foregroundStyle(Tokens.V1.Color.accent)
+      .padding(.horizontal, Tokens.V1.Space.s2xs)
+      .background(Tokens.V1.Color.accentSoft, in: outline)
+      .overlay(outline.stroke(Tokens.V1.Color.tagRule, lineWidth: Tokens.V1.Size.controlRuleWidth))
   }
 }
 
-/// 可回跳的转写时间码，悬停时显示下划线。
+/// 只在确有跳转目标时使用。静态时间由调用方按说明文字排版。
 struct TranscriptAnchorChip: View {
   let label: String
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
-  @State private var isHovering = false
 
   var body: some View {
-    // 时间戳贴卡右内缘的等宽数字,没有时钟图标也没有药丸底。
-    // 原来是「⊙ 30:44」加一层 acSoft 底,一张卡里三五个,右边糊成一排小药丸。
-    // 悬停才显出可点:加下划线,不再靠底色。
     Text(label)
       .font(Tokens.V1.Text.timecode.font)
       .monospacedDigit()
       .foregroundStyle(Tokens.V1.Color.accent)
-      .underline(isHovering)
-      .onHover { isHovering = $0 }
-    .animation(reduceMotion ? nil : .easeOut(duration: Tokens.Motion.hover), value: isHovering)
+      .underline()
   }
 }

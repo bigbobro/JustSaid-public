@@ -66,6 +66,7 @@ extension TermOwner {
 }
 
 struct TermSortPage: View {
+  @Environment(RosterPageModel.self) private var rosterPage: RosterPageModel?
   @ObservedObject var model: DictionaryPaneModel
   let draft: TermSortDraft
   @State private var discarding = false
@@ -93,12 +94,6 @@ struct TermSortPage: View {
           .disabled(!draft.canSubmit || !model.canEdit)
           .runtimeAccessibilityIdentifier("settings.dictionary.sort.submit")
       }
-      Text("是人名、公司名或项目名的，选一下分到哪里。没选的留在术语，不影响使用。移走以后，照样帮它写对。")
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .padding(.horizontal, Tokens.V1.Size.pagePad)
-        .padding(.top, Tokens.V1.Space.xs)
-        .padding(.bottom, Tokens.V1.Space.md)
       if let error = model.readErrorMessage ?? model.writeErrorMessage {
         NoticeShell(level: .warn, systemImage: "exclamationmark.triangle.fill", text: error) {
           Button("返回术语", action: back).buttonStyle(.v1Quiet)
@@ -121,6 +116,10 @@ struct TermSortPage: View {
     }
     .foregroundStyle(Tokens.V1.Color.ink)
     .runtimeAccessibilityIdentifier("settings.dictionary.sort.page")
+    .onChange(of: draft.moves.isEmpty, initial: true) { _, empty in
+      rosterPage?.hasPendingTermMoves = !empty
+    }
+    .onDisappear { rosterPage?.hasPendingTermMoves = false }
     .runtimeAccessibilityIdentifier(
       discarding ? "settings.dictionary.sort.discard.pending" : "settings.dictionary.sort.discard.closed")
     .exitsPage(perform: back)
@@ -236,10 +235,10 @@ private struct TermMergeDialogs: ViewModifier {
     )) {
       if let prompt {
         RosterMergeSheet(
-          first: prompt.first, second: prompt.second, additionalNames: prompt.consent.additionalNames,
+          first: prompt.first, second: prompt.second,
           identifier: "settings.dictionary.merge", cancel: { model.decide(nil) },
-          merge: { useFirst, off in
-            model.decide(TermDecision(useDictionaryName: useFirst, enabled: !off, consent: prompt.consent))
+          merge: { useFirst in
+            model.decide(TermDecision(useDictionaryName: useFirst, target: prompt.target))
           }
         ) { EmptyView() }
         .id(prompt.first)
@@ -252,13 +251,12 @@ private struct TermMergeDialogs: ViewModifier {
 private struct TermMergePrompt {
   let first: String
   let second: String
-  let consent: RosterMergeConsent
+  let target: DictionaryEntry
 
   init?(move: TermMove, roster: Roster) {
-    guard let entry = DictionaryEntry.parse(move.line), let owner = move.owner,
-      let details = roster.details(owner), let consent = move.mergeConsent(in: roster) else { return nil }
+    guard let entry = DictionaryEntry.parse(move.line), let target = move.mergeTarget(in: roster) else { return nil }
     first = entry.canonical
-    second = details.name
-    self.consent = consent
+    second = target.canonical
+    self.target = target
   }
 }

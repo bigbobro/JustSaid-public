@@ -44,7 +44,11 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
   public var mixedMeetings: Bool { reason == MeetingStoreError.mixedMeetings.errorDescription }
 
   /// 这句话自己就说完了：不接「云端精转失败」之类的话，也没有另外的处理办法。
-  public var speaksForItself: Bool { settingsChanged || mixedMeetings }
+  public var speaksForItself: Bool { settingsChanged || mixedMeetings || compositionFailed }
+
+  public var compositionFailed: Bool {
+    cause == .localAudioUnreadable && reason == PostMeetingPipelineError.compositionFailed.errorDescription
+  }
 
   public var message: String {
     if speaksForItself { return reason }
@@ -169,6 +173,7 @@ public struct PostMeetingFailureAdvice: Hashable, Sendable {
     }
     if let pipeline = error as? PostMeetingPipelineError {
       switch pipeline {
+      case .compositionFailed: return .localAudioUnreadable
       case .transcriptionNotConfigured: return .configuration
       case .batchFailed(let detail): return volcengine(code: volcengineCode(in: detail))
       case .pollingTimedOut: return .transcriptionTimedOut

@@ -1,12 +1,45 @@
 import JustSaidCore
 import SwiftUI
 
+/// 只负责显示。沿用源下标定位，题名相同或短链接会撞名时才加上题号。
+enum MeetingTopicTitles {
+  private static let linkLimit = 12
+
+  static func short(_ title: String) -> String {
+    title.count > linkLimit ? String(title.prefix(linkLimit)) + "…" : title
+  }
+
+  /// 传入已按显示名结算的题名，避免用内部说话人标记做比较。
+  static func resolve(_ titles: [Int: String]) -> [Int: String] {
+    let names = titles.mapValues { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    let groups = Dictionary(grouping: names.values, by: short)
+    var result: [Int: String] = [:]
+    for (id, name) in names {
+      let index = "议题 \(id + 1)"
+      if name.isEmpty {
+        result[id] = index
+      } else if groups[short(name), default: []].count > 1 {
+        result[id] = "\(index) · \(name)"
+      } else {
+        result[id] = name
+      }
+    }
+    return result
+  }
+
+  static func resolve(_ topics: [SummaryTopic], names: [String: String]) -> [Int: String] {
+    resolve(Dictionary(uniqueKeysWithValues: topics.enumerated().map { index, topic in
+      (index, MeetingTranscriptSnapshot.renderSpeakerReferences(topic.title, names: names))
+    }))
+  }
+}
+
 /// 会后目录的一份数据。左栏和「目录」弹层画的是同一份，页签只负责给。
 struct MeetingContents {
   struct Entry: Identifiable {
     /// 键按先后序号给：旧留痕每次读都换话题 ID，拿它当键目录会整列重建。
     let id: String
-    var number: Int?
+    var isTopic = false
     var title: String
     /// 完整转写的起止时间。
     var time: String?
@@ -102,6 +135,7 @@ struct MeetingContentsList: View {
 
   var body: some View {
     let current = contents.entries.firstIndex { $0.id == focus.current }
+    let firstTopic = contents.entries.firstIndex(where: \.isTopic)
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       if contents.entries.isEmpty, let hint = contents.emptyHint {
         V1EmptyState(inline: hint).padding(.horizontal, Tokens.V1.Space.sm)
@@ -114,15 +148,18 @@ struct MeetingContentsList: View {
             .padding(.horizontal, Tokens.V1.Space.sm)
             .padding(.vertical, Tokens.V1.Space.xs)
         }
-        row(entry, phase: phase(index, current: current))
+        if index == firstTopic {
+          Text("议题")
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink3)
+            .padding(.horizontal, Tokens.V1.Space.sm)
+            .padding(.top, Tokens.V1.Space.xs)
+            .accessibilityAddTraits(.isHeader)
+        }
+        row(entry, selected: index == current, read: current.map { index < $0 } ?? false)
       }
     }
     .padding(.horizontal, Tokens.V1.Space.sm)
-  }
-
-  private func phase(_ index: Int, current: Int?) -> RecapTopicNumber.Phase {
-    guard let current else { return .upcoming }
-    return index == current ? .current : index < current ? .read : .upcoming
   }
 
   @ViewBuilder
@@ -135,49 +172,48 @@ struct MeetingContentsList: View {
     if entry.hasVisualization { ChapterVisualizationTag() }
   }
 
-  private func row(_ entry: MeetingContents.Entry, phase: RecapTopicNumber.Phase) -> some View {
-    let selected = phase == .current
+  private func row(_ entry: MeetingContents.Entry, selected: Bool, read: Bool) -> some View {
     return Button {
       contents.onSelect(entry.id)
       onSelected()
     } label: {
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-        if let number = entry.number {
-          RecapTopicNumber(number: number, phase: phase)
-            .alignmentGuide(.firstTextBaseline) {
-              $0[VerticalAlignment.center] + Tokens.V1.Text.label.size * 0.35
-            }
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+        Text(entry.title)
+          .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
+          .foregroundStyle(
+            .control(
+              selected ? Tokens.V1.Color.accent
+                : entry.fadesWhenRead && read ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink2))
+          .lineLimit(2)
+        if entry.time != nil || entry.hasVisualization {
+          // 满一小时的时间更长，一行放不下就把「图表」换到下一行，时间不折。
+          ViewThatFits(in: .horizontal) {
+            HStack(spacing: Tokens.V1.Space.xs) { timeAndTag(entry) }
+            VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) { timeAndTag(entry) }
+          }
         }
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-          Text(entry.title)
-            .font(selected ? Tokens.V1.Text.strong.font : Tokens.V1.Text.label.font)
-            .foregroundStyle(
-              .control(
-                selected ? Tokens.V1.Color.accent
-                  : entry.fadesWhenRead && phase == .read ? Tokens.V1.Color.ink3 : Tokens.V1.Color.ink2))
+        ForEach(Array(entry.bullets.enumerated()), id: \.offset) { _, bullet in
+          Text(bullet)
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(.control(Tokens.V1.Color.ink2))
             .lineLimit(2)
-          if entry.time != nil || entry.hasVisualization {
-            // 满一小时的时间更长，一行放不下就把「图表」换到下一行，时间不折。
-            ViewThatFits(in: .horizontal) {
-              HStack(spacing: Tokens.V1.Space.xs) { timeAndTag(entry) }
-              VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) { timeAndTag(entry) }
-            }
-          }
-          ForEach(Array(entry.bullets.enumerated()), id: \.offset) { _, bullet in
-            Text(bullet)
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(.control(Tokens.V1.Color.ink2))
-              .lineLimit(2)
-          }
         }
-        .fixedSize(horizontal: false, vertical: true)
       }
+      .fixedSize(horizontal: false, vertical: true)
       .multilineTextAlignment(.leading)
       .padding(.vertical, Tokens.V1.Space.xs)
       .padding(.horizontal, Tokens.V1.Space.sm)
       .frame(maxWidth: .infinity, minHeight: Self.rowMinHeight, alignment: .leading)
       .contentShape(Rectangle())
       .modifier(V1SecondaryPanelRowSurface(selected: selected))
+      .overlay(alignment: .leading) {
+        if selected {
+          Capsule().fill(Tokens.V1.Color.accent)
+            .frame(width: Tokens.V1.Size.selectionEdge)
+            .padding(.vertical, Tokens.V1.Space.xs)
+            .allowsHitTesting(false)
+        }
+      }
     }
     .buttonStyle(V1PlainButtonStyle())
     .disabled(!entry.isEnabled)
@@ -251,15 +287,16 @@ extension MeetingLibraryView {
     return duration >= 3_600 || TopicTimeRangeDisplay.usesHours(topics.map(\.timeRangeLabel))
   }
 
-  /// 会中话题的目录条目，完整转写和会中记录共用一种编号和时间写法。
+  /// 会中话题的目录条目，完整转写和会中记录共用题名和时间写法。
   func topicEntries(_ topics: [SummaryTopic]) -> [MeetingContents.Entry] {
     let hours = topicClockUsesHours(topics)
     let names = model.liveTopicReferences(for: model.selectedItem)
+    let titles = MeetingTopicTitles.resolve(topics, names: names)
     return topics.enumerated().map { index, topic in
-      let title = MeetingTranscriptSnapshot.renderSpeakerReferences(topic.title, names: names)
+      let title = titles[index] ?? "议题 \(index + 1)"
       let range = TopicTimeRangeDisplay.label(topic.timeRangeLabel, usesHours: hours)
       return .init(
-        id: "chapter-\(index)", number: index + 1, title: title, help: title + "  " + range,
+        id: "chapter-\(index)", isTopic: true, title: title, help: title + "  " + range,
         identifier: "chapter.row-\(index)")
     }
   }

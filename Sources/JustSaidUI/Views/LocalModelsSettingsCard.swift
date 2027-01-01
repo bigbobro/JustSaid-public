@@ -173,7 +173,6 @@ extension LocalModelsSettingsCard {
         if snapshot(LocalModelKnownIDs.qwenLivePro) != nil {
           modelRow(
             title: "Qwen3-ASR Pro（1.7B）",
-            help: "可选。在这里下载只装模型，不打开 Pro 模式。",
             capabilityID: LocalModelKnownIDs.qwenLivePro,
             identifier: "settings.models.pro", isOptional: true,
             removalName: "Qwen3-ASR Pro",
@@ -184,7 +183,6 @@ extension LocalModelsSettingsCard {
         if snapshot(LocalModelKnownIDs.speakerDiarization) != nil {
           modelRow(
             title: "区分发言人",
-            help: "可选。在这里下载只装模型，不打开开关。",
             capabilityID: LocalModelKnownIDs.speakerDiarization,
             identifier: "settings.models.speaker-diarization", isOptional: true,
             removalTitle: "删除区分发言人模型？",
@@ -195,7 +193,7 @@ extension LocalModelsSettingsCard {
           // 档案在「声纹管理」里，删模型不动档案。
           modelRow(
             title: "声纹模型",
-            help: "实验功能，只在本机识别，结果可能有误。登记和档案在「名册 › 人」。",
+            help: "只在本机识别",
             capabilityID: LocalModelKnownIDs.voiceprint,
             identifier: "settings.models.voiceprint",
             removalLead: "已登记的声音会保留。"
@@ -203,7 +201,6 @@ extension LocalModelsSettingsCard {
         }
         // 不由 JustSaid 下载，所以没有大小和动作。
         SettingsSheetRow("苹果系统语音识别", detail: Text("由 macOS 管理")) {}
-          .help("语言资源由 macOS 管理，不占用 JustSaid 模型下载。")
           .runtimeAccessibilityIdentifier("settings.models.apple")
       }
     }
@@ -217,7 +214,7 @@ extension LocalModelsSettingsCard {
   @ViewBuilder
   fileprivate func modelRow(
     title: String,
-    help: String,
+    help: String? = nil,
     capabilityID: String,
     identifier: String,
     isFirst: Bool = false,
@@ -237,7 +234,7 @@ extension LocalModelsSettingsCard {
     let needsAction = shouldShowDownload(snapshot)
     let isRequired = snapshot?.required == true
     SettingsSheetRow(isFirst: isFirst) {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         SettingsSheetRowLabel(
           title: title,
           detail: detailText(
@@ -330,9 +327,8 @@ extension LocalModelsSettingsCard {
     }
   }
 
-  /// 原来写在画面上的说明与两个体积，悬停仍可查。
-  private func helpText(_ help: String, _ snapshot: LocalModelCapabilitySnapshot?) -> String {
-    ([help]
+  private func helpText(_ help: String?, _ snapshot: LocalModelCapabilitySnapshot?) -> String {
+    ([help].compactMap { $0 }
       + (snapshot.map {
         [
           "下载 \(LocalModelByteDisplay.size($0.downloadBytes))",
@@ -435,15 +431,9 @@ public struct LocalModelsSettingsRow: View {
 
   public var body: some View {
     SettingsFormRow {
-      VStack(alignment: .leading, spacing: .zero) {
-        SettingsFormRowLabel(label: "本机模型")
-        // 必需的没装好时这一句用琥珀,动作就是右边的「管理…」。
-        Text(summary)
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(needsAttention ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
-          .runtimeAccessibilityIdentifier(
-            needsAttention ? "settings.models.needs-attention" : "settings.models.summary")
-      }
+      SettingsFormRowLabel(label: "本机模型", detail: summary, needsAttention: needsAttention)
+        .runtimeAccessibilityIdentifier(
+          needsAttention ? "settings.models.needs-attention" : "settings.models.summary")
     } content: {
       Button("管理…") { isManaging = true }
         .buttonStyle(.v1Outline)
@@ -459,8 +449,7 @@ public struct LocalModelsSettingsRow: View {
     }
   }
 
-  /// 一行说清「现在装了什么」。全装好就报已装的那个,有缺的就点名缺谁——只点必需的:
-  /// 可选的 SenseVoice、Pro 没装是常态,不算缺,装好才进名单(Pro 不带「（1.7B）」)。
+  /// 只点名缺少的必需模型。可选模型的状态在「管理…」里看。
   private var summary: String {
     let entries: [(String, LocalModelCapabilitySnapshot?)] = [
       ("Qwen3-ASR", manager.snapshot(forCapabilityID: LocalModelKnownIDs.qwenLive)),
@@ -468,15 +457,15 @@ public struct LocalModelsSettingsRow: View {
       ("SenseVoice-Small", manager.snapshot(forCapabilityID: LocalModelKnownIDs.sensevoiceLive)),
       ("区分发言人", manager.snapshot(forCapabilityID: LocalModelKnownIDs.speakerDiarization)),
     ]
-    let ready = entries.filter { isReady($0.1) }.map(\.0)
+    let ready = entries.contains { isReady($0.1) }
     let missing = entries.filter { $0.1?.required == true && !isReady($0.1) }.map(\.0)
     if !missing.isEmpty {
       return "\(missing.joined(separator: "、")) 未安装"
     }
-    if ready.isEmpty {
+    if !ready {
       return "检查中"
     }
-    return "\(ready.joined(separator: "、")) 已安装"
+    return "已安装"
   }
 
   /// 要不要用琥珀只数必需能力(按快照的 `required`):可选的 SenseVoice、Pro 没装或坏了

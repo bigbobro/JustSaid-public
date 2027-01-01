@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import Synchronization
 
 /// 会后长任务的操作类型。identity 已经保证「同一场会议同一时刻至多一个任务」,
 /// kind 选择完整或纯纪要工厂,并把快照路由到界面槽位(精转 / 纪要 / 英文重试)。
@@ -203,6 +204,8 @@ public final class PostMeetingTaskCoordinator {
     let input: PostMeetingInput
   }
   private var pendingInputs: [String: PendingInput] = [:]
+  /// 散会时让位给原单的会议，见 `yieldStop`。
+  private var yieldedStops: Set<UUID> = []
   private var nextRunID: UInt64 = 0
   private var lastImportError: String?
   /// 成功提示的展示门(约 5 秒)。计时器本体住在 `PostMeetingNoticeDismissal.swift`:
@@ -452,6 +455,24 @@ public final class PostMeetingTaskCoordinator {
     if pendingInputs[identity]?.id == id { pendingInputs.removeValue(forKey: identity) }
   }
 
+  /// 散会时看到了原单：本次输入作废，同一次录音在本次运行里不再自动建单，原单后来消失也一样。
+  /// 按会议记，不影响下一场录音、用户手动确认和原单按原号接续。
+  func yieldStop(of meetingID: UUID, in directory: URL) {
+    yieldedStops.insert(meetingID)
+    discardPendingInput(for: directory)
+  }
+
+  func hasYieldedStop(of meetingID: UUID) -> Bool { yieldedStops.contains(meetingID) }
+
+  /// 读不出会议信息时不在这里判，由管线报失败。
+  private func yieldsToOriginal(at paths: MeetingPaths) -> Bool {
+    guard let metadata = try? meetingStore.read(from: paths),
+      hasYieldedStop(of: metadata.id) || !meetingStore.isFirstStop(metadata, at: paths)
+    else { return false }
+    yieldStop(of: metadata.id, in: paths.directory)
+    return true
+  }
+
   /// 启动时消费哪一份暂存输入:`.any` 取路径上现有的(原有行为);`.only(id)` 只取 id 相符的那一份,
   /// `.only(nil)` 表示没拿到本次标识,一份也不取(票 14)。
   enum PendingInputClaim {
@@ -484,8 +505,13 @@ public final class PostMeetingTaskCoordinator {
   ) -> PostMeetingStart {
     guard let directory else { return .rejected(.noPendingInput) }
     let identity = Self.identity(for: directory)
-    if tasks[identity] != nil || remoteCleanupTasks[identity] != nil { return .busy }
-    guard let pending = pendingInputs[identity], claim.admits(pending.id) else {
+    let claimed = pendingInputs[identity].flatMap { claim.admits($0.id) ? $0 : nil }
+    if tasks[identity] != nil || remoteCleanupTasks[identity] != nil {
+      // 只是忙，输入留着等重试。忙的时候已经看到原单，就和不忙时一样作废。
+      if let claimed, !usesLiveTranscriptOnStop { _ = yieldsToOriginal(at: claimed.input.paths) }
+      return .busy
+    }
+    guard let pending = claimed else {
       return .rejected(.noPendingInput)
     }
     let result = startFullPostMeeting(pending.input)
@@ -572,8 +598,8 @@ public final class PostMeetingTaskCoordinator {
     offline.observe(recordingSession)
   }
 
-  public func cancelLocalOffline(at paths: MeetingPaths) {
-    offline.cancel(Self.identity(for: paths.directory))
+  public func cancelLocalOffline(at paths: MeetingPaths, meetingID: UUID? = nil) {
+    offline.cancel(Self.identity(for: paths.directory), meetingID: meetingID)
   }
 
   /// 轨道探测交给导入或会议详情的后台读取；准入本身不挂起。
@@ -745,47 +771,58 @@ public final class PostMeetingTaskCoordinator {
     }
   }
 
+  /// 还没开工就失败时写盘。返回 false 表示已经换单：什么都没写，也不能挂失败提示。
+  /// 写盘本身失败时盘上留不下原因，提示照挂。
+  private func recordFailure(
+    _ reason: String, _ cause: PostMeetingFailureCause?, at paths: MeetingPaths, owner: PostMeetingRunOwner?
+  ) -> Bool {
+    keepsFailure(reason, at: paths) {
+      if let owner {
+        try meetingStore.failPostMeetingProcessing(reason: reason, cause: cause, at: paths, ifOwner: owner)
+      } else {
+        _ = try meetingStore.failPostMeetingProcessing(reason: reason, cause: cause, at: paths)
+      }
+    }
+  }
+
+  private func keepsFailure(_ reason: String, at paths: MeetingPaths, _ write: () throws -> Void) -> Bool {
+    do {
+      try write()
+      return true
+    } catch PostMeetingRecoveryError.superseded {
+      // 管线按更新后的任务号写过同一条失败时，盘上就是它，照常提示。
+      let current = try? meetingStore.read(from: paths)
+      return current?.status == .failed && current?.postMeetingFailureReason == reason
+    } catch {
+      return true
+    }
+  }
+
   /// 会中结束后的自动流程。失败写 `failPostMeetingProcessing`,不发恢复广播
   /// (与迁移前一致:自动路径的横幅由 `LiveSummaryFeed` 自己观察快照渲染)。
   @discardableResult
-  func startCloudPostMeeting(_ input: PostMeetingInput, retrying: Bool = false) -> Bool {
+  func startCloudPostMeeting(_ input: PostMeetingInput) -> Bool {
     let paths = input.paths
     let identity = Self.identity(for: paths.directory)
     guard !refusesMixedMeetings(at: paths) else { return false }
-    let audioLease: MeetingAudioReadLease?
-    let admission: UUID?
-    if retrying {
-      guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil
-      else { return false }
-      do {
-        let snapshot = try meetingStore.readTranscriptSnapshot(at: paths)
-        if let binding = PostMeetingRecoveryBinding(metadata: snapshot.metadata),
-          binding.action == .resubmit
-        {
-          return startRecovery(at: paths, expecting: binding) == .started
-        }
-        audioLease = try meetingStore.acquireAudioReadLease(at: paths)
-        admission = try meetingStore.admitCloudRerun(at: paths, intent: snapshot.cloudRerunIntent)
-      } catch {
-        publishTerminalStage(identity: identity, kind: .fullPostMeeting,
-          stage: .failed(reason: error.localizedDescription))
-        return false
-      }
-    } else {
-      audioLease = nil
-      admission = nil
-    }
+    // 等补充记录落盘时原单可能同步过来。不用暂存输入另建一单，由调用方走原单的自动接续。
+    guard !yieldsToOriginal(at: paths) else { return false }
+    let metadata = try? meetingStore.read(from: paths)
     return launch(
       identity: identity,
       directory: paths.directory,
       kind: .fullPostMeeting,
       broadcastsRecovery: false,
-      cloudRerunAdmission: admission,
-      onFailureWriteDisk: { [meetingStore] reason, cause in
-        _ = try? meetingStore.failPostMeetingProcessing(reason: reason, cause: cause, at: paths)
+      onFailureWriteDisk: { [weak self] reason, cause in
+        self?.recordFailure(reason, cause, at: paths, owner: metadata.map(PostMeetingRunOwner.init)) ?? true
+      },
+      onYield: { [weak self] in
+        if let metadata { self?.yieldStop(of: metadata.id, in: paths.directory) }
       },
       body: { pipeline in
-        try await pipeline.run(input, audioLease: audioLease, cloudRerunAdmission: admission).notice
+        var pipeline = pipeline
+        pipeline.requiresNoCloudJob = true
+        return try await pipeline.run(input).notice
       }
     )
   }
@@ -811,17 +848,53 @@ public final class PostMeetingTaskCoordinator {
     return startFullRerun(at: paths, identity: identity, metadata: snapshot.metadata, intent: intent) == .started
   }
 
+  private struct ManualCloudRequest: Sendable {
+    // 驾驶舱的「重试」只带返回原确认框的回调，本身不授予上传权限。
+    let approval: CloudTranscriptionApproval?
+    let changed: @MainActor @Sendable () -> Void
+  }
+
+  func retryCloudTranscription(
+    at paths: MeetingPaths, metadata: MeetingMetadata,
+    onChange: @escaping @MainActor @Sendable () -> Void
+  ) -> PostMeetingRecoveryStart {
+    guard let binding = PostMeetingRecoveryBinding(metadata: metadata) else { return .changed }
+    return startRecovery(
+      at: paths, expecting: binding, automatic: true,
+      request: ManualCloudRequest(approval: nil, changed: onChange))
+  }
+
+  /// 不能走会自动改选恢复分支的 startRetranscription。变化后只通知界面，不替用户选下一步。
+  package func startManualCloudTranscription(
+    at paths: MeetingPaths, approval: CloudTranscriptionApproval,
+    onChange: @escaping @MainActor @Sendable () -> Void
+  ) -> PostMeetingRecoveryStart {
+    let request = ManualCloudRequest(approval: approval, changed: onChange)
+    if case let .recovery(binding) = approval.action {
+      return startRecovery(at: paths, expecting: binding, automatic: false, request: request)
+    }
+    let identity = Self.identity(for: paths.directory)
+    guard tasks[identity] == nil, remoteCleanupTasks[identity] == nil, pipelineResolver != nil,
+      !refusesMixedMeetings(at: paths) else { return .unavailable }
+    guard let snapshot = try? meetingStore.readTranscriptSnapshot(at: paths), !snapshot.metadata.finalized
+    else { return .changed }
+    return startFullRerun(
+      at: paths, identity: identity, metadata: snapshot.metadata, intent: snapshot.cloudRerunIntent, request: request)
+  }
+
   /// 全量重跑:开始新代次时同笔落盘意图并清旧身份,之后才允许重新上传和提交。
   /// 会议库「重新精转」与手动继续 D3 共用这一条路径。
   private func startFullRerun(
     at paths: MeetingPaths, identity: String, metadata: MeetingMetadata, intent: String?,
-    recovery: PostMeetingRecoveryBinding? = nil, reusingRequestIDs: [AudioSource: String] = [:]
+    recovery: PostMeetingRecoveryBinding? = nil, reusingRequestIDs: [AudioSource: String] = [:],
+    request: ManualCloudRequest? = nil
   ) -> PostMeetingRecoveryStart {
     let lease: MeetingAudioReadLease
     let admission: UUID?
     do {
       lease = try meetingStore.acquireAudioReadLease(at: paths, expecting: recovery)
-      admission = try meetingStore.admitCloudRerun(at: paths, expecting: recovery, intent: intent)
+      admission = try meetingStore.admitCloudRerun(
+        at: paths, expecting: recovery, intent: intent, approval: request?.approval)
     } catch PostMeetingRecoveryError.superseded {
       return .changed
     } catch {
@@ -834,11 +907,10 @@ public final class PostMeetingTaskCoordinator {
       return .unavailable
     }
     let store = meetingStore
-    let previousRun = PostMeetingRecoveryRun(metadata)
+    let owner = PostMeetingRunOwner(metadata)
     let preservePreviousRun = metadata.cloudRerunAdmitted != nil && !metadata.postMeetingRecoveryJobs.isEmpty
-    let writeFailure: @MainActor (String, PostMeetingFailureCause?) -> Void = { reason, cause in
-      _ = try? store.failPostMeetingProcessing(
-        reason: reason, cause: cause, at: paths, ifCurrentRun: previousRun)
+    let writeFailure: @MainActor (String, PostMeetingFailureCause?) -> Bool = { [weak self] reason, cause in
+      self?.recordFailure(reason, cause, at: paths, owner: owner) ?? true
     }
     let started = launch(
       identity: identity,
@@ -847,8 +919,11 @@ public final class PostMeetingTaskCoordinator {
       restoringInterruptedRun: recovery != nil,
       broadcastsRecovery: true,
       cloudRerunAdmission: admission,
+      request: request,
       onFailureWriteDisk: preservePreviousRun ? nil : writeFailure,
       body: { pipeline in
+        var pipeline = pipeline
+        pipeline.confirmationSource = metadata.importedRecording == true ? .importForm : .manual
         let input = try PostMeetingInput.rebuild(
           from: paths,
           meetingStore: store,
@@ -862,16 +937,9 @@ public final class PostMeetingTaskCoordinator {
     return started ? .started : .unavailable
   }
 
-  /// 只有系统声一条任务号时,它多半是两路合成的那一单。录音还没同步齐、只到了一路,拿它去交单声道,
-  /// 另一台电脑会把缺了一侧的结果当成整场收下,所以这时不沿用。导入的录音本来就只有一路。
-  private func reusableRequestIDs(
-    _ jobs: [PostMeetingRecoveryJob], metadata: MeetingMetadata, at paths: MeetingPaths
-  ) -> [AudioSource: String] {
-    let hasBothFiles = [paths.microphoneAudio, paths.systemAudio].allSatisfy {
-      FileManager.default.fileExists(atPath: $0.path)
-    }
-    guard hasBothFiles || metadata.importedRecording == true || jobs.contains(where: { $0.source == .me })
-    else { return [:] }
+  /// 能沿用原号的前提是建单时记录的音源与本机完全相符。缺一路或多一路整场暂停，
+  /// 本来就只有一路的沿用那一路的原号，不能换新号让两台电脑各付一次。
+  private func reusableRequestIDs(_ jobs: [PostMeetingRecoveryJob]) -> [AudioSource: String] {
     return Dictionary(jobs.map { ($0.source, $0.requestID) }, uniquingKeysWith: { first, _ in first })
   }
 
@@ -885,10 +953,10 @@ public final class PostMeetingTaskCoordinator {
   ///   所以先按原 request_id 查(`PostMeetingPipeline.resolveUncertainSubmission`):查到就续查;
   ///   宽限后连续查无此任务才整场重跑,且沿用原 request_id。
   /// - **从未提交**(D3,`hasNeverSubmittedPostMeetingJob`):合成或上传窗口里死掉,火山从没收到过
-  ///   请求,走全量重跑(重新上传+提交,新 request_id)。
+  ///   请求。先核对原确认，自动重跑沿用原 request_id，手动确认后重跑换新号。
   /// - 其余候选(旧档、或阶段史含供应商侧阶段)一律当作已提交,只许 query。
   ///
-  /// `automatic`:App 自己发起的(启动扫描)。从未提交的那一类沿用盘上的 request_id,两台电脑先后重跑
+  /// `automatic`:启动扫描、散会接续或原批准内的横幅重试。从未提交的那一类沿用盘上的 request_id,两台电脑先后重跑
   /// 同一场会时,后交的那次会被火山认成重复,转成续查,不收第二次钱。用户点的照旧换新 request_id。
   @discardableResult
   public func startRecovery(_ candidate: PostMeetingRecoveryCandidate, automatic: Bool = false) -> Bool {
@@ -906,6 +974,13 @@ public final class PostMeetingTaskCoordinator {
   public func startRecovery(
     at paths: MeetingPaths, expecting expected: PostMeetingRecoveryBinding, automatic: Bool = false
   ) -> PostMeetingRecoveryStart {
+    startRecovery(at: paths, expecting: expected, automatic: automatic, request: nil)
+  }
+
+  private func startRecovery(
+    at paths: MeetingPaths, expecting expected: PostMeetingRecoveryBinding, automatic: Bool,
+    request: ManualCloudRequest?
+  ) -> PostMeetingRecoveryStart {
     guard let metadata = try? meetingStore.read(from: paths),
       PostMeetingRecoveryBinding(metadata: metadata) == expected
     else { return .changed }
@@ -915,17 +990,31 @@ public final class PostMeetingTaskCoordinator {
       !refusesMixedMeetings(at: paths)
     else { return .unavailable }
     let store = meetingStore
+    // 首行重试没有本次批准。合成已停止时直接回原确认框，避免开工后让位吞掉横幅。
+    if request != nil, request?.approval == nil, expected.action == .resubmit, expected.jobs.isEmpty,
+      metadata.postMeetingMicrophoneRequestID == nil, metadata.postMeetingSystemRequestID == nil,
+      metadata.postMeetingStageHistory?.contains(where: { $0.stage == "compositionStopped" }) == true
+    { return .changed }
+    if let approval = request?.approval {
+      do { try store.confirmRecovery(at: paths, approval: approval) }
+      catch { return .changed }
+    }
     if expected.action == .resubmit,
       expected.jobs.isEmpty || (try? store.readTranscriptSnapshot(at: paths).hasPublishedCurrentCloudRun) != true
     {
+      if request?.approval == nil, !store.hasCloudConfirmation(for: metadata, at: paths) {
+        store.awaitConfirmation(at: paths, for: expected)
+        return .changed
+      }
       return startFullRerun(
         at: paths, identity: identity, metadata: metadata, intent: metadata.postMeetingRunIntent,
         recovery: expected,
-        reusingRequestIDs: automatic ? reusableRequestIDs(expected.jobs, metadata: metadata, at: paths) : [:])
+        reusingRequestIDs: automatic ? reusableRequestIDs(expected.jobs) : [:],
+        request: request)
     }
     let candidate = PostMeetingRecoveryCandidate(paths: paths, binding: expected)
     do {
-      _ = try store.beginPostMeetingRecovery(candidate, automatic: automatic)
+      _ = try store.beginPostMeetingRecovery(candidate, automatic: automatic || request != nil)
     } catch PostMeetingRecoveryError.superseded {
       return .changed
     } catch {
@@ -941,17 +1030,16 @@ public final class PostMeetingTaskCoordinator {
       directory: paths.directory,
       kind: .recovery,
       broadcastsRecovery: true,
-      onFailureWriteDisk: { reason, cause in
-        do {
+      request: request,
+      onFailureWriteDisk: { [weak self] reason, cause in
+        self?.keepsFailure(reason, at: paths) {
           _ = try store.failPostMeetingProcessing(
             reason: reason,
             cause: cause,
             at: paths,
             ifCurrentRecovery: candidate
           )
-        } catch {
-          // superseded:新任务身份已接管;写盘本身失败时没有更安全的状态可写。
-        }
+        } ?? true
       },
       body: { pipeline in
         expected.action == .verifySubmission
@@ -975,10 +1063,11 @@ public final class PostMeetingTaskCoordinator {
     expecting version: (meetingID: UUID, fingerprint: String)? = nil
   ) -> Bool {
     guard !refusesMixedMeetings(at: paths) else { return false }
-    let recordFailure: @MainActor (String, PostMeetingFailureCause?) -> Void = { _, _ in
+    let recordFailure: @MainActor (String, PostMeetingFailureCause?) -> Bool = { _, _ in
       let advice = self.recoveryAdvice(for: paths.directory, feature: .minutes) ?? .history(feature: .minutes)
       try? self.meetingStore.recordMinutesFailure(
         MinutesFailure(advice, failedAt: self.clock()), meetingID: version?.meetingID, at: paths)
+      return true
     }
     return launch(
       identity: Self.identity(for: paths.directory),
@@ -989,7 +1078,7 @@ public final class PostMeetingTaskCoordinator {
       body: { pipeline in
         let result = try await pipeline.regenerateMinutes(
           at: paths, languages: languages, expecting: version)
-        return successNotice ?? result.notice
+        return result.imageWarning == nil ? (successNotice ?? result.notice) : result.notice
       }
     )
   }
@@ -1249,27 +1338,11 @@ public final class PostMeetingTaskCoordinator {
     error is CancellationError || (error as? URLError)?.code == .cancelled
   }
 
-  // 凭证等待期间会后任务可能被新代次接手。失败与成功都须先核对归属。
-  private struct PipelineOwner {
-    let run: PostMeetingRecoveryRun
-    let jobs: [PostMeetingRecoveryJob]
-    let admission: UUID?
-    let status: MeetingStatus
-    let finalized: Bool
-
-    init(_ metadata: MeetingMetadata) {
-      run = PostMeetingRecoveryRun(metadata)
-      jobs = metadata.postMeetingRecoveryJobs
-      admission = metadata.cloudRerunAdmitted?.id
-      status = metadata.status
-      finalized = metadata.finalized
-    }
-
-    func matches(_ current: MeetingMetadata, allowFirstRequest: Bool) -> Bool {
-      run == PostMeetingRecoveryRun(current) && admission == current.cloudRerunAdmitted?.id
-        && status == current.status && finalized == current.finalized
-        && (jobs == current.postMeetingRecoveryJobs || (allowFirstRequest && jobs.isEmpty))
-    }
+  /// 管线已经开工。此后的失败由管线按本轮任务号写盘。
+  private final class PipelineBegun: Sendable {
+    private let state = Mutex(false)
+    var value: Bool { state.withLock { $0 } }
+    func set() { state.withLock { $0 = true } }
   }
 
   private func launch(
@@ -1279,7 +1352,9 @@ public final class PostMeetingTaskCoordinator {
     restoringInterruptedRun: Bool = false,
     broadcastsRecovery: Bool,
     cloudRerunAdmission: UUID? = nil,
-    onFailureWriteDisk: (@MainActor (String, PostMeetingFailureCause?) -> Void)?,
+    request: ManualCloudRequest? = nil,
+    onFailureWriteDisk: (@MainActor (String, PostMeetingFailureCause?) -> Bool)?,
+    onYield: (@MainActor () -> Void)? = nil,
     body: @escaping @Sendable (PostMeetingPipeline) async throws -> String
   ) -> Bool {
     // App 为纯纪要提供独立工厂,已有转写不依赖 ASR/存储配置与凭证。
@@ -1302,11 +1377,15 @@ public final class PostMeetingTaskCoordinator {
     let role: ProviderRole = kind == .minutes || kind == .englishMinutes ? .minutesLLM : .batchASR
     let requiredVersion = providerVersion(role)
     let paths = directory.map { MeetingPaths(directory: $0) }
-    let owner = paths.flatMap { try? PipelineOwner(meetingStore.read(from: $0)) }
+    let owner = paths.flatMap { try? PostMeetingRunOwner(meetingStore.read(from: $0)) }
+    let begun = PipelineBegun()
     let namingIsCurrent = namingValidation()
     let runID = launchRun(
       identity: identity, directory: directory, kind: kind,
       broadcastsRecovery: broadcastsRecovery, cloudRerunAdmission: cloudRerunAdmission,
+      onSuperseded: request?.changed,
+      onYield: onYield,
+      hasBegun: { begun.value },
       onFailureWriteDisk: onFailureWriteDisk
     ) { channel in
       let result: Result<PostMeetingPipeline, Error>
@@ -1319,23 +1398,22 @@ public final class PostMeetingTaskCoordinator {
       }
       try Task.checkCancellation()
       if let paths, let owner {
-        // 同代散会任务可在失败前补记首个已接单 ID，仍要留下诊断。成功路径不得再次提交。
-        let allowFirstRequest: Bool
-        if case .failure = result {
-          allowFirstRequest = kind == .fullPostMeeting && !restoringInterruptedRun && cloudRerunAdmission == nil
-        } else {
-          allowFirstRequest = false
+        // 本机开工以后才写任务号，这时新出现的一律来自别处，解析失败也不能记到那一单上。
+        guard let current = try? self.meetingStore.read(from: paths), owner == PostMeetingRunOwner(current)
+        else {
+          if request != nil { throw CloudConfirmationRequired() }
+          throw PostMeetingRecoveryError.superseded
         }
-        guard let current = try? self.meetingStore.read(from: paths),
-          owner.matches(current, allowFirstRequest: allowFirstRequest)
-        else { throw PostMeetingRecoveryError.superseded }
       }
       guard self.providerVersion(role) == requiredVersion else { throw PostMeetingSettingsChanged() }
       var pipeline = try result.get().reportingProgress { channel.yield($0) }
       pipeline.namingIsCurrent = namingIsCurrent
+      pipeline.manualApproval = request?.approval
+      pipeline.onBegin = { begun.set() }
       return try await body(pipeline)
     }
-    if runID != nil, kind == .fullPostMeeting || kind == .recovery, let owner {
+    // 待恢复的任务还可能停在收费确认。等管线核对通过才清上一次本机结果。
+    if runID != nil, request == nil, kind == .fullPostMeeting, !restoringInterruptedRun, let owner {
       try? LocalTranscriptionLedger().forgetResult(for: owner.run.meetingID)
     }
     return runID != nil
@@ -1345,7 +1423,10 @@ public final class PostMeetingTaskCoordinator {
     identity: String, directory: URL?, kind: PostMeetingOperationKind,
     broadcastsRecovery: Bool, cloudRerunAdmission: UUID? = nil,
     isLiveTranscript: Bool = false,
-    onFailureWriteDisk: (@MainActor (String, PostMeetingFailureCause?) -> Void)? = nil,
+    onSuperseded: (@MainActor @Sendable () -> Void)? = nil,
+    onYield: (@MainActor () -> Void)? = nil,
+    hasBegun: @escaping @MainActor () -> Bool = { false },
+    onFailureWriteDisk: (@MainActor (String, PostMeetingFailureCause?) -> Bool)? = nil,
     body: @escaping @MainActor (PostMeetingProgressChannel) async throws -> String
   ) -> UInt64? {
     guard let runID = beginRun(identity: identity, directory: directory, kind: kind) else {
@@ -1391,7 +1472,9 @@ public final class PostMeetingTaskCoordinator {
         self.completeRun(
           identity: identity, runID: runID, directory: directory,
           stage: .unavailable(reason: unavailable), clearsDraft: true, notifyTaskSettled: false)
-      } catch where (error as? PostMeetingRecoveryError) == .superseded || Self.isCancellation(error) {
+      } catch where error is CloudConfirmationRequired
+        || (error as? PostMeetingRecoveryError) == .superseded || Self.isCancellation(error)
+      {
         // 抢占是**正常竞态**,不是失败(`MeetingStore.swift` 的类型注释白纸黑字写着
         // 「不应把新任务改成失败态,也不应向用户弹一条旧错误」)。取消同样只结算本轮准入。
         if let cloudRerunAdmission, let directory {
@@ -1402,6 +1485,8 @@ public final class PostMeetingTaskCoordinator {
         self.abandonRun(
           identity: identity, runID: runID, directory: directory,
           notifyTaskSettled: !isLiveTranscript)
+        if (error as? PostMeetingRecoveryError) == .superseded { onYield?() }
+        if !Task.isCancelled, error is CloudConfirmationRequired { onSuperseded?() }
       } catch {
         channel.finish()
         await progressTask.value
@@ -1416,11 +1501,20 @@ public final class PostMeetingTaskCoordinator {
         // 终态写盘先于任何身份/世代卫:孤立的失败运行不得只留下无诊断的 `.processing`。
         let reason = error.localizedDescription
         let cause = PostMeetingFailureAdvice.classify(error, step: nil)
+        // 开工以后由管线核对归属并写盘，换了单会抛 `superseded`，走不到这里。
+        let stillOurs: Bool
         if let cloudRerunAdmission, let directory {
-          try? meetingStore.settleCloudRerunAdmission(
-            cloudRerunAdmission, at: MeetingPaths(directory: directory), failure: (reason, cause))
+          let settled = (try? meetingStore.settleCloudRerunAdmission(
+            cloudRerunAdmission, at: MeetingPaths(directory: directory), failure: (reason, cause))) ?? true
+          stillOurs = settled || hasBegun()
         } else {
-          onFailureWriteDisk?(reason, cause)
+          stillOurs = hasBegun() || onFailureWriteDisk?(reason, cause) ?? true
+        }
+        guard stillOurs else {
+          self.abandonRun(
+            identity: identity, runID: runID, directory: directory, notifyTaskSettled: !isLiveTranscript)
+          onYield?()
+          return
         }
         if let directory, snapshots[identity]?.runID == runID,
           kind == .fullPostMeeting || kind == .recovery

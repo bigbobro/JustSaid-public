@@ -1,10 +1,10 @@
 import Foundation
 
 /// 名册：「我」、认识的人，和名册自己给客户、项目加上的东西。只存在本机，不同步。
-/// 进请求的只有打开「帮它写对这个名字」的名字和叫法，由 `OutboundNames` 算。
+/// 热词只取名字和全部叫法，由 `OutboundNames` 算。
 /// 字段和归属见 docs/features/product-skeleton/tickets/11-roster.md「数据归谁管」。
 package struct Roster: Codable, Equatable, Sendable {
-  /// 2 加了 `helpsSpelling`、`terms` 和 `removedTerms`。版本 1 照读，缺的取默认值；没有改动就不重写文件。
+  /// 2 保留 `terms` 和 `removedTerms`。版本 1 照读，缺的取默认值；没有改动就不重写文件。
   static let currentVersion = 2
 
   /// 归某个人、客户或项目的一行词典。`词典.txt` 里那一行还留着，发送时由归它的那条顶替，见 `OutboundNames`。
@@ -36,20 +36,17 @@ package struct Roster: Codable, Equatable, Sendable {
     package var previousIDs: [UUID] = []
     package var dismissedIDs: [UUID] = []
     package var identities: Set<UUID> { Set(previousIDs).union([id]) }
-    /// 「帮它写对这个名字」。开着才把名字和叫法发出去。
-    package var helpsSpelling: Bool
     package var terms: [ClaimedTerm]
 
     package init(
       id: UUID = UUID(), name: String, aliases: [String] = [], client: String? = nil, created: Date = Date(),
-      helpsSpelling: Bool = false, terms: [ClaimedTerm] = []
+      terms: [ClaimedTerm] = []
     ) {
       self.id = id
       self.name = name
       self.aliases = aliases
       self.client = client
       self.created = created
-      self.helpsSpelling = helpsSpelling
       self.terms = terms
     }
 
@@ -63,24 +60,23 @@ package struct Roster: Codable, Equatable, Sendable {
       previousIDs = try values.decodeIfPresent([UUID].self, forKey: .previousIDs) ?? []
       dismissedIDs = try values.decodeIfPresent([UUID].self, forKey: .dismissedIDs) ?? []
       lastPicked = try values.decodeIfPresent(Date.self, forKey: .lastPicked)
-      helpsSpelling = try values.decodeIfPresent(Bool.self, forKey: .helpsSpelling) ?? false
       terms = try values.decodeIfPresent([ClaimedTerm].self, forKey: .terms) ?? []
     }
 
     package var allNames: [String] { (name.isEmpty ? [] : [name]) + aliases }
   }
 
-  /// 会议和待办上写着的客户不在这里，只有加了叫法或手动新建的才有。项目相同。
+  /// 客户、项目合并时会留旧名字。只有两边都没单独建过才写 referenceOnly。
+  /// 旧档没有来源，按手建处理。有标记但读不懂时只跳过这一条热词。
   package struct Client: Codable, Equatable, Sendable {
     package var name: String
     package var aliases: [String]
-    package var helpsSpelling: Bool
     package var terms: [ClaimedTerm]
+    var referenceOnly: Bool?
 
-    package init(name: String, aliases: [String] = [], helpsSpelling: Bool = false, terms: [ClaimedTerm] = []) {
+    package init(name: String, aliases: [String] = [], terms: [ClaimedTerm] = []) {
       self.name = name
       self.aliases = aliases
-      self.helpsSpelling = helpsSpelling
       self.terms = terms
     }
 
@@ -88,8 +84,10 @@ package struct Roster: Codable, Equatable, Sendable {
       let values = try decoder.container(keyedBy: CodingKeys.self)
       name = try values.decode(String.self, forKey: .name)
       aliases = try values.decode([String].self, forKey: .aliases)
-      helpsSpelling = try values.decodeIfPresent(Bool.self, forKey: .helpsSpelling) ?? false
       terms = try values.decodeIfPresent([ClaimedTerm].self, forKey: .terms) ?? []
+      if values.contains(.referenceOnly) {
+        referenceOnly = (try? values.decode(Bool.self, forKey: .referenceOnly)) ?? true
+      }
     }
   }
 
@@ -97,17 +95,16 @@ package struct Roster: Codable, Equatable, Sendable {
     package var name: String
     package var client: String?
     package var aliases: [String]
-    package var helpsSpelling: Bool
     package var terms: [ClaimedTerm]
+    var referenceOnly: Bool?
 
     package init(
-      name: String, client: String? = nil, aliases: [String] = [], helpsSpelling: Bool = false,
+      name: String, client: String? = nil, aliases: [String] = [],
       terms: [ClaimedTerm] = []
     ) {
       self.name = name
       self.client = client
       self.aliases = aliases
-      self.helpsSpelling = helpsSpelling
       self.terms = terms
     }
 
@@ -116,8 +113,10 @@ package struct Roster: Codable, Equatable, Sendable {
       name = try values.decode(String.self, forKey: .name)
       client = try values.decodeIfPresent(String.self, forKey: .client)
       aliases = try values.decode([String].self, forKey: .aliases)
-      helpsSpelling = try values.decodeIfPresent(Bool.self, forKey: .helpsSpelling) ?? false
       terms = try values.decodeIfPresent([ClaimedTerm].self, forKey: .terms) ?? []
+      if values.contains(.referenceOnly) {
+        referenceOnly = (try? values.decode(Bool.self, forKey: .referenceOnly)) ?? true
+      }
     }
   }
 
@@ -171,7 +170,7 @@ package struct Roster: Codable, Equatable, Sendable {
       && claimsAreClear
   }
 
-  /// 一个主体名只能归一条，不然说不清听谁的开关。
+  /// 一个主体名只能归一条，删除时才能定位对应词典行。
   private var claimsAreClear: Bool {
     let owners = ([me] + people).map(\.terms) + clients.map(\.terms) + projects.map(\.terms)
     let names = owners.map { Set($0.map(\.canonical)) }

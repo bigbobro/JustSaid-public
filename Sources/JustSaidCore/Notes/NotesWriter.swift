@@ -29,6 +29,14 @@ public enum MeetingIdentity {
     let id: UUID
   }
 
+  /// 能确认目录里已是另一场会。读不出、解不开时不算,那种情况不知道发生了什么。
+  package static func isReplaced(directory: URL, expected: UUID) -> Bool {
+    guard let data = try? Data(contentsOf: MeetingPaths(directory: directory).metadata),
+      let found = try? JSONDecoder().decode(IdentityOnly.self, from: data).id
+    else { return false }
+    return found != expected
+  }
+
   public static func verify(directory: URL, expected: UUID) throws {
     let metadataURL = MeetingPaths(directory: directory).metadata
     let data: Data
@@ -327,7 +335,7 @@ public actor NotesWriter {
     persisted = data
   }
 
-  private static func formatTimestamp(_ seconds: TimeInterval) -> String {
+  static func formatTimestamp(_ seconds: TimeInterval) -> String {
     let totalSeconds = max(0, Int(seconds.rounded(.down)))
     let hours = totalSeconds / 3_600
     let minutes = (totalSeconds % 3_600) / 60

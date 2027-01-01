@@ -100,6 +100,12 @@ struct LiveColumns: Equatable {
   /// 窗口本身很矮，整场进展收成一行。只看窗口高度，不看内容多少。
   var isShort = false
 
+  /// 视觉密度跟随顶栏；「整场进展」的折叠规则仍只看窗口高度。
+  var isCompact = false
+  var summaryInset: CGFloat { isCompact ? Tokens.V1.Space.lg : Tokens.V1.Space.xl }
+  var currentInset: CGFloat { isCompact ? Tokens.V1.Space.md : Tokens.V1.Space.lg }
+  var recordInset: CGFloat { splits ? Tokens.V1.Space.xs : Tokens.V1.Space.s2xs }
+
   static let shortHeight: CGFloat = 640
 }
 
@@ -116,7 +122,8 @@ extension EnvironmentValues {
 
 /// 会中的主列和记录栏。主列够宽时小结和转写左右分，否则上下排；两种排法是同一棵视图，
 /// 换排法不重建，回看、打开的图和阅读位置都留着。固定只改变转写的高度，保持同一份滚动意图。
-public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar: View>: View {
+public struct LiveTranscriptPresentation<Organizer: View, Sidebar: View>: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   @Binding var presentation: LiveTranscriptPresentationState
   var transcriptSegments: [TranscriptSegment]
   var transcriptSpeakerLabels: [LiveTranscriptRowID: LiveSpeakerLabel]
@@ -128,7 +135,6 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
   var transcriptActions: AnyView?
   /// 贴在整理列右下，转写和记录栏都不压。
   var receipt: AnyView?
-  let organizerHeader: Header
   let organizer: Organizer
   let sidebar: Sidebar
 
@@ -143,7 +149,6 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
     onSplitsChange: ((Bool) -> Void)? = nil,
     transcriptActions: AnyView? = nil,
     receipt: AnyView? = nil,
-    @ViewBuilder organizerHeader: () -> Header,
     @ViewBuilder organizer: () -> Organizer,
     @ViewBuilder sidebar: () -> Sidebar
   ) {
@@ -157,7 +162,6 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
     self.onSplitsChange = onSplitsChange
     self.transcriptActions = transcriptActions
     self.receipt = receipt
-    self.organizerHeader = organizerHeader()
     self.organizer = organizer()
     self.sidebar = sidebar()
   }
@@ -173,12 +177,13 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
         splits: main >= Tokens.V1.Size.liveSplitMin,
         organizerIsAlone: main >= Tokens.V1.Size.liveSplitMin && !expanded,
         opensTopics: main >= Tokens.V1.Size.liveSplitMin || !expanded,
-        isShort: bounds.size.height < LiveColumns.shortHeight)
+        isShort: bounds.size.height < LiveColumns.shortHeight,
+        isCompact: topHeight == Tokens.V1.Size.barHeight)
       // 左右分时整理列是正文宽加两侧边距，其余给转写；别的时候整理区占满。
       let beside = columns.splits && expanded
       let organizerWidth: CGFloat? = beside
         ? min(
-          Tokens.V1.Size.readingMeasure + Tokens.V1.Size.pagePad * 2,
+          Tokens.V1.Size.readingMeasure + columns.summaryInset * 2,
           main - Tokens.V1.Size.liveTranscriptMinWidth)
         : nil
       // 收起后两种宽度一样：底部一条「实时转写」和最新一句。
@@ -187,18 +192,11 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
         : AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
       HStack(alignment: .top, spacing: 0) {
         arrangement {
-          VStack(spacing: 0) {
-            // 提示条和小结同宽、同左右缘。
-            organizerHeader
-              .frame(maxWidth: Tokens.V1.Size.readingMeasure)
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .padding(.horizontal, Tokens.V1.Size.pagePad)
-            organizer
-              .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-              .runtimeAccessibilityIdentifier("dashboard.organizer")
-          }
-          .receiptCorner { receipt }
-          .frame(width: organizerWidth)
+          organizer
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .runtimeAccessibilityIdentifier("dashboard.organizer")
+            .receiptCorner { receipt }
+            .frame(width: organizerWidth)
           Rectangle().fill(Tokens.V1.Color.rule)
             .frame(
               width: beside ? Tokens.V1.Size.controlRuleWidth : nil,
@@ -224,7 +222,7 @@ public struct LiveTranscriptPresentation<Header: View, Organizer: View, Sidebar:
           sidebar
             .frame(width: side)
             .frame(maxHeight: .infinity, alignment: .topLeading)
-            .background(Tokens.V1.Color.panel)
+            .background(Tokens.V1.Color.warmPaper)
             .overlay(alignment: .leading) {
               Rectangle().fill(Tokens.V1.Color.rule)
                 .frame(width: Tokens.V1.Size.controlRuleWidth)

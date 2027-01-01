@@ -18,7 +18,7 @@ public struct CompactOverlayView: View {
   }
   private var transition: Animation {
     .easeInOut(
-      duration: reduceMotion ? Tokens.Motion.presenceReducedFade : Tokens.Motion.presenceTransition)
+      duration: reduceMotion ? Tokens.V1.Motion.presenceReducedFade : Tokens.V1.Motion.presenceTransition)
   }
 
   public var body: some View {
@@ -87,7 +87,7 @@ public struct CompactOverlayView: View {
     }
     .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
     .accessibilityLabel("关闭悬浮显示")
-    .help("关闭悬浮显示；不改变点名提醒设置，录音与总结继续")
+    .help("关闭悬浮显示")
     .runtimeAccessibilityIdentifier("compact.close")
     .padding(.top, Tokens.V1.Space.s2xs)
     .padding(.trailing, Tokens.V1.Space.s2xs)
@@ -251,34 +251,23 @@ public struct CompactOverlayView: View {
     case .dock:
       Button(action: model.onKeepOpen) { Label("保持展开", systemImage: "pin") }
         .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm).labelFont(Tokens.V1.Text.meta.font))
-        .help("保持展开（切换为悬浮小窗）")
+        .help("保持展开")
         .runtimeAccessibilityIdentifier("compact.keep-open")
     case .window:
       Button(action: model.onCollapseToSide) { Label("收起到侧边", systemImage: "sidebar.right") }
         .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm).labelFont(Tokens.V1.Text.meta.font))
-        .help("收起到侧边（切换为侧边吸附）")
+        .help("收起到侧边")
         .runtimeAccessibilityIdentifier("compact.collapse-to-side")
     }
   }
 
-  /// 麦克风暂停与整场暂停都走警示级 `NoticeShell` 的 compact 档:正文墨色,只有暂停字形是
-  /// 警示色,按钮跟在字后(ui-polish E-05;原来是自画的通栏黄底、整行黄字)。
-  /// 字样与主窗「麦克风已暂停」提示条同一句。
   private var microphonePausedStrip: some View {
-    NoticeShell(
-      level: .warn, systemImage: "pause", text: "麦克风已暂停：本侧不再收音，对方/系统声仍在录",
-      density: .compact
-    ) {
-      Button(action: model.onResumeMicrophone) { Label("恢复麦克风", systemImage: "mic") }
-        .buttonStyle(
-          .v1Outline.height(Tokens.V1.Size.controlSm).labelFont(Tokens.V1.Text.meta.font)
-        )
-        .fixedSize()
-        .accessibilityLabel("恢复麦克风，本侧重新开始收音")
-        .runtimeAccessibilityIdentifier("compact.mic-paused.resume")
-    }
+    MicrophonePauseBanner(
+      isPaused: model.isMicrophonePaused, pausedAt: model.microphonePausedAt,
+      sleepPausedDuration: model.sleepPausedDuration, density: .compact,
+      onResume: model.onResumeMicrophone
+    )
     .modifier(OverlayNoticeInsets())
-    .runtimeAccessibilityIdentifier("compact.mic-paused")
   }
 
   /// 整场暂停带:与麦克风暂停带同一种画法,只有一行字。

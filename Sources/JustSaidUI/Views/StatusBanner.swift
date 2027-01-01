@@ -160,6 +160,7 @@ public struct PostMeetingStatusBanner: View {
       failedText: { reason in
         // 原因只是换个说法说「没做完」时(云端还没跑完)不重复,带来新信息才写出来。
         let trimmed = trimmedFailureReason(reason)
+        if trimmed == PostMeetingPipelineError.compositionFailed.errorDescription { return trimmed }
         if Self.restatesTitle(trimmed) { return "会后转写没做完，录音已保留" }
         // Core 的原因自己带冒号时(「精转失败：…」)拼进来会是「没做完：…：…」,原因里的冒号换成逗号。
         let reasonText = trimmed
@@ -180,7 +181,7 @@ public struct PostMeetingStatusBanner: View {
         }
       },
       action: bannerAction,
-      horizontalPadding: Tokens.Spacing.md,
+      horizontalPadding: Tokens.V1.Space.md,
       containsChildren: true
     )
   }
@@ -231,7 +232,7 @@ public struct MinutesGenerationStatusBanner: View {
         }
       },
       action: retryAction,
-      horizontalPadding: Tokens.Spacing.lg,
+      horizontalPadding: Tokens.V1.Space.lg,
       containsChildren: false
     )
   }

@@ -900,7 +900,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
   /// LLM 模型名本身可读，原样展示，不做供应商相关映射。
   public var latestMinutesLLMModelName: String? {
     cloudUsage
-      .filter { $0.role == .minutesLLM }
+      .filter { $0.role == .minutesLLM && $0.purpose != NoteVision.Purpose.summary.rawValue }
       .max { $0.timestamp < $1.timestamp }?
       .model
   }
@@ -915,6 +915,71 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
       jobs.append(PostMeetingRecoveryJob(source: .others, requestID: requestID))
     }
     return jobs
+  }
+
+  /// 有没有做过会后处理的痕迹，只看原始字段。按当前任务号过滤的待核和失败，缺号或号不符时是空的，不能拿来判断。
+  /// 散会只有一项都没有，才按默认方式建一单（转写方式票 22）。会中总结的用量和速记占位不算。
+  var hasPostMeetingTrace: Bool {
+    finalized || cloudRerunAdmitted != nil || transcriptSource != nil
+      || postMeetingMicrophoneRequestID != nil || postMeetingSystemRequestID != nil
+      || postMeetingRunGeneration != nil || postMeetingRunIntent != nil || postMeetingSubmittedAt != nil
+      || postMeetingStageHistory?.isEmpty == false || postMeetingPendingSubmissions?.isEmpty == false
+      || postMeetingFailureAttempts?.isEmpty == false || postMeetingRemoteObjects?.isEmpty == false
+      || postMeetingFailureReason != nil || postMeetingFailedAt != nil
+      || cloudUsage.contains { $0.role == .batchASR }
+  }
+
+  func isCurrentJob(_ requestID: String?, source: AudioSource) -> Bool {
+    func primary(_ id: String?) -> String? { id.map { BatchCompositeJobID.parse($0)?.primary ?? $0 } }
+    return primary(postMeetingRecoveryJobs.first { $0.source == source }?.requestID) == primary(requestID)
+  }
+
+  /// 提交以后才会写的阶段。
+  private static let acceptedStages: Set<String> = [
+    "submitted", "submitConfirmed", "vendorQueued", "vendorProcessing", "resultReceived", "writingTranscript",
+    "cleaningRemote", "done", "automaticMinutesAttempted",
+  ]
+
+  /// 阶段里有本版本和旧版本都没写过的（转写方式票 22 第 4 行）。新版本写下的事实这里看不懂，不能凭旧批准补交。
+  var hasUnknownPostMeetingStage: Bool {
+    postMeetingStagesAfterSubmit.contains { !Self.acceptedStages.contains($0.stage) }
+  }
+
+  /// 受理以后才会写的阶段，和这个版本不认识的。
+  var postMeetingStagesAfterSubmit: [PostMeetingStageEvent] {
+    (postMeetingStageHistory ?? []).filter { $0.stage != "failed" && !Self.preSubmitStages.contains($0.stage) }
+  }
+
+  /// 说不清待核的是哪一单：同一路有两条，或和那一路的任务号对不上。只看原始字段。
+  var hasAmbiguousPendingSubmission: Bool {
+    let pending = postMeetingPendingSubmissions ?? []
+    let jobs = Set(postMeetingRecoveryJobs)
+    return Set(pending.map(\.source)).count != pending.count
+      || pending.contains { !jobs.contains(.init(source: $0.source, requestID: $0.requestID)) }
+  }
+
+  /// 全都还待核，却有受理过的痕迹。一路已受理、一路待核是正常的双路。
+  var hasPendingSubmissionWithReceipt: Bool {
+    guard let pending = postMeetingPendingSubmissions, !pending.isEmpty, pending.count >= postMeetingRecoveryJobs.count
+    else { return false }
+    return postMeetingSubmittedAt != nil
+      || postMeetingStageHistory?.contains { Self.acceptedStages.contains($0.stage) } == true
+  }
+
+  /// 精转用量按 request_id 只记一次。
+  mutating func appendBatchUsageIfAbsent(_ usage: CloudUsageRecord, passes: Int) {
+    if let requestID = usage.requestID,
+      cloudUsage.contains(where: { $0.role == .batchASR && $0.requestID == requestID })
+    {
+      return
+    }
+    for _ in 0..<max(1, passes) {
+      var record = CloudUsageRecord(
+        role: usage.role, provider: usage.provider, model: usage.model,
+        audioDurationSeconds: usage.audioDurationSeconds)
+      record.requestID = usage.requestID
+      cloudUsage.append(record)
+    }
   }
 
   /// 本地启动标记与 processing 状态一起落盘，重启也不会被视为待提交的云端任务。
@@ -961,18 +1026,19 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     else {
       return false
     }
-    let preSubmitStages: Set<String> = [
-      "cloudRerunAdmitted", "processingStarted", "systemAudioRestoration", "composing", "micEchoCancellation",
-      "uploading", "submitting",
-      // 票 27:提交结果不明(记录还在时先被 `hasUncertainPostMeetingSubmission` 拦下)、火山明确拒绝。
-      "submitUncertain", "submitRejected",
-      // 1.2.1 遗留:不再写入,只为旧档判定保留。
-      "echoReductionInputComposed", "echoReductionFallback",
-    ]
     return history.map(\.stage)
       .filter { $0 != "failed" }
-      .allSatisfy { preSubmitStages.contains($0) }
+      .allSatisfy { Self.preSubmitStages.contains($0) }
   }
+
+  private static let preSubmitStages: Set<String> = [
+    "cloudRerunAdmitted", "processingStarted", "systemAudioRestoration", "composing", "micEchoCancellation",
+    "uploading", "submitting",
+    // 票 27:提交结果不明(记录还在时先被 `hasUncertainPostMeetingSubmission` 拦下)、火山明确拒绝。
+    "submitUncertain", "submitRejected",
+    // 1.2.1 遗留:不再写入,只为旧档判定保留。
+    "echoReductionInputComposed", "echoReductionFallback",
+  ]
 
   /// 当前任务里还有已发出、没确认受理的提交(票 27)。启动恢复先按原 request_id 查,
   /// 查到才续查,宽限后连续查无此任务才整场重跑(沿用原 request_id)。
@@ -1071,7 +1137,7 @@ public struct MeetingMetadata: Codable, Equatable, Identifiable, Sendable {
     postMeetingSystemRequestID = nil
     postMeetingSubmittedAt = nil
     postMeetingStageHistory = nil
-    // 票 27:调用方只在确认没受理(或本就没有未确认提交)时才清;重跑会在提交前重新写。
+    // 沿用原号补交的那几路由 `beginPostMeetingProcessing` 放回来，留到新的提交登记（转写方式票 22）。
     postMeetingPendingSubmissions = nil
     // 全量重跑会后处理时一并清掉局部缺失提示;附加产物重试成功只清对应条目。
     partialArtifactFailures = nil

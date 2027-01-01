@@ -46,7 +46,6 @@ struct TodoDeadlinePicker: View {
 
 /// 会议候选的日期按会议当天推算；参照日与时区很少要改，放在日期弹层底部而不占表单主位置。
 struct TodoDeadlineBasis {
-  var referenceDay: String
   var timeZoneIdentifier: String
   var timeZones: [String]
   var onSelectTimeZone: (String) -> Void
@@ -192,7 +191,7 @@ struct TodoDeadlineCalendar: View {
       if let basis {
         Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
         HStack(spacing: Tokens.V1.Space.xs) {
-          Text("按会议日期 \(TodoText.monthDay(basis.referenceDay)) 推算 · \(basis.timeZoneIdentifier)")
+          Text("按会议日期推算")
             .font(Tokens.V1.Text.meta.font)
             .foregroundStyle(Tokens.V1.Color.ink2)
             .fixedSize(horizontal: false, vertical: true)

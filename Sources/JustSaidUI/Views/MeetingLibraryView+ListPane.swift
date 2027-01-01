@@ -63,7 +63,9 @@ extension MeetingLibraryView {
   private func libraryFirstRow(narrow: Bool) -> some View {
     WorkspaceFirstRow {
       // 先缩搜索框，按钮和分组不缩。
-      librarySearchRow.layoutPriority(1)
+      librarySearchRow
+        .frame(maxWidth: Tokens.V1.Size.librarySearchWidth)
+        .layoutPriority(1)
       Group {
         if narrow { groupingMenu } else { groupingPicker }
       }
@@ -81,7 +83,7 @@ extension MeetingLibraryView {
   private var groupingPicker: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
       Text("分组")
-        .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
+        .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.quietInk)
         .allowsHitTesting(false)
       V1SegmentedPicker(
         "会议分组", selection: $model.grouping,
@@ -157,7 +159,7 @@ extension MeetingLibraryView {
 
   private var libraryReadFailed: some View {
     V1EmptyState(
-      title: "无法读取会议", message: "请确认存放会议的磁盘已连接，再点「重试」。",
+      title: "无法读取会议", message: "检查磁盘是否连接",
       action: .init("重试", accessibilityIdentifier: "library.read-failed.retry") { model.reload() }
     )
     .padding(.horizontal, Tokens.V1.Size.pagePad)
@@ -167,7 +169,7 @@ extension MeetingLibraryView {
 
   private var emptyLibrary: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
-      V1EmptyState(title: "还没有会议", message: "点「开始记录」开一场，或把录音拖进来。")
+      V1EmptyState(title: "还没有会议")
         .fixedSize(horizontal: false, vertical: true)
         .runtimeAccessibilityIdentifier("library.empty-start-hint")
         .runtimeAccessibilityIdentifier("library.empty-list-content")
@@ -330,12 +332,12 @@ extension MeetingLibraryView {
       Text("时长").frame(width: Tokens.V1.Size.libraryColDuration, alignment: .trailing)
       Text("状态").frame(width: Tokens.V1.Size.listColState, alignment: .leading)
     }
-    .font(Tokens.V1.Text.micro.font)
-    .foregroundStyle(Tokens.V1.Color.ink3)
+    .font(Tokens.V1.Text.meta.font.weight(.medium))
+    .foregroundStyle(Tokens.V1.Color.quietInk)
     .padding(.horizontal, Tokens.V1.Space.sm)
-    .frame(height: Tokens.V1.Size.control)
+    .frame(height: Tokens.V1.Size.chipsRowHeight)
     .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule)
+      Rectangle().fill(Tokens.V1.Color.matrix)
         .frame(height: Tokens.V1.Size.controlRuleWidth)
     }
     .padding(.horizontal, Tokens.V1.Size.pagePad)
@@ -403,10 +405,10 @@ extension MeetingLibraryView {
 
   /// 原生列表与吸顶覆盖层共用同一行，不垫灰底；吸顶时由覆盖层垫纸面底。
   private func libraryGroupHeader(_ title: String, count: Int) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.sm) {
       Text(title)
-        .font(Tokens.V1.Text.strong.font)
-        .foregroundStyle(Tokens.V1.Color.content)
+        .font(Tokens.V1.Text.title.font)
+        .foregroundStyle(Tokens.V1.Color.readInk)
         .lineLimit(1)
         .truncationMode(.tail)
       Text("\(count) 场")
@@ -416,6 +418,7 @@ extension MeetingLibraryView {
       Spacer(minLength: 0)
     }
     .padding(.horizontal, Tokens.V1.Space.sm)
+    .padding(.top, Tokens.V1.Space.xs)
     .frame(height: Tokens.V1.Size.libraryRow)
     .libraryRowMargin()
     .accessibilityElement(children: .combine)
@@ -432,7 +435,7 @@ private struct LibraryColumns {
   let project: CGFloat?
   /// 会名下面写不写项目：按项目分组时组头已经写了。
   let projectUnderTitle: Bool
-  /// 列距。会名列到阅读宽就够，再宽出来的平分到各列之间，免得会名和后面的列隔开一大片。
+  /// 宽窗把会名超过阅读宽的空间分给列距。表头和各行共用同一档。
   let spacing: CGFloat
 
   /// 放得下最长的项目名，太长的到两倍列宽为止。
@@ -441,7 +444,7 @@ private struct LibraryColumns {
     let longest = Set(items.compactMap(\.project))
       .map { ceil(($0 as NSString).size(withAttributes: [.font: font]).width) }.max() ?? 0
     let base = Tokens.V1.Size.libraryColProjectWide
-    return min(max(longest + Tokens.V1.Space.s3xs, base), base * 2)
+    return min(max(longest + Tokens.V1.Space.s2xs, base), base * 2)
   }
 
   init(grouping: LibraryGrouping, items: [MeetingLibraryItem], netWidth: CGFloat, project: CGFloat?) {
@@ -450,7 +453,7 @@ private struct LibraryColumns {
     showsDate = grouping != .day
     let thisYear = SystemTimeZone.calendar.dateInterval(of: .year, for: .now)
     if !showsDate {
-      time = Tokens.V1.Size.homeColTime
+      time = Tokens.V1.Size.libraryColTime
     } else if items.allSatisfy({ thisYear?.contains($0.startedAt) == true }) {
       time = Tokens.V1.Size.libraryColDateTime
     } else {
@@ -461,7 +464,9 @@ private struct LibraryColumns {
     let title =
       netWidth - Tokens.V1.Space.sm * (2 + gaps) - Tokens.V1.Size.libraryColClient - (project ?? 0)
       - time - Tokens.V1.Size.libraryColDuration - Tokens.V1.Size.listColState
-    spacing = Tokens.V1.Space.sm + max(0, (title - Tokens.V1.Size.readingMeasure) / gaps).rounded(.down)
+    let available = Tokens.V1.Space.sm + (title - Tokens.V1.Size.readingMeasure) / gaps
+    spacing = [Tokens.V1.Space.s2xl, Tokens.V1.Space.xl, Tokens.V1.Space.lg, Tokens.V1.Space.md]
+      .first { $0 <= available } ?? Tokens.V1.Space.sm
   }
 }
 
@@ -475,11 +480,33 @@ private struct LibraryMeetingRowButton: View {
   let onRename: () -> Void
   let onExport: () -> Void
   @State private var isHovering = false
-  @State private var activeStatus: String?
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var activeStatus: LibraryStatusAnchor?
   @FocusState private var outcomeFocused: Bool
   @State private var lastTapAt: Date?
 
   private var isSelected: Bool { model.selectedID == item.id }
+  /// 状态弹层只给来源行加浅底，侧线始终跟随列表选中项。
+  private var isMarked: Bool { isSelected || activeStatus != nil }
+
+  private var rowBackground: some View {
+    let fill = isMarked ? Tokens.V1.Color.fieldTint : (isHovering ? Tokens.V1.Color.rowHover : .clear)
+    return fill
+      .overlay(alignment: .bottom) {
+        Rectangle().fill(Tokens.V1.Color.matrix)
+          .frame(height: Tokens.V1.Size.controlRuleWidth)
+          .opacity(isMarked ? 0 : 1)
+      }
+      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: isHovering)
+      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.base), value: isMarked)
+      .overlay(alignment: .leading) {
+        if isSelected {
+          Rectangle().fill(Tokens.V1.Color.accent)
+            .frame(width: Tokens.V1.Size.selectionEdge)
+        }
+      }
+      .allowsHitTesting(false)
+  }
 
   /// 会名下一行:做不了的原因、来源，窄窗再加项目（按项目分组时不加）。放不下时先截后面的。
   private func secondLine(_ step: HomeRowStep) -> String {
@@ -520,12 +547,12 @@ private struct LibraryMeetingRowButton: View {
         .accessibilityAction(named: "打开") { onOpen() }
         .runtimeAccessibilityIdentifier("library.row.select")
       HStack(spacing: columns.spacing) {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
           Text(item.title)
-            .font(Tokens.V1.Text.body.font)
-            .fontWeight(isSelected ? Tokens.V1.Text.strong.weight : Tokens.V1.Text.body.weight)
-            .foregroundStyle(Tokens.V1.Color.ink)
-            .lineLimit(1)
+            .readingText(Tokens.V1.Text.action)
+            .foregroundStyle(isMarked ? Tokens.V1.Color.readInk : Tokens.V1.Color.ink)
+            .lineLimit(2)
+            .fixedSize(horizontal: false, vertical: true)
           if !secondLine.isEmpty {
             Text(secondLine)
               .font(Tokens.V1.Text.meta.font)
@@ -542,12 +569,8 @@ private struct LibraryMeetingRowButton: View {
         Group {
           if let client = item.client {
             Text(ClientMonogram.make(client))
-              .font(Tokens.V1.Text.micro.font)
+              .font(Tokens.V1.Text.meta.font.weight(.medium))
               .foregroundStyle(Tokens.V1.Color.ink2)
-              .padding(.horizontal, Tokens.V1.Space.s2xs)
-              .padding(.vertical, Tokens.V1.Space.s3xs)
-              .background(
-                Tokens.V1.Color.paper3, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs))
               .accessibilityLabel("客户：\(client)")
               .runtimeAccessibilityIdentifier("library.row.client-chip")
           } else { Text("") }
@@ -564,7 +587,7 @@ private struct LibraryMeetingRowButton: View {
             } else { Text("") }
           }
           .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+          .foregroundStyle(Tokens.V1.Color.quietInk)
           .lineLimit(1)
           .truncationMode(.tail)
           .frame(width: width, alignment: .leading)
@@ -590,16 +613,12 @@ private struct LibraryMeetingRowButton: View {
         // 哪一步缺、要做什么在浮层里说;现在就能做的下一步接在后面，和首页同一份。
         outcomeAndStep(state, step: step, transcription: transcription)
       }
-      .foregroundStyle(Tokens.V1.Color.ink3)
+      .foregroundStyle(Tokens.V1.Color.quietInk)
       .padding(.horizontal, Tokens.V1.Space.sm)
+      .padding(.vertical, Tokens.V1.Space.s2xs)
     }
-    .frame(height: Tokens.V1.Size.libraryRow)
-    .background(
-      isSelected ? Tokens.V1.Color.accentSoft : (isHovering ? Tokens.V1.Color.rowHover : .clear),
-      in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm))
-    .overlay(alignment: .bottom) {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
-    }
+    .frame(minHeight: Tokens.V1.Size.libraryRow)
+    .background { rowBackground }
     .onHover { isHovering = $0 }
     // 行尾原来挂一颗「更多」按钮,每个可视行都要桥接一套 NSMenu,滚动时每帧都过一遍
     // (owner 2026-09-20 实测:摘掉它滑动明显变顺)。改成整行右键——右键菜单的内容
@@ -650,14 +669,18 @@ private struct LibraryMeetingRowButton: View {
   private func outcomeAndStep(
     _ state: MeetingPipelineState, step: HomeRowStep, transcription: TranscriptionActionOption?
   ) -> some View {
-    HStack(spacing: 0) {
+    // 按钮或状态名较长时整项折到下一行，避免把动作挤成省略号。
+    let actionFirst = state.transcription == .completed && state.minutes == .notStarted
+    return V1FlowLayout(
+      spacing: actionFirst ? 0 : Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s2xs
+    ) {
       if case .action(let title) = step {
-        if state.transcription == .completed, state.minutes == .notStarted {
+        if actionFirst {
           stepButton(title, transcription: transcription)
           outcomeButton(state, showsText: false)
         } else {
           outcomeButton(state, showsText: true)
-          stepButton(title, transcription: transcription).padding(.leading, Tokens.V1.Space.sm)
+          stepButton(title, transcription: transcription)
         }
       } else {
         outcomeButton(state, showsText: true)
@@ -687,18 +710,22 @@ private struct LibraryMeetingRowButton: View {
     .runtimeAccessibilityIdentifier("library.row.next.\(title)")
   }
 
-  /// 点开的浮层里才是三步明细与补做动作。
+  /// 浮层列出转写和纪要两步，各自带补做动作。
   /// 浮层只挂在真打开的那一行。每行常驻一个 .popover,等于每行都搭一套 AppKit 桥接,
   /// 滚动时每帧都要过一遍(owner 2026-09-20 实测:摘掉浮层与菜单,滑动从「阻滞」变成
   /// 「能接受」)。按需挂载之后平时零成本,锚点与外观和以前一样。
   @ViewBuilder
   private func outcomeButton(_ state: MeetingPipelineState, showsText: Bool) -> some View {
-    if activeStatus == "outcome" {
-      outcomeLabelButton(state, showsText: showsText).popover(isPresented: Binding(
-        get: { activeStatus == "outcome" }, set: { if !$0 { activeStatus = nil } }
-      )) {
-        outcomePopover
-      }
+    if let anchor = activeStatus {
+      outcomeLabelButton(state, showsText: showsText)
+        .background { if !reduceMotion { anchor.allowsHitTesting(false) } }
+        .popover(isPresented: Binding(
+          get: { activeStatus != nil }, set: { if !$0 { activeStatus = nil } }
+        )) {
+          outcomePopover.overlay {
+            if !reduceMotion { LibraryStatusGlow(anchor: anchor) }
+          }
+        }
     } else {
       outcomeLabelButton(state, showsText: showsText)
     }
@@ -710,9 +737,9 @@ private struct LibraryMeetingRowButton: View {
     let showsArrow = isHovering || isSelected || outcomeFocused || activeStatus != nil
     return Button {
       HangSentinel.shared.note("library:outcome")
-      activeStatus = activeStatus == nil ? "outcome" : nil
+      activeStatus = activeStatus == nil ? LibraryStatusAnchor() : nil
     } label: {
-      HStack(spacing: showsText ? Tokens.V1.Space.s3xs : 0) {
+      HStack(spacing: showsText ? Tokens.V1.Space.s2xs : 0) {
         if showsText { MeetingOutcomePill(outcome) }
         Image(systemName: "chevron.down")
           .font(Tokens.V1.Text.micro.font)
@@ -736,143 +763,289 @@ private struct LibraryMeetingRowButton: View {
   }
 }
 
+/// 仅开着状态弹层的那一行持有空锚点。按钮和系统弹层属于不同窗口，统一换到屏幕坐标后
+/// 再决定高光起点，弹层翻到按钮上方时仍落在靠近按钮的一边。
+private struct LibraryStatusAnchor: NSViewRepresentable {
+  private final class Source {
+    weak var view: NSView?
+  }
+  private let source = Source()
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView()
+    view.setAccessibilityElement(false)
+    source.view = view
+    return view
+  }
+
+  func updateNSView(_ view: NSView, context: Context) {
+    source.view = view
+  }
+
+  func contact(in popover: NSWindow) -> UnitPoint? {
+    guard let view = source.view, let window = view.window, window !== popover,
+      !view.bounds.isEmpty, !popover.frame.isEmpty
+    else { return nil }
+    let button = window.convertToScreen(view.convert(view.bounds, to: nil))
+    let panel = popover.frame
+    return UnitPoint(
+      x: min(1, max(0, (button.midX - panel.minX) / panel.width)),
+      y: min(1, max(0, (panel.maxY - button.midY) / panel.height)))
+  }
+}
+
+/// 只在出现时淡出靠近触发点的边光。文字、焦点和原生弹层的进出都交给系统。
+private struct LibraryStatusGlow: View {
+  let anchor: LibraryStatusAnchor
+  @State private var contact: UnitPoint?
+  @State private var settled = false
+
+  var body: some View {
+    Color.clear
+      .background {
+        WindowAccessor { window in
+          guard contact == nil, let window, let point = anchor.contact(in: window) else { return }
+          contact = point
+        }
+      }
+      .overlay {
+        if let contact {
+          Rectangle()
+            .strokeBorder(
+              RadialGradient(
+                colors: [Tokens.V1.Color.glow, .clear], center: contact,
+                startRadius: 0, endRadius: Tokens.V1.Size.popoverCompactWidth / 2),
+              lineWidth: Tokens.V1.Size.focusWidth)
+            .opacity(settled ? 0 : 1)
+            .onAppear {
+              withAnimation(.easeOut(duration: Tokens.V1.Motion.slow)) { settled = true }
+            }
+        }
+      }
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+  }
+}
+
 /// 会议库状态浮层的内容:回答「还差什么」,转写一步的动作来自单场投影(票 07)。
 /// 单独成型,验证程序可以不弹浮层直接渲染它。
 struct LibraryOutcomePopover: View {
   @ObservedObject var model: MeetingLibraryModel
   let item: MeetingLibraryItem
   let dismiss: () -> Void
+  @State private var billing: PendingTranscriptionConfirmation?
   @Environment(\.openStorageSettings) private var openStorageSettings
   @Environment(\.recheckCloudTranscription) private var recheckCloudTranscription
+  @Environment(\.textScale) private var textScale
 
-  var body: some View { outcomePopover }
-
-  @ViewBuilder
-  private var outcomePopover: some View {
-    Group {
-      // 浮层回答「还差什么」,不是把三步档案念一遍。
-      // 原来三步一视同仁地堆成三段,每段都是字形、标题、按钮、说明四样,
-      // 按钮还被挤成「重新…」「生成…」,一眼全是省略号(owner 2026-09-20「太丑了」)。
-      // 现在:做完的只用一行带勾的文字带过;要你动手的那一步才给说明和按钮。
-      let steps: [(String, String, StatusGlyph.State)] = [
-        ("转写", "transcription", Self.glyph(model.transcriptionProgress(for: item))),
-        ("纪要", "minutes", Self.glyph(model.minutesProgress(for: item))),
-      ]
-      let pending = steps.filter { $0.2 != .done }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-        if pending.isEmpty {
-          Label("已有纪要", systemImage: "checkmark")
-            .font(Tokens.V1.Text.strong.font)
-            .foregroundStyle(Tokens.V1.Color.ok)
-          Text(
-            model.isCleaningRemoteAudio(for: item)
-              ? "正在清理云端临时录音，完成前暂不能重新精转。"
-              : "转写和纪要都已完成。需要重跑时从下面进入。"
-                + (model.popoverFreshnessNotice(for: item) ?? "")
-          )
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .fixedSize(horizontal: false, vertical: true)
-          .runtimeAccessibilityIdentifier(
-            model.isCleaningRemoteAudio(for: item)
-              ? "library.row.status.cleaning-remote-audio"
-              : "library.row.status.all-done"
-          )
-          Divider()
-          ForEach(model.transcriptionActions(for: item).menu, id: \.action) { option in
-            transcriptionAction(option, title: option.action.primaryTitle)
-          }
-        } else {
-          // 做完的步骤压成一行,不占篇幅
-          ForEach(steps.filter { $0.2 == .done }, id: \.1) { step in
-            Label("\(step.0)：\(stateLabel(step.2))", systemImage: "checkmark")
-              .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
-          }
-          ForEach(pending, id: \.1) { step in
-            VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-              Text("\(step.0)：\(isQueued(step.1) ? "排队中" : stateLabel(step.2))").font(Tokens.V1.Text.strong.font)
-              if let text = statusExplanation(step.1) {
-                Text(text)
-                  .font(Tokens.V1.Text.meta.font)
-                  .foregroundStyle(Tokens.V1.Color.ink3)
-                  .fixedSize(horizontal: false, vertical: true)
-                  .runtimeAccessibilityIdentifier("library.row.status.\(step.1).explanation")
-              }
-              if step.1 == "transcription" {
-                // 转写这一步的动作来自单场投影,与首页、会议页同一份(票 07)。
-                let actions = model.transcriptionActions(for: item)
-                if let primary = actions.primary {
-                  transcriptionAction(primary, title: primary.action.primaryTitle)
-                } else {
-                  ForEach(actions.menu, id: \.action) { option in
-                    transcriptionAction(option, title: option.action.primaryTitle)
-                  }
-                }
-              } else {
-                outcomeAction("生成纪要", key: step.1)
-              }
-            }
-          }
+  var body: some View {
+    let steps: [(name: String, key: String, state: StatusGlyph.State)] = [
+      ("转写", "transcription", Self.glyph(model.transcriptionProgress(for: item))),
+      ("纪要", "minutes", Self.glyph(model.minutesProgress(for: item))),
+    ]
+    let pending = steps.filter { $0.state != .done }
+    let completed = steps.filter { $0.state == .done }
+    let action = billableAction
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
+      if pending.isEmpty {
+        completedContent
+      } else {
+        ForEach(completed, id: \.key) { step in
+          Label("\(step.name)：\(stateLabel(step.state))", systemImage: "checkmark")
+            .font(Tokens.V1.Text.meta.font)
+            .foregroundStyle(Tokens.V1.Color.ink2)
+        }
+        ForEach(pending, id: \.key) { step in
+          if !completed.isEmpty || step.key != pending.first?.key { rule }
+          pendingStep(name: step.name, key: step.key, state: step.state)
         }
       }
-      .padding(Tokens.V1.Space.md)
-      .frame(width: Tokens.V1.Size.popoverCompactWidth)
+    }
+    .padding(Tokens.V1.Space.md)
+    .frame(width: Tokens.V1.Size.popoverCompactWidth, alignment: .leading)
+    .fixedSize(horizontal: false, vertical: true)
+    .task(id: action.map { item.meetingID.uuidString + $0.rawValue }) {
+      billing = nil
+      guard let action else { return }
+      let result = try? await PendingTranscriptionConfirmation.cloud(for: item, action: action, store: model.meetingStore)
+      if !Task.isCancelled { billing = result }
     }
   }
 
-  /// 浮层里的补做按钮。文案写全不截断——按钮位置够宽,原来「重新…」是我把槽位压太窄。
+  /// 只在弹出说明、且能从这里启动收费操作时读这场的语种。
+  private var billableAction: TranscriptionAction? {
+    if let recovery = paidRecovery { return recovery.action }
+    guard let option = model.transcriptionActions(for: item).primary,
+      option.needsBillingConfirmation, option.action.isCloud, model.canStart(option, for: item),
+      model.localOfflineNotice(for: item) == nil, model.postMeetingFailureAdvice(for: item) == nil
+    else { return nil }
+    return option.action
+  }
+
+  private var rule: some View {
+    Rectangle().fill(Tokens.V1.Color.matrix)
+      .frame(height: Tokens.V1.Size.controlRuleWidth)
+      .allowsHitTesting(false)
+  }
+
+  private var paidRecovery: TranscriptionActionOption? {
+    guard item.hasFormalMinutes else { return nil }
+    return model.paidRecovery(
+      for: item, state: model.pipelineState(for: item), option: model.transcriptionActions(for: item).primary)
+  }
+
+  private var completedContent: some View {
+    let recovery = paidRecovery
+    let options = recovery.map { [$0] } ?? model.transcriptionActions(for: item).menu
+    let single = options.count == 1 ? options.first : nil
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      statusLine {
+        Label("已有纪要", systemImage: "checkmark")
+          .font(Tokens.V1.Text.strong.font)
+          .foregroundStyle(Tokens.V1.Color.ok)
+          .runtimeAccessibilityIdentifier(recovery == nil ? "library.row.status.all-done" : "library.row.status.recovery")
+      } action: {
+        if let single { transcriptionAction(single) }
+      }
+      if recovery != nil {
+        // 还有一单没做完，要重新收费才能继续：说明原因和这次的费用，不说转写换没换。
+        if let notice = model.pendingRecoveryNotice(for: item) { explanation(notice) }
+        if let fee = statusExplanation("transcription") {
+          explanation(fee).runtimeAccessibilityIdentifier("library.row.status.transcription.explanation")
+        }
+      } else if model.isCleaningRemoteAudio(for: item) {
+        explanation("正在清理云端临时录音，完成前暂不能重新精转。")
+          .runtimeAccessibilityIdentifier("library.row.status.cleaning-remote-audio")
+      } else if let notice = model.popoverFreshnessNotice(for: item) {
+        explanation(notice)
+      }
+      if let block = single?.block {
+        blockedReason(block)
+      } else if options.count > 1 {
+        transcriptionOptions(options)
+      }
+    }
+  }
+
+  /// 只有一个动作时与状态同行。原因和费用独立成行，恢复入口跟着置灰原因。
+  private func pendingStep(name: String, key: String, state: StatusGlyph.State) -> some View {
+    let options = key == "transcription" ? pendingTranscriptionOptions : []
+    let single = options.count == 1 ? options.first : nil
+    let value = isQueued(key) ? "排队中" : stateLabel(state)
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
+      statusLine {
+        Text("\(Text(name).fontWeight(.semibold))：\(value)")
+          .font(Tokens.V1.Text.label.font)
+          .foregroundStyle(Tokens.V1.Color.ink)
+      } action: {
+        if let single {
+          transcriptionAction(single)
+        } else if key == "minutes" {
+          outcomeAction("生成纪要", key: key)
+        }
+      }
+      if let text = statusExplanation(key) {
+        explanation(text)
+          .runtimeAccessibilityIdentifier("library.row.status.\(key).explanation")
+      }
+      if let single {
+        if let block = single.block { blockedReason(block) }
+      } else if !options.isEmpty {
+        transcriptionOptions(options)
+      }
+    }
+  }
+
+  private var pendingTranscriptionOptions: [TranscriptionActionOption] {
+    let actions = model.transcriptionActions(for: item)
+    if let primary = actions.primary { return [primary] }
+    return actions.menu
+  }
+
+  private func transcriptionOptions(_ options: [TranscriptionActionOption]) -> some View {
+    ForEach(options, id: \.action) { option in
+      VStack(alignment: .trailing, spacing: Tokens.V1.Space.s2xs) {
+        transcriptionAction(option)
+        if let block = option.block { blockedReason(block) }
+      }
+      .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+  }
+
+  /// 窄弹层使用独立的操作区时也保留同一个按钮，字体变化不丢焦点。
+  private func statusLine<Label: View, Action: View>(
+    @ViewBuilder label: () -> Label, @ViewBuilder action: () -> Action
+  ) -> some View {
+    let layout = textScale == .percent140
+      ? AnyLayout(VStackLayout(alignment: .trailing, spacing: Tokens.V1.Space.s2xs))
+      : AnyLayout(HStackLayout(alignment: .center, spacing: Tokens.V1.Space.xs))
+    return layout {
+      label()
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      action()
+    }
+  }
+
+  private func explanation(_ text: String) -> some View {
+    Text(text)
+      .readingText(Tokens.V1.Text.meta)
+      .foregroundStyle(Tokens.V1.Color.ink2)
+      .fixedSize(horizontal: false, vertical: true)
+  }
+
+  private func actionButton(_ title: String, perform: @escaping () -> Void) -> some View {
+    Button(action: perform) {
+      Text(title)
+        .font(Tokens.V1.Text.meta.font.weight(.semibold))
+        .foregroundStyle(.control(Tokens.V1.Color.accent))
+        .padding(.leading, Tokens.V1.Space.md)
+        .frame(minHeight: Tokens.V1.Size.controlSm)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.textAction)
+    .fixedSize()
+  }
+
   private func outcomeAction(_ title: String, key: String) -> some View {
-    Button(title) {
+    actionButton(title) {
       dismiss()
       model.select(item.id)
       model.requestMinutes(for: item)
     }
-    .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
-    .fixedSize()
     .disabled(!model.canGenerateMinutes(for: item))
     .help(model.minutesBlockedReason(for: item) ?? "")
     .runtimeAccessibilityIdentifier("library.row.status.\(key)")
   }
 
-  /// 转写一步的按钮:名字、可用态、置灰原因都出自单场投影。
-  private func transcriptionAction(_ option: TranscriptionActionOption, title: String) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      Button(title) {
-        dismiss()
-        model.select(item.id)
-        model.request(option, for: item)
-      }
-      .buttonStyle(V1ButtonStyle.v1Outline.height(Tokens.V1.Size.controlSm))
-      .fixedSize()
-      .disabled(!model.canStart(option, for: item))
-      .help(
-        model.isCleaningRemoteAudio(for: item)
-          ? "正在清理云端临时录音，完成后即可重新精转" : option.block?.text ?? ""
-      )
-      .runtimeAccessibilityIdentifier("library.row.status.transcription.\(option.probeKey)")
-      if let block = option.block {
-        // 原因可以折行，出口按钮不缩:三样挤在一行时「去设置」会被压成「去…」。
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-          Text(block.text)
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .fixedSize(horizontal: false, vertical: true)
-          switch block.exit {
-          case .openSettings?:
-            Button("去设置") { openStorageSettings?() }
-              .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
-              .fixedSize()
-              .disabled(openStorageSettings == nil)
-          case .recheck?:
-            Button("重新检查") { recheckCloudTranscription?() }
-              .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
-              .fixedSize()
-              .disabled(recheckCloudTranscription == nil)
-          case nil:
-            EmptyView()
-          }
-        }
+  /// 转写一步的按钮：名字、可用态、置灰原因都出自单场投影。
+  private func transcriptionAction(_ option: TranscriptionActionOption) -> some View {
+    actionButton(option.action.primaryTitle) {
+      dismiss()
+      model.select(item.id)
+      model.request(option, for: item)
+    }
+    .disabled(!model.canStart(option, for: item))
+    .help(
+      model.isCleaningRemoteAudio(for: item)
+        ? "正在清理云端临时录音，完成后即可重新精转" : option.block?.text ?? ""
+    )
+    .runtimeAccessibilityIdentifier("library.row.status.transcription.\(option.probeKey)")
+  }
+
+  private func blockedReason(_ block: TranscriptionActionBlock) -> some View {
+    statusLine {
+      explanation(block.text)
+    } action: {
+      switch block.exit {
+      case .openSettings?:
+        actionButton("去设置") { openStorageSettings?() }
+          .disabled(openStorageSettings == nil)
+      case .recheck?:
+        actionButton("重新检查") { recheckCloudTranscription?() }
+          .disabled(recheckCloudTranscription == nil)
+      case nil:
+        EmptyView()
       }
     }
   }
@@ -884,24 +1057,35 @@ struct LibraryOutcomePopover: View {
       if model.isCleaningRemoteAudio(for: item) {
         return "正在清理云端临时录音，完成前暂不能重新精转。"
       }
-      if let notice = model.localOfflineNotice(for: item) { return notice }
-      if let advice = model.postMeetingFailureAdvice(for: item) {
-        return model.isCloudUpgradeFailureWithUsableTranscript(item)
-          ? "云端精转失败，原转写仍可用。" : advice.message
+      if paidRecovery == nil {
+        if let notice = model.localOfflineNotice(for: item) { return notice }
+        if let advice = model.postMeetingFailureAdvice(for: item) {
+          return model.isCloudUpgradeFailureWithUsableTranscript(item)
+            ? "云端精转失败，原转写仍可用。" : advice.message
+        }
       }
       guard let primary = model.transcriptionActions(for: item).primary,
         model.canStart(primary, for: item)
       else { return nil }
+      let twice = billing?.item.meetingID == item.meetingID && billing?.action == primary.action
+        ? billing?.chargesTwice : nil
       switch primary.action {
       case .useLiveTranscript: return "可用会中速记生成转写。"
       case .continueQuery: return "只查原任务，不会重新提交。"
-      case .continueCloud: return "会重新上传，按全长计费，下一步会再确认。"
+      case .continueCloud:
+        guard let twice else { return nil }
+        return twice ? "会重新上传，按全长计费两遍，下一步会再确认。" : "会重新上传，按全长计费，下一步会再确认。"
       case .verifyCloudTask:
-        return primary.needsBillingConfirmation
-          ? "先查原任务；查不到会重新上传，按全长计费，下一步会再确认。"
-          : "没有录音，只查原任务。"
+        guard primary.needsBillingConfirmation else { return "没有录音，只查原任务。" }
+        guard let twice else { return nil }
+        return twice
+          ? "先查原任务；查不到会重新上传，按全长计费两遍，下一步会再确认。"
+          : "先查原任务；查不到会重新上传，按全长计费，下一步会再确认。"
       case .cloudTranscribe, .cloudUpgrade, .cloudRerun:
-        return "\(model.transcriptionStatusLabel(for: item))。将按全长计费，下一步会再确认。"
+        let status = "\(model.transcriptionStatusLabel(for: item))。"
+        guard let twice else { return status }
+        if twice { return status + "确认后按录音全长计费两遍。" }
+        return status + (primary.action == .cloudTranscribe ? "确认后按录音全长计费。" : "将按全长计费，下一步会再确认。")
       case .localTranscribe, .localRerun:
         return nil
       }

@@ -10,6 +10,8 @@ final class TranscriptRailState {
   var content: Content?
   /// 名单里默认选中的编号。只决定核对区显示谁，不高亮、不滚动、不抢焦点。
   var defaultLabel: String?
+  var navigation = SpeakerNavigation()
+  var showsDetails = false
   /// 窗口窄、右栏放不下时用户点开的。
   var isRequested = false
   var railFits = true
@@ -41,7 +43,11 @@ final class TranscriptRailState {
   fileprivate struct People {
     let roster: [MeetingLibraryModel.SpeakerRosterEntry]
     let todo: Int
-    /// 按原始编号分好的发言。
+    let viewing: [String]
+    var count: Int { roster.count + viewing.count }
+    let moved: [String: Int]
+    let exclusions: ExclusionPolicy
+    /// 逐句阅读按生效署名，编辑仍由 roster 的原标签决定。
     let lines: [String: [TranscriptSpeechLine]]
     let permissions: OriginalQuoteLinePermissions
   }
@@ -59,6 +65,8 @@ final class TranscriptRailState {
   func forget() {
     content = nil
     defaultLabel = nil
+    navigation = SpeakerNavigation()
+    showsDetails = false
     isRequested = false
     visit = nil
     people = nil
@@ -75,7 +83,7 @@ extension MeetingLibraryView {
     let showsSpeakers = transcriptRailContent(item) == .speakers
     return MeetingDetailRail(
       title: "行动清单", count: list?.count, isRequested: transcriptRail.isRequested,
-      staysStandard: list == nil, showsEntry: list != nil && transcriptPeople(item).roster.isEmpty,
+      staysStandard: list == nil, showsEntry: list != nil && transcriptPeople(item).count == 0,
       reveal: { showTranscriptRail(.actions) },
       panel: { width in
         if !showsSpeakers, let list { return list.panel(width) }
@@ -107,9 +115,25 @@ extension MeetingLibraryView {
       duration: metadata?.recordedDuration, exclusions: metadata.map(ExclusionPolicy.init(metadata:)) ?? .none)
     if let cached = transcriptRail.people, cached.key == key { return cached.value }
     var lines: [String: [TranscriptSpeechLine]] = [:]
-    for case .speech(let line) in rows { lines[line.originalSpeaker, default: []].append(line) }
+    var moved: [String: Int] = [:]
+    for case .speech(let line) in rows {
+      for speaker in line.speakers { lines[speaker, default: []].append(line) }
+      if !line.isSpoken(by: line.speakerWithoutOverride) { moved[line.originalSpeaker, default: 0] += 1 }
+    }
+    // 原稿可能后补早先的句子。稳定排序只动阅读顺序，保留同秒的原文次序与行键。
+    lines = lines.mapValues { group in
+      let timed = group.map { (line: $0, seconds: TranscriptAnchor(timecode: $0.timestamp).seconds ?? .infinity) }
+      return timed.sorted { $0.seconds < $1.seconds }.map(\.line)
+    }
+    let roster = model.speakerRoster(for: item)
+    let names = Set(roster.map { $0.isUnnamed ? $0.label : $0.name })
+    let viewing = model.displaySpeakers(for: item).filter {
+      !names.contains($0) || $0 == TranscriptSpeakerNaming.selfSpeakerLabel
+        || ($0 == "其他人" && !roster.contains { $0.label == "其他人" })
+    }
     let value = TranscriptRailState.People(
-      roster: model.speakerRoster(for: item), todo: model.namingTodoCount(for: item), lines: lines,
+      roster: roster, todo: model.namingTodoCount(for: item), viewing: viewing, moved: moved, exclusions: key.exclusions,
+      lines: lines,
       permissions: OriginalQuoteLinePermissions(rows: rows, duration: key.duration, exclusions: key.exclusions))
     transcriptRail.people = (key, value)
     return value
@@ -129,13 +153,24 @@ extension MeetingLibraryView {
       && (transcriptRail.isRequested || (transcriptRail.railFits && !meetingPageMemory.railCollapsed))
   }
 
+  /// 只给主动选来核对的名字留侧线。默认组、跟读和登记选段各自保留自己的状态。
+  func inspectedTranscriptSpeaker(_ item: MeetingLibraryItem) -> String? {
+    let navigation = transcriptRail.navigation
+    guard !model.isTranscriptBatchSelecting, model.speakerHighlight == nil, !navigation.registration,
+      !asking(item), showsSpeakerRail(item) else { return nil }
+    if let viewing = navigation.viewing { return viewing }
+    guard let label = navigation.pickedLabel ?? model.speakerReviewLabel,
+      let entry = transcriptPeople(item).roster.first(where: { $0.label == label }) else { return nil }
+    return entry.isUnnamed ? entry.label : entry.name
+  }
+
   /// 补全表单占着右栏，不让位。
   private func hasOpenTodoForm(_ item: MeetingLibraryItem) -> Bool {
     guard let todoPage, todoPage.candidateSurface != .meeting else { return false }
     return todoPage.candidateContext?.meetingID == item.meetingID && model.canProcessActions(item)
   }
 
-  private func showTranscriptRail(_ content: TranscriptRailState.Content) {
+  func showTranscriptRail(_ content: TranscriptRailState.Content) {
     transcriptRail.content = content
     meetingPageMemory.tabsShowingOwnRail.insert(.transcript)
     guard !transcriptRail.isRequested else { return }
@@ -206,15 +241,32 @@ extension MeetingLibraryView {
       .onChange(of: meetingPageMemory.railCollapsed) { _, collapsed in
         if collapsed { transcriptRailCollapsed(item) }
       }
+      .onChange(of: ReviewEvent(jump: model.transcriptJumpRequest, awaitsName: lineAwaitingName)) { old, new in
+        // 正文里改别的段也会走到这里，只收右栏自己那次。
+        if let line = old.awaitsName, new.awaitsName == nil, line == transcriptRail.navigation.edited {
+          finishReviewEdit(item)
+        } else if let jump = new.jump, jump != old.jump, !jump.isReview {
+          // 正文被带到别的句子了，不能两边各亮一句。
+          transcriptRail.navigation.leaveLines()
+        }
+      }
       // 正文的名字菜单和生成纪要确认框的「去认名」，后者可能从首页点来。处理完设回去，下一次点才有反应。
       .onChange(of: meetingPageMemory.opensSpeakerReview, initial: true) { _, requested in
         guard requested else { return }
         meetingPageMemory.opensSpeakerReview = false
+        transcriptRail.navigation = SpeakerNavigation()
+        transcriptRail.showsDetails = true
         // 刚切进来时上面那几条不一定先跑，窄窗要在这里认出来才会打开。
         if columns.mode != .form { transcriptRail.railFits = columns.railFits }
         showTranscriptRail(.speakers)
       }
   }
+}
+
+/// 改完一段和正文跳走可能在同一轮里发生，放在一起才分得清先后。
+private struct ReviewEvent: Equatable {
+  let jump: TranscriptJumpRequest?
+  let awaitsName: String?
 }
 
 private struct TranscriptRailVisitor: ViewModifier {
@@ -239,7 +291,7 @@ private struct TranscriptRailVisitor: ViewModifier {
 extension MeetingLibraryView {
   /// 没有别的发言人、右栏又有行动清单可看时，没有东西要核对。
   private func hasNobodyToReview(_ item: MeetingLibraryItem) -> Bool {
-    transcriptPeople(item).roster.isEmpty && transcriptActions(item) != nil
+    transcriptPeople(item).count == 0 && transcriptActions(item) != nil
   }
 
   /// 「⋯」里的「发言人」，和分页那一行的是同一个开关。
@@ -257,9 +309,7 @@ extension MeetingLibraryView {
     let isBlocked = hasOpenTodoForm(item)
     let isPointless = hasNobodyToReview(item)
     let help =
-      if isBlocked { "先在右栏完成或取消正在填写的表单" } else if isPointless, !model.displaySpeakers(for: item).isEmpty {
-        "这场会只有你一个人的声音"
-      } else { "查看发言、核对名字，并决定哪些内容不进纪要" }
+      if isBlocked { "先在右栏完成或取消正在填写的表单" } else { "核对发言人" }
     return HStack(spacing: Tokens.V1.Space.xs) {
       if showsSpeakers {
         Button {
@@ -292,7 +342,7 @@ extension MeetingLibraryView {
       }
       .buttonStyle(fit == .tightIcons ? .v1Icon : .v1Quiet)
       .disabled(model.isTranscriptBatchSelecting || !model.canEditTranscript(for: item))
-      .help(fit.isIconOnly ? "选段" : "进入选段：点击起点，滚动后点击终点，再设为不进纪要")
+      .help(fit.isIconOnly ? "选段" : "选一段不进纪要")
       .accessibilityLabel("选段")
       .runtimeAccessibilityIdentifier("transcript.batch.start")
       Button {
@@ -313,30 +363,123 @@ extension MeetingLibraryView {
 // MARK: - 核对栏
 
 extension MeetingLibraryView {
-  /// 名单在上，核对区在下，底部两行固定。
+  /// 默认逐句核对；更多和正文改名入口共用原编辑区。
   private func speakerNamingRail(_ item: MeetingLibraryItem, width: CGFloat) -> some View {
     let people = transcriptPeople(item)
-    let shown = model.speakerReviewLabel ?? transcriptRail.defaultLabel
+    let navigation = transcriptRail.navigation
+    let viewing = navigation.viewing
+    let shown = viewing == nil ? navigation.pickedLabel ?? model.speakerReviewLabel ?? transcriptRail.defaultLabel : nil
     let entry = people.roster.first { $0.label == shown }
-    let rows = ForEach(people.roster) { person in
-      speakerRosterRow(person, selected: person.label == entry?.label, item: item).id(person.label)
+    let name = viewing ?? entry.map { $0.isUnnamed ? $0.label : $0.name }
+    let revision = model.transcriptContextRevision
+    let canRegister = entry.map { canEnroll($0, item: item) } ?? false
+    let rows = VStack(spacing: .zero) {
+      ForEach(people.roster) { person in
+        speakerRosterRow(person, selected: person.label == entry?.label, item: item).id(person.label)
+      }
+      ForEach(people.viewing, id: \.self) { speaker in
+        SpeakerViewingRow(name: speaker, count: people.lines[speaker]?.count ?? 0, selected: viewing == speaker) {
+          guard model.isCurrentTranscriptUIContext(for: item, revision: revision) else { return }
+          model.cancelTranscriptBatch()
+          if model.speakerNameError == MeetingLibraryModel.textAdoptionFailure { model.speakerNameError = nil }
+          transcriptRail.showsDetails = false
+          transcriptRail.navigation = SpeakerNavigation(viewing: speaker)
+        }.frame(height: SpeakerRosterMetrics.row).id("view:" + speaker)
+      }
     }
     return V1DetailPanel(
-      title: "发言人核对", count: people.todo > 0 ? people.todo : nil, countNeedsAction: true, width: width,
+      title: navigation.registration ? "登记声音" : "发言人核对",
+      count: !navigation.registration && people.todo > 0 ? people.todo : nil, countNeedsAction: true, width: width,
       onCollapse: { meetingPageMemory.railCollapsed = true }, collapseIdentifier: "transcript.naming.collapse"
     ) {
-      EmptyView()
+      if transcriptRail.showsDetails {
+        Button("返回核对") { closeSpeakerDetails(item) }
+          .buttonStyle(.v1Quiet)
+          .runtimeAccessibilityIdentifier("transcript.review.close-details")
+      }
     } content: {
       VStack(alignment: .leading, spacing: .zero) {
-        if let entry {
+        let identity = entry?.label ?? "view:" + (name ?? "")
+        let shared = people.roster.filter { ($0.isUnnamed ? $0.label : $0.name) == name }.count
+        let lines = SpeakerPlaybackLines(
+          lines: people.lines[name ?? ""] ?? [], speaker: name, sharesName: shared > 1,
+          canEdit: model.canEditTranscript(for: item) && !model.isTranscriptBatchSelecting,
+          isBatchSelecting: model.isTranscriptBatchSelecting,
+          error: model.pendingSpeakerOverride == nil ? model.speakerNameError : nil,
+          permissions: people.permissions, exclusions: people.exclusions,
+          model: model, item: item, revision: revision, navigation: navigation,
+          look: { showReviewedLine($0, item: item) }, menu: { reviewMenu(for: $0, item: item) })
+        if !transcriptRail.showsDetails {
+          let moved = entry.flatMap { people.moved[$0.label] } ?? 0
+          SpeakerReviewPanel(
+            navigation: navigation, name: name, label: entry?.label,
+            sharedCount: shared,
+            originalCount: entry?.segmentCount ?? 0,
+            moved: moved, canRegister: canRegister, lines: lines,
+            showDetails: { registration in
+              guard model.isCurrentTranscriptUIContext(for: item, revision: revision) else { return }
+              guard let entry else { return }
+              if registration {
+                beginEnrollment(entry, item: item, navigation: navigation, revision: revision)
+                return
+              }
+              model.beginSpeakerReview(entry.label, of: item, editingOnly: true)
+              navigation.peopleOpen = false
+              navigation.registration = registration
+              transcriptRail.showsDetails = true
+            },
+            roster: {
+              GeometryReader { area in
+                SpeakerRosterList(count: people.count, limit: area.size.height, shown: identity, request: nil) { rows }
+              }
+            },
+            suggestion: {
+              if let entry {
+                let suggestions = model.namingSuggestionRows(for: item).filter {
+                  switch $0 {
+                  case .prefill(let value), .corrected(let value): return value.label == entry.label
+                  default: return false
+                  }
+                }
+                if !suggestions.isEmpty {
+                  namingBanner(suggestions, entry: entry, item: item, revision: revision, grouped: false)
+                    .padding(.horizontal, Tokens.V1.Space.md)
+                }
+              }
+            })
+        } else if navigation.registration {
+          if let entry, canRegister, let fingerprint = item.transcriptFingerprint {
+            if entry.isUnnamed || model.speakerReviewDrafts[entry.label] != nil {
+              speakerNameBlock(entry, item: item).padding(Tokens.V1.Space.md)
+              Spacer()
+            } else {
+              let rows = model.transcriptRows(for: item)
+              let close = {
+                guard model.isCurrentTranscriptUIContext(for: item, revision: revision),
+                  transcriptRail.navigation === navigation, navigation.registration else { return }
+                closeSpeakerDetails(item)
+              }
+              EnrollmentPanel(context: .init(meetingID: item.meetingID, fingerprint: fingerprint,
+                label: entry.label, revision: revision), paths: item.paths, meetings: model.meetingStore,
+                line: { index in
+                  for case .speech(let line) in rows where line.index == index { return line }
+                  return nil
+                }, look: { showReviewedLine($0, item: item) }, back: close, saved: { _ in close() },
+                sharedName: people.roster.contains { $0.label != entry.label && $0.name == entry.name },
+                navigation: navigation)
+                .id(model.transcriptPresentationBuildCount)
+            }
+          } else {
+            Text("内容已更新，请重新核对发言人").padding(Tokens.V1.Space.md)
+          }
+        } else if let entry {
           SpeakerReviewLayout(
-            person: "\(item.id):\(item.transcriptFingerprint ?? ""):\(entry.label)",
-            shown: entry.label, count: people.roster.count, request: model.speakerReviewFocusRequest,
+            person: "\(item.id):\(item.transcriptFingerprint ?? ""):\(identity)",
+            shown: identity, count: people.count, request: viewing == nil ? model.speakerReviewFocusRequest : navigation.pick,
             asked: people.roster.firstIndex { model.asksIfMe($0.label, of: item) }.map {
               .init(label: people.roster[$0].label, row: $0)
             },
-            lines: item.hasAudio && !model.isTranscriptBatchSelecting
-              ? SpeakerPlaybackLines(lines: people.lines[entry.label] ?? [], permissions: people.permissions) : nil
+            lines: lines
           ) {
             rows
           } name: {
@@ -349,9 +492,9 @@ extension MeetingLibraryView {
               if entry.isUnnamed, !item.excludedSpeakers.contains(entry.label),
                 LiveVoiceprintReview.shared.isPending(item.paths)
               {
-                Text("声音还没核对完，认出来会自动填上昵称。")
+                Text("正在核对声音")
                   .font(Tokens.V1.Text.meta.font)
-                  .foregroundStyle(Tokens.V1.Color.ink3)
+                  .foregroundStyle(Tokens.V1.Color.quietInk)
                   .fixedSize(horizontal: false, vertical: true)
                   .runtimeAccessibilityIdentifier("transcript.naming.reviewing")
               }
@@ -364,7 +507,7 @@ extension MeetingLibraryView {
           }
         } else {
           GeometryReader { area in
-            SpeakerRosterList(count: people.roster.count, limit: area.size.height, shown: nil, request: nil) { rows }
+            SpeakerRosterList(count: people.count, limit: area.size.height, shown: nil, request: nil) { rows }
           }
         }
         speakerRailFooter(item)
@@ -375,8 +518,107 @@ extension MeetingLibraryView {
     .onDisappear {
       commitSpeakerDraft(shown, of: item)
       model.speakerReviewFocusRequest = nil
+      navigation.leaveLines()
     }
     .runtimeAccessibilityIdentifier("meeting.naming-rail")
+  }
+
+  // MARK: 核对一段
+
+  /// 正文去右栏选中的那段，不出声。「只看」和搜索挡住它才清掉。
+  private func showReviewedLine(_ line: TranscriptSpeechLine, item: MeetingLibraryItem) {
+    guard item.transcriptFingerprint != nil else { return }
+    if TranscriptDocumentView.filtering([.speech(line)], to: model.speakerFilters, matching: transcriptSearchQuery).isEmpty {
+      closeTranscriptSearch()
+      model.speakerFilters = []
+    }
+    model.clearSpeakerHighlight()
+    var request = TranscriptJumpRequest(
+      seconds: TranscriptAnchor(timecode: line.timestamp).seconds ?? 0, lineKey: line.overrideKey)
+    request.requiresExactLine = true
+    request.isReview = true
+    model.transcriptJumpRequest = request
+  }
+
+  /// 和正文同一份菜单、同一条写入路径，多记一笔是从哪段改的。
+  private func reviewMenu(for line: TranscriptSpeechLine, item: MeetingLibraryItem) -> TranscriptLineMenu {
+    var actions = transcriptLineActions(item)
+    let original = actions
+    func edit(_ write: () -> Void) {
+      transcriptRail.navigation.edited = line.overrideKey
+      write()
+      if lineAwaitingName == nil { finishReviewEdit(item) }
+    }
+    actions.onOverride = { line, label in edit { original.onOverride(line, label) } }
+    actions.onChoosePerson = { line, person in edit { original.onChoosePerson(line, person) } }
+    actions.onRequestNewName = { line in edit { original.onRequestNewName(line) } }
+    actions.words = original.words.map { words in
+      TranscriptWordsEditing(
+        isEnabled: words.isEnabled,
+        onAssign: { part, target in edit { words.onAssign(part, target) } },
+        onRequestName: { part in edit { words.onRequestName(part) } },
+        onClearUnusable: { line in edit { words.onClearUnusable(line) } })
+    }
+    return TranscriptLineMenu(
+      line: line, labels: SpeakerLineChoices.choices(for: line, in: model.transcriptRows(for: item)),
+      isUnusable: model.artifactCache[item.id]?.transcript.unusableSpanLines.contains(line.overrideKey) == true,
+      excludedRanges: item.excludedRanges, excludedSpeakers: Set(item.excludedSpeakers), actions: actions)
+  }
+
+  /// 还在等人填名字，或者回答「只改发言人」那一问。
+  private var lineAwaitingName: String? {
+    model.pendingSpeakerOverride?.line.overrideKey ?? model.speakerWordsConfirmation?.edit.words.line.overrideKey
+  }
+
+  /// 右栏改完一段：焦点回列表，正文留在这段，让人看到改成了谁。
+  private func finishReviewEdit(_ item: MeetingLibraryItem) {
+    let navigation = transcriptRail.navigation
+    navigation.focusList += 1
+    guard model.speakerNameError == nil, let key = navigation.edited else { return }
+    navigation.edited = nil
+    navigation.moved = key
+    for case .speech(let line) in model.transcriptRows(for: item) where line.overrideKey == key {
+      navigation.listening.followEdit(to: key)
+      return showReviewedLine(line, item: item)
+    }
+  }
+
+  /// 没存上的原因写在右栏那段下面。右栏没开着就还在老地方写。
+  func showsReviewError(_ item: MeetingLibraryItem) -> Bool {
+    let navigation = transcriptRail.navigation
+    return model.speakerNameError != nil && model.pendingSpeakerOverride == nil && navigation.edited != nil
+      && navigation.edited == navigation.listening.selected && showsSpeakerRail(item)
+  }
+
+  private func canEnroll(_ entry: MeetingLibraryModel.SpeakerRosterEntry, item: MeetingLibraryItem) -> Bool {
+    showsAcquaintance(entry, item: item) && item.hasAudio && entry.label != "其他人"
+  }
+
+  private func beginEnrollment(_ entry: MeetingLibraryModel.SpeakerRosterEntry,
+    item: MeetingLibraryItem, navigation: SpeakerNavigation, revision: Int
+  ) {
+    guard model.isCurrentTranscriptUIContext(for: item, revision: revision),
+      transcriptRail.navigation === navigation, navigation.viewing == nil,
+      (navigation.pickedLabel ?? model.speakerReviewLabel ?? transcriptRail.defaultLabel) == entry.label,
+      canEnroll(entry, item: item) else { return }
+    commitSpeakerDraft(entry.label, of: item)
+    guard model.speakerReviewDrafts[entry.label] == nil else { return }
+    model.beginSpeakerReview(entry.label, of: item, editingOnly: true)
+    navigation.peopleOpen = false
+    navigation.leaveLines()
+    navigation.registration = true
+    transcriptRail.showsDetails = true
+  }
+
+  func closeSpeakerDetails(_ item: MeetingLibraryItem) {
+    if transcriptRail.navigation.registration {
+      transcriptRail.navigation.focusRegistration = true
+      transcriptRail.navigation.leaveLines()
+    }
+    commitSpeakerDraft(transcriptRail.navigation.pickedLabel ?? model.speakerReviewLabel ?? transcriptRail.defaultLabel, of: item)
+    transcriptRail.navigation.registration = false
+    transcriptRail.showsDetails = false
+    model.speakerReviewFocusRequest = nil
   }
 
   /// 存不上时草稿留着，回到这个人还在。
@@ -388,6 +630,10 @@ extension MeetingLibraryView {
   }
 
   private func selectSpeaker(_ label: String, of item: MeetingLibraryItem) {
+    if transcriptRail.navigation.viewing != nil || model.speakerReviewLabel != label {
+      transcriptRail.navigation = SpeakerNavigation()
+    }
+    transcriptRail.navigation.peopleOpen = false
     closeTranscriptSearch()
     model.beginSpeakerReview(label, of: item)
   }
@@ -404,22 +650,26 @@ extension MeetingLibraryView {
     let name = isRecognized ? "自动识别为" + entry.name : entry.name
     return HStack(spacing: Tokens.V1.Space.xs) {
       Button {
-        selectSpeaker(entry.label, of: item)
+        guard model.isCurrentTranscriptUIContext(for: item, revision: contextRevision) else { return }
+        model.cancelTranscriptBatch()
+        if !selected, model.speakerNameError == MeetingLibraryModel.textAdoptionFailure { model.speakerNameError = nil }
+        transcriptRail.showsDetails = false
+        transcriptRail.navigation = SpeakerNavigation(pickedLabel: entry.label)
       } label: {
         HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
           Text(entry.isUnnamed ? entry.label : name)
-            .foregroundStyle(Tokens.V1.Color.ink)
+            .foregroundStyle(selected ? Tokens.V1.Color.accent : Tokens.V1.Color.ink)
             .truncationMode(.tail)
           Text(asksIfMe ? "是你吗？" : entry.isUnnamed ? "填昵称" : entry.label)
             .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(entry.isUnnamed ? Tokens.V1.Color.warn : Tokens.V1.Color.ink3)
+            .foregroundStyle(entry.isUnnamed ? Tokens.V1.Color.warn : Tokens.V1.Color.quietInk)
             .fixedSize()
             .runtimeAccessibilityIdentifier("transcript.naming.tag.\(entry.label)", probeLabel: asksIfMe ? "asks-if-me" : nil)
           Spacer(minLength: .zero)
           if excluded {
             Text("不进纪要")
               .font(Tokens.V1.Text.meta.font)
-              .foregroundStyle(Tokens.V1.Color.ink3)
+              .foregroundStyle(Tokens.V1.Color.quietInk)
               .fixedSize()
               .runtimeAccessibilityIdentifier("library.speaker-chip.excluded")
           }
@@ -437,16 +687,17 @@ extension MeetingLibraryView {
       }
       .buttonStyle(.plain)
       .font(Tokens.V1.Text.meta.font.monospacedDigit())
-      .foregroundStyle(Tokens.V1.Color.ink3)
+      .foregroundStyle(Tokens.V1.Color.quietInk)
       .fixedSize()
       .pointerStyle(.link)
       .disabled(entry.longestLineSeconds == nil)
-      .help("跳到他说得最长的那一段")
+      .help("跳到最长的一段")
       .runtimeAccessibilityIdentifier("transcript.naming.longest.\(entry.label)")
       .padding(.trailing, Tokens.V1.Space.xs)
     }
     .frame(height: SpeakerRosterMetrics.row)
     .modifier(V1SecondaryPanelRowSurface(selected: selected))
+    .overlay(alignment: .leading) { SpeakerReviewEdge(selected: selected) }
     .contextMenu {
       Button("只看「\(entry.isUnnamed ? entry.label : entry.name)」的发言") {
         showOnlySpeaker(entry.label, of: item)
@@ -469,13 +720,13 @@ extension MeetingLibraryView {
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Text("当前核对：\(entry.label)")
           .font(Tokens.V1.Text.strong.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
+          .foregroundStyle(Tokens.V1.Color.readInk)
           .runtimeAccessibilityIdentifier("transcript.naming.current")
         // 旧会议没有来源统计，不写。
         if let hint = SpeakerChannelHint.presentation(for: item.channelStats?[entry.label]) {
           Text(hint.text)
             .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
+            .foregroundStyle(Tokens.V1.Color.quietInk)
             .layoutPriority(1)
             .help(hint.help)
             .runtimeAccessibilityIdentifier(hint.probeIdentifier)
@@ -563,7 +814,7 @@ extension MeetingLibraryView {
     let contextRevision = model.transcriptContextRevision
     let suggestions = model.namingSuggestionRows(for: item).filter { row in
       switch row {
-      case .prefill(let suggestion): return suggestion.label == entry.label
+      case .prefill(let suggestion), .corrected(let suggestion): return suggestion.label == entry.label
       case .conflict(let label, _): return label == entry.label
       }
     }
@@ -600,6 +851,9 @@ extension MeetingLibraryView {
             return nil
           }),
         draftPending: model.speakerReviewDrafts[entry.label] != nil,
+        openEnrollment: { [navigation = transcriptRail.navigation] in
+          beginEnrollment(entry, item: item, navigation: navigation, revision: contextRevision)
+        },
         adoptReference: { id, generation, store, context, uncontexted in
           guard model.isCurrentTranscriptUIContext(for: item, revision: contextRevision)
           else { return false }
@@ -653,13 +907,13 @@ extension MeetingLibraryView {
   }
 
   private func showOnlySpeaker(_ label: String, of item: MeetingLibraryItem) {
-    if model.speakerReviewLabel != label { selectSpeaker(label, of: item) }
+    if transcriptRail.navigation.viewing != nil || model.speakerReviewLabel != label { selectSpeaker(label, of: item) }
     model.showOnlyReviewedSpeaker(of: item)
   }
 
   private func showSpeakerContext(_ label: String, of item: MeetingLibraryItem) {
     closeTranscriptSearch()
-    // 选中就会进全文跟读；已经选中的回到原来那句。
+    // 只有显式跟读才移动正文。
     if model.speakerReviewLabel == label {
       model.showSpeakerReviewContext(of: item)
     } else {
@@ -673,52 +927,44 @@ extension MeetingLibraryView {
     let excluded = item.excludedSpeakers.contains(entry.label)
     let contextRevision = model.transcriptContextRevision
     let name = entry.name.isEmpty ? entry.label : entry.name
-    let shared = transcriptPeople(item).roster.filter {
-      ($0.name.isEmpty ? $0.label : $0.name) == name
-    }.count
-    return VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+    let status = speakerReadingStatus(name, item: item)
+    let reading = HStack(spacing: Tokens.V1.Space.xs) {
+      Button("只看此人") { showOnlySpeaker(entry.label, of: item) }
+        .runtimeAccessibilityIdentifier("transcript.naming.only")
+      Button("跟读") { showSpeakerContext(entry.label, of: item) }
+        .runtimeAccessibilityIdentifier("transcript.naming.context")
+    }
+    .buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm))
+    .fixedSize()
+    let participation = Button(excluded ? "恢复这一组的纪要参与" : "这一组不进纪要") {
+      guard model.isCurrentTranscriptUIContext(for: item, revision: contextRevision)
+      else { return }
+      model.setSpeakerExcluded(entry.label, excluded: !excluded, of: item)
+    }
+    .buttonStyle(.v1Outline.height(Tokens.V1.Size.controlSm))
+    .disabled(!model.canEditTranscript(for: item))
+    .fixedSize()
+    .runtimeAccessibilityIdentifier("transcript.naming.exclude")
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      if let status {
+        reading
+        Text(status)
+        participation
+      } else {
         HStack(spacing: Tokens.V1.Space.xs) {
-          Button("只看此人") { showOnlySpeaker(entry.label, of: item) }
-            .buttonStyle(.v1Outline)
-            .runtimeAccessibilityIdentifier("transcript.naming.only")
-          Button("看上下文") { showSpeakerContext(entry.label, of: item) }
-            .buttonStyle(.v1Outline)
-            .runtimeAccessibilityIdentifier("transcript.naming.context")
+          reading
+          Spacer(minLength: .zero)
+          participation
         }
-        if let status = speakerReadingStatus(name, item: item) {
-          Text(status)
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-        }
-      }
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        if shared > 1 {
-          Text("阅读包含 \(shared) 个同名分组；以下操作只针对 \(entry.label)。")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.bottom, Tokens.V1.Space.s2xs)
-        }
-        Button(excluded ? "恢复这一组的纪要参与" : "这一组不进纪要") {
-          guard model.isCurrentTranscriptUIContext(for: item, revision: contextRevision)
-          else { return }
-          model.setSpeakerExcluded(entry.label, excluded: !excluded, of: item)
-        }
-        .buttonStyle(.v1Outline)
-        .disabled(!model.canEditTranscript(for: item))
-        .runtimeAccessibilityIdentifier("transcript.naming.exclude")
-        Text("原来标为「\(entry.label)」的 \(entry.segmentCount) 段都不进纪要，包括后来改给别人的。原文保留。")
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .fixedSize(horizontal: false, vertical: true)
       }
     }
+    .readingText(Tokens.V1.Text.meta)
+    .foregroundStyle(Tokens.V1.Color.quietInk)
   }
 
   /// 只在要解释为什么没有上一处、下一处时写。
   private func speakerReadingStatus(_ name: String, item: MeetingLibraryItem) -> String? {
-    if model.speakerFilters == [name] { return "只看中；点“看上下文”逐处核对" }
+    if model.speakerFilters == [name] { return "点“跟读”逐处核对" }
     return model.displaySpeakers(for: item).contains(name) ? nil : "暂无可跟读发言"
   }
 
@@ -726,10 +972,13 @@ extension MeetingLibraryView {
 
   @ViewBuilder
   private func speakerRailFooter(_ item: MeetingLibraryItem) -> some View {
-    let namingError = model.namingError(for: item)
+    // 从核对栏改的写在那一段下面，这里不重复。
+    let namingError = showsReviewError(item) ? nil : model.namingError(for: item)
     let error = namingError == MeetingLibraryModel.staleSpeakerNotice ? nil : namingError
     if error != nil || item.hasFormalMinutes {
-      Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+      Rectangle().fill(Tokens.V1.Color.matrix).frame(height: Tokens.V1.Size.controlRuleWidth)
+        .padding(.horizontal, Tokens.V1.Space.md)
+        .allowsHitTesting(false)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
         if let error {
           Text(error)
@@ -738,8 +987,8 @@ extension MeetingLibraryView {
             .runtimeAccessibilityIdentifier("transcript.naming.error")
         }
         if item.hasFormalMinutes {
-          Text("如果改了名字或纪要取材，已有纪要不会自动更新。")
-            .foregroundStyle(Tokens.V1.Color.ink3)
+          Text("纪要不会自动更新")
+            .foregroundStyle(Tokens.V1.Color.quietInk)
             .fixedSize(horizontal: false, vertical: true)
           Button("重新生成纪要…") { model.requestMinutes(for: item) }
             .buttonStyle(.v1Outline)
@@ -747,7 +996,7 @@ extension MeetingLibraryView {
             .runtimeAccessibilityIdentifier("transcript.naming.regenerate")
         }
       }
-      .font(Tokens.V1.Text.meta.font)
+      .readingText(Tokens.V1.Text.meta)
       .padding(.horizontal, Tokens.V1.Space.md)
       .padding(.vertical, Tokens.V1.Space.sm)
     }
@@ -755,7 +1004,7 @@ extension MeetingLibraryView {
 }
 
 private enum SpeakerRosterMetrics {
-  static let row = Tokens.V1.Size.control + Tokens.V1.Space.xs
+  static let row = Tokens.V1.Size.chipsRowHeight
   static let pad = Tokens.V1.Space.xs
   static let more = Tokens.V1.Size.controlSm
 
@@ -851,7 +1100,7 @@ private struct SpeakerReviewLayout<Rows: View, Name: View, Controls: View>: View
   /// 用户点了人才有；默认选中没有。
   let request: UUID?
   let asked: AskedRow?
-  let lines: SpeakerPlaybackLines?
+  let lines: SpeakerPlaybackLines
   @ViewBuilder let rows: () -> Rows
   @ViewBuilder let name: () -> Name
   @ViewBuilder let controls: () -> Controls
@@ -876,11 +1125,13 @@ private struct SpeakerReviewLayout<Rows: View, Name: View, Controls: View>: View
 
   var body: some View {
     GeometryReader { area in
-      let limit = (area.size.height + Tokens.V1.Size.barHeight) * Self.rosterShare
+      let maxRoster = (area.size.height + Tokens.V1.Size.barHeight) * Self.rosterShare
+      // 给逐句列表留位。名单高度不随异步到达的核对提示变化，避免挪动昵称框。
+      let limit = min(maxRoster, SpeakerRosterMetrics.pad + 4 * SpeakerRosterMetrics.row + SpeakerRosterMetrics.more)
       let rest = area.size.height - SpeakerRosterMetrics.height(count, limit: limit) - nameHeight
       let isShort = rest < Self.minReviewHeight
       let room = isShort ? area.size.height - nameHeight : rest
-      let splits = !isShort && lines != nil && rest - controlsHeight >= Self.minLinesHeight
+      let splits = !isShort && rest - controlsHeight >= Self.minLinesHeight
       VStack(alignment: .leading, spacing: .zero) {
         if !isShort {
           SpeakerRosterList(count: count, limit: limit, shown: shown, request: request, asked: asked, rows: rows)
@@ -902,7 +1153,7 @@ private struct SpeakerReviewLayout<Rows: View, Name: View, Controls: View>: View
               }
               controls().id(person)
                 .onGeometryChange(for: CGFloat.self, of: \.size.height) { controlsHeight = $0 }
-              if !splits { list(proxy) }
+              if !splits { lines.scrolling(proxy) }
             }
           }
           .scrollBounceBehavior(.basedOnSize)
@@ -913,7 +1164,8 @@ private struct SpeakerReviewLayout<Rows: View, Name: View, Controls: View>: View
         .overlay(alignment: .bottom) { if isShort { rosterMore(room) } }
         if splits {
           ScrollViewReader { proxy in
-            ScrollView { list(proxy) }.scrollBounceBehavior(.basedOnSize)
+            ScrollView { lines.scrolling(proxy) }
+              .scrollBounceBehavior(.basedOnSize)
           }
           .id(person)
         }
@@ -955,15 +1207,6 @@ private struct SpeakerReviewLayout<Rows: View, Name: View, Controls: View>: View
       }
       .frame(height: room - visible, alignment: .top)
       .background(Tokens.V1.Color.panel)
-    }
-  }
-
-  @ViewBuilder
-  private func list(_ proxy: ScrollViewProxy) -> some View {
-    if let lines {
-      SpeakerPlaybackLines(lines: lines.lines, permissions: lines.permissions) {
-        proxy.scrollTo($0, anchor: .center)
-      }
     }
   }
 }

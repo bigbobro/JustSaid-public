@@ -1,19 +1,7 @@
 import Foundation
 import JustSaidCore
 
-/// 会中系统提示的**唯一判定处**。
-///
-/// 为什么需要它:README 第 78 行要求仲裁——闲聊中与麦克风已暂停永远显示、不折叠,
-/// 其余按警示 → 信息 → 中性只露第一条,其他收进「还有 N 条提示」。
-/// 但今天 `MainWorkspaceView+Banners.swift` 的九个横幅各自在组件内部判显隐
-/// (红线 6「显隐判断收在组件内部,调用点不加门」),**调用点根本不知道哪几条在场**,
-/// 无从仲裁。要仲裁就得先把「哪些提示成立」变成一份数据。
-///
-/// 这对红线 6 是加强不是违反:今天显隐逻辑散在九个组件里,集中之后**仍然只有一个地方
-/// 决定显隐**,而且可以脱离视图树单测——这正是红线 6 想要的「不在调用点重复判断」。
-///
-/// **本文件只做判定,不做渲染。** 条件逐条对照原组件搬来,不重写:漏一条就是
-/// 「本该出现的提示不出现」,在录音路径上这比多显示一条严重得多。
+/// 提示的显隐和等级统一判定。会中首行和其他页面按各自位置分配可见项。
 public enum LiveNoticeLevel: Int, Comparable, Sendable {
   /// 整宽压在顶栏之下、舞台之上。全 app 只有两条:录音失败(同时弹一次系统提示),
   /// 录音中两路都没存上(不弹)。
@@ -32,19 +20,21 @@ public enum LiveNoticeLevel: Int, Comparable, Sendable {
 public struct LiveNotice: Identifiable, Equatable, Sendable {
   public let id: String
   public let level: LiveNoticeLevel
-  /// 永不折叠。闲聊中与麦克风已暂停两条——忘封口会真丢内容,暂停是隐私工具;
+  /// 首行以外的提示条不折叠。闲聊中与麦克风已暂停两条——忘封口会真丢内容,暂停是隐私工具;
   /// 外加会后处理进行中,理由见 `notices(for:)` 里那一条的注释。
   public let isPinned: Bool
-  /// 同一级内部的先后。**Swift 的 `sorted` 不保证稳定**,不给显式次序的话
-  /// 同级几条的上下顺序会飘,而「哪条露在外面」正是仲裁的全部意义。
-  /// 排序依据:会丢多少东西。
+  /// 同级按风险排序。Swift 的稳定排序让相同级别、相同次序的提示保留登记顺序。
   public let rank: Int
+  let leg: CaptureLeg?
 
-  public init(id: String, level: LiveNoticeLevel, isPinned: Bool = false, rank: Int) {
+  public init(
+    id: String, level: LiveNoticeLevel, isPinned: Bool = false, rank: Int, leg: CaptureLeg? = nil
+  ) {
     self.id = id
     self.level = level
     self.isPinned = isPinned
     self.rank = rank
+    self.leg = leg
   }
 }
 
@@ -59,7 +49,7 @@ public struct LiveNoticeInputs: Equatable, Sendable {
   /// 本场录音从某处起没存上(`RecordingSession.saveFailure`)。
   public var saveFailure: RecordingSaveFailure?
   public var microphoneRouteNotice: String?
-  public var hasLegHealthNotice: Bool
+  public var legHealth: [CaptureLeg: CaptureLegHealth]
   public var openChatRangeStart: TimeInterval?
   public var isMicrophonePaused: Bool
   public var exclusionError: String?
@@ -85,7 +75,7 @@ public struct LiveNoticeInputs: Equatable, Sendable {
     hasIssue: Bool = false,
     saveFailure: RecordingSaveFailure? = nil,
     microphoneRouteNotice: String? = nil,
-    hasLegHealthNotice: Bool = false,
+    legHealth: [CaptureLeg: CaptureLegHealth] = [:],
     openChatRangeStart: TimeInterval? = nil,
     isMicrophonePaused: Bool = false,
     exclusionError: String? = nil,
@@ -104,7 +94,7 @@ public struct LiveNoticeInputs: Equatable, Sendable {
     self.hasIssue = hasIssue
     self.saveFailure = saveFailure
     self.microphoneRouteNotice = microphoneRouteNotice
-    self.hasLegHealthNotice = hasLegHealthNotice
+    self.legHealth = legHealth
     self.openChatRangeStart = openChatRangeStart
     self.isMicrophonePaused = isMicrophonePaused
     self.exclusionError = exclusionError
@@ -127,12 +117,17 @@ public enum LiveNoticeRegistry {
     "post-meeting", "language-mismatch", "low-recognition",
     "system-scope-fallback", "system-scope-silent", "system-scope-idle", "system-scope-failed",
     "pro-standard-needs-repair", "pro-fell-back", "sleep-paused", "recording-paused",
+    "summary-degraded", "leg-health-microphone", "leg-health-systemAudio",
   ]
 
   /// 当前成立的提示,已按「打断 → 警示 → 信息 → 中性」排好序。
   ///
   /// 每一条后面注明它搬自哪里。**改这里之前先回去看原处**——条件是逐字搬的。
   public static func notices(for inputs: LiveNoticeInputs) -> [LiveNotice] {
+    notices(for: inputs, separateLegs: false)
+  }
+
+  private static func notices(for inputs: LiveNoticeInputs, separateLegs: Bool) -> [LiveNotice] {
     var result: [LiveNotice] = []
 
     // 录音没存上(recording-disk-safety):录音结束前一直在,永不折叠。两路都坏是打断级,
@@ -165,8 +160,21 @@ public enum LiveNoticeRegistry {
     if inputs.microphoneRouteNotice != nil {
       result.append(.init(id: "microphone-route", level: .warn, rank: 4))
     }
-    // legHealthBanner(同上 99):录制中 + 有 startedAt + notices 非空。
-    if inputs.isRecording, inputs.hasLegHealthNotice {
+    // 其他页面一条横幅画全两路。首行每路各占一项，先登记麦克风，同级时排在前面。
+    let legs = inputs.isRecording ? CaptureLeg.allCases.filter {
+      (inputs.legHealth[$0] ?? .healthy) != .healthy
+    } : []
+    if separateLegs {
+      for leg in legs {
+        let id = "leg-health-\(leg.rawValue)"
+        switch inputs.legHealth[leg] {
+        case .givenUp: result.append(.init(id: id, level: .warn, rank: 1, leg: leg))
+        case .stalled: result.append(.init(id: id, level: .warn, rank: 2, leg: leg))
+        case .recovered: result.append(.init(id: id, level: .info, rank: 1, leg: leg))
+        case .healthy, nil: break
+        }
+      }
+    } else if !legs.isEmpty {
       result.append(.init(id: "leg-health", level: .warn, rank: 1))
     }
     // ChatExclusionBanner(ExclusionSupport.swift:94):有未封口区间。
@@ -236,7 +244,9 @@ public enum LiveNoticeRegistry {
         result.append(.init(id: "system-scope-idle", level: .info, rank: 1))
       case .rebuildFailed:
         // 改录全局也失败：系统声音可能没在录，比「建议改录」更要紧，排在同级前面。
-        result.append(.init(id: "system-scope-failed", level: .warn, rank: 1))
+        if !legs.contains(.systemAudio) {
+          result.append(.init(id: "system-scope-failed", level: .warn, rank: 1))
+        }
       }
     }
 
@@ -245,7 +255,29 @@ public enum LiveNoticeRegistry {
     }
   }
 
-  /// 仲裁结果:永不折叠的全画,其余只露第一条,剩下的报个数(README 第 78 行)。
+  /// 录音组已经显示主动暂停，打断条仍在首行下面。单停麦克风时轨上的电平只变色，
+  /// 必须优先显示文字或带完整说明的静音图标。其他提示保留原来的级别和次序。
+  static func toolbar(for inputs: LiveNoticeInputs, summary: SummaryEngineStatus) -> [LiveNotice] {
+    var items = notices(for: inputs, separateLegs: true).filter { $0.level != .interrupt && $0.id != "recording-paused" }
+    if case .unavailable = summary {
+      let index = items.firstIndex { $0.level > .warn } ?? items.endIndex
+      items.insert(.init(id: "summary-degraded", level: .warn, rank: 7), at: index)
+    }
+    // 暂停时，转写标题行没有「结束闲聊」，单停麦克风的提示也已收起。
+    let priority: String
+    if inputs.isAfterMeeting {
+      priority = "post-meeting"
+    } else {
+      priority = inputs.isRecordingPaused || inputs.sleepPausedAt != nil ? "chat-open" : "microphone-paused"
+    }
+    if let index = items.firstIndex(where: { $0.id == priority }), index > 0 {
+      let notice = items.remove(at: index)
+      items.insert(notice, at: 0)
+    }
+    return items
+  }
+
+  /// 其他页面的仲裁结果:永不折叠的全画,其余只露第一条,剩下的报个数(README 第 78 行)。
   ///
   /// 打断级不参与折叠——它有自己的位置(顶栏之下、舞台之上),也从不与别的并列。
   public static func arbitrate(

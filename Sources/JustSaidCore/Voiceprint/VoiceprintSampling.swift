@@ -59,6 +59,16 @@ struct VoiceprintSampling {
     return (clips, group.count)
   }
 
+  /// 选择页只排序，不替用户选择。沿用同一组的质检、代表性和总长门。
+  func recommendations() throws -> [Clip] {
+    _ = try choose()
+    let center = try VoiceprintFusion.fuse(meetings: [group.map(\.vector)])
+    let scores = try group.map { (clip: $0, score: try VoiceprintFusion.cosine($0.vector, center)) }
+    return scores.sorted {
+      $0.score == $1.score ? $0.clip.range.lowerBound < $1.clip.range.lowerBound : $0.score > $1.score
+    }.map(\.clip)
+  }
+
   /// 排出先听哪段：每次跨过约六成，听到第几段停下都散在整场里。
   static func spread<T>(_ items: [T]) -> [T] {
     func divisor(_ a: Int, _ b: Int) -> Int { b == 0 ? a : divisor(b, a % b) }

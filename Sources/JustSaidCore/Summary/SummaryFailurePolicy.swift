@@ -34,6 +34,10 @@ enum SummaryFailurePolicy {
     if error is OutboundNameGuardError {
       return .outboundBlocked
     }
+    // 会议文件夹被换走或移走,和写不进去是同一件事,界面沿用写盘失败。
+    if error is NotesIdentityError {
+      return .persistence
+    }
     if let liveError = error as? LiveSummaryFeedError {
       switch liveError {
       case .requestTimedOut: return .timeout

@@ -26,7 +26,7 @@ public struct GeneralSettingsPane: View {
 
   public var body: some View {
     SettingsPage {
-      VStack(alignment: .leading, spacing: Tokens.V1.Space.xl) {
+      VStack(alignment: .leading, spacing: 0) {
         AppearanceSettingsCard()
         GlobalHotkeySettingsCard()
         if let displayTimeZone {
@@ -42,9 +42,7 @@ public struct GeneralSettingsPane: View {
         if let appUpdates {
           AppUpdateSettingsCard(model: appUpdates)
         } else {
-          SettingsFormGroup(
-            "应用更新", hint: "从公开正式版获取新版本。"
-          ) {
+          SettingsFormGroup("应用更新") {
             SettingsFormRow("状态", isFirst: true) {
               Text("本地构建，应用内更新未启用")
                 .font(Tokens.V1.Text.meta.font)
@@ -76,7 +74,7 @@ private struct AppearanceSettingsCard: View {
 
   var body: some View {
     SettingsFormGroup("外观") {
-      SettingsFormRow("界面", labelDetail: "跟随系统，或为 JustSaid 单独选择。", isFirst: true) {
+      SettingsFormRow("界面", isFirst: true) {
         V1SegmentedPicker(
           "外观", selection: $appearanceRawValue,
           options: AppAppearance.allCases.map { .init($0.rawValue, $0.displayName) }
@@ -85,7 +83,7 @@ private struct AppearanceSettingsCard: View {
         .runtimeAccessibilityIdentifier("settings.appearance.picker")
       }
       // 会议正文跟随阅读字号，首页与界面控件使用固定字阶。
-      SettingsFormRow("字号", labelDetail: "调整会中和会后的正文大小。") {
+      SettingsFormRow("字号") {
         V1SegmentedPicker(
           "字号", selection: $textScaleRawValue,
           options: TextScale.allCases.map { .init($0.rawValue, $0.displayName) }
@@ -104,9 +102,7 @@ private struct MeetingDetectionSettingsCard: View {
   @ObservedObject var preferences: MeetingDetectionPreferencesStore
 
   var body: some View {
-    SettingsFormGroup(
-      "会议检测提醒", hint: "别的 App 开始通话时提醒你开始记录，通话结束时提醒你结束。检测只在这台 Mac 上进行。"
-    ) {
+    SettingsFormGroup("会议检测提醒") {
       SettingsFormRow("检测通话", isFirst: true) {
         Toggle(
           "检测通话",
@@ -162,7 +158,7 @@ private struct MicrophoneAECSettingsCard: View {
         Toggle("回声消除", isOn: $aecEnabled)
           .toggleStyle(.v1Switch)
           .labelsHidden()
-          .help("开了它，别的会议软件里对方可能听不到你")
+          .help("对方可能听不到你")
           .runtimeAccessibilityIdentifier("settings.microphone-aec")
       }
 
@@ -268,7 +264,7 @@ struct AudioRetentionSettingsCard: View {
     let current = AudioRetentionPolicy(rawValue: policyRaw) ?? .never
     let busy = selection.busy
     SettingsFormGroup(
-      "音频保留期", hint: "到期删除已有完整转写会议的录音，转写和纪要留下。"
+      "音频保留期", hint: "到期删除录音"
     ) {
       SettingsFormRow("保留录音", isFirst: true) {
         V1Dropdown(value: current.displayName, identifier: "settings.audio-retention.picker") {
@@ -295,9 +291,7 @@ private struct GlobalHotkeySettingsCard: View {
   @ObservedObject private var manager = GlobalHotkeyManager.shared
 
   var body: some View {
-    SettingsFormGroup(
-      "全局热键", hint: "录制中，在其他应用前台也能用。"
-    ) {
+    SettingsFormGroup("全局热键") {
       ForEach(Array(GlobalHotkeyAction.allCases.enumerated()), id: \.element) { index, action in
         GlobalHotkeyRow(action: action, manager: manager, isFirst: index == 0)
       }
@@ -383,22 +377,21 @@ private struct DiagnosticsExportCard: View {
   @StateObject private var diagnostics = RecoveryDiagnosticsModel()
 
   var body: some View {
-    SettingsFormGroup("诊断", hint: "导出诊断包，帮助定位问题。") {
+    SettingsFormGroup("诊断") {
       // 必须包在标准行里:裸按钮直接进组卡会贴着卡片左沿,读成「按钮粘在一根空长条上」。
-      SettingsFormRow("诊断包", labelDetail: "不含会议内容与密钥。", isFirst: true) {
+      SettingsFormRow("诊断包", labelDetail: "不含会议内容", isFirst: true) {
         Button(diagnostics.isExporting ? "正在收集诊断资料" : "导出…") {
           let services = LLMRecoveryServices(settings: settingsStore, navigate: { _ in })
           diagnostics.chooseDestination(paths: nil, settings: services.safeSettings, advice: nil)
         }
         .buttonStyle(.v1Outline)
         .disabled(diagnostics.isExporting)
-        .help("包内只有哨兵日志、构建标识、设置快照（不读取密钥，地址与标识只留指纹）和本机系统信息。")
         .runtimeAccessibilityIdentifier("settings.diagnostics-export")
       }
       // 导出的结果写在行下整行，路径再长也不把按钮推走。
       if let result = diagnostics.result {
         SettingsFormNote(
-          (["已导出到 \(result.url.path)。请将此诊断包发送给 JustSaid 开发者。"] + result.notes)
+          (["已导出"] + result.notes)
             .joined(separator: "\n")
         ) {
           Button("在 Finder 中显示") { diagnostics.reveal() }.buttonStyle(.v1Outline)

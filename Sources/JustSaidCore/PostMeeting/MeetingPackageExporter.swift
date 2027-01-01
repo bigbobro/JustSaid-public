@@ -17,7 +17,7 @@ public enum MeetingPackageExportError: LocalizedError {
   }
 }
 
-/// 导出严格限定为五份可交付文档。录音与内部 sidecar 不会被悄悄带出产品。
+/// 导出严格限定为五份可交付文档和补充记录所引用的原图。录音与内部 sidecar 不会被悄悄带出产品。
 public struct MeetingPackageExporter {
   private let fileManager: FileManager
 
@@ -38,6 +38,7 @@ public struct MeetingPackageExporter {
     hasStructuredMinutes: Bool,
     to destinationDirectory: URL,
     expectedTranscriptFingerprint: String? = nil,
+    expectedMeetingID: UUID? = nil, expectsImages: Bool? = nil,
     minutesFreshness: MinutesFreshnessSnapshot? = nil
   ) throws -> URL {
     var isDirectory: ObjCBool = false
@@ -59,10 +60,11 @@ public struct MeetingPackageExporter {
     {
       throw MeetingStoreError.transcriptChanged
     }
-    guard let activeMinutes = Self.activeChineseMinutes(at: paths, fileManager: fileManager)?.data else {
+    guard let minutesFile = Self.activeChineseMinutes(at: paths, fileManager: fileManager) else {
       throw MeetingPackageExportError.missingMinutes
     }
-    let notes: Data
+    let activeMinutes = minutesFile.data
+    var notes: Data
     if fileManager.fileExists(atPath: paths.notes.path) {
       notes = try Data(contentsOf: paths.notes)
     } else {
@@ -87,15 +89,23 @@ public struct MeetingPackageExporter {
       var references: [String: String] = [:]
       var output = transcript
       var named: MeetingTranscriptSnapshot?
+      var freshness = (minutes: minutesFreshness?.exportedChinese, onePager: minutesFreshness?.onePager)
       if let snapshot = try? store.readNamedTranscript(at: paths), let raw = snapshot.transcript {
         guard snapshot.transcriptFingerprint == MinutesFingerprint.hex(of: transcript) else {
           throw MeetingStoreError.transcriptChanged
         }
         named = snapshot
-        if minutesFreshness?.exportedChinese.notice == nil { references = snapshot.referenceNames }
+        // 调用方读完页面以后可能又改过人，换不换名字、写不写提示都看这一次读到的。
+        let input = store.minutesInput(of: minutesFile, transcript: snapshot, at: paths)
+        if minutesFreshness != nil {
+          freshness = (input.freshness, store.minutesInput(for: .onePager, transcript: snapshot, at: paths).freshness)
+        }
+        if input.freshness.notice == nil {
+          references = snapshot.speakerNames(attribution: input.speakers?.recorded)
+        }
         output = Data(TranscriptSpeakerNaming.applyingNames(
           snapshot.metadata.speakerNames ?? [:], overrides: snapshot.metadata.speakerOverrides ?? [:],
-          to: raw).utf8)
+          attributions: snapshot.speakerAttributions, to: raw).utf8)
       }
       try output.write(
         to: stagingDirectory.appendingPathComponent("transcript.md"),
@@ -108,7 +118,7 @@ public struct MeetingPackageExporter {
           ?? MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: [:])
         exportedMinutes = Data(rendered.utf8)
       }
-      if let notice = minutesFreshness?.exportedChinese.notice {
+      if let notice = freshness.minutes?.notice {
         exportedMinutes = Data("> \(notice)\n\n".utf8) + exportedMinutes
       }
       try exportedMinutes.write(
@@ -123,7 +133,7 @@ public struct MeetingPackageExporter {
         participants: participants,
         transcriptionStatus: transcriptionStatus,
         shortCoveredSeconds: CompletenessReport.load(from: paths)?.shortCoveredSeconds,
-        freshnessNotice: minutesFreshness?.onePager.notice,
+        freshnessNotice: freshness.onePager?.notice,
         document: document
       )
       try Data(MeetingTranscriptSnapshot.renderSpeakerReferences(onePager, names: [:]).utf8).write(
@@ -139,11 +149,32 @@ public struct MeetingPackageExporter {
         to: stagingDirectory.appendingPathComponent("actions.md"),
         options: .withoutOverwriting
       )
+      if let expectedMeetingID, named?.metadata.id != expectedMeetingID { throw NoteChanged() }
+      var exportedImages: [NoteImage] = []
+      if let id = named?.metadata.id {
+        exportedImages = try store.imagesForExport(at: paths, meetingID: id)
+        if let expectsImages, expectsImages != !exportedImages.isEmpty { throw NoteChanged() }
+        let folder = stagingDirectory.appendingPathComponent("images")
+        if !exportedImages.isEmpty { try fileManager.createDirectory(at: folder, withIntermediateDirectories: false) }
+        for (index, image) in exportedImages.enumerated() {
+          let original = try store.noteImage(image, at: paths).original
+          let name = "screenshot-\(index + 1).\(image.format.rawValue)"
+          try original.write(to: folder.appendingPathComponent(name), options: .withoutOverwriting)
+          if !notes.isEmpty, notes.last != 10 { notes.append(10) }
+          let line = NotesWriter.line(elapsed: image.elapsed, text: image.caption, suffix: nil)
+          notes.append(contentsOf: (line + "\n  ![截图](images/\(name))\n").utf8)
+        }
+      }
       try notes.write(
         to: stagingDirectory.appendingPathComponent("notes.md"),
         options: .withoutOverwriting
       )
-      try fileManager.moveItem(at: stagingDirectory, to: finalDirectory)
+      try store.synchronized {
+        if let id = named?.metadata.id {
+          guard try store.imagesForExport(at: paths, meetingID: id) == exportedImages else { throw NoteChanged() }
+        }
+        try fileManager.moveItem(at: stagingDirectory, to: finalDirectory)
+      }
       return finalDirectory
     } catch {
       try? fileManager.removeItem(at: stagingDirectory)
@@ -349,9 +380,8 @@ public enum OnePagerMarkdownRenderer {
     if !conclusions.isEmpty || !decisions.isEmpty {
       lines.append(contentsOf: ["", "## 关键结论", ""])
       for conclusion in conclusions {
-        lines.append(
-          "- **\(label(conclusion.kind))** \(anchored(conclusion.content))"
-        )
+        let prefix = conclusion.kind.overviewMeaning.map { "**\($0)** " } ?? ""
+        lines.append("- \(prefix)\(anchored(conclusion.content))")
       }
     }
     if !decisions.isEmpty {
@@ -679,14 +709,6 @@ public enum OnePagerMarkdownRenderer {
     return " ⏱\(anchor.timecode)"
   }
 
-  private static func label(_ kind: MeetingConclusionKind) -> String {
-    switch kind {
-    case .decision: return "拍板"
-    case .consensus: return "共识"
-    case .direction: return "方向"
-    }
-  }
-
   private static func rank(_ kind: MeetingConclusionKind) -> Int {
     switch kind {
     case .decision: return 0
@@ -709,5 +731,16 @@ public enum OnePagerMarkdownRenderer {
     value
       .replacingOccurrences(of: "|", with: "\\|")
       .replacingOccurrences(of: "\n", with: "<br>")
+  }
+}
+
+/// 一页纸和导出的概览共用短句。默认的共识也可能只是核实过的事实。
+extension MeetingConclusionKind {
+  package var overviewMeaning: String? {
+    switch self {
+    case .decision: "已决定"
+    case .direction: "倾向，还没定"
+    case .consensus: nil
+    }
   }
 }

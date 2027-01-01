@@ -6,6 +6,7 @@ import SwiftUI
 struct VoiceprintTrialEnrollmentView: View {
   private enum Phase { case idle, ready, testing, preparing, recording, saving }
 
+  @Environment(\.workspaceTopHeight) private var topHeight
   @ObservedObject var manager: LocalModelAssetManager
   let isRecording: Bool
   private let store: VoiceprintStore
@@ -55,54 +56,28 @@ struct VoiceprintTrialEnrollmentView: View {
   var isEnrolled = false
   var modelReady = true
   var actions: AnyView?
+  /// 名册把登记状态和替换提示放在同一行。单独呈现时，替换提示仍在开麦前可见。
+  var introduction: ((String?) -> AnyView)?
+  var deletionInProgress = false
   /// 正在录或正在登记，告诉外面：这时换人或收起会丢掉这段录音。
   var isReading: Binding<Bool> = .constant(false)
 
+  private var compact: Bool { introduction == nil || topHeight < Tokens.V1.Size.topRegularHeight }
+  private var groupGap: CGFloat { compact ? Tokens.V1.Space.xs : Tokens.V1.Space.md }
+  private var scriptHeight: CGFloat {
+    compact ? Tokens.V1.Size.voiceScriptTightHeight : Tokens.V1.Size.voiceScriptHeight
+  }
+
   var body: some View {
+    let replacement = phase != .idle && replacing ? "成功后替换原来的声音。" : nil
     VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
-      if phase == .idle {
-        if isRecording {
-          Text("会议录音中，不能登记。").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-            .runtimeAccessibilityIdentifier("voiceprint.recording")
-        }
-        HStack(spacing: Tokens.V1.Space.xs) {
-          Button(isEnrolled ? "重新登记" : "登记声音", action: open)
-            .buttonStyle(.v1Outline)
-            .fixedSize()
-            .disabled(isRecording || manager.isBusy || !modelReady)
-            .runtimeAccessibilityIdentifier("voiceprint.open")
-          if let actions { actions }
-        }
-      } else {
-        // 隐私与试用风险在开麦前看得到，不靠悬停；重录时说明会替换。
-        Text((replacing ? "成功后替换原来的声音。" : "") + "只在本机识别，不保存录音，不上传。识别可能出错。")
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
-          .fixedSize(horizontal: false, vertical: true)
-        inputRow
-        if phase == .testing || phase == .recording {
-          MicLevelBar(level: level, width: nil)
-          Text(meterCaption).font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-            .runtimeAccessibilityIdentifier("voiceprint.meter")
-        }
-        if phase != .saving {
-          Text(phase == .testing ? "试音不会登记。" : "计时开始就读这一句，约 4 秒。读完点「完成」。")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
-            .fixedSize(horizontal: false, vertical: true)
-          Text(Self.prompt).font(Tokens.V1.Text.body.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
-            .fixedSize(horizontal: false, vertical: true)
-        }
-        readingActions
+      if let introduction {
+        introduction(replacement)
+      } else if let replacement {
+        Text(replacement).font(Tokens.V1.Text.strong.font).foregroundStyle(Tokens.V1.Color.warn)
       }
-      if let notice {
-        Text(notice).font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink2)
-          .fixedSize(horizontal: false, vertical: true)
-          .runtimeAccessibilityIdentifier("voiceprint.notice")
-      }
+      controls.disabled(deletionInProgress)
+      if let notice { feedback(notice) }
     }
     .onAppear {
       devices.start()
@@ -126,6 +101,62 @@ struct VoiceprintTrialEnrollmentView: View {
     }
   }
 
+  @ViewBuilder private var controls: some View {
+    if phase == .idle {
+      if isRecording {
+        Text("会议录音中，不能登记。").font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.quietInk)
+          .runtimeAccessibilityIdentifier("voiceprint.recording")
+      }
+      HStack(spacing: Tokens.V1.Space.xs) {
+        Button(isEnrolled ? "重新登记" : "登记声音", action: open)
+          .buttonStyle(.v1Outline)
+          .fixedSize()
+          .disabled(isRecording || manager.isBusy || !modelReady)
+          .runtimeAccessibilityIdentifier("voiceprint.open")
+        if let actions { actions }
+      }
+    } else {
+      VStack(alignment: .leading, spacing: groupGap) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+          Text("只在本机识别")
+            .readingText(Tokens.V1.Text.meta)
+            .foregroundStyle(Tokens.V1.Color.quietInk)
+            .fixedSize(horizontal: false, vertical: true)
+          inputRow
+        }
+        if phase == .saving {
+          HStack(spacing: Tokens.V1.Space.xs) {
+            ProgressView().controlSize(.small)
+            Text("正在登记…").font(Tokens.V1.Text.label.font)
+          }
+          .foregroundStyle(Tokens.V1.Color.accent)
+          .frame(maxWidth: .infinity, minHeight: scriptHeight / 2)
+        } else {
+          script
+          readingActions
+        }
+      }
+    }
+  }
+
+  private static let saved = "登记完成。"
+  private static let replaced = "已换成新录的声音。"
+  private static let testEnded = "测试已结束。"
+
+  private func feedback(_ message: String) -> some View {
+    let success = message == Self.saved || message == Self.replaced
+    let neutral = message == Self.testEnded
+    let icon = success ? "checkmark.circle" : neutral ? "info.circle" : "exclamationmark.triangle"
+    let color = success ? Tokens.V1.Color.ok : neutral ? Tokens.V1.Color.quietInk : Tokens.V1.Color.warn
+    return HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+      Image(systemName: icon).accessibilityHidden(true)
+      Text(message).readingText(Tokens.V1.Text.meta).fixedSize(horizontal: false, vertical: true)
+    }
+    .font(Tokens.V1.Text.meta.font)
+    .foregroundStyle(color)
+    .runtimeAccessibilityIdentifier("voiceprint.notice")
+  }
+
   // MARK: - 麦克风
 
   private var inputRow: some View {
@@ -144,29 +175,29 @@ struct VoiceprintTrialEnrollmentView: View {
           Text("✓ \(name ?? "所选麦克风")（未连接）")
         }
       } label: {
-        HStack(spacing: Tokens.V1.Space.xs) {
-          Text("麦克风").foregroundStyle(Tokens.V1.Color.ink2).fixedSize()
+        HStack(spacing: Tokens.V1.Space.s2xs) {
+          Image(systemName: "mic").foregroundStyle(Tokens.V1.Color.quietInk).accessibilityHidden(true)
           Text(choiceLabel).lineLimit(1).truncationMode(.middle)
             .frame(maxWidth: .infinity, alignment: .leading)
-          Image(systemName: "chevron.down").foregroundStyle(Tokens.V1.Color.ink3)
-            .accessibilityHidden(true)
+          Image(systemName: "chevron.down").font(Tokens.V1.Text.micro.font)
+            .foregroundStyle(Tokens.V1.Color.quietInk).accessibilityHidden(true)
         }
-        .font(Tokens.V1.Text.body.font)
+        .font(Tokens.V1.Text.label.font.weight(.regular))
         .foregroundStyle(Tokens.V1.Color.ink)
-        .padding(.horizontal, Tokens.V1.Space.sm)
+        .padding(.horizontal, Tokens.V1.Space.xs)
         .frame(maxWidth: .infinity)
         .frame(height: Tokens.V1.Size.control)
-        .overlay(RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
-          .strokeBorder(Tokens.V1.Color.controlRule, lineWidth: Tokens.V1.Size.controlRuleWidth))
+        .modifier(V1FormSurface())
         .contentShape(Rectangle())
       }
       .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
       .disabled(phase == .preparing || phase == .recording || phase == .saving)
       .accessibilityLabel("麦克风，\(choiceLabel)")
+      .help(choiceLabel)
       .runtimeAccessibilityIdentifier("voiceprint.microphone")
       .layoutPriority(-1)
       Button(phase == .testing ? "停止测试" : "测试麦克风", action: toggleTest)
-        .buttonStyle(.v1Quiet).fixedSize()
+        .buttonStyle(.v1Quiet.tint(Tokens.V1.Color.accent)).fixedSize()
         .disabled(phase != .ready && phase != .testing || resolvedTarget == nil
           || phase == .ready && (isRecording || manager.isBusy))
         .runtimeAccessibilityIdentifier("voiceprint.test")
@@ -232,36 +263,151 @@ struct VoiceprintTrialEnrollmentView: View {
     if !present { abort("麦克风已断开，请重新选择。") }
   }
 
-  // MARK: - 电平
+  // MARK: - 试音与朗读
 
-  private var meterCaption: String {
-    guard seconds > 0 else { return "正在等麦克风…" }
-    if phase == .testing { return "试音中，说几个字，音量条会跳动。" }
-    let text = seconds.formatted(.number.precision(.fractionLength(1)))
-    return seconds < Self.minimumSeconds ? "已录 \(text) 秒，至少 3 秒" : "已录 \(text) 秒"
+  /// 进入录音状态后仍要等第一帧。计时到达之前，不能提示用户开始读。
+  private var readingAloud: Bool { phase == .recording && seconds > 0 }
+  private var awaitingInput: Bool { (phase == .recording || phase == .testing) && seconds == 0 }
+
+  private var script: some View {
+    let shape = RoundedRectangle(cornerRadius: Tokens.V1.Radius.panel)
+    let color = readingAloud ? Tokens.V1.Color.now
+      : phase == .ready ? Tokens.V1.Color.accentSoft : Tokens.V1.Color.fieldTint
+    let inset = phase == .testing ? groupGap : min(groupGap, Tokens.V1.Space.sm)
+    return VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      if phase == .testing {
+        testPreview
+      } else {
+        readingCue
+        promptLines
+        // 预留同一行，等到第一帧时不推移朗读句。计时在上，音量紧跟麦克风。
+        HStack(spacing: Tokens.V1.Space.xs) {
+          microphoneIcon
+            .foregroundStyle(readingAloud ? Tokens.V1.Color.nowLink : Tokens.V1.Color.accent)
+          MicLevelBar(level: level, width: nil, onRail: readingAloud)
+        }
+        .frame(height: Tokens.V1.Size.statusIcon)
+        .opacity(phase == .recording ? 1 : 0)
+      }
+    }
+    .padding(.horizontal, Tokens.V1.Space.sm)
+    .padding(.vertical, inset)
+    .frame(maxWidth: .infinity, minHeight: scriptHeight, alignment: .leading)
+    .background(color, in: shape)
+    .overlay {
+      if readingAloud || phase == .testing || awaitingInput {
+        shape.strokeBorder(readingAloud ? Tokens.V1.Color.nowLink : Tokens.V1.Color.rule,
+          lineWidth: Tokens.V1.Size.controlRuleWidth)
+          .allowsHitTesting(false)
+      }
+    }
   }
 
-  @ViewBuilder private var readingActions: some View {
-    HStack {
+  private var microphoneIcon: some View {
+    Image(systemName: "mic").font(Tokens.V1.Text.label.font).accessibilityHidden(true)
+  }
+
+  private var testPreview: some View {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
+      HStack(spacing: Tokens.V1.Space.xs) {
+        microphoneIcon
+        Text(awaitingInput ? "正在等麦克风…" : "说几个字，看看音量条")
+          .font(Tokens.V1.Text.heading.font)
+        Spacer(minLength: 0)
+        Text(awaitingInput ? "先别读" : "试音中")
+          .font(Tokens.V1.Text.meta.font.weight(.medium))
+          .foregroundStyle(Tokens.V1.Color.quietInk)
+      }
+      .foregroundStyle(Tokens.V1.Color.accent)
+      .runtimeAccessibilityIdentifier("voiceprint.meter")
+      MicLevelBar(level: level, width: nil, height: Tokens.V1.Space.xs)
+      Text("试音不会登记。").font(Tokens.V1.Text.meta.font)
+      Spacer(minLength: Tokens.V1.Space.s2xs)
+      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+        Text("稍后读").font(Tokens.V1.Text.micro.font).fixedSize()
+        Text(Self.prompt).font(Tokens.V1.Text.label.font.weight(.regular)).fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .frame(minHeight: scriptHeight - 2 * groupGap)
+    .foregroundStyle(Tokens.V1.Color.quietInk)
+  }
+
+  private var readingCue: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
+      if readingAloud {
+        Circle().fill(Tokens.V1.Color.handleRec)
+          .frame(width: Tokens.V1.Space.xs, height: Tokens.V1.Space.xs)
+          .accessibilityHidden(true)
+        Text("录音中，请朗读")
+        Spacer(minLength: 0)
+        Text("\(seconds.formatted(.number.precision(.fractionLength(1)))) 秒")
+          .monospacedDigit().fixedSize()
+          .runtimeAccessibilityIdentifier("voiceprint.meter")
+      } else {
+        Image(systemName: "clock").accessibilityHidden(true)
+        if awaitingInput {
+          Text("正在等麦克风…").runtimeAccessibilityIdentifier("voiceprint.meter")
+        } else {
+          Text(phase == .ready ? "点「开始录音」，看到计时就读" : "看到计时再读")
+        }
+        Spacer(minLength: 0)
+        Text(phase == .ready ? "约 4 秒" : "先别读")
+          .font(Tokens.V1.Text.meta.font.monospacedDigit())
+          .foregroundStyle(Tokens.V1.Color.quietInk).fixedSize()
+      }
+    }
+    .font(Tokens.V1.Text.strong.font)
+    .foregroundStyle(readingAloud ? Tokens.V1.Color.nowInk : Tokens.V1.Color.accent)
+    .frame(minHeight: Tokens.V1.Text.strong.lineHeight)
+  }
+
+  private var promptLines: some View {
+    let ink = readingAloud ? Tokens.V1.Color.nowInk
+      : phase == .ready ? Tokens.V1.Color.readInk : Tokens.V1.Color.quietInk
+    let text = Self.prompt.replacingOccurrences(of: "，", with: "，\n")
+    return Text(text)
+      .readingText(phase == .ready || readingAloud ? Tokens.V1.Text.hero : Tokens.V1.Text.chapter)
+      .fontWeight(readingAloud ? .semibold : phase == .ready ? .medium : .regular)
+      .lineLimit(2)
+      .minimumScaleFactor(Tokens.V1.Text.chapter.size / Tokens.V1.Text.hero.size)
+      .foregroundStyle(ink)
+      .frame(maxWidth: .infinity, minHeight: 2 * Tokens.V1.Text.hero.lineHeight, alignment: .leading)
+      .fixedSize(horizontal: false, vertical: true)
+      .accessibilityLabel(Self.prompt)
+  }
+
+  private var readingActions: some View {
+    HStack(spacing: Tokens.V1.Space.xs) {
       switch phase {
       case .ready, .testing:
-        Button("开始录音", action: startRecording).buttonStyle(.v1Primary)
+        Button(action: startRecording) { actionLabel("开始录音") }
+          .buttonStyle(.v1Primary.height(Tokens.V1.Size.controlLg))
           .disabled(isRecording || manager.isBusy || resolvedTarget == nil)
           .runtimeAccessibilityIdentifier("voiceprint.start")
       case .recording:
-        Button("完成", action: finish).buttonStyle(.v1Primary)
+        Button(action: finish) { actionLabel("完成") }
+          .buttonStyle(.v1Primary.height(Tokens.V1.Size.controlLg))
           .keyboardShortcut(.defaultAction)
           .disabled(seconds < Self.minimumSeconds)
           .runtimeAccessibilityIdentifier("voiceprint.finish")
-      case .preparing: Text("正在准备…")
-      case .saving: Text("正在登记…")
-      case .idle: EmptyView()
+      case .preparing:
+        Text("正在准备…").font(Tokens.V1.Text.label.font).foregroundStyle(Tokens.V1.Color.quietInk)
+          .frame(minWidth: Tokens.V1.Size.voiceActionWidth, alignment: .leading)
+      case .saving, .idle: EmptyView()
       }
-      if phase != .saving {
-        Button("取消") { reset() }.buttonStyle(.v1Quiet)
-          .runtimeAccessibilityIdentifier("voiceprint.reading.cancel")
+      Button("取消") { reset() }.buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlLg))
+        .runtimeAccessibilityIdentifier("voiceprint.reading.cancel")
+      if readingAloud {
+        Spacer(minLength: 0)
+        Text(seconds < Self.minimumSeconds ? "至少录 3 秒" : "读完点「完成」")
+          .font(Tokens.V1.Text.meta.font)
+          .foregroundStyle(Tokens.V1.Color.quietInk).fixedSize(horizontal: false, vertical: true)
       }
     }
+  }
+
+  private func actionLabel(_ title: String) -> some View {
+    Text(title).frame(minWidth: Tokens.V1.Size.voiceActionWidth - 2 * Tokens.V1.Space.sm)
   }
 
   // MARK: - 流程
@@ -298,7 +444,7 @@ struct VoiceprintTrialEnrollmentView: View {
     } timeout: {
       stopCapture()
       phase = .ready
-      notice = "测试已结束。"
+      notice = Self.testEnded
     }
   }
 
@@ -393,7 +539,7 @@ struct VoiceprintTrialEnrollmentView: View {
     job = Task {
       do {
         try await reading.finish(engine: engine)
-        if !Task.isCancelled { reset(replacing ? "已换成新录的声音。" : "登记完成。") }
+        if !Task.isCancelled { reset(replacing ? Self.replaced : Self.saved) }
       } catch {
         if !Task.isCancelled { back(Self.failure(error)) }
       }
@@ -460,8 +606,8 @@ struct VoiceprintTrialEnrollmentView: View {
       case .tooShort: return "读得太短，请完整读完这一句。"
       case .noSpeech: return "没听到说话声，请靠近麦克风再读。"
       case .clipped: return "声音太大，请离麦克风远一点或调低输入音量。"
-      case .excessSilence: return "停顿太多。计时一开始就读，不用等音量条，读完马上点「完成」。"
-      case .inconsistent: return "前后声音差异较大，请保持距离，匀速再读一次。"
+      case .excessSilence: return "停顿太多，再读一次"
+      case .inconsistent: return "声音不稳，再读一次"
       case .referenceOverlap: return "这次录音没通过检查，请再读一次。"
       case .modelIntegrityFailed: return "本机声纹模型需要修复。"
       case .unavailable: return "这次没能登记，请再读一次。"

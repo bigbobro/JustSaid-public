@@ -32,12 +32,6 @@ extension ProviderSettingsStore {
     }
   }
 
-  func follows(_ slot: ProviderSelectionSlot) -> String? {
-    if slot == .meetingQA && configuration.meetingQASelection == nil { return "跟随慢总结" }
-    if slot == .slowSummary && configuration.slowSummarySelection == nil { return "跟随快总结" }
-    return nil
-  }
-
   func assignment(_ slot: ProviderSelectionSlot) -> RoleChannelSelection? {
     if let lane = slot.lane { return selection(for: lane) }
     return selection(for: slot.role)
@@ -143,6 +137,11 @@ struct ChannelAssignmentPicker: View {
 }
 
 struct ChannelManagementCard: View {
+  // 表头和行共用同一列宽。分栏后多出的空间留给型号。
+  private let columnGap = Tokens.V1.Space.sm
+  private let nameWidth = Tokens.V1.Size.settingsModelField
+  private let roleWidth = Tokens.V1.Size.settingsLabel
+
   let registry: ProviderRegistry
   @ObservedObject var settingsStore: ProviderSettingsStore
   let secretDigest: any StoredSecretDigest
@@ -161,16 +160,16 @@ struct ChannelManagementCard: View {
       if channels.isEmpty {
         V1EmptyState(inline: "还没有渠道，点「新建渠道」添加。")
       } else {
-        HStack(spacing: Tokens.V1.Space.sm) {
-          Text("渠道名称").frame(width: Tokens.V1.Size.settingsModelField, alignment: .leading)
-          Text("当前用途").frame(width: Tokens.V1.Size.settingsLabel, alignment: .leading)
+        HStack(spacing: columnGap) {
+          Text("渠道名称").frame(width: nameWidth, alignment: .leading)
+          Text("当前用途").frame(width: roleWidth, alignment: .leading)
           Text("当前模型 / 版本")
           Spacer(minLength: .zero)
         }
-        .font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
+        .font(Tokens.V1.Text.meta.font.weight(.medium)).foregroundStyle(Tokens.V1.Color.quietInk)
         .frame(height: Tokens.V1.Size.control)
         ForEach(channels) { channel in
-          Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
+          Rectangle().fill(Tokens.V1.Color.matrix).frame(height: Tokens.V1.Size.controlRuleWidth)
           channelRow(channel)
         }
       }
@@ -191,35 +190,33 @@ struct ChannelManagementCard: View {
     let purposes = ProviderChannelPurpose.labels(for: channel.supportedRoles)
     let account = channel.providerID == ChatGPTPlanContract.providerID
     let title = settingsStore.connectionTitle(channel)
-    return HStack(spacing: Tokens.V1.Space.sm) {
+    return HStack(spacing: columnGap) {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        Text(verbatim: title).font(Tokens.V1.Text.strong.font)
-          .foregroundStyle(Tokens.V1.Color.ink)
+        Text(verbatim: title).font(Tokens.V1.Text.body.font.weight(.semibold))
+          .foregroundStyle(Tokens.V1.Color.readInk)
           .lineLimit(1).truncationMode(.middle).help(title)
         HStack(spacing: Tokens.V1.Space.s2xs) {
           ForEach(purposes) { purpose in
             Text(purpose.kind == .asr ? "语音识别" : "大模型")
               .runtimeAccessibilityIdentifier("settings.channel.purpose.\(channel.id).\(purpose.kind.rawValue)")
           }
-          Text("·")
-          credential(channel, account: account)
+          if account || secretDigest.summary(slot: .apiKey, forChannel: channel).suffix == nil {
+            Text("·")
+            credential(channel, account: account)
+          }
         }
       }
-      .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
-      .frame(width: Tokens.V1.Size.settingsModelField, alignment: .leading)
+      .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.quietInk)
+      .frame(width: nameWidth, alignment: .leading)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
         if uses.isEmpty {
           Text("未分配").foregroundStyle(Tokens.V1.Color.ink3)
         }
         ForEach(uses, id: \.self) { slot in
-          HStack(spacing: Tokens.V1.Space.sm) {
-            VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-              Text(slot.displayName).foregroundStyle(Tokens.V1.Color.ink2)
-              if let source = settingsStore.follows(slot) {
-                Text(source).font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
-              }
-            }
-            .frame(width: Tokens.V1.Size.settingsLabel, alignment: .leading)
+          HStack(spacing: columnGap) {
+            Text(slot.displayName)
+              .foregroundStyle(Tokens.V1.Color.ink2)
+              .frame(width: roleWidth, alignment: .leading)
             ChannelAssignmentPicker(channel: channel, slot: slot, registry: registry,
               store: settingsStore, onError: { selectionError = $0 })
           }
@@ -239,7 +236,7 @@ struct ChannelManagementCard: View {
       .accessibilityLabel("\(title)详情")
       .runtimeAccessibilityIdentifier("settings.channel.edit.\(channel.id)")
     }
-    .padding(.vertical, Tokens.V1.Space.xs)
+    .padding(.vertical, Tokens.V1.Space.sm)
     .runtimeAccessibilityIdentifier("settings.channel.row.\(channel.id)")
   }
 
@@ -256,8 +253,6 @@ struct ChannelManagementCard: View {
         Text("检查中…")
       } else if key == .unconfirmed {
         Text("凭证待确认").foregroundStyle(Tokens.V1.Color.warn)
-      } else if let suffix = key.suffix {
-        Text("已存密钥").help("末四位 \(suffix)")
       } else if !channel.appID.isEmpty {
         Text("旧版鉴权")
       } else {

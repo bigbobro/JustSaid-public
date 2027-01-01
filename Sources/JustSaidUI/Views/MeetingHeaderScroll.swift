@@ -453,6 +453,7 @@ private struct MeetingHeaderNextStep: ViewModifier {
 
 /// 只有它和分页的字逐帧读收起量，外面整页不跟着重算。
 struct MeetingDetailFrame<Content: View>: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   let header: MeetingHeaderScroll
   let content: Content
 
@@ -462,7 +463,7 @@ struct MeetingDetailFrame<Content: View>: View {
   }
 
   var body: some View {
-    MeetingDetailLayout(amount: header.amount) {
+    MeetingDetailLayout(amount: header.amount, topHeight: topHeight) {
       content
       Color.clear.allowsHitTesting(false).accessibilityHidden(true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { header.measured(limit: $0) }
@@ -533,8 +534,6 @@ struct MeetingToolsOverflow<Items: View>: View {
 }
 
 enum MeetingHeaderMetrics {
-  /// 会名第一行落在窗口顶带的中线上。
-  static let top = (Tokens.V1.Size.barHeight - Tokens.V1.Text.hero.lineHeight) / 2
   /// 会名能用的宽低于这个数时，「复制本版纪要」先让。
   static let titleMinWidth: CGFloat = 440
   /// 正文列低于这个宽时，会名降到 18 号、最多三行；右边在填表时不出下一步。
@@ -548,12 +547,13 @@ enum MeetingHeaderMetrics {
   }
 }
 
-/// 会后正文列的排法。返回箭头和会名那一行右端的按钮不动；会名、信息行、分页和它下面的条一起往上收，
+/// 会后正文列的排法。返回箭头和会名右端的按钮始终可用。会名、信息行、分页和它下面的条一起往上收，
 /// 收到分页停在返回那一行为止。正文的位置和大小只跟窗口和条件行走，不跟收起量走。
 ///
 /// 分页右端的工具收上来时要让到按钮左边，所以按钮和工具的宽在这里一起定。
 private struct MeetingDetailLayout: Layout {
   var amount: CGFloat
+  let topHeight: CGFloat
 
   var animatableData: CGFloat {
     get { amount }
@@ -594,7 +594,7 @@ private struct MeetingDetailLayout: Layout {
     let nextSpace = nextWidth > 0 ? nextWidth + Space.xs : 0
     let pinnedNextSpace = nextStep?[MeetingNextStepIdleKey.self] == true ? 0 : nextSpace
 
-    // 会名和吸顶后的分页行都要放得下，不然「复制本版纪要」先让。它展开和吸顶时是同一个样子，按钮不挪。
+    // 会名和吸顶后的分页行都要放得下，不然「复制本版纪要」先让。展开和吸顶时按钮保持同宽。
     let actionsRoom = min(
       trailing - Size.pagePad - Space.lg - MeetingHeaderMetrics.titleMinWidth - nextSpace,
       trailing - tabsEnd - size(tools).width - Space.xs - pinnedNextSpace)
@@ -605,12 +605,15 @@ private struct MeetingDetailLayout: Layout {
     let titleWidth = max(0, trailing - Size.pagePad - Space.lg - actionsSize.width - nextSpace)
     let detailsWidth = max(0, trailing - Size.pagePad)
     let titleHeight = size(title, width: titleWidth).height
-    let detailsTop = MeetingHeaderMetrics.top + titleHeight + Space.s3xs
+    let titleTop = topHeight == Size.barHeight ? Space.sm : Space.md
+    let detailsTop = titleTop + titleHeight + Space.s2xs
     let expanded = detailsTop + size(details, width: detailsWidth).height + Space.xs + Size.tabRowHeight
     let limit = expanded - Size.barHeight
     let collapsed = min(max(0, amount), limit)
     let progress = limit > 0 ? collapsed / limit : 0
     let bottom = expanded - collapsed
+    // 不改变正文滚动坐标。展开时返回与首行内容对齐，折起后与固定页签对齐。
+    let controlsCenter = (topHeight - (topHeight - Size.barHeight) * progress) / 2
 
     let rows = part(.rows)
     let rowsHeight = size(rows, width: bounds.width).height
@@ -621,15 +624,15 @@ private struct MeetingDetailLayout: Layout {
     place(rows, x: 0, y: bottom, width: bounds.width)
     place(part(.gauge), x: 0, y: 0, width: 1, height: limit)
 
-    place(title, x: Size.pagePad, y: MeetingHeaderMetrics.top - collapsed, width: titleWidth)
+    place(title, x: Size.pagePad, y: titleTop - collapsed, width: titleWidth)
     place(details, x: Size.pagePad, y: detailsTop - collapsed, width: detailsWidth)
     actions?.place(
-      at: CGPoint(x: bounds.minX + trailing, y: bounds.minY + Size.barHeight / 2), anchor: .trailing,
+      at: CGPoint(x: bounds.minX + trailing, y: bounds.minY + controlsCenter), anchor: .trailing,
       proposal: ProposedViewSize(width: actionsSize.width, height: nil))
     nextStep?.place(
-      at: CGPoint(x: bounds.minX + trailing - actionsSize.width - Space.xs, y: bounds.minY + Size.barHeight / 2),
+      at: CGPoint(x: bounds.minX + trailing - actionsSize.width - Space.xs, y: bounds.minY + controlsCenter),
       anchor: .trailing, proposal: .unspecified)
-    place(part(.back), x: 0, y: 0, width: Size.pagePad, height: Size.barHeight)
+    place(part(.back), x: 0, y: controlsCenter - Size.barHeight / 2, width: Size.pagePad, height: Size.barHeight)
     place(part(.rule), x: 0, y: bottom - Size.controlRuleWidth, width: bounds.width, height: Size.controlRuleWidth)
     place(tabs, x: Size.pagePad, y: bottom - Size.barHeight, width: nil, height: Size.barHeight)
 

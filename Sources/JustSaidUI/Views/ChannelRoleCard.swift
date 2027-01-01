@@ -14,9 +14,7 @@ import SwiftUI
 /// 泛型类型里不能有 static stored property,常量挪到外面。
 enum ChannelRoleCardConstants {
   static let automaticSelection = "automatic-language-routing"
-  /// 「自动」选项名只写引擎,说明挪到行下(ui-polish D-11:原来下拉被截成「自动（Qwen3-ASR，质量…」)。
   static let automaticLabel = "自动（Qwen3-ASR）"
-  static let automaticDetail = "质量优先，会有数秒延迟"
 }
 
 public struct ChannelRoleCard<Extra: View>: View {
@@ -161,33 +159,25 @@ public struct ChannelRoleCard<Extra: View>: View {
 
   private var subtitle: String? {
     switch lane {
-    case .slowSummary: return "约每 150 秒整理话题和待办，兼顾速度与归纳能力。"
-    case .meetingQA: return "回答提问，也会持续整理你添加的视角。建议选响应快的模型。"
-    case .fastSummary: return "约每 40 秒概括最近发言，标记和认名也用这个模型。"
-    case .minutes: return "会后整理纪要，可独立选择模型。"
-    case nil: return role == .batchASR ? "上传整场录音，按时长收费。" : nil
+    case .slowSummary: return "用在话题和待办"
+    case .meetingQA: return "用在提问和视角"
+    case .fastSummary: return "用在实时小结、标记重点、认发言人"
+    case .minutes: return nil
+    case nil: return role == .batchASR ? "按时长计费" : nil
     }
   }
 
   private var channelDetail: String? {
     if role == .liveTranscriber {
-      if isAutomaticSelection { return "本机转写，\(ChannelRoleCardConstants.automaticDetail)。" }
-      return descriptor?.requiresAPIKey == false ? "在本机转写，无需密钥。" : "云端按量使用"
+      if isAutomaticSelection || descriptor?.requiresAPIKey == false { return nil }
+      return "按用量计费"
     }
     guard channel != nil, role.isLLMRole else { return nil }
-    let source = isChatGPTChannel ? "使用 ChatGPT 计划用量" : "云端按量使用"
-    if lane == .meetingQA, settingsStore.configuration.meetingQASelection == nil {
-      return "\(source) · 跟随会中慢总结"
-    }
-    if lane == .slowSummary, settingsStore.configuration.slowSummarySelection == nil {
-      return "\(source) · 跟随会中快总结"
-    }
-    return source
+    return isChatGPTChannel ? "消耗 ChatGPT 用量" : "按用量计费"
   }
 
   public var body: some View {
     SettingsFormGroup(title, hint: subtitle) {
-      connectionTestResult
       channelRow
       if let selectionError { SettingsFormNote(selectionError, tone: .warn) }
 
@@ -275,6 +265,15 @@ public struct ChannelRoleCard<Extra: View>: View {
             || (role.isLLMRole && channel?.supportedRoles.contains(role) != true))
         .runtimeAccessibilityIdentifier("settings.role-test.\(identifierKey)")
       }
+    } titleAccessory: {
+      if lane == .minutes || lane == .meetingQA {
+        // 图标按钮本身的左右留白已约 8 点，保留原点击面积。
+        NoteImageHelp(key: identifierKey)
+          .padding(.leading, -Tokens.V1.Space.xs)
+          .frame(height: .zero)
+      }
+    } feedback: { split in
+      connectionTestResult(split: split)
     }
     .runtimeAccessibilityIdentifier("settings.role-card.\(identifierKey)")
     .onDisappear {
@@ -288,15 +287,15 @@ public struct ChannelRoleCard<Extra: View>: View {
     }
   }
 
-  /// 组头「测试连接」的结果:说明下、第一行上,左缘和行名对齐。
-  /// 带处理建议的失败是一整条提示,占满宽。识别测试中没有现成的句子,按钮已写着「测试中…」。
+  /// 组头测试的结果只排一次，随左栏一起移动。识别测试中按钮已写着「测试中…」。
   @ViewBuilder
-  private var connectionTestResult: some View {
+  private func connectionTestResult(split: Bool) -> some View {
     if connectionState != .idle, !(isVolcengineASR && connectionState.isRunning) {
       ConnectionTestResult(state: connectionState, kind: isVolcengineASR ? .recognition : .llm)
         .runtimeAccessibilityIdentifier("settings.role-test-result.\(identifierKey)")
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, Tokens.V1.Space.s2xs)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, split ? 0 : Tokens.V1.Space.s2xs)
     }
   }
 
@@ -358,6 +357,7 @@ public struct ChannelRoleCard<Extra: View>: View {
           identifier: "settings.model-input.\(identifierKey)"
         )
         .frame(width: Tokens.V1.Size.settingsModelField)
+        .background { SettingsEditorViewport() }
         .accessibilityLabel("模型名称")
       } else {
         V1Dropdown(
@@ -432,7 +432,7 @@ public struct ChannelRoleCard<Extra: View>: View {
       return [
         channelName, model,
         // 新版 API Key 和旧版 APP ID 都没有时照实写「密钥 未填」,不说「旧版鉴权未配置」(ui-polish D-10)。
-        key == .unconfirmed ? "暂时无法确认凭证" : key.suffix != nil || effectiveChannel.appID.isEmpty
+        key == .unconfirmed ? "读不到密钥" : key.suffix != nil || effectiveChannel.appID.isEmpty
           ? ProviderEffectiveSummary.keySegment(label: "密钥", suffix: key.suffix)
           : "旧版 APP ID \(effectiveChannel.appID)",
       ]
@@ -449,7 +449,7 @@ public struct ChannelRoleCard<Extra: View>: View {
     return [
       channelName,
       model,
-      key == .unconfirmed ? "暂时无法确认凭证"
+      key == .unconfirmed ? "读不到密钥"
         : ProviderEffectiveSummary.keySegment(label: "密钥", suffix: key.suffix),
     ]
   }
@@ -609,11 +609,8 @@ public struct ChannelRoleCard<Extra: View>: View {
     case .liveSummaryLLM:
       // 高档思考可能拖过会中总结的首帧墙(等不到首帧 45 秒即放弃本轮)——
       // 不拦用户选(快的渠道如 DeepSeek 用得上),但选到「中」及以上要照实提示。
-      if effectiveReasoning >= .medium, lane == .meetingQA {
-        return "中、高两档会更慢。45 秒内没收到响应，就停止等待这次回答。"
-      }
       if effectiveReasoning >= .medium {
-        return "中、高两档会更慢。45 秒内没收到响应，就跳过这一轮总结。"
+        return "中、高会更慢"
       }
       return nil
     case .minutesLLM:
@@ -748,5 +745,41 @@ extension ChannelRoleCard where Extra == EmptyView {
       connectionTestAction: connectionTestAction,
       modelAssetManager: modelAssetManager,
       extraRows: { EmptyView() })
+  }
+}
+
+private struct NoteImageHelp: View {
+  let key: String
+  @State private var presented = false
+  @FocusState private var focused: Bool
+  private let explanation = "截图可能发给模型，并产生费用"
+
+  var body: some View {
+    Button { focused = true; presented.toggle() } label: {
+      Image(systemName: "info.circle")
+        .foregroundStyle(Tokens.V1.Color.ink2)
+    }
+    .buttonStyle(.v1Icon.height(Tokens.V1.Size.controlSm))
+    .focusable()
+    .focused($focused)
+    .onKeyPress(.escape) {
+      guard presented else { return .ignored }
+      presented = false
+      return .handled
+    }
+    .onKeyPress(.space) { presented.toggle(); return .handled }
+    .help(explanation)
+    .accessibilityLabel("截图如何使用")
+    .accessibilityHint(explanation)
+    .runtimeAccessibilityIdentifier("settings.note-image.help.\(key)")
+    .popover(isPresented: $presented) {
+      Text(explanation)
+        .font(Tokens.V1.Text.body.font)
+        .foregroundStyle(Tokens.V1.Color.ink)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: Tokens.V1.Size.popoverCompactWidth)
+        .padding(Tokens.V1.Space.md)
+        .runtimeAccessibilityIdentifier("settings.note-image.explanation")
+    }
   }
 }

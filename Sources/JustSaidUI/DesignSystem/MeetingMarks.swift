@@ -9,16 +9,16 @@ import SwiftUI
 
 /// 内容下一行的一枚标记。类别决定排序与样式，调用点不各自挑颜色。
 struct RecapMark: Identifiable {
-  /// 按画出来的先后排：先提醒（要你处理），再取值（负责人、时限），再状态，最后是跳转。
+  /// 先说这一条定了没有，再提醒（要你处理），再取值（负责人、时限），再状态，最后是跳转。
   enum Kind: Int, Comparable {
-    case remind, value, status, link
+    case meaning, remind, value, status, link
 
     static func < (lhs: Kind, rhs: Kind) -> Bool { lhs.rawValue < rhs.rawValue }
 
     var color: Color {
       switch self {
       case .remind: Tokens.V1.Color.warn
-      case .value: Tokens.V1.Color.ink2
+      case .meaning, .value: Tokens.V1.Color.ink2
       case .status: Tokens.V1.Color.ink3
       case .link: Tokens.V1.Color.accent
       }
@@ -31,8 +31,6 @@ struct RecapMark: Identifiable {
     /// `accessibilityLabel`：读屏念的说法（可见字不变）；展开态另给读屏值。
     case toggle(String, isOn: Binding<Bool>, accessibilityLabel: String?)
     case action(String, () -> Void)
-    /// 带议题序号的跳转（概要里的题链，ui-polish F-13）：序号圆圈和目录同一个组件。
-    case numberedAction(Int, String, () -> Void)
   }
 
   let id: String
@@ -42,6 +40,9 @@ struct RecapMark: Identifiable {
   var probeLabel: String? = nil
   var help: String? = nil
 
+  static func meaning(_ text: String, probe: String? = nil) -> RecapMark {
+    RecapMark(id: "meaning", kind: .meaning, content: .text(text), probe: probe, probeLabel: text)
+  }
   static func remind(_ text: String, probe: String? = nil, help: String? = nil) -> RecapMark {
     RecapMark(id: "remind.\(text)", kind: .remind, content: .text(text), probe: probe, help: help)
   }
@@ -67,30 +68,30 @@ struct RecapMark: Identifiable {
   static func link(_ text: String, probe: String? = nil, help: String? = nil, action: @escaping () -> Void) -> RecapMark {
     RecapMark(id: "link.\(text).\(probe ?? "")", kind: .link, content: .action(text, action), probe: probe, help: help)
   }
-  static func topicLink(
-    number: Int, _ text: String, probe: String? = nil, help: String? = nil, action: @escaping () -> Void
-  ) -> RecapMark {
-    RecapMark(
-      id: "link.\(number).\(text).\(probe ?? "")", kind: .link, content: .numberedAction(number, text, action),
-      probe: probe, help: help)
-  }
 }
 
 /// 内容下一行：标记按类别排好，一行放不下就折行。
 struct RecapMarksRow: View {
   let marks: [RecapMark]
-  var leadingText: Text? = nil
+  var verificationQuote: AnyView? = nil
+  @Environment(\.textScale) private var textScale
 
   var body: some View {
     let ordered = marks.enumerated().sorted { ($0.element.kind, $0.offset) < ($1.element.kind, $1.offset) }.map(\.element)
-    if leadingText != nil || !ordered.isEmpty {
-      RecapFlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s3xs) {
-        if let leadingText { leadingText.fixedSize(horizontal: false, vertical: true) }
+    if !ordered.isEmpty {
+      V1FlowLayout(spacing: Tokens.V1.Space.sm, lineSpacing: Tokens.V1.Space.s2xs) {
         ForEach(ordered) { mark in
-          markView(mark)
+          if mark.kind == .remind, let verificationQuote {
+            HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
+              markView(mark)
+              verificationQuote
+            }
+          } else {
+            markView(mark)
+          }
         }
       }
-      .font(Tokens.V1.Text.meta.font)
+      .font(Tokens.V1.Text.meta.font(at: textScale.size(Tokens.V1.Text.meta.size)))
     }
   }
 
@@ -120,89 +121,107 @@ struct RecapMarksRow: View {
       .accessibilityValue(isOn.wrappedValue ? "已展开" : "已收起")
       .recapProbe(mark.probe, label: mark.probeLabel)
     case .action(let text, let action):
-      Button(action: action) {
-        Text(text).foregroundStyle(mark.kind.color).lineLimit(1)
-      }
-      .buttonStyle(.plain)
-      .help(mark.help ?? "")
-      .recapProbe(mark.probe, label: mark.probeLabel)
-    case .numberedAction(let number, let text, let action):
-      Button(action: action) {
-        HStack(spacing: Tokens.V1.Space.s2xs) {
-          RecapTopicNumber(number: number, phase: .upcoming)
-          Text(text).foregroundStyle(mark.kind.color).lineLimit(1)
-        }
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .help(mark.help ?? "")
-      .accessibilityLabel(mark.help ?? text)
-      .recapProbe(mark.probe, label: mark.probeLabel)
+      RecapTopicLink(title: text, action: action)
+        .recapProbe(mark.probe, label: mark.probeLabel)
     }
   }
 }
 
-/// 从左到右排，一行放不下就换行（标记行用）。
-struct RecapFlowLayout: Layout {
-  var spacing: CGFloat
-  var lineSpacing: CGFloat
+/// 题名和出处把焦点交给同一行。滚动时保留主句与证据之间的对应关系。
+private enum RecapRowFocus: PreferenceKey {
+  static let defaultValue = false
+  static func reduce(value: inout Bool, nextValue: () -> Bool) {
+    value = value || nextValue()
+  }
+}
 
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
-    let width = rows.map(\.width).max() ?? 0
-    let height = rows.map(\.height).reduce(0, +) + lineSpacing * CGFloat(max(rows.count - 1, 0))
-    return CGSize(width: width, height: height)
+/// SwiftUI 允许 Tab 落到屏幕外的按钮。只在焦点刚移入时让滚动区露出它，之后仍可自由滚动。
+private struct RecapFocusReveal: NSViewRepresentable {
+  @Environment(\.meetingHeaderScroll) private var header
+
+  func makeNSView(context: Context) -> NSView {
+    let view = NSView()
+    // 点题名或原话也会获焦。只为 Tab 和 Shift+Tab 露出来源行，避免覆盖题名跳转或挪动弹窗锚点。
+    guard let event = NSApp.currentEvent, event.type == .keyDown || event.type == .keyUp,
+      event.movesKeyFocus else { return view }
+    DispatchQueue.main.async { [weak view, header] in
+      guard let view, view.window != nil, let scroll = view.enclosingScrollView,
+        let document = scroll.documentView else { return }
+      let rect = view.convert(view.bounds, to: document)
+      guard !rect.isEmpty else { return }
+      let visible = scroll.documentVisibleRect
+      let top = header?.scrollView === scroll ? (header?.covered ?? 0) + RecapReading.pinnedHeight : 0
+      let space = Tokens.V1.Space.sm
+      guard rect.minY < visible.minY + top + space || rect.maxY > visible.maxY - space else { return }
+      // 超出视口才滚动，让前后几行同时可读。连续按 Tab 时不必每一行都滚动。
+      let inset = max(0, (visible.height - top - rect.height) / 2)
+      var target = rect.insetBy(dx: 0, dy: -inset)
+      if document.isFlipped { target.origin.y -= top }
+      target.size.height += top
+      document.scrollToVisible(target)
+    }
+    return view
   }
 
-  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    var y = bounds.minY
-    for row in arrange(width: bounds.width, subviews: subviews) {
-      var x = bounds.minX
-      for (index, size) in zip(row.indices, row.sizes) {
-        subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(width: size.width, height: nil))
-        x += size.width + spacing
+  func updateNSView(_ view: NSView, context: Context) {}
+}
+
+extension View {
+  func revealRecapFocus(_ rowFocused: Bool = false) -> some View {
+    backgroundPreferenceValue(RecapRowFocus.self) { actionFocused in
+      if rowFocused || actionFocused {
+        RecapFocusReveal().allowsHitTesting(false).accessibilityHidden(true)
       }
-      y += row.height + lineSpacing
     }
   }
 
-  private struct Row {
-    var indices: [Int] = []
-    var sizes: [CGSize] = []
-    var width: CGFloat = 0
-    var height: CGFloat = 0
-  }
-
-  /// 一枚标记最宽不超过可用宽度：单行的（题链）截断，文字类的折行，都不画出行宽。
-  private func fitted(_ subview: LayoutSubview, width: CGFloat) -> CGSize {
-    let ideal = subview.sizeThatFits(.unspecified)
-    guard ideal.width > width else { return ideal }
-    return subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
-  }
-
-  private func arrange(width: CGFloat, subviews: Subviews) -> [Row] {
-    var rows: [Row] = []
-    var current = Row()
-    for index in subviews.indices {
-      let size = fitted(subviews[index], width: width)
-      let needed = current.indices.isEmpty ? size.width : current.width + spacing + size.width
-      if needed > width, !current.indices.isEmpty {
-        rows.append(current)
-        current = Row()
-      }
-      current.width = current.indices.isEmpty ? size.width : current.width + spacing + size.width
-      current.height = max(current.height, size.height)
-      current.indices.append(index)
-      current.sizes.append(size)
+  /// macOS 默认跳过只响应点按的按钮。正文出处和题名也要能逐一用键盘核对。
+  @ViewBuilder
+  func recapReadingAction(
+    _ focus: FocusState<Bool>.Binding, inReadingRow: Bool = true, perform: @escaping () -> Void
+  ) -> some View {
+    if inReadingRow {
+      focusable()
+        .focused(focus)
+        .preference(key: RecapRowFocus.self, value: focus.wrappedValue)
+        .onKeyPress(keys: [.space, .return], phases: .down) { key in
+          guard key.modifiers.isDisjoint(with: [.command, .control, .option, .shift]) else { return .ignored }
+          perform()
+          return .handled
+        }
+    } else {
+      focused(focus)
     }
-    if !current.indices.isEmpty { rows.append(current) }
-    return rows
+  }
+}
+
+/// 题名先让位给结论；箭头保留方向，长标题只在可用宽度不足时省略。
+struct RecapTopicLink: View {
+  let title: String
+  let action: () -> Void
+  @State private var hovered = false
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    Button(action: action) {
+      HStack(spacing: Tokens.V1.Space.s2xs) {
+        Text(title).lineLimit(1)
+        Image(systemName: "chevron.right").imageScale(.small).fixedSize().accessibilityHidden(true)
+      }
+      .foregroundStyle(hovered || focused ? Tokens.V1.Color.accent : Tokens.V1.Color.ink3)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .onHover { hovered = $0 }
+    .help("看「\(title)」")
+    .accessibilityLabel("看「\(title)」")
+    .recapReadingAction($focused, perform: action)
   }
 }
 
 // MARK: - 类型标签
 
-/// 行首类型标签。中性；只有「拍板」用强调色。
+/// 名册、会中状态及速记页使用的短标记。正式纪要的决定、倾向与分歧用句下短语。
 struct RecapTypeTag: View {
   let label: String
   var emphasized = false
@@ -214,7 +233,7 @@ struct RecapTypeTag: View {
       .lineLimit(1)
       .fixedSize()
       .padding(.horizontal, Tokens.V1.Space.s2xs)
-      .padding(.vertical, Tokens.V1.Space.s3xs)
+      .padding(.vertical, Tokens.V1.Space.s2xs)
       .background(
         emphasized ? Tokens.V1.Color.accent : Tokens.V1.Color.recapTag,
         in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.xs))
@@ -238,6 +257,7 @@ extension EnvironmentValues {
 
 /// 「这场会」阅读版式的共用值。
 enum RecapReading {
+  static let pinnedHeight = Tokens.V1.Size.control + Tokens.V1.Space.xs
   /// 「原话」入口的字：元信息字号加重。
   static let quoteFont = Font.system(size: Tokens.V1.Text.meta.size, weight: .semibold)
 }
@@ -308,11 +328,11 @@ struct RecapHoverHighlight: ViewModifier {
       .background {
         RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
           .fill(highlighted ? Tokens.V1.Color.rowHover : .clear)
+          .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: highlighted)
           .padding(.horizontal, -Tokens.V1.Space.xs)
       }
       .onHover { isHovering = $0 }
       .preference(key: RecapNestedHoverKey.self, value: hovering)
-      .animation(reduceMotion ? nil : .easeOut(duration: Tokens.V1.Motion.fast), value: highlighted)
   }
 }
 

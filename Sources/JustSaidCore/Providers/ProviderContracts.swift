@@ -264,6 +264,9 @@ public protocol BatchTranscriptionProvider: Sendable {
   /// 换成指定模型(火山资源 ID)的同一渠道 provider:提交结果未知期间用户切了模型,
   /// 仍要用提交时的模型去查原任务。不支持时返回 nil。
   func forModel(_ model: String) -> (any BatchTranscriptionProvider)?
+  /// 提交和查询实际用的服务地址和应用，不含密钥。「查无此任务」只对同一个应用算数，重启后靠它证明没换。
+  /// 证明不了就是 nil。必须是协议要求(同上)。
+  var serviceIdentity: String? { get }
 }
 
 /// 按原 request_id 查到的任务存在性(票 27)。
@@ -326,6 +329,7 @@ extension BatchTranscriptionProvider {
 extension BatchTranscriptionProvider {
   public var providerID: String { "batch-asr" }
   public var model: String { "unknown" }
+  public var serviceIdentity: String? { nil }
 
   /// 桩与不区分「查无此任务」的实现:查得到任何状态都当作已受理(保守:宁可只续查,不重交)。
   public func probeSubmission(requestID: String) async throws -> BatchSubmissionProbe {

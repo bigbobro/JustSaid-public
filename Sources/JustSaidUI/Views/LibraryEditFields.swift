@@ -65,6 +65,7 @@ struct EditableMeetingTitle: View {
         }
         // 整页切走时等不到失焦，先存上没存的字。
         .onDisappear { if draft != title { commit() } }
+        .anchorPreference(key: LaunchAnchors.self, value: .bounds) { [.detailTitle: $0] }
         .runtimeAccessibilityIdentifier("library.meeting-title")
       Image(systemName: "pencil")
         .font(.system(size: Tokens.V1.Text.meta.size, weight: .semibold))
@@ -183,26 +184,31 @@ private struct HugWidthLayout: Layout {
   }
 }
 
-// MARK: - 单段更正的「新昵称…」
+// MARK: - 改发言人的「别人…」
 
-/// 右键选了「新昵称…」之后就地弹出的一格输入。回车提交、Esc 或点「取消」放弃。
+/// 菜单里选了「别人…」之后就地弹出的一格输入。回车提交、Esc 或点「取消」放弃。
 ///
 /// 名单里没有的人(会中途进来、或 ASR 从头到尾就没分出他)只能靠这一格补进来;
 /// 自由输入只属于本段，不添加到编号菜单。
 struct NewSpeakerNameField: View {
-  let line: TranscriptSpeechLine
+  /// 只改选中的字时有。
+  var words: TranscriptWords?
   var roster: Roster?
+  let onLeave: (String) -> Void
+  @State var draft: String
   /// 正好是名册里唯一一个人的名字，就是选了他。
   let onCommit: (SpeakerChoice) -> Void
   let onAddToRoster: (String) -> Void
   let onCancel: () -> Void
 
-  @State private var draft = ""
+  @Environment(\.isCoveredByRail) private var isCovered
   @FocusState private var isFocused: Bool
+
+  private var question: String { words?.question ?? TranscriptWords.wholeQuestion }
 
   var body: some View {
     HStack(spacing: Tokens.V1.Space.xs) {
-      Text("[\(line.timestamp)] 这段的说话人是")
+      Text(question)
         .font(Tokens.V1.Text.meta.font)
         .foregroundStyle(Tokens.V1.Color.ink3)
         .fixedSize()
@@ -216,7 +222,7 @@ struct NewSpeakerNameField: View {
         .padding(.horizontal, Tokens.V1.Space.sm)
         .frame(width: Tokens.V1.Size.libraryColProjectWide, height: Tokens.V1.Size.control)
         .modifier(V1FormSurface(focused: isFocused))
-        .accessibilityLabel("给这一段填写说话人昵称")
+        .accessibilityLabel(question)
       Button("确定") { commit() }
         .buttonStyle(.v1Outline)
         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -230,7 +236,8 @@ struct NewSpeakerNameField: View {
       }
       Spacer(minLength: 0)
     }
-    .focusedOnAppear($isFocused)
+    .focusedOnAppear($isFocused, when: !isCovered)
+    .onDisappear { onLeave(draft) }
   }
 
   private func commit() {
@@ -295,11 +302,11 @@ public enum SpeakerChannelHint {
   private static func help(for kind: Kind) -> String {
     switch kind {
     case .microphoneDominant:
-      return "这个标签的发言时长大部分来自本侧麦克风(仅提示，不影响归并)"
+      return "主要来自麦克风"
     case .systemDominant:
-      return "这个标签的发言时长大部分来自远端系统声(仅提示，不影响归并)"
+      return "主要来自系统声音"
     case .mixed:
-      return "这个标签在本侧麦克风与远端系统声上的发言时长接近(仅提示，不影响归并)"
+      return "两边都有"
     }
   }
 }
@@ -398,8 +405,7 @@ struct SpeakerNameField: View {
               RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
                 .strokeBorder(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
             }
-            .tokenShadow(Tokens.V1.Shadow.popNear)
-            .tokenShadow(Tokens.V1.Shadow.popFar)
+            .tokenShadow(Tokens.V1.Shadow.pop)
             .offset(y: Tokens.V1.Size.controlLg + Tokens.V1.Space.s2xs)
           }
         }
@@ -426,12 +432,6 @@ struct SpeakerNameField: View {
           onAddToRoster(text)
         }
       }
-    } else if origin == .picked {
-      Text("名册里的人，改名时这里会跟着变。")
-        .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
-        .fixedSize(horizontal: false, vertical: true)
-        .runtimeAccessibilityIdentifier("\(identifier).picked")
     }
   }
 

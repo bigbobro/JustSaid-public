@@ -31,19 +31,23 @@ public struct AppUpdateBusyState: Equatable, Sendable {
   public var modelPreparation: Bool
   public var notesSaving: Bool
   public var finishingMeeting: Bool
+  public var unsavedNoteImages: Bool
 
   public init(
     recording: Bool, postMeetingTasks: Bool, modelPreparation: Bool,
-    notesSaving: Bool = false, finishingMeeting: Bool = false
+    notesSaving: Bool = false, finishingMeeting: Bool = false, unsavedNoteImages: Bool = false
   ) {
     self.recording = recording
     self.postMeetingTasks = postMeetingTasks
     self.modelPreparation = modelPreparation
     self.notesSaving = notesSaving
     self.finishingMeeting = finishingMeeting
+    self.unsavedNoteImages = unsavedNoteImages
   }
 
-  public var isBusy: Bool {
+  public var isBusy: Bool { blocksCheck || unsavedNoteImages }
+
+  public var blocksCheck: Bool {
     recording || postMeetingTasks || modelPreparation || notesSaving || finishingMeeting
   }
 
@@ -53,12 +57,15 @@ public struct AppUpdateBusyState: Equatable, Sendable {
     recordingSession: RecordingSession,
     modelAssets: LocalModelAssetManager
   ) -> AppUpdateBusyState {
-    AppUpdateBusyState(
+    let notes = appCoordinator.notesController
+    return AppUpdateBusyState(
       recording: recordingSession.phase.isBusy,
       postMeetingTasks: appCoordinator.postMeetingTasks.hasActiveTasks,
       modelPreparation: modelAssets.isBusy,
-      notesSaving: NotesController.pendingWriteTotal > 0,
-      finishingMeeting: appCoordinator.finishingMeetingCount > 0
+      // 会后重试已计入待写，只拦安装。并行的普通写入仍按原策略拦检查。
+      notesSaving: NotesController.pendingWriteTotal > notes.retryingImages.count,
+      finishingMeeting: appCoordinator.finishingMeetingCount > 0,
+      unsavedNoteImages: !notes.failedImages.isEmpty || !notes.retryingImages.isEmpty
     )
   }
 
@@ -66,6 +73,7 @@ public struct AppUpdateBusyState: Equatable, Sendable {
     var parts: [String] = []
     if recording { parts.append("正在录制") }
     if finishingMeeting || notesSaving { parts.append("会议记录还在保存") }
+    if unsavedNoteImages { parts.append("有补充记录未保存") }
     if postMeetingTasks { parts.append("会后处理或录音导入还在进行") }
     if modelPreparation { parts.append("本地模型正在准备") }
     return parts.joined(separator: "、")
@@ -73,7 +81,7 @@ public struct AppUpdateBusyState: Equatable, Sendable {
 
   /// 忙碌时手动检查的说明(Sparkle 以错误窗口显示;后台定时检查静默跳过)。
   public var checkBlockedMessage: String {
-    "\(reason)，暂时不检查或安装更新。完成后再选择「检查更新…」。"
+    "\(reason)，稍后再更新"
   }
 
   /// 更新器请求退出被挡下时的说明。此前已选择「立即安装并重启」,Sparkle 保留这次安装
@@ -262,9 +270,7 @@ struct AppUpdateSettingsCard: View {
   @ObservedObject var model: AppUpdatesModel
 
   var body: some View {
-    SettingsFormGroup(
-      "应用更新", hint: "从公开正式版获取新版本。"
-    ) {
+    SettingsFormGroup("应用更新") {
       // 一行装下:开关是「以后自动查」,按钮是「现在就查」,同一件事的两个时态。
       // 原来拆两行,第二行的标签只能叫「现在」——这一页其余标签都在命名一个真东西
       // (界面/字号/当前时区/保留/回声消除),只有它什么都没命名,是为了填满标签列
@@ -283,7 +289,6 @@ struct AppUpdateSettingsCard: View {
         .runtimeAccessibilityIdentifier("settings.app-updates.automatic-checks")
         Button("检查更新…") { model.checkForUpdates() }
           .buttonStyle(.v1Outline)
-          .help("发现新版后仍由你决定是否安装。检查只请求更新清单和安装包，不发送会议内容或系统信息。")
           .runtimeAccessibilityIdentifier("settings.app-updates.check")
       }
     }

@@ -10,27 +10,25 @@ struct SummaryTopicCardsDocumentView: View {
   let section: (Int) -> String
   let onJumpToTranscript: (TimeInterval) -> Void
 
+  @Environment(\.liveReferenceNames) private var names
   @Environment(\.textScale) private var textScale
   @Environment(\.meetingClockUsesHours) private var meetingUsesHours
   @State private var openSourceBulletID: UUID?
 
   var body: some View {
+    let titles = MeetingTopicTitles.resolve(topics, names: names)
     let usesHours = meetingUsesHours || TopicTimeRangeDisplay.usesHours(topics.map(\.timeRangeLabel))
     VStack(alignment: .leading, spacing: .zero) {
       ForEach(Array(topics.enumerated()), id: \.offset) { index, topic in
-        HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
-          RecapTopicNumber(number: index + 1, phase: .upcoming, large: true)
-            .firstLineBullet(fontSize: textScale.size(Tokens.V1.Text.title.size))
-          SummaryTopicCardView(
-            topic: topic,
-            isHighlighted: false,
-            fontSize: textScale.size(Tokens.V1.Text.body.size),
-            timeRangeUsesHours: usesHours,
-            openSourceBulletID: $openSourceBulletID,
-            onSaveSourceAsNote: nil,
-            onJumpToTranscript: onJumpToTranscript
-          )
-        }
+        SummaryTopicCardView(
+          topic: topic, titleOverride: titles[index],
+          isHighlighted: false,
+          fontSize: textScale.size(Tokens.V1.Text.body.size),
+          timeRangeUsesHours: usesHours,
+          openSourceBulletID: $openSourceBulletID,
+          onSaveSourceAsNote: nil,
+          onJumpToTranscript: onJumpToTranscript
+        )
         // 留白算在话题里，点目录跳过来时题名不贴着顶边。
         .padding(.top, index == 0 ? .zero : Tokens.V1.Space.lg)
         .readingSection(section(index))

@@ -105,12 +105,7 @@ extension MeetingLibraryModel {
     {
       return []
     }
-    let rows = TranscriptSpeakerNaming.rows(
-      in: transcript,
-      names: snapshot.metadata.speakerNames ?? [:],
-      overrides: snapshot.metadata.speakerOverrides ?? [:]
-    )
-    return LibrarySearchScanner.matches(rows: rows, query: query)
+    return LibrarySearchScanner.matches(rows: snapshot.displayRows, query: query)
   }
 
   /// 点全库搜索命中行:走既有 select(会议) → 切转写页签 → TranscriptJumpRequest 链,
@@ -284,7 +279,7 @@ extension MeetingLibraryModel {
       meetingStore: meetingStore,
       transcriptionStatus: transcriptionStatusLabel(for: item),
       paths: item.paths,
-      destinationDirectory: destinationDirectory
+      destinationDirectory: destinationDirectory, meetingID: item.meetingID, expectsImages: item.hasNoteImages
     )
     exportTask = Task { [weak self] in
       do {

@@ -1,9 +1,9 @@
 import Foundation
 
 /// 发哪些名字，只在这里算：云端精转、纪要、认名、挑新词、会中整理和本机热词都从这里取。
-/// 只给名字和叫法，不带编号、声音和客户。规则见 docs/features/product-skeleton/tickets/13-a-outbound-list.md。
+/// 只给单独建过的名字和叫法，不带编号、声音和所属客户。见产品骨架第 9 节。
 ///
-/// 每次现读两个文件：会中改了词典或开关，下一次请求就用新的。
+/// 每次现读两个文件：会中改了词典或名册，下一次请求就用新的。
 public struct OutboundNames: Sendable {
   package let dictionary: DictionaryStore
   package let roster: RosterStore
@@ -13,7 +13,7 @@ public struct OutboundNames: Sendable {
     self.roster = roster
   }
 
-  /// 词典读不出就抛错。名单读不出时照词典发：关掉和删掉的名字本来就不在词典里。
+  /// 词典读不出就抛错。名单读不出时照词典发，待恢复的跨文件操作仍暂停发送。
   package func entries() throws -> [DictionaryEntry] {
     var seen = Set<String>()
     return try rows().map(\.entry).filter { seen.insert($0.canonical).inserted }
@@ -43,9 +43,8 @@ public struct OutboundNames: Sendable {
   }
 
   var knownForms: [String] {
-    let list = try? roster.load()
-    return ((try? entries()) ?? []).flatMap(\.allSpokenForms)
-      + (list?.spelledEntries.flatMap { [$0.name] + $0.aliases } ?? [])
+    if let entries = try? entries() { return entries.flatMap(\.allSpokenForms) }
+    return (try? roster.load().spelledEntries.flatMap { [$0.name] + $0.aliases }) ?? []
   }
 
   private static func rows(_ lines: [String], roster: Roster?) -> [Row] {
@@ -60,8 +59,8 @@ public struct OutboundNames: Sendable {
       for name in entry.terms.compactMap(\.canonical) { owner[name] = index }
     }
 
-    // 还没排进去的，只有开着的才在里面。
-    var waiting = listed.map { $0.helpsSpelling ? $0.dictionaryEntry : nil }
+    // 已分类的名字沿用词典中的位置，每条只排一次。
+    var waiting = listed.map(\.dictionaryEntry)
     var rows: [Row] = []
     for row in written {
       if let index = owner[row.entry.canonical] {
@@ -100,11 +99,10 @@ public struct OutboundNames: Sendable {
   }
 }
 
-/// 名册里能打开「帮它写对这个名字」的：「我」、人、客户、项目。
+/// 名册里单独建过的条目。不从会议、待办或所属客户补名字。
 package protocol SpelledEntry {
   var name: String { get set }
   var aliases: [String] { get set }
-  var helpsSpelling: Bool { get set }
   var terms: [Roster.ClaimedTerm] { get set }
 }
 
@@ -113,7 +111,9 @@ extension Roster.Client: SpelledEntry {}
 extension Roster.Project: SpelledEntry {}
 
 extension Roster {
-  var spelledEntries: [any SpelledEntry] { [me] + people + clients + projects }
+  var spelledEntries: [any SpelledEntry] {
+    [me] + people + clients.filter { $0.referenceOnly != true } + projects.filter { $0.referenceOnly != true }
+  }
 }
 
 extension SpelledEntry {

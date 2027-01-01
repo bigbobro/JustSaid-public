@@ -38,6 +38,7 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
   @Environment(\.isEnabled) private var isEnabled
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @State private var hovered: Value?
+  @Namespace private var track
 
   /// 选中态的画法。`.standard` 是全应用默认(白块加细边)。首页入口卡浮在背景图上,
   /// 用另外两种,底座换成毛玻璃(owner 2026-09-21 参考稿):
@@ -59,20 +60,35 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
     self.fills = fills
     self.iconOnly = iconOnly
     self.style = style
-    self.segmentHeight = segmentHeight ?? (Tokens.V1.Size.control - Tokens.V1.Space.s2xs)
+    self.segmentHeight = segmentHeight ?? Tokens.V1.Size.controlSm
     self.optionIdentifier = optionIdentifier
     self.optionEnabled = optionEnabled
     self.optionHelp = optionHelp
   }
 
   public var body: some View {
-    HStack(spacing: Tokens.V1.Space.s3xs) {
+    HStack(spacing: Tokens.V1.Space.s2xs) {
       ForEach(options.indices, id: \.self) { index in
         segment(options[index])
       }
     }
-    .padding(Tokens.V1.Space.s3xs)
+    .background {
+      // 轨道和按钮随栏宽一起就位，只有这一个底块追随所选按钮。
+      if options.contains(where: { $0.value == selection }) {
+        // 首页的实底和描边与字色一起切换，避免白字暂时落在浅底上。
+        let slides = style == .standard && isEnabled && !reduceMotion
+        let shape = RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm, style: .continuous)
+        shape.fill(selectedFill)
+          .overlay(shape.strokeBorder(selectedEdge, lineWidth: selectedEdgeWidth))
+          .matchedGeometryEffect(id: selection, in: track, isSource: false)
+          .animation(slides ? .easeOut(duration: Tokens.V1.Motion.fast) : nil, value: selection)
+          .allowsHitTesting(false)
+      }
+    }
+    .padding(Tokens.V1.Space.s2xs)
     .modifier(TrackSurface(glass: style != .standard))
+    // 侧栏开合时让底块相对轨道滑动，避免从旧窗口坐标跨过相邻按钮。
+    .geometryGroup()
     .accessibilityElement(children: .contain)
     .accessibilityLabel(label)
   }
@@ -100,18 +116,12 @@ public struct V1SegmentedPicker<Value: Hashable>: View {
             .foregroundStyle(ink(selected: selected, enabled: optionEnabled(option.value)))
             .lineLimit(1)
         }
-        .padding(.horizontal, fills ? Tokens.V1.Space.xs : Tokens.V1.Space.sm)
+        .padding(.horizontal, fills ? Tokens.V1.Space.s2xs : Tokens.V1.Space.sm)
         .frame(maxWidth: fills ? .infinity : nil)
         .frame(height: segmentHeight)
+        .matchedGeometryEffect(id: option.value, in: track)
         .background {
-          if selected {
-            RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm, style: .continuous)
-              .fill(selectedFill)
-              .overlay(
-                RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm, style: .continuous)
-                  .strokeBorder(selectedEdge, lineWidth: selectedEdgeWidth)
-              )
-          } else if isEnabled, optionEnabled(option.value) {
+          if !selected, isEnabled, optionEnabled(option.value) {
             let hovering = hovered == option.value
             RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm, style: .continuous)
               .fill(Tokens.V1.Color.paper2)
@@ -238,10 +248,10 @@ private struct TrackSurface: ViewModifier {
 
   func body(content: Content) -> some View {
     if glass {
-      content.v1Glass(cornerRadius: Tokens.V1.Radius.md)
+      content.v1Glass(cornerRadius: Tokens.V1.Radius.lg)
     } else {
       content.background(
-        Tokens.V1.Color.paper3, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md, style: .continuous))
+        Tokens.V1.Color.paper3, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.lg, style: .continuous))
     }
   }
 }

@@ -19,7 +19,7 @@ struct MeetingRecapOutput: Identifiable {
     guard let body, !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     else { return nil }
-    return Self(title: "复制本版纪要", scope: "\(version) · 只复制下方正文，不附完整转写、补充记录或个人处理状态。", text: body)
+    return Self(title: "复制本版纪要", scope: version, text: body)
   }
 
   /// 会中速记拼的占位稿。只有标题和说明、没记下内容的不给复制。
@@ -30,15 +30,15 @@ struct MeetingRecapOutput: Identifiable {
         return !line.isEmpty && !line.hasPrefix("#") && !line.hasPrefix(">") && line != "- 暂无稳定话题块。"
       })
     else { return nil }
-    return Self(title: "复制会中速记", scope: "会中总结的要点，加全部会中速记。这不是正式纪要。", text: body)
+    return Self(title: "复制会中速记", scope: "会中速记", text: body)
   }
 
   static func actions(text: String?) -> Self? {
     guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-    return Self(title: "复制行动清单", scope: "来自最新中文版，包含已加入待办或已忽略的行动，不附个人处理状态。", text: text)
+    return Self(title: "复制行动清单", scope: "", text: text)
   }
 
-  static var package: Self {
+  static func package(hasImages: Bool) -> Self {
     Self(title: "导出会议包", scope: """
       会议包包含完整转写（含已排除的内容）和补充记录，不含录音。
 
@@ -47,7 +47,7 @@ struct MeetingRecapOutput: Identifiable {
       onepager.md　会议概览
       actions.md　行动清单
       notes.md　补充记录，没有时为空文件
-      """)
+      """ + (hasImages ? "\nimages　补充记录中的原图" : ""))
   }
 
   @MainActor
@@ -83,10 +83,12 @@ struct MeetingRecapOutputSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.md) {
       Text(output.title).font(Tokens.V1.Text.heading.font)
-      Text(output.scope)
-        .font(Tokens.V1.Text.body.font)
-        .foregroundStyle(Tokens.V1.Color.ink2)
-        .fixedSize(horizontal: false, vertical: true)
+      if !output.scope.isEmpty {
+        Text(output.scope)
+          .font(Tokens.V1.Text.body.font)
+          .foregroundStyle(Tokens.V1.Color.ink2)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       if let text = output.text, !invalid {
         ScrollView {
           Text(verbatim: text)

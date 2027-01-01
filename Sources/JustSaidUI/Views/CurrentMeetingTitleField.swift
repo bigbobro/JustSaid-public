@@ -22,7 +22,6 @@ struct CurrentMeetingTitleField: View {
       .foregroundStyle(Tokens.V1.Color.ink)
       .lineLimit(1)
       .truncationMode(.tail)
-      .frame(maxWidth: Tokens.V1.Size.meetingTitleMaxWidth, alignment: .leading)
       .opacity(isFocused || title.isEmpty ? 0 : 1)
       .accessibilityHidden(true)
       .overlay(alignment: .leading) {
@@ -36,9 +35,11 @@ struct CurrentMeetingTitleField: View {
             commit()
           }
           .background(TitleEditingBoundary(isEditing: isFocused, onEndEditing: commit))
+          .help(title)
           .accessibilityLabel("当前会议名称，可编辑")
           .runtimeAccessibilityIdentifier("cockpit.meeting-title")
       }
+      .transformEffect(CGAffineTransform(translationX: 0, y: -Tokens.V1.Size.liveBarTitleLift))
       .padding(.horizontal, Tokens.V1.Space.xs)
       .frame(height: Tokens.V1.Size.control)
       .background(isFocused ? Tokens.V1.Color.raised : .clear, in: shape)

@@ -2,6 +2,7 @@ import JustSaidCore
 import SwiftUI
 
 public struct TodoPageView: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   @ObservedObject var model: TodoPageModel
   @FocusState private var searchFocused: Bool
   @State private var showsFileLocation = false
@@ -9,17 +10,20 @@ public struct TodoPageView: View {
   var deletedMeetings: TodoDeletedMeetingLedger
   var onOpenLibrary: () -> Void
   var onOpenSource: (URL, TimeInterval?) -> Void
+  var onReturnToFind: (() -> Void)?
 
   public init(
     model: TodoPageModel, meetingStore: MeetingStore, deletedMeetings: TodoDeletedMeetingLedger,
     onOpenLibrary: @escaping () -> Void = {},
-    onOpenSource: @escaping (URL, TimeInterval?) -> Void = { _, _ in }
+    onOpenSource: @escaping (URL, TimeInterval?) -> Void = { _, _ in },
+    onReturnToFind: (() -> Void)? = nil
   ) {
     self.model = model
     self.meetingStore = meetingStore
     self.deletedMeetings = deletedMeetings
     self.onOpenLibrary = onOpenLibrary
     self.onOpenSource = onOpenSource
+    self.onReturnToFind = onReturnToFind
   }
 
   public var body: some View {
@@ -52,21 +56,42 @@ public struct TodoPageView: View {
     }
     .onDisappear { model.pageDidDisappear() }
     .onChange(of: model.visibleItems.map(\.id)) { _, _ in model.dismissHiddenPopover() }
-    .onExitCommand {
-      if model.trashConfirmation != nil {
-        model.trashConfirmation = nil
-      } else if model.popoverID != nil {
-        model.closePopover()
-      } else if model.isSearching {
-        model.clearSearch()
-      } else {
-        model.closeLayer()
-      }
-    }
+    .onExitCommand(perform: handleExit)
     // 页名由图标轨表达，画面上不写；读屏仍读得到。
     .accessibilityElement(children: .contain)
     .accessibilityLabel("我的待办")
     .runtimeAccessibilityIdentifier("todos.page")
+  }
+
+  private func handleExit() {
+    if model.trashConfirmation != nil {
+      model.trashConfirmation = nil
+    } else if model.popoverID != nil {
+      model.closePopover()
+    } else if model.isSearching {
+      model.clearSearch()
+    } else if let onReturnToFind {
+      onReturnToFind()
+    } else {
+      model.closeLayer()
+    }
+  }
+
+  @ViewBuilder private var findBackButton: some View {
+    if let onReturnToFind {
+      let title = MeetingReturn.localFind.actionTitle
+      Button(action: onReturnToFind) {
+        Image(systemName: "chevron.left")
+      }
+      .buttonStyle(.v1Icon)
+      .help("\(title) ⌘[")
+      .accessibilityLabel(title)
+      .keyboardShortcut("[", modifiers: .command)
+      .frame(width: Tokens.V1.Size.pagePad, height: topHeight)
+      .runtimeAccessibilityIdentifier("todos.back-to-find", probeLabel: title)
+      // 刚从查找进来，详情没有输入框拿着焦点，Esc 也能直接回去。
+      .exitsPage(perform: handleExit)
+    }
   }
 
   private var calendarDays: [TimeZone: Date] {
@@ -93,7 +118,7 @@ public struct TodoPageView: View {
       Label("新增待办", systemImage: "plus")
     }
     // 新增表单打开时降成描边，一屏只留表单里那颗主按钮（ui-polish C-11）。
-    .buttonStyle(model.isCreating ? V1ButtonStyle.v1Outline : .v1Primary)
+    .buttonStyle((model.isCreating ? V1ButtonStyle.v1Outline : .v1Primary).height(Tokens.V1.Size.controlLg))
     .disabled(!model.canMutate)
     .runtimeAccessibilityIdentifier(model.canMutate ? "todos.add" : "todos.add.disabled")
   }
@@ -157,17 +182,19 @@ public struct TodoPageView: View {
   /// 只有图标，最后「智能视图」也只留图标；视图名和「新增待办」一直完整。
   /// 搜索框不放进 `ViewThatFits`：边输入边换排法会丢掉焦点。
   private func middleHeader(sidebarVisible: Bool, width: CGFloat) -> some View {
-    HStack(spacing: Tokens.V1.Space.sm) {
+    let compact = topHeight == Tokens.V1.Size.barHeight || model.inspectorShown
+    let heading = compact ? Tokens.V1.Text.title : Tokens.V1.Text.hero
+    return HStack(spacing: Tokens.V1.Space.sm) {
       HStack(spacing: Tokens.V1.Space.xs) {
         if let filter = model.summaryFilter {
           Text(filter)
-            .font(Tokens.V1.Text.title.font)
-            .foregroundStyle(Tokens.V1.Color.ink)
+            .font(heading.font)
+            .foregroundStyle(Tokens.V1.Color.readInk)
             .lineLimit(1)
             .help(filter)
-          Text("·").font(Tokens.V1.Text.title.font)
+          Text("·").font(heading.font)
         }
-        Text(model.summaryText).font(Tokens.V1.Text.title.font).foregroundStyle(Tokens.V1.Color.ink)
+        Text(model.summaryText).font(heading.font).foregroundStyle(Tokens.V1.Color.readInk)
           .fixedSize().allowsHitTesting(false)
           .accessibilityAddTraits(.isHeader)
           .runtimeAccessibilityIdentifier("todos.heading")
@@ -186,8 +213,8 @@ public struct TodoPageView: View {
       .layoutPriority(1)
     }
     .padding(.horizontal, Tokens.V1.Size.pagePad)
-    .frame(height: Tokens.V1.Size.barHeight)
-    .background { WindowDragArea() }
+    .modifier(WorkspaceFirstRowSurface())
+    .overlay(alignment: .leading) { findBackButton }
     .runtimeAccessibilityIdentifier("todos.middle-header")
   }
 
@@ -200,7 +227,7 @@ public struct TodoPageView: View {
   private func headerTools(
     sidebarVisible: Bool, width: CGFloat, iconPicker: Bool = false, entry: SidebarEntryFit = .full
   ) -> some View {
-    HStack(spacing: Tokens.V1.Space.xs) {
+    HStack(spacing: model.inspectorShown ? Tokens.V1.Space.xs : Tokens.V1.Space.sm) {
       if model.isShowingRecycleBin {
         Button("清空回收箱…") { model.requestEmptyRecycleBin() }
           .buttonStyle(.v1DestructiveText).disabled(model.removedItems.isEmpty)
@@ -240,7 +267,7 @@ public struct TodoPageView: View {
         .init($0, $0.title, systemImage: $0 == .list ? "list.bullet" : "square.grid.2x2")
       },
       iconOnly: iconOnly,
-      segmentHeight: Tokens.V1.Space.lg,
+      segmentHeight: Tokens.V1.Size.controlSm,
       optionIdentifier: { "todos.layout.\($0.rawValue)" },
       optionEnabled: { $0 == .list || (model.scope != .done && !model.isSearching) },
       optionHelp: { layout in
@@ -288,7 +315,8 @@ public struct TodoPageView: View {
     }
     .padding(.horizontal, Tokens.V1.Size.pagePad)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .background(alignment: .top) { WindowDragArea().frame(height: Tokens.V1.Size.barHeight) }
+    .background(alignment: .top) { WindowDragArea().frame(height: topHeight) }
+    .overlay(alignment: .topLeading) { findBackButton }
   }
 
   /// 空态都用设计系统的主区档，不放字形（README「空态」，ui-polish E-09）。搜索无结果不放
@@ -297,31 +325,30 @@ public struct TodoPageView: View {
     switch kind {
     case .noneYet:
       emptyState(
-        TodoText.emptyTitle, detail: TodoText.emptyDetail,
+        TodoText.emptyTitle,
         action: (TodoText.emptyAction, onOpenLibrary), identifier: "todos.state.none")
     case .noOpen:
       emptyState(
-        TodoText.noOpenTitle, detail: TodoText.noOpenDetail,
+        TodoText.noOpenTitle,
         action: (TodoText.noOpenAction, { model.showCompleted() }),
         identifier: "todos.state.no-open")
     case .noMatch:
       emptyState(
-        TodoText.noMatchTitle, detail: TodoText.noMatchDetail,
+        TodoText.noMatchTitle,
         action: model.isSearching ? nil : ("查看全部客户", { model.chooseClient(nil) }),
         identifier: "todos.state.no-match")
     case .noItemsInScope:
       emptyState(
         model.scope == .today ? "今天没有要做的事" : "这里还没有待办",
-        detail: model.scope == .today ? "逾期和钉住的事也会出现在这里" : nil,
         action: ("查看全部未完成", { model.chooseScope(.open) }), identifier: "todos.state.scope-empty")
     }
   }
 
   private func emptyState(
-    _ title: String, detail: String?, action: (String, () -> Void)?, identifier: String
+    _ title: String, action: (String, () -> Void)?, identifier: String
   ) -> some View {
     V1EmptyState(
-      title: title, message: detail,
+      title: title,
       action: action.map {
         V1EmptyState.Action($0.0, accessibilityIdentifier: "\(identifier).action", perform: $0.1)
       }
@@ -395,19 +422,13 @@ public struct TodoPageView: View {
   private var removedList: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
-        Text("移除的待办留在这里，可以恢复。")
-          .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.ink3)
         if model.removedItems.isEmpty {
           Text("回收箱是空的").font(Tokens.V1.Text.body.font).foregroundStyle(Tokens.V1.Color.ink3)
         }
-        VStack(spacing: 0) {
-          ForEach(model.removedItems) { item in
-            TodoRowView(model: model, item: item, onOpenSource: onOpenSource)
-          }
-        }
+        TodoListRows(model: model, items: model.removedItems, onOpenSource: onOpenSource)
       }
       .padding(.horizontal, Tokens.V1.Size.pagePad)
-      .padding(.top, Tokens.V1.Space.xs)
+      .padding(.top, Tokens.V1.Space.md)
       .padding(.bottom, V1ReceiptMetrics.listBottomRoom)
       .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -507,18 +528,23 @@ public struct TodoDestinationView: View {
 
   public var body: some View {
     if let session = coordinator.todoSourceSession {
+      let reading = coordinator.todoSourceReading
       MeetingLibraryView(
         meetingStore: coordinator.meetingStore,
         focus: coordinator.todoOpenedMeeting ?? session.directory,
         recordingSession: recordingSession,
         postMeetingTasks: coordinator.postMeetingTasks,
         dictionaryStore: dictionaryStore,
+        selectedMeetingID: Binding(get: { reading.selectedID }, set: { reading.selectedID = $0 }),
+        selectedTab: Binding(get: { reading.tab }, set: { reading.tab = $0 }),
+        tabScrollOffsets: Binding(get: { reading.tabOffsets }, set: { reading.tabOffsets = $0 }),
         onMeetingPageChange: { directory in
           // 还是待办那场就不记：从设置回来照旧停在出处那句。
           guard let directory, coordinator.todoOpenedMeeting != nil || directory != session.directory else { return }
           coordinator.todoOpenedMeeting = directory
         },
-        transcriptJumpSeconds: coordinator.todoOpenedMeeting == nil ? session.seconds : nil,
+        transcriptJumpSeconds: coordinator.todoOpenedMeeting == nil && !reading.jumpSettled ? session.seconds : nil,
+        onTranscriptJumpSettled: { reading.jumpSettled = true },
         returnTarget: .todos,
         onReturn: { coordinator.returnFromMeeting(to: $0) },
         deletedMeetingLedger: coordinator.deletedMeetings,
@@ -528,19 +554,29 @@ public struct TodoDestinationView: View {
       .savesNotes(with: coordinator.notesController)
       .meetingTrail(
         Binding(get: { coordinator.meetingTrail }, set: { [coordinator] in coordinator.meetingTrail = $0 }))
+      .environment(reading.page)
       .environment(coordinator.tagRename)
       .environment(coordinator.tagInbox)
       .id(session.directory.path)
     } else {
-      TodoPageView(
-        model: coordinator.todoPage,
-        meetingStore: coordinator.meetingStore,
-        deletedMeetings: coordinator.deletedMeetings,
-        onOpenLibrary: { coordinator.openLibrary() },
-        onOpenSource: { directory, seconds in
-          coordinator.openTodoSource(directory: directory, seconds: seconds)
-        }
-      )
+      todoPage
     }
+  }
+
+  private var todoPage: TodoPageView {
+    TodoPageView(
+      model: coordinator.todoPage,
+      meetingStore: coordinator.meetingStore,
+      deletedMeetings: coordinator.deletedMeetings,
+      onOpenLibrary: { coordinator.openLibrary() },
+      onOpenSource: { directory, seconds in
+        coordinator.openTodoSource(directory: directory, seconds: seconds)
+      },
+      onReturnToFind: findReturnAction)
+  }
+
+  private var findReturnAction: (() -> Void)? {
+    guard coordinator.canReturnFromTodoToFind else { return nil }
+    return { coordinator.returnToLocalFind() }
   }
 }

@@ -26,6 +26,14 @@ public struct MeetingLibrarySnapshotLoader: Sendable {
     await operation(store)
   }
 
+  /// 驾驶舱的重试只投影点下时的那一场，不切换会议库选中行。
+  @concurrent
+  static func item(at paths: MeetingPaths, from store: MeetingStore) async -> MeetingLibraryItem? {
+    guard let metadata = try? store.read(from: paths) else { return nil }
+    let record = MeetingRecord(paths: paths, metadata: metadata)
+    return MeetingLibraryDiskSnapshot.makeItems(from: store, records: [record], complete: true).items.first
+  }
+
   public static let live = MeetingLibrarySnapshotLoader(snapshot: { store in
     let worker = Task.detached(priority: .userInitiated) {
       MeetingLibraryDiskSnapshot.makeItems(from: store)
@@ -88,10 +96,16 @@ private enum MeetingLibraryDiskSnapshot {
   }
 
   static func makeItems(from store: MeetingStore) -> MeetingLibrarySnapshotLoader.Snapshot {
-    var items: [MeetingLibraryItem] = []
     let listing = store.meetingListing()
+    return makeItems(from: store, records: listing.records, complete: listing.complete)
+  }
+
+  static func makeItems(
+    from store: MeetingStore, records: [MeetingRecord], complete: Bool
+  ) -> MeetingLibrarySnapshotLoader.Snapshot {
+    var items: [MeetingLibraryItem] = []
     let localResults = LocalTranscriptionLedger().results()
-    for var record in listing.records {
+    for var record in records {
       guard !Task.isCancelled else { return ([], false) }
       record.metadata = record.metadata.reflecting(localResults[record.metadata.id.uuidString])
       let paths = record.paths
@@ -115,6 +129,7 @@ private enum MeetingLibraryDiskSnapshot {
         else if local { snapshot?.verifiedSource ?? .uncertain }
         else if sourceKind == TranscriptSource.cloudBatch { .cloudBatch }
         else { .uncertain }
+      let hasImages = !store.noteImages(at: paths, meetingID: record.metadata.id).isEmpty
       var item =
         MeetingLibraryItem(
           id: paths.directory.standardizedFileURL.path,
@@ -134,7 +149,7 @@ private enum MeetingLibraryDiskSnapshot {
           hasFormalMinutes: hasChineseMinutes || hasEnglishMinutes,
           hasEnglishMinutes: hasEnglishMinutes,
           hasSummaryHistory: containsNonEmptyMarkdown(in: paths.summaryHistory),
-          hasNotes: isNonEmptyFile(paths.notes),
+          hasNotes: isNonEmptyFile(paths.notes) || hasImages, hasNoteImages: hasImages,
           hasUsableAudioChannel: microphoneOK || systemOK,
           liveTranscriberDisplayName: record.metadata.liveTranscriberDisplayName,
           transcriptModelDisplayName: transcriptModelDisplayName(record, snapshot: snapshot),
@@ -187,7 +202,7 @@ private enum MeetingLibraryDiskSnapshot {
       item.minutesFailure = item.hasFormalMinutes ? nil : record.metadata.minutesFailure
       items.append(item)
     }
-    return (items, listing.complete)
+    return (items, complete)
   }
 
   static func isNonEmptyFile(_ url: URL) -> Bool {
@@ -284,6 +299,8 @@ enum MeetingArtifactProjection {
 }
 
 public struct MeetingPackageExportRequest: Sendable {
+  let meetingID: UUID?
+  let expectsImages: Bool?
   let title: String
   let startedAt: Date
   let endedAt: Date?
@@ -299,8 +316,11 @@ public struct MeetingPackageExportRequest: Sendable {
     meetingStore: MeetingStore,
     transcriptionStatus: String,
     paths: MeetingPaths,
-    destinationDirectory: URL
+    destinationDirectory: URL,
+    meetingID: UUID? = nil, expectsImages: Bool? = nil
   ) {
+    self.expectsImages = expectsImages
+    self.meetingID = meetingID
     self.title = title
     self.startedAt = startedAt
     self.endedAt = endedAt
@@ -347,6 +367,7 @@ private enum MeetingLibraryExportWorker {
     let worker = Task.detached(priority: .userInitiated) {
       try Task.checkCancellation()
       let snapshot = try request.meetingStore.readDetailSnapshot(at: request.paths)
+      if let expected = request.meetingID, snapshot.transcript.metadata.id != expected { throw NoteChanged() }
       let artifacts = snapshot.artifacts
       guard let document = MeetingArtifactProjection.onePager(from: artifacts) else {
         throw MeetingPackageExportError.missingMinutes
@@ -364,6 +385,7 @@ private enum MeetingLibraryExportWorker {
         hasStructuredMinutes: artifacts.structuredMinutes != nil,
         to: request.destinationDirectory,
         expectedTranscriptFingerprint: snapshot.transcript.transcriptFingerprint,
+        expectedMeetingID: snapshot.transcript.metadata.id, expectsImages: request.expectsImages,
         minutesFreshness: snapshot.minutesFreshness
       )
       if Task.isCancelled {

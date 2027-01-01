@@ -3,7 +3,7 @@ import JustSaidCore
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 设置内容区顶部的三个分段。
+/// 设置内容区顶部的三个页签。
 public enum SettingsSection: String, CaseIterable, Identifiable {
   case general
   case providers
@@ -95,6 +95,7 @@ public enum ProviderChannelPurpose {
 /// 不再重复填写同一份连接信息。会后精转的对象存储(TOS/Azure/R2)保持独立区域,
 /// 不是 AI 渠道,也不进模型选择器。所有密钥只进 Keychain,界面只显示「已保存 + 末四位」。
 public struct ProviderSettingsView: View {
+  @Environment(\.workspaceTopHeight) private var topHeight
   let registry: ProviderRegistry
   @ObservedObject var settingsStore: ProviderSettingsStore
   @ObservedObject var modelAssetManager: LocalModelAssetManager
@@ -197,7 +198,7 @@ public struct ProviderSettingsView: View {
     .overlay {
       GeometryReader { geometry in
         sectionTabs
-          .frame(height: Tokens.V1.Size.barHeight)
+          .frame(height: topHeight, alignment: .bottomLeading)
           .padding(.leading, SettingsPageGeometry.contentLeading(for: geometry.size.width))
       }
       .accessibilitySortPriority(1)
@@ -222,12 +223,15 @@ public struct ProviderSettingsView: View {
   }
 
   private var sectionTabs: some View {
-    V1SegmentedPicker(
-      "设置分区", selection: Binding(get: { section }, set: { section = $0 }),
-      options: SettingsSection.allCases.map { .init($0, $0.title) },
-      segmentHeight: Tokens.V1.Size.control
+    V1PageTabs(
+      tabs: SettingsSection.allCases.map { .init(value: $0, title: $0.title) },
+      selection: Binding(get: { section }, set: { section = $0 }),
+      // 字按首行居中，选中线和点击区仍贴下沿，保留上方的拖动区。
+      labelDrop: (Tokens.V1.Size.barHeight - topHeight) / 2
     )
-    .fixedSize()
+    .fixedSize(horizontal: true, vertical: false)
+    .accessibilityElement(children: .contain)
+    .accessibilityLabel("设置分区")
     .runtimeAccessibilityIdentifier("settings.tabs")
     .runtimeAccessibilityIdentifier("settings.tabs.selected.\(section.rawValue)")
   }
@@ -235,7 +239,7 @@ public struct ProviderSettingsView: View {
   private var providerPane: some View {
     ScrollViewReader { proxy in
       SettingsPage {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.xl) {
+        VStack(alignment: .leading, spacing: 0) {
           recoveryContextNotice(for: nil)
           ChannelManagementCard(
             registry: registry, settingsStore: settingsStore, secretDigest: secretDigest,
@@ -329,14 +333,12 @@ public struct ProviderSettingsView: View {
 
   @ViewBuilder
   private func recoveryContextNotice(for lane: LLMLane?) -> some View {
-    if let destination = recoveryDestination, destination.lane == lane {
-      Text(
-        destination.changed
-          ? "本次失败使用的是原渠道；配置已改变或渠道已删除，请核对对应角色的当前选择。"
-          : "正在查看本次失败使用的配置；修改和测试需手动操作。"
-      )
-      .font(Tokens.V1.Text.meta.font).foregroundStyle(Tokens.V1.Color.warn)
-      .runtimeAccessibilityIdentifier("recovery.settings.context")
+    if let destination = recoveryDestination, destination.changed, destination.lane == lane {
+      Text("渠道已改，检查当前选择")
+        .readingText(Tokens.V1.Text.meta)
+        .foregroundStyle(Tokens.V1.Color.warn)
+        .padding(.top, Tokens.V1.Space.md)
+        .runtimeAccessibilityIdentifier("recovery.settings.context")
     }
   }
 
@@ -402,7 +404,7 @@ struct PostMeetingTranscriptionSettingsGroup: View {
   var body: some View {
     SettingsFormGroup("会后转写") {
       SettingsFormRow("默认方式", labelDetail: mode == .liveTranscript
-        ? "在本机生成转写，不上传录音。" : "上传录音重新转写，按时长收费。", isFirst: true) {
+        ? "本机转写" : "按时长计费", isFirst: true) {
         // 存的值不认识时照实写出实际生效的方式(落到会中速记),下面一行警示请你重选(ui-polish D-10)。
         V1Dropdown(
           value: Self.title(mode),
@@ -438,7 +440,7 @@ struct PostMeetingTranscriptionSettingsGroup: View {
           }
           .runtimeAccessibilityIdentifier("settings.post-meeting-mode.missing")
         case .credentialsUnconfirmed:
-          SettingsFormNote("暂时无法确认凭证。", tone: .warn) {
+          SettingsFormNote("读不到密钥", tone: .warn) {
             Button("重新检查") { settingsStore.refreshCloudTranscriptionReadiness() }
               .buttonStyle(.v1Outline)
               .runtimeAccessibilityIdentifier("settings.post-meeting-mode.recheck")

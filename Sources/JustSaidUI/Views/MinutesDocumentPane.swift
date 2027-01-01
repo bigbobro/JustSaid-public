@@ -134,7 +134,7 @@ public struct MinutesDocumentPane: View {
       }
       .buttonStyle(.plain)
       .fixedSize()
-      .help("切到模型返回的逐字节原文：与排版视图是同一份内容，也与盘上的半成品文件一致")
+      .help("查看原始数据")
       .accessibilityAddTraits(showsRaw ? [.isToggle, .isSelected] : .isToggle)
       .runtimeAccessibilityIdentifier("library.live-minutes-raw-toggle")
     }
@@ -207,12 +207,12 @@ public struct MinutesDocumentPane: View {
           .foregroundStyle(Tokens.V1.Color.ink2)
           .fixedSize(horizontal: false, vertical: true)
       }
-      .padding(.vertical, Tokens.V1.Space.s3xs)
+      .padding(.vertical, Tokens.V1.Space.s2xs)
     case .inFlight:
       // 未完成标记:空心圆点 + 光标,与完成条目在视觉上可区分(R1)。
       HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.xs) {
         Circle()
-          .stroke(Tokens.V1.Color.ink4, lineWidth: 1)
+          .stroke(Tokens.V1.Color.ink4, lineWidth: Tokens.V1.Size.controlRuleWidth)
           .frame(width: Tokens.V1.Space.s2xs, height: Tokens.V1.Space.s2xs)
           .firstLineBullet(fontSize: textScale.size(Tokens.V1.Text.body.size))
         (Text(rendering.text(for: line) ?? "")
@@ -221,7 +221,7 @@ public struct MinutesDocumentPane: View {
           .foregroundStyle(Tokens.V1.Color.ink3)
           .fixedSize(horizontal: false, vertical: true)
       }
-      .padding(.vertical, Tokens.V1.Space.s3xs)
+      .padding(.vertical, Tokens.V1.Space.s2xs)
     }
   }
 

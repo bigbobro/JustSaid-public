@@ -108,11 +108,11 @@ enum ExclusionUI {
 struct ExcludedMarker: View {
   var body: some View {
     Text("不进纪要")
-      .font(.system(size: Tokens.FontSize.micro, weight: .semibold))
-      .foregroundStyle(Tokens.Color.ink3)
-      .padding(.horizontal, Tokens.Spacing.xxs)
-      .padding(.vertical, Tokens.Spacing.hairline)
-      .overlay(Capsule().stroke(Tokens.Color.line, lineWidth: 1))
+      .font(.system(size: Tokens.V1.Text.micro.size, weight: .semibold))
+      .foregroundStyle(Tokens.V1.Color.ink3)
+      .padding(.horizontal, Tokens.V1.Space.s2xs)
+      .padding(.vertical, Tokens.V1.Space.s2xs)
+      .overlay(Capsule().stroke(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth))
   }
 }
 

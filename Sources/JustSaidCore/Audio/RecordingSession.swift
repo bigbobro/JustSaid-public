@@ -506,11 +506,9 @@ public final class RecordingSession: ObservableObject {
   /// 只看 `microphoneLevel` 不够:`levelThrottle` 是 10Hz 节流,重建后第一帧还没
   /// 发布时读到的仍是旧值。
   private var silenceWatchdog: SilenceWatchdogBox?
-  /// 本次数字静音的事件号。每次看门狗跨阈值加一;自愈任务只有在事件号仍是自己那次
-  /// 结账时才发提示,所以一次静音只出一条,迟到恢复也不会把提示留在场上。
-  private var silenceEpisode: UInt64 = 0
-  /// 本场已确认「自愈后仍没有声音」的案件;再次静音只提示,不再重复重建。
-  private var silentMicrophoneUnrecovered = false
+  /// 在飞自愈与已发提示各有自己的身份。共享 issue 可能已被改名等其他错误替换。
+  private var silenceEpisode: UUID?
+  private var silentMicrophoneIssueID: UUID?
   private var sessionEpochHostTime: UInt64?
   private var microphonePauseIntervals: [MicrophonePauseInterval] = []
   /// 自动重建额度耗尽后确认过的中断。每路同一时刻至多一个未闭合区间；
@@ -707,6 +705,10 @@ public final class RecordingSession: ObservableObject {
     if let binding = confirmedMicrophoneBinding,
       binding.device.isSameEndpoint(as: target.device)
     {
+      if case .unready = microphoneInputStatus, silentMicrophoneIssueID != nil {
+        // 目录查询恢复但未重建时，重新等一块可归属的信号。
+        silenceWatchdog?.beginInput(waitingForSignal: true)
+      }
       consumedMicrophoneRouteRevision = target.revision
       microphoneInputStatus = .active(binding: binding, fallbackReason: target.fallbackReason)
       return
@@ -719,6 +721,8 @@ public final class RecordingSession: ObservableObject {
       return
     }
     guard legRebuildTasks[.microphone] == nil, let epoch = sessionEpochHostTime else { return }
+    // 换麦接管后，旧输入自愈的采样等待不能给新输入发布告警。
+    silenceEpisode = nil
     let operation = reserveMicrophoneOperation(target: target, epoch: epoch)
     let capture = microphoneCapture
     legRebuildTasks[.microphone] = Task { @MainActor [weak self] in
@@ -752,6 +756,9 @@ public final class RecordingSession: ObservableObject {
     microphoneOperation = nil
     legRebuildTasks[.microphone] = nil
     guard sessionEpochHostTime == operation.epoch else { return }
+    // 旧输入已排空。作废仍在等主线程的旧事件，绑定本身不算恢复。
+    silenceWatchdog?.beginInput(
+      waitingForSignal: silentMicrophoneIssueID != nil || silenceEpisode != nil)
     switch result {
     case .success(let binding):
       liveEchoCancellationStage?.setBypassed(binding.route == .vpio)
@@ -786,20 +793,15 @@ public final class RecordingSession: ObservableObject {
   /// 物理重建走既有的 `rebuildCapture(for:timeout:)`(唯一所有权 + `rebuildTimeout` 上界),
   /// 不新造采集路径。
   private func recoverSilentMicrophone(triggeredAt: TimeInterval) async {
-    guard phase == .recording, sleepPause == nil else { return }
-    silenceEpisode &+= 1
-    let episode = silenceEpisode
+    let episode = UUID()
+    silenceEpisode = episode
+    defer { if silenceEpisode == episode { silenceEpisode = nil } }
     inMeetingFailures.note(.microphoneSilent)
     appendCaptureDiagnostic(
       event: "audioLeg.silence", leg: .microphone, outcome: "detected",
       category: "digitalSilence"
     )
-    // 已经确认救不回来的场次不再反复拆建:提示留一条即可,不拿重建折腾采集。
-    if silentMicrophoneUnrecovered {
-      issue = Self.silentMicrophoneIssue()
-      return
-    }
-    guard sleepPause == nil else { return }
+    guard silentMicrophoneIssueID == nil else { return }
     let rebuilt = await rebuildCapture(
       for: .microphone, timeout: healthPolicy.rebuildTimeout, trigger: .watchdog)
     guard phase == .recording, sleepPause == nil, silenceEpisode == episode else { return }
@@ -810,9 +812,8 @@ public final class RecordingSession: ObservableObject {
         nanoseconds: UInt64(max(0.5, healthPolicy.sampleInterval) * 1_000_000_000))
       guard phase == .recording, sleepPause == nil, silenceEpisode == episode else { return }
     }
-    let heardSignal = silenceWatchdog?.hasSignal(since: triggeredAt) ?? (microphoneLevel > 0)
+    let heardSignal = silenceWatchdog?.hasSignal(since: triggeredAt) == true
     if heardSignal {
-      silentMicrophoneUnrecovered = false
       appendCaptureDiagnostic(
         event: "audioLeg.silence", leg: .microphone, outcome: "recovered",
         category: "digitalSilence"
@@ -820,9 +821,10 @@ public final class RecordingSession: ObservableObject {
       logger.notice("麦克风数字静音后自行恢复，未打断本场录音")
       return
     }
-    silentMicrophoneUnrecovered = true
     logger.error("麦克风数字静音重建后仍未恢复，转为提示")
-    issue = Self.silentMicrophoneIssue()
+    let notice = Self.silentMicrophoneIssue()
+    silentMicrophoneIssueID = notice.id
+    issue = notice
   }
 
   /// 数字静音的用户文案。只在**已经重建过仍没有声音**时出现——这正是 2026-10-20
@@ -922,8 +924,8 @@ public final class RecordingSession: ObservableObject {
     confirmedMicrophoneBinding = nil
     consumedMicrophoneRouteRevision = nil
     microphoneRouteFailure = nil
-    silenceEpisode = 0
-    silentMicrophoneUnrecovered = false
+    silenceEpisode = nil
+    silentMicrophoneIssueID = nil
     transition(to: .starting, reason: .startRequested)
     recordingGeneration &+= 1
     claimedGeneration = recordingGeneration
@@ -1052,7 +1054,7 @@ public final class RecordingSession: ObservableObject {
         let speakers = activeTranscriber?.usesCaptureTime == true
           ? speakerPlan.map {
             SpeakerDiarizationStage(
-              plan: $0, paths: record.paths, ledger: diagnosticLedger,
+              plan: $0, paths: record.paths, meetingID: record.metadata.id, ledger: diagnosticLedger,
               meetingHash: MeetingDiagnosticsPackageExporter.meetingHash(for: record.metadata.id))
           } : nil
         let slot = speakers.map { SpeakerStageSlot($0) }
@@ -1082,7 +1084,7 @@ public final class RecordingSession: ObservableObject {
       self.silenceWatchdog = silenceWatchdog
       let levelThrottle = LevelPublishThrottleBox()
       let microphoneHandler: AudioPCMBufferHandler? = {
-        [weak self, logger, weak microphoneCapture] buffer, captureTime in
+        [weak self, weak microphoneCapture] buffer, captureTime in
         if let baseMicrophoneHandler {
           delivery.admit(buffer, source: .me)
           if let stage {
@@ -1102,9 +1104,6 @@ public final class RecordingSession: ObservableObject {
         let rms = Self.bufferRMS(buffer)
         if levelThrottle.shouldPublish() {
           let level = Self.normalizedLevel(rms: rms)
-          // 有真实声音就意味着「救不回来」这个判断已经过期:下一次被抢占应当重新可自愈。
-          // 这个分支已经压到 10Hz,不会给音频线程加负担。
-          let heardSound = rms >= 0.000_05
           Task { @MainActor [weak self] in
             // 启动期首批 buffer 也要发布;停止后拦截,防陈旧任务复活电平。
             guard
@@ -1117,15 +1116,23 @@ public final class RecordingSession: ObservableObject {
               return
             }
             self.microphoneLevel = level
-            if heardSound { self.silentMicrophoneUnrecovered = false }
           }
         }
-        if silenceWatchdog.trackSilence(rms: rms, seconds: seconds) {
-          logger.error("麦克风连续 30 秒纯静音——先自愈,恢复不了再提示")
-          let triggeredAt = ProcessInfo.processInfo.systemUptime
+        // 只在跨过静音阈值和恢复的第一块派发，不依赖 10 Hz 电平抽样。
+        if let event = silenceWatchdog.observe(rms: rms, seconds: seconds, at: captureTime) {
           Task { @MainActor [weak self] in
-            guard let self, self.phase == .recording else { return }
-            await self.recoverSilentMicrophone(triggeredAt: triggeredAt)
+            guard let self, self.phase == .recording, self.sleepPause == nil,
+              !self.isMicrophonePaused, self.silenceWatchdog === silenceWatchdog,
+              self.microphoneOperation == nil, silenceWatchdog.isCurrent(event)
+            else { return }
+            if event.silent {
+              await self.recoverSilentMicrophone(triggeredAt: event.uptime)
+            } else if let id = self.silentMicrophoneIssueID,
+              case .active = self.microphoneInputStatus
+            {
+              self.silentMicrophoneIssueID = nil
+              if self.issue?.id == id { self.issue = nil }
+            }
           }
         }
       }
@@ -1341,6 +1348,14 @@ public final class RecordingSession: ObservableObject {
     let directory = currentRecord?.paths.directory ?? currentMeetingDirectory
     let meetingID = currentMeetingID
     await stop()
+    // 文件夹已是另一场，删不了：停在失败态说明没有废弃，不回空闲。终态照常等原来那场放回后补写。
+    if phase == .failed, let directory, let meetingID,
+      MeetingIdentity.isReplaced(directory: directory, expected: meetingID)
+    {
+      issue = RecordingSaveFailure.notDiscardedIssue(missing: !isInLibrary(meetingID))
+      logger.error("没有废弃：会议目录已是另一场")
+      return false
+    }
     if let meetingID { pendingEndingSaves.removeValue(forKey: meetingID)?.task.cancel() }
     // 票 25:会话状态必须在 stop() 返回后、下一个 await 之前清完。stop() 在终态转移之后
     // 没有挂起点,所以从 completed/failed 到 idle 在同一段同步代码里完成,`start()` 插不进来。
@@ -1364,9 +1379,9 @@ public final class RecordingSession: ObservableObject {
     // 派发的完备度落盘必须彻底退出,删目录才不会与它的 atomic 写互撞。
     // 句柄在这次调用开始时(同步)就取走了,新的一场后来 stop() 派发的落盘不会被这里等到。
     await settlePendingCompletenessScan()
-    guard let directory else { return false }
+    guard let directory, let meetingID else { return false }
     do {
-      try store.deleteMeeting(at: MeetingPaths(directory: directory))
+      try store.deleteMeeting(at: MeetingPaths(directory: directory), expectedID: meetingID)
       logger.info("已废弃并删除会议：\(directory.path, privacy: .public)")
       return true
     } catch {
@@ -1493,17 +1508,20 @@ public final class RecordingSession: ObservableObject {
         store, captureLossStats, finalLiveEchoCancellationStatistics, captureInterruptions,
         finalLiveTranscriberRecord
       ] in
-      try store.updateStatus(
-        finalStatus,
-        endedAt: endedAt,
-        captureLossStats: captureLossStats,
-        liveEchoCancellation: finalLiveEchoCancellationStatistics,
-        captureLegFailures: legFailures.isEmpty ? nil : legFailures,
-        captureInterruptions: captureInterruptions.isEmpty ? nil : captureInterruptions,
-        liveTranscriber: finalLiveTranscriberRecord,
-        speakerDiarization: speakerSummary,
-        for: record
-      )
+      try store.writeIfSameMeeting(record.metadata.id, at: record.paths) {
+        try store.updateStatus(
+          finalStatus,
+          endedAt: endedAt,
+          captureLossStats: captureLossStats,
+          liveEchoCancellation: finalLiveEchoCancellationStatistics,
+          captureLegFailures: legFailures.isEmpty ? nil : legFailures,
+          captureInterruptions: captureInterruptions.isEmpty ? nil : captureInterruptions,
+          liveTranscriber: finalLiveTranscriberRecord,
+          speakerDiarization: speakerSummary,
+          keepingOriginalTask: true,
+          for: record
+        )
+      }
     }
     do {
       currentRecord = try saveEnding()
@@ -1539,11 +1557,14 @@ public final class RecordingSession: ObservableObject {
 
     if let fatalError {
       transition(to: .failed, reason: .stopFailed)
+      let missing =
+        MeetingIdentity.isReplaced(directory: record.paths.directory, expected: record.metadata.id)
+        && !isInLibrary(record.metadata.id)
       let issue =
         if !bothLegsFailed {
-          RecordingSaveFailure.endingNotSavedIssue
+          RecordingSaveFailure.endingNotSavedIssue(missing: missing)
         } else {
-          saveFailure?.endedIssue ?? Self.makeIssue(fatalError, action: "结束录音")
+          saveFailure?.endedIssue(missing: missing) ?? Self.makeIssue(fatalError, action: "结束录音")
         }
       self.issue = issue
       logger.error("结束录音失败：\(fatalError.localizedDescription, privacy: .public)")
@@ -1578,26 +1599,37 @@ public final class RecordingSession: ObservableObject {
         )
       }
       // 留痕不挡结束流程。
-      _ = try? store.recordInMeetingFailures(inMeetingFailures.records, at: record.paths)
+      _ = try? store.writeIfSameMeeting(record.metadata.id, at: record.paths) {
+        try store.recordInMeetingFailures(inMeetingFailures.records, at: record.paths)
+      }
       inMeetingFailures.reset()
       logger.info(
         "双路录音完成：\(record.paths.directory.path, privacy: .public)"
       )
     }
     let scannedPaths = record.paths
+    let scannedID = record.metadata.id
     let scan = completenessScan
     // 句柄留给废弃路径收敛;stop 自身不等它(异步性保留,落盘时机语义不变)。
     // 下一场 stop 覆盖旧句柄是安全的:被覆盖的旧任务只写上一场的目录,与后续
     // 废弃的删除目标无交集(路径复用仅在旧目录先被库列表删除时可能,那要求
     // utility 任务横跨整段用户操作仍未调度,远超本单毫秒级竞态窗口,不设防)。
     pendingCompletenessScan = Task.detached(priority: .utility) {
+      guard (try? MeetingIdentity.verify(directory: scannedPaths.directory, expected: scannedID)) != nil
+      else { return }
       scan(scannedPaths)
     }
     onMeetingEnded?(record.metadata.id, memoryContext)
   }
 
+  /// 按编号找，改了名也算在。只在目录已是另一场时才问，要读整个会议库。
+  private func isInLibrary(_ id: UUID) -> Bool {
+    store.meetingListing().records.contains { $0.metadata.id == id }
+  }
+
   /// 终态没写进 meeting.json(盘不在、盘满或只读)时再试,直到写成:先隔 1 秒,每次加倍,最多隔 30 秒。
   /// 不补写的话会议库一直当这场还在录,盘接回后也不能转写,要等下次启动的中断修复。
+  /// 目录换成了另一场时也写不进,原来那场放回原处后补上。
   private func saveEndingWhenPossible(
     _ save: @escaping () throws -> MeetingRecord, of record: MeetingRecord
   ) {
@@ -1697,6 +1729,11 @@ public final class RecordingSession: ObservableObject {
     }
 
     closeActiveMicrophonePause(at: captureTime)
+    // 开门前作废暂停中未被认领的静音触发。已送入速记的旧块可能稍后才到看门狗，
+    // 只按采集时间隔离它们，不影响已接收音频的写入和转写。
+    silenceWatchdog?.beginInput(
+      waitingForSignal: silentMicrophoneIssueID != nil || silenceEpisode != nil,
+      resumedAt: captureTime)
     microphoneCapture.setPaused(false, at: captureTime)
     isMicrophonePaused = false
     persistMicrophonePauseIntervals()
@@ -1732,7 +1769,9 @@ public final class RecordingSession: ObservableObject {
     }
 
     do {
-      let metadata = try store.renameMeeting(to: title, at: record.paths)
+      let metadata = try store.writeIfSameMeeting(record.metadata.id, at: record.paths) {
+        try store.renameMeeting(to: title, at: record.paths)
+      }
       currentRecord = MeetingRecord(paths: record.paths, metadata: metadata)
       currentTitle = metadata.title
       return true
@@ -1805,7 +1844,9 @@ public final class RecordingSession: ObservableObject {
     )
     if let record = currentRecord {
       do {
-        let metadata = try store.mutateMetadata(at: record.paths) { $0.language = language }
+        let metadata = try store.writeIfSameMeeting(record.metadata.id, at: record.paths) {
+          try store.mutateMetadata(at: record.paths) { $0.language = language }
+        }
         currentRecord = MeetingRecord(paths: record.paths, metadata: metadata)
       } catch {
         // 引擎已经切换;只是 meeting.json 留着开录语种,不影响本场识别。
@@ -1820,10 +1861,9 @@ public final class RecordingSession: ObservableObject {
   private func persistMicrophonePauseIntervals() {
     guard let record = currentRecord else { return }
     do {
-      let metadata = try store.recordMicrophonePauseIntervals(
-        microphonePauseIntervals,
-        at: record.paths
-      )
+      let metadata = try store.writeIfSameMeeting(record.metadata.id, at: record.paths) {
+        try store.recordMicrophonePauseIntervals(microphonePauseIntervals, at: record.paths)
+      }
       currentRecord = MeetingRecord(paths: record.paths, metadata: metadata)
     } catch {
       issue = RecordingSessionIssue(
@@ -1989,6 +2029,7 @@ public final class RecordingSession: ObservableObject {
     pauseBeganUptime = requestedUptime
     let pause = SleepPause(meetingTime: meetingTime, sleptAt: sleptAt, cause: cause)
     sleepPauses.append(pause)
+    silenceEpisode = nil
     sleepPause = SleepPauseState(
       id: pause.id, sleptAt: sleptAt, meetingTime: meetingTime, isSettled: false, cause: cause)
     microphoneLevel = 0
@@ -2160,7 +2201,7 @@ public final class RecordingSession: ObservableObject {
         // 再暂停后旧段仍要排空分人。若又继续了，释放任务已移交，但采集槽已换段。
         let attachVoiceprint = self.speakerReleaseTask == nil && slot.current === input
         self.installSpeakerStage(SpeakerDiarizationStage(
-          plan: plan, paths: record.paths, ledger: self.diagnosticLedger,
+          plan: plan, paths: record.paths, meetingID: record.metadata.id, ledger: self.diagnosticLedger,
           meetingHash: hash, resuming: previous, input: input), attachVoiceprint: attachVoiceprint)
       }
     }
@@ -2422,7 +2463,9 @@ public final class RecordingSession: ObservableObject {
 
   private func persistSleepPauses(record: MeetingRecord) {
     do {
-      _ = try store.recordSleepPauses(sleepPauses, at: record.paths)
+      _ = try store.writeIfSameMeeting(record.metadata.id, at: record.paths) {
+        try store.recordSleepPauses(sleepPauses, at: record.paths)
+      }
       // 只同步这个字段:读回的 startedAt 被编码精度截到整秒(同 persistSystemAudioScope)。
       if var current = currentRecord, current.paths.directory == record.paths.directory {
         current.metadata.sleepPauses = sleepPauses.isEmpty ? nil : sleepPauses
@@ -2525,7 +2568,9 @@ public final class RecordingSession: ObservableObject {
   private func persistSystemAudioScope() {
     guard let record = currentRecord, let scope = systemScope else { return }
     do {
-      _ = try store.recordSystemAudioScope(scope.record, at: record.paths)
+      _ = try store.writeIfSameMeeting(record.metadata.id, at: record.paths) {
+        try store.recordSystemAudioScope(scope.record, at: record.paths)
+      }
       // 不用读回的元数据替换内存里的记录：读回的 startedAt 被编码精度截到整秒，
       // stop 用它换算「首次失败在会议第几秒」会偏差最多 1 秒。只同步这个字段。
       var metadata = record.metadata
@@ -3704,7 +3749,7 @@ public final class RecordingSession: ObservableObject {
   ) async {
     do {
       let writer = try LiveTranscriptWriter(
-        fileURL: record.paths.liveTranscript
+        fileURL: record.paths.liveTranscript, meetingID: record.metadata.id
       )
       liveTranscriptWriter = writer
 
@@ -4069,22 +4114,50 @@ public final class RecordingSession: ObservableObject {
       self.thresholdSeconds = thresholdSeconds
     }
 
-    /// 返回 true 表示本次跨过 30 秒阈值(每段连续静音只返回一次)。
-    public func trackSilence(rms: Float, seconds: Double) -> Bool {
+    fileprivate struct Event: Sendable {
+      let revision: UInt64
+      let silent: Bool
+      let uptime: TimeInterval
+    }
+    private var revision: UInt64 = 0
+
+    // 同场换麦仍沿用会议时间轴，只有下一次单麦继续才更新下界。
+    private var minimumCaptureTime: TimeInterval?
+
+    fileprivate func beginInput(waitingForSignal: Bool, resumedAt: TimeInterval? = nil) {
+      lock.withLock {
+        if let resumedAt { minimumCaptureTime = resumedAt }
+        revision &+= 1
+        silentSeconds = 0
+        lastSignalUptime = 0
+        hasFired = waitingForSignal
+      }
+    }
+
+    fileprivate func isCurrent(_ event: Event) -> Bool {
+      lock.withLock { event.revision == revision }
+    }
+
+    fileprivate func observe(rms: Float, seconds: Double, at captureTime: TimeInterval) -> Event? {
       lock.lock()
       defer { lock.unlock() }
+      if let minimumCaptureTime, captureTime < minimumCaptureTime { return nil }
       if rms >= 0.000_05 {
         silentSeconds = 0
-        hasFired = false
         lastSignalUptime = ProcessInfo.processInfo.systemUptime
-        return false
+        guard hasFired else { return nil }
+        hasFired = false
+      } else {
+        silentSeconds += seconds
+        guard silentSeconds >= thresholdSeconds, !hasFired else { return nil }
+        hasFired = true
       }
-      silentSeconds += seconds
-      guard silentSeconds >= thresholdSeconds, !hasFired else {
-        return false
-      }
-      hasFired = true
-      return true
+      revision &+= 1
+      return Event(revision: revision, silent: hasFired, uptime: ProcessInfo.processInfo.systemUptime)
+    }
+
+    public func trackSilence(rms: Float, seconds: Double) -> Bool {
+      observe(rms: rms, seconds: seconds, at: 0)?.silent == true
     }
 
     /// 旧名保留:语义与 `trackSilence` 相同。
@@ -4181,13 +4254,15 @@ public final class RecordingSession: ObservableObject {
 
   private func markFailed(record: MeetingRecord) {
     do {
-      currentRecord = try store.updateStatus(
-        .failed,
-        endedAt: Date(),
-        captureLossStats: captureLossStats,
-        liveEchoCancellation: finalLiveEchoCancellationStatistics,
-        for: record
-      )
+      currentRecord = try store.writeIfSameMeeting(record.metadata.id, at: record.paths) {
+        try store.updateStatus(
+          .failed,
+          endedAt: Date(),
+          captureLossStats: captureLossStats,
+          liveEchoCancellation: finalLiveEchoCancellationStatistics,
+          for: record
+        )
+      }
     } catch {
       logger.error("meeting.json 失败状态写入失败：\(error.localizedDescription, privacy: .public)")
     }

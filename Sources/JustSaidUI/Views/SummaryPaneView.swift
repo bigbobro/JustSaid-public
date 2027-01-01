@@ -4,7 +4,7 @@ import SwiftUI
 /// 同场投影只取一份。右侧在切换转写、章节与回看时保持原有身份。
 struct SummaryPaneView<Feed: SummaryFeed>: View {
   @ObservedObject var feed: Feed
-  var nameAlerts: NameAlertSession? = nil
+  @Environment(\.workspaceTopHeight) private var topHeight
   @ObservedObject var notesController: NotesController
   @Binding var scrollRequest: UUID?
   // 草稿留在同一扇窗口。切页和散会都不自动提交，下一场只能由用户明确提交。
@@ -51,8 +51,6 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
   var transcriptActions: AnyView? = nil
   /// 右键排除以后的回执，由工作台给。
   var receipt: AnyView? = nil
-  /// 会话级系统提示条，由工作台给；排在主列最上面，记录栏不动。
-  var notices: AnyView? = nil
   /// 转写是不是单独一列。只有排布层知道，工作台要用就从这里收。
   var onSplitsChange: ((Bool) -> Void)? = nil
   @AppStorage(MeetingQASettings.defaultsKey) private var meetingQAEnabled = MeetingQASettings.enabledByDefault
@@ -72,13 +70,6 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
         NoteDeletionReceipt(
           deletion: notesController.deletion, enabled: notesController.availability == .accepting,
           fallback: receipt)),
-      organizerHeader: {
-        NoticeStack {
-          notices
-          SummaryDegradedBanner(status: feed.engineStatus, onRetry: feed.retry)
-          if let nameAlerts { NameAlertStageOverlay(session: nameAlerts) }
-        }
-      },
       organizer: { organizer },
       sidebar: { sidebar }
     )
@@ -108,7 +99,8 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
   }
 
   private var recordsSidebar: some View {
-    RecordsLayout {
+    let compact = topHeight == Tokens.V1.Size.barHeight
+    return RecordsLayout(gap: compact ? Tokens.V1.Space.sm : Tokens.V1.Space.md) {
       NotesPaneView(
         controller: notesController, draft: noteDraft,
         exclusions: ExclusionPolicy(excludedRanges: transcriptExcludedRanges),
@@ -120,7 +112,8 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
         .runtimeAccessibilityIdentifier("dashboard.actions")
     }
     .padding(.horizontal, Tokens.V1.Space.md)
-    .padding(.top, Tokens.V1.Space.sm)
+    .padding(.top, compact ? Tokens.V1.Space.xs : Tokens.V1.Space.sm)
+    .padding(.bottom, compact ? Tokens.V1.Space.xs : Tokens.V1.Space.sm)
   }
 
   private var organizer: some View {
@@ -160,13 +153,14 @@ struct SummaryPaneView<Feed: SummaryFeed>: View {
 
 /// 补充记录按内容长高，最多占一半；替你记接在后面，占其余。两块各自滚动。
 private struct RecordsLayout: Layout {
+  let gap: CGFloat
+
   func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
     proposal.replacingUnspecifiedDimensions()
   }
 
   func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
     guard subviews.count == 2 else { return }
-    let gap = Tokens.V1.Space.lg
     let content = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height
     let notes = min(content, max(0, (bounds.height - gap) / 2))
     subviews[0].place(
@@ -185,37 +179,48 @@ private struct RecordsLayout: Layout {
 /// 那颗「重试」只在按下去真的会发生事情时才画——散会后两条 lane 都已取消，
 /// 它此前仍挂在横幅上，按下去可证明毫无作用。
 struct SummaryDegradedBanner: View {
+  @Environment(\.toolbarNotice) private var toolbarNotice
   let status: SummaryEngineStatus
   let onRetry: () -> Void
 
   var body: some View {
     if case .unavailable(let degradation) = status {
-      VStack(spacing: Tokens.V1.Space.xs) {
-        ForEach(Array(degradation.issues.enumerated()), id: \.offset) { _, issue in
-          if let advice = issue.recoveryAdvice {
-            LLMRecoveryNotice(
-              advice: advice,
-              recovering: issue.retryState.displayText ?? (degradation.canRetry ? advice.selfRetryMessage : nil),
-              affectedArea: "\(issue.source.displayName)未更新",
-              retry: degradation.canRetry ? onRetry : nil)
+      if let toolbarNotice {
+        let areas = degradation.issues.map(\.source.displayName).joined(separator: "、")
+        ToolbarNoticeLabel(
+          style: ToolbarNoticeStyle(
+            shortText: "\(areas)未更新", showsAction: false, reveal: toolbarNotice.reveal),
+          level: .warn, systemImage: "exclamationmark.triangle.fill", text: degradation.bannerText
+        ) { EmptyView() }
+        .runtimeAccessibilityIdentifier("dashboard.summary-degraded")
+      } else {
+        VStack(spacing: Tokens.V1.Space.xs) {
+          ForEach(Array(degradation.issues.enumerated()), id: \.offset) { _, issue in
+            if let advice = issue.recoveryAdvice {
+              LLMRecoveryNotice(
+                advice: advice,
+                recovering: issue.retryState.displayText ?? (degradation.canRetry ? advice.selfRetryMessage : nil),
+                affectedArea: "\(issue.source.displayName)未更新",
+                retry: degradation.canRetry ? onRetry : nil)
+            }
+          }
+          if degradation.issues.contains(where: { $0.recoveryAdvice == nil }) {
+            DegradedBanner(
+              text: degradation.bannerText,
+              retryAction: degradation.canRetry ? onRetry : nil,
+              retryIdentifier: "dashboard.summary-degraded.retry",
+              trailingNote: degradation.isRetryInFlight ? "重试中…" : nil
+            )
           }
         }
-        if degradation.issues.contains(where: { $0.recoveryAdvice == nil }) {
-          DegradedBanner(
-            text: degradation.bannerText,
-            retryAction: degradation.canRetry ? onRetry : nil,
-            retryIdentifier: "dashboard.summary-degraded.retry",
-            trailingNote: degradation.isRetryInFlight ? "重试中…" : nil
-          )
-        }
+        .background(
+          ZStack {
+            ForEach(Self.probeIdentifiers(for: degradation), id: \.self) { identifier in
+              Color.clear.runtimeAccessibilityIdentifier(identifier)
+            }
+          }
+        )
       }
-      .background(
-        ZStack {
-          ForEach(Self.probeIdentifiers(for: degradation), id: \.self) { identifier in
-            Color.clear.runtimeAccessibilityIdentifier(identifier)
-          }
-        }
-      )
     }
   }
 

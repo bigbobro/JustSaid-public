@@ -125,7 +125,7 @@ public struct MeetingTagSurvey: Sendable {
   private func batch(_ tag: MeetingTag, to name: String?, mergesIntoExisting: Bool) -> MeetingTagBatch {
     var next = roster
     next?.moveTag(tag, to: name, keepsAlias: mergesIntoExisting)
-    var batch = MeetingTagBatch(
+    return MeetingTagBatch(
       tag: tag, newName: name, mergesIntoExisting: mergesIntoExisting, pendingRoster: next != roster,
       pendingMeetings: meetings.compactMap { meeting in
         guard tag.matches(client: meeting.client, project: meeting.project),
@@ -139,10 +139,6 @@ public struct MeetingTagSurvey: Sendable {
         else { return nil }
         return .init(id: todo.id, original: original)
       })
-    if mergesIntoExisting, let name, let roster {
-      batch.additionalNames = roster.additionalNames(merging: tag, into: name)
-    }
-    return batch
   }
 }
 
@@ -166,8 +162,6 @@ public struct MeetingTagBatch: Sendable {
   public let newName: String?
   /// 改之前就有别的会议、待办或名册记录叫新名字。
   public let mergesIntoExisting: Bool
-  package fileprivate(set) var additionalNames: [String] = []
-  package var sendMerged: Bool?
   public private(set) var isUndoing = false
   public fileprivate(set) var pendingMeetings: [Meeting]
   public fileprivate(set) var pendingTodos: [Todo]
@@ -294,12 +288,7 @@ public struct MeetingTagRenamer: Sendable {
       let update = { [batch] (list: inout Roster) throws in
         if let done = batch.rosterChange { return list.revert(done) }
         let before = RosterTagChange.Part(list)
-        if batch.mergesIntoExisting, let name = batch.newName {
-          let additions = list.additionalNames(merging: batch.tag, into: name)
-          guard additions == batch.additionalNames else { throw TermFailure.stale }
-          if !additions.isEmpty && batch.sendMerged == nil { throw TermFailure.confirmation }
-        }
-        list.moveTag(batch.tag, to: batch.newName, keepsAlias: batch.mergesIntoExisting, sendMerged: batch.sendMerged)
+        list.moveTag(batch.tag, to: batch.newName, keepsAlias: batch.mergesIntoExisting)
         change = RosterTagChange(before: before, after: .init(list))
       }
       if let dictionary {

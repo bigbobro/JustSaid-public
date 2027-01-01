@@ -672,6 +672,14 @@ public struct VolcengineBatchTranscriptionProvider: BatchTranscriptionProvider {
     }
   }
 
+  /// 旧鉴权实际参与认证的 App ID 能指明应用。API Key 看不出属于哪个应用，设置里留着的旧 App ID 也不算数。
+  public var serviceIdentity: String? {
+    guard case .legacy(let appID, _) = configuration.authentication, !appID.isEmpty,
+      let host = configuration.endpoint.host?.lowercased()
+    else { return nil }
+    return "\(providerID)/\(host)/\(appID)"
+  }
+
   /// 查无此任务(2026-12-04/08 实测,1.0 与 2.0 相同)。
   public static let taskNotFoundStatusCode = "45000092"
 

@@ -82,19 +82,22 @@ package enum TranscriptPublisher {
     let trimmed: Int
   }
 
+  /// `commit`：普通云端任务在这里核对归属，和写入同一把锁。
   package static func publish(
     _ segments: [NormalizedTranscriptSegment],
     source: TranscriptSource,
     at paths: MeetingPaths,
     meetingStore: MeetingStore,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil,
+    committing commit: (() throws -> MeetingMetadata) throws -> MeetingMetadata = { try $0() },
     diagnosticLedger: DiagnosticEventLedger = .shared
   ) throws -> Int {
     let clock = ContinuousClock()
     let started = clock.now
     let prepared = prepare(segments)
-    let metadata = try write(
-      prepared, source: source, at: paths, meetingStore: meetingStore, ifCurrentRecovery: expected)
+    let metadata = try commit {
+      try write(prepared, source: source, at: paths, meetingStore: meetingStore, ifCurrentRecovery: expected)
+    }
     finishPublication(
       prepared, source: source, at: paths, meetingStore: meetingStore, meetingID: metadata.id,
       started: started, diagnosticLedger: diagnosticLedger)
@@ -108,14 +111,17 @@ package enum TranscriptPublisher {
     meetingStore: MeetingStore,
     ifCurrentRecovery expected: PostMeetingRecoveryCandidate? = nil
   ) throws -> MeetingMetadata {
-    try meetingStore.publishTranscript(
-      prepared.content, source: source, at: paths, ifCurrentRecovery: expected)
-    try meetingStore.recordSpeakerChannelStats(
-      prepared.channelStats, at: paths, ifCurrentRecovery: expected)
-    let metadata = try meetingStore.recordSpeakerAcousticObservations(
-      prepared.acousticObservations, at: paths, ifCurrentRecovery: expected)
-    try meetingStore.markQuickDraftTranscriptReady(at: paths, ifCurrentRecovery: expected)
-    return metadata
+    // 一次加锁写完。中途放开，后面几笔会落到刚换上来的另一单上。
+    try meetingStore.synchronized {
+      try meetingStore.publishTranscript(
+        prepared.content, source: source, at: paths, ifCurrentRecovery: expected)
+      try meetingStore.recordSpeakerChannelStats(
+        prepared.channelStats, at: paths, ifCurrentRecovery: expected)
+      let metadata = try meetingStore.recordSpeakerAcousticObservations(
+        prepared.acousticObservations, at: paths, ifCurrentRecovery: expected)
+      try meetingStore.markQuickDraftTranscriptReady(at: paths, ifCurrentRecovery: expected)
+      return metadata
+    }
   }
 
   static func finishPublication(

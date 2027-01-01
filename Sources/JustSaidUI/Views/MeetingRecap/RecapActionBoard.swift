@@ -207,8 +207,8 @@ public struct RecapActionBoard: Equatable {
     guard aligned, !entries.isEmpty else { return nil }
     let counts = counts
     let unavailable = entries.count - counts.pending - counts.added - counts.ignored
-    let summary = "未处理 \(counts.pending) · 已加入 \(counts.added) · 已忽略 \(counts.ignored)"
-    return unavailable == 0 ? summary : summary + " · 不能直接加入 \(unavailable)"
+    let states = [("未处理", counts.pending), ("已加入", counts.added), ("已忽略", counts.ignored), ("不能直接加入", unavailable)]
+    return states.filter { $0.1 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: " · ")
   }
 
   /// 没写负责人的条数。

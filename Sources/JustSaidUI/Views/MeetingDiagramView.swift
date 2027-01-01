@@ -154,7 +154,7 @@ struct MeetingDiagramView: View {
   private func outlineItem(_ row: MeetingDiagramRow) -> some View {
     VStack(alignment: .leading, spacing: V1.Space.s2xs) {
       if let group = row.group { Text(group).foregroundStyle(V1.Color.ink3) }
-      RecapFlowLayout(spacing: 0, lineSpacing: V1.Space.s2xs) {
+      V1FlowLayout(spacing: 0, lineSpacing: V1.Space.s2xs) {
         FigureItem(anchor: row.node.anchor, jump: onJumpToTranscript) {
           FigureLabel(title: row.node.title, marks: row.node.diagramEvidence(edges))
         }
@@ -337,7 +337,7 @@ struct MeetingDiagramView: View {
     ForEach(edges.indices, id: \.self) { i in
       let edge = edges[i]
       if let change = edge.revision {
-        RecapFlowLayout(spacing: 0, lineSpacing: V1.Space.s2xs) {
+        V1FlowLayout(spacing: 0, lineSpacing: V1.Space.s2xs) {
           HStack(spacing: V1.Space.s2xs) {
             Text(name(edge.to))
             HStack(spacing: 0) {
@@ -368,7 +368,7 @@ struct MeetingDiagramView: View {
     let target = Text("\(arrow) \(name(edge.to))")
     return ViewThatFits(in: .horizontal) {
       HStack(alignment: .firstTextBaseline, spacing: V1.Space.xs) { origin; target }.fixedSize()
-      VStack(alignment: .leading, spacing: V1.Space.s3xs) { origin; target }
+      VStack(alignment: .leading, spacing: V1.Space.s2xs) { origin; target }
     }
     .foregroundStyle(V1.Color.content)
     .accessibilityElement(children: .combine)

@@ -118,7 +118,7 @@ struct AgentToolsSettingsCard: View {
   @StateObject private var model = AgentToolsModel()
 
   var body: some View {
-    SettingsFormGroup("Claude Code、Codex", hint: "让 agent 获取原始会议记录文件，补会议的客户和项目。") {
+    SettingsFormGroup("Claude Code、Codex", hint: "可读取会议记录") {
       SettingsFormRow("命令和 skill", isFirst: true) {
         // 两样并排时按各自宽度摆，否则按钮会被压成「…」。
         HStack(spacing: Tokens.V1.Space.sm) {
@@ -144,7 +144,7 @@ struct AgentToolsSettingsCard: View {
         .fixedSize()
       }
       if model.stage == .notInApplications {
-        SettingsFormNote("先把 JustSaid 移到「应用程序」，重新打开后再安装。")
+        SettingsFormNote("先移到「应用程序」")
           .runtimeAccessibilityIdentifier("settings.agent-tools.move-first")
       }
       ForEach(model.problems, id: \.self) { problem in

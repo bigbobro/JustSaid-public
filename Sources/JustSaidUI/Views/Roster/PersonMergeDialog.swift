@@ -7,13 +7,11 @@ struct PersonPair: Identifiable {
   let first: Roster.Person
   let second: Roster.Person
   var snapshot: VoiceprintSnapshot
-  let consent: RosterMergeConsent
 
   init(first: Roster.Person, second: Roster.Person, snapshot: VoiceprintSnapshot) {
     self.first = first
     self.second = second
     self.snapshot = snapshot
-    consent = first.mergeConsent(with: second)
   }
 }
 
@@ -257,11 +255,10 @@ struct PersonMergeDialog: View {
     let retry: (() -> Void)? = offline || unreadable ? { self.revision += 1 } : nil
     return RosterMergeSheet(
       first: pair.first.name, second: pair.second.name,
-      additionalNames: blocked ? [] : pair.consent.additionalNames,
       summary: preview, canMerge: canMerge,
       reason: needsListening && !blocked ? "两段都听完才能合成。" : nil,
       retry: retry,
-      cancel: { model.merging = nil }, merge: { first, off in confirm(first, off) }
+      cancel: { model.merging = nil }, merge: confirm
     ) {
       if Set(clients).count == 2 {
         VStack(alignment: .leading, spacing: Tokens.V1.Space.xs) {
@@ -301,7 +298,7 @@ struct PersonMergeDialog: View {
     }
   }
 
-  private func confirm(_ useFirst: Bool, _ allOff: Bool) {
+  private func confirm(_ useFirst: Bool) {
     guard canMerge else { return }
     stop()
     var active = pair
@@ -309,14 +306,13 @@ struct PersonMergeDialog: View {
     Task {
       do {
         try await model.merge(active, name: useFirst ? pair.first.name : pair.second.name,
-          client: chosenClient, heard: heard, sendNames: !allOff)
+          client: chosenClient, heard: heard)
       } catch is RosterStore.RecoveryRequired {
         model.merging = nil
         await model.reload()
         model.blockedField = .duplicate
       } catch PersonMergeFailure.mismatch { mismatch = true }
       catch PersonMergeFailure.changed { failure = "刚才有变化，请关掉重新打开。" }
-      catch is RosterMergeConsent.Changed { failure = "刚才有变化，请关掉重新打开。" }
       catch { failure = "没合成，请关掉重新打开。" }
     }
   }

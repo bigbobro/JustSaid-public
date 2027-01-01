@@ -200,21 +200,19 @@ struct V1HomeFieldLabel: View {
   var body: some View {
     let shape = RoundedRectangle(cornerRadius: Tokens.V1.Radius.sm)
     HStack(spacing: Tokens.V1.Space.xs) {
-      Image(systemName: symbol).foregroundStyle(Tokens.V1.Color.ink2).accessibilityHidden(true)
-      Text(title).lineLimit(1).truncationMode(.tail).foregroundStyle(Tokens.V1.Color.ink)
+      Image(systemName: symbol).foregroundStyle(Tokens.V1.Color.quietInk).accessibilityHidden(true)
+      Text(title).lineLimit(1).truncationMode(.tail).foregroundStyle(Tokens.V1.Color.readInk)
       Spacer(minLength: 0)
       if showsChevron {
         Image(systemName: "chevron.down")
           .font(Tokens.V1.Text.micro.font)
-          .foregroundStyle(Tokens.V1.Color.ink2)
+          .foregroundStyle(Tokens.V1.Color.quietInk)
           .accessibilityHidden(true)
       }
     }
     .font(Tokens.V1.Text.label.font)
-    .padding(.horizontal, Tokens.V1.Space.sm)
     .frame(height: Tokens.V1.Size.homeField)
     .background(highlighted ? Tokens.V1.Color.scrim : .clear, in: shape)
-    .background(Tokens.V1.Color.raised, in: shape)
     .contentShape(Rectangle())
   }
 }
@@ -346,7 +344,7 @@ struct V1ComboOptions: View {
         }
       }
       ScrollView {
-        VStack(spacing: Tokens.V1.Space.s3xs) {
+        VStack(spacing: Tokens.V1.Space.s2xs) {
           ForEach(matches, id: \.self) { option in
             Button {
               onSelect(option)

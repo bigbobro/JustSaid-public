@@ -289,7 +289,7 @@ private struct DictionaryPane: View {
       if !hintDismissed && !model.words.isEmpty {
         NoticeShell(
           level: .hint, systemImage: "info.circle",
-          text: "原来的词典都在这里。人名和公司名可以分到「人」和「客户」。",
+          text: "这里的人名、客户和项目可以分出去。",
           onClose: { hintDismissed = true }
         ) {
           Button("逐条分 ›") { model.beginSorting() }
@@ -445,11 +445,7 @@ private struct DictionaryPane: View {
         .runtimeAccessibilityIdentifier("settings.dictionary.search")
         .runtimeAccessibilityIdentifier("settings.dictionary.search.control.input")
         .onSubmit { model.addFromSearch() }
-        .help(
-          "回车把没有匹配的词直接加进词典。\n"
-            + "同一个人有多种叫法的，写成「本名=称呼1，称呼2」，例如 张三=三儿，老张。\n"
-            + "这些叫法都会发给识别引擎，纪要一律用本名署名。"
-        )
+        .help("别名写法：张三=三儿，老张")
         .accessibilityLabel("搜索词条，没有匹配时回车直接添加；可用「本名=称呼」登记别名")
         if !model.query.isEmpty {
           Button {
@@ -488,15 +484,11 @@ private struct DictionaryPane: View {
         Spacer(minLength: .zero)
       }
     } else if model.words.isEmpty && !model.isAddingWord {
-      emptyState(
-        title: "词表还是空的",
-        detail: "把客户名、产品名、同事英文名这类容易被听错的专名加进来。"
-          + "文件就是 \(model.fileLabel)，直接编辑那个文件同样算数。"
-      )
+      emptyState(title: "词表还是空的")
     } else if model.visibleWords.isEmpty && !model.isAddingWord && !model.query.isEmpty {
       emptyState(
         title: "没有匹配「\(model.query)」的词条",
-        detail: "回车把它加进词典，或换个关键词、清空搜索看全部 \(model.words.count) 个词。"
+        detail: "回车添加"
       )
     } else {
       ScrollView {
@@ -552,7 +544,7 @@ private struct DictionaryPane: View {
     }
   }
 
-  private func emptyState(title: String, detail: String) -> some View {
+  private func emptyState(title: String, detail: String? = nil) -> some View {
     V1EmptyState(title: title, message: detail)
       .padding(.horizontal, Tokens.V1.Size.pagePad)
       .padding(.top, Tokens.V1.Space.xs)
@@ -574,16 +566,15 @@ private struct DictionaryPane: View {
         }
         Spacer(minLength: Tokens.V1.Space.xs)
       }
-      .padding(.horizontal, Tokens.V1.Space.md)
-      .frame(height: Tokens.V1.Size.barHeight)
-      .background { WindowDragArea() }
+      .padding(.horizontal, Tokens.V1.Space.lg)
+      .modifier(WorkspaceFirstRowSurface())
       VStack(spacing: .zero) {
         if !model.canEdit && model.harvest.isEmpty {
           Spacer(minLength: .zero)
         } else if model.harvest.isEmpty {
           V1EmptyState(inline: "暂无新词候选")
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(.horizontal, Tokens.V1.Space.md)
+            .padding(.horizontal, Tokens.V1.Space.lg)
             .padding(.vertical, Tokens.V1.Space.xs)
             .runtimeAccessibilityIdentifier("settings.dictionary.harvest.empty")
         } else {
@@ -596,9 +587,9 @@ private struct DictionaryPane: View {
               if model.harvest.actionable.isEmpty {
                 Text("暂无值得处理的候选")
                   .font(Tokens.V1.Text.meta.font)
-                  .foregroundStyle(Tokens.V1.Color.ink3)
+                  .foregroundStyle(Tokens.V1.Color.quietInk)
                   .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.control, alignment: .leading)
-                  .padding(.horizontal, Tokens.V1.Space.md)
+                  .padding(.horizontal, Tokens.V1.Space.lg)
                   .runtimeAccessibilityIdentifier("settings.dictionary.harvest.actionable-empty")
               } else {
                 HStack(spacing: Tokens.V1.Space.xs) {
@@ -607,7 +598,7 @@ private struct DictionaryPane: View {
                   ignoreAllButton(model.harvest.actionable, identifier: "settings.dictionary.harvest.ignore-all")
                     .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
                     .fixedSize()
-                    .padding(.trailing, Tokens.V1.Space.s2xs)
+                    .padding(.trailing, Tokens.V1.Space.sm)
                 }
                 ForEach(model.harvest.actionable) { item in harvestRow(item) }
               }
@@ -624,8 +615,8 @@ private struct DictionaryPane: View {
                     )
                     .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
                     .fixedSize()
-                    // 按钮自带 12 内距，字的右缘落在栏的 16 边距上。
-                    .padding(.trailing, Tokens.V1.Space.s2xs)
+                    // 按钮自带 12 内距，字的右缘落在栏的 24 边距上。
+                    .padding(.trailing, Tokens.V1.Space.sm)
                   }
                 }
                 if expandedHarvestFolds.contains(.single) {
@@ -654,12 +645,11 @@ private struct DictionaryPane: View {
       .onTapGesture { editorFocus = nil }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    .surfaceBackground(Tokens.V1.Color.panel)
+    .surfaceBackground(Tokens.V1.Color.fieldTint)
     .overlay(alignment: .leading) {
       Rectangle().fill(Tokens.V1.Color.rule).frame(width: Tokens.V1.Size.controlRuleWidth)
     }
     .runtimeAccessibilityIdentifier("settings.dictionary.harvest.region")
-    .help("纪要生成时发现的新词，可以收下、并入已有名字或忽略。")
   }
 
   /// 两颗「忽略本组」各自传入本组的候选。
@@ -709,17 +699,17 @@ private struct DictionaryPane: View {
         .runtimeAccessibilityIdentifier("settings.dictionary.harvest.accept-selected")
       }
     }
-    .padding(.horizontal, Tokens.V1.Space.md)
+    .padding(.horizontal, Tokens.V1.Space.lg)
     // 高度固定，勾选后出「收下所选」时下面的候选不动。
     .frame(height: Tokens.V1.Size.chipsRowHeight)
   }
 
   private func harvestTierTitle(_ title: String) -> some View {
     Text(title)
-      .font(Tokens.V1.Text.body.font)
+      .font(Tokens.V1.Text.action.font)
       .foregroundStyle(Tokens.V1.Color.ink)
       .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.control, alignment: .leading)
-      .padding(.horizontal, Tokens.V1.Space.md)
+      .padding(.horizontal, Tokens.V1.Space.lg)
   }
 
   /// 折叠段与会议右栏「待办候选」同一写法：chevron、正文字、次级计数。
@@ -736,13 +726,13 @@ private struct DictionaryPane: View {
       HStack(spacing: Tokens.V1.Space.xs) {
         Image(systemName: expanded ? "chevron.down" : "chevron.right")
           .font(Tokens.V1.Text.micro.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+          .foregroundStyle(Tokens.V1.Color.quietInk)
         Text(title)
-          .font(Tokens.V1.Text.body.font)
+          .font(Tokens.V1.Text.action.font)
           .foregroundStyle(Tokens.V1.Color.ink)
         Text("\(count)")
           .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+          .foregroundStyle(Tokens.V1.Color.quietInk)
       }
       .frame(maxWidth: .infinity, minHeight: Tokens.V1.Size.control, alignment: .leading)
       .padding(.horizontal, Tokens.V1.Space.xs)
@@ -750,14 +740,14 @@ private struct DictionaryPane: View {
       .modifier(V1SecondaryPanelRowSurface(selected: false))
     }
     .buttonStyle(.plain)
-    .padding(.horizontal, Tokens.V1.Space.xs)
+    .padding(.horizontal, Tokens.V1.Space.md)
     .runtimeAccessibilityIdentifier(
       "settings.dictionary.harvest.fold.\(fold.identifier).\(count)")
   }
 
   private func harvestRow(_ item: HarvestBoxItem) -> some View {
     let adopted = adoptedForm(item)
-    return HStack(alignment: .top, spacing: Tokens.V1.Space.xs) {
+    return HStack(alignment: .top, spacing: Tokens.V1.Space.sm) {
       harvestCheckbox(
         "选择「\(adopted)」", isSelected: selectedHarvestWords.contains(item.id),
         showsTitle: false
@@ -767,15 +757,18 @@ private struct DictionaryPane: View {
         }
       }
       .runtimeAccessibilityIdentifier("settings.dictionary.harvest.select.\(item.text)")
-      .frame(height: Tokens.V1.Size.controlSm)
+      .frame(height: Tokens.V1.Size.control)
       VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-        harvestAdoptedLine(item, adopted: adopted)
-          .frame(minHeight: Tokens.V1.Size.controlSm)
+        HStack(spacing: Tokens.V1.Space.sm) {
+          harvestAdoptedLine(item, adopted: adopted).layoutPriority(-1)
+          harvestCounts(item)
+        }
+        .frame(minHeight: Tokens.V1.Size.control)
         harvestRecentLine(item)
         if item.transcriptForms != [adopted] {
           Text("转写里写作：\(item.transcriptForms.joined(separator: "、"))")
             .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink3)
+            .foregroundStyle(Tokens.V1.Color.quietInk)
             .fixedSize(horizontal: false, vertical: true)
             .runtimeAccessibilityIdentifier(
               "settings.dictionary.harvest.transcript.\(item.text).\(item.transcriptForms.joined(separator: "、"))"
@@ -799,6 +792,8 @@ private struct DictionaryPane: View {
       }
       .labelsHidden()
       .pickerStyle(.menu)
+      .font(Tokens.V1.Text.action.font)
+      .lineLimit(1).truncationMode(.middle)
       .fixedSize(horizontal: false, vertical: true)
       .help(adopted)
       .accessibilityLabel("「\(item.text)」的采用写法")
@@ -806,69 +801,68 @@ private struct DictionaryPane: View {
       .runtimeAccessibilityIdentifier("settings.dictionary.harvest.form.\(item.text)")
     } else {
       Text(adopted)
-        .font(Tokens.V1.Text.body.font)
-        .foregroundStyle(Tokens.V1.Color.ink)
+        .font(Tokens.V1.Text.action.font)
+        .foregroundStyle(Tokens.V1.Color.readInk)
         .lineLimit(1)
         .truncationMode(.middle)
         .help(adopted)
     }
   }
 
-  /// 计数单独一行。最近会议另起一行：标题占余下宽度并尾部截断，时间码不折行。
+  /// 次数与采用写法同排。最近的会议标题单独一行，在时间码之前截尾。
+  private func harvestCounts(_ item: HarvestBoxItem) -> some View {
+    Text("共 \(item.totalCount) 次 · \(item.meetingCount) 场")
+      .font(Tokens.V1.Text.meta.font.monospacedDigit())
+      .foregroundStyle(Tokens.V1.Color.quietInk)
+      .lineLimit(1)
+      .fixedSize()
+      .runtimeAccessibilityIdentifier("settings.dictionary.harvest.counts.\(item.text)")
+  }
+
   private func harvestRecentLine(_ item: HarvestBoxItem) -> some View {
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
-      Text("共 \(item.totalCount) 次 · \(item.meetingCount) 场")
+    HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
+      Text("最近：")
         .font(Tokens.V1.Text.meta.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
+        .foregroundStyle(Tokens.V1.Color.quietInk)
         .lineLimit(1)
-        .truncationMode(.tail)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .runtimeAccessibilityIdentifier("settings.dictionary.harvest.counts.\(item.text)")
-      HStack(alignment: .firstTextBaseline, spacing: Tokens.V1.Space.s2xs) {
-        Text("最近：")
-          .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+        .fixedSize(horizontal: true, vertical: false)
+      Button {
+        openRecent(item)
+      } label: {
+        Text(item.recent.title)
           .lineLimit(1)
-          .fixedSize(horizontal: true, vertical: false)
+          .truncationMode(.tail)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .font(Tokens.V1.Text.meta.font)
+      .foregroundStyle(Tokens.V1.Color.accent)
+      .lineLimit(1)
+      .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+      .layoutPriority(-1)
+      .help(item.recent.title)
+      .accessibilityLabel("打开「\(item.recent.title)」的完整转写")
+      .runtimeAccessibilityIdentifier("settings.dictionary.harvest.recent.\(item.text)")
+      if let timecode = item.recent.anchor.map({ MeetingClock.label($0) }) {
         Button {
           openRecent(item)
         } label: {
-          Text(item.recent.title)
+          Text(timecode)
             .lineLimit(1)
-            .truncationMode(.tail)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
+            .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(.plain)
-        .font(Tokens.V1.Text.meta.font)
+        .font(Tokens.V1.Text.timecode.font)
         .foregroundStyle(Tokens.V1.Color.accent)
         .lineLimit(1)
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
-        .layoutPriority(-1)
-        .help(item.recent.title)
-        .accessibilityLabel("打开「\(item.recent.title)」的完整转写")
-        .runtimeAccessibilityIdentifier("settings.dictionary.harvest.recent.\(item.text)")
-        if let timecode = item.recent.anchor.map({ MeetingClock.label($0) }) {
-          Button {
-            openRecent(item)
-          } label: {
-            Text(timecode)
-              .lineLimit(1)
-              .fixedSize(horizontal: true, vertical: false)
-          }
-          .buttonStyle(.plain)
-          .font(Tokens.V1.Text.timecode.font)
-          .foregroundStyle(Tokens.V1.Color.accent)
-          .lineLimit(1)
-          .fixedSize(horizontal: true, vertical: true)
-          .layoutPriority(1)
-          .accessibilityLabel("回跳转写 \(timecode)")
-          .runtimeAccessibilityIdentifier(
-            "settings.dictionary.harvest.recent-time.\(item.text)")
-        }
+        .fixedSize(horizontal: true, vertical: true)
+        .layoutPriority(1)
+        .accessibilityLabel("回跳转写 \(timecode)")
+        .runtimeAccessibilityIdentifier(
+          "settings.dictionary.harvest.recent-time.\(item.text)")
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
   }
@@ -881,11 +875,13 @@ private struct DictionaryPane: View {
     VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       HStack(spacing: Tokens.V1.Space.xs) {
         Text(item.text)
-          .font(Tokens.V1.Text.body.font)
+          .font(Tokens.V1.Text.action.font)
           .foregroundStyle(Tokens.V1.Color.ink)
           .lineLimit(1)
           .truncationMode(.middle)
           .help(item.text)
+          .layoutPriority(-1)
+        harvestCounts(item)
         Spacer(minLength: .zero)
         Button("恢复") { model.harvestRestore(item.forms) }
           .buttonStyle(.v1Quiet.height(Tokens.V1.Size.controlSm))
@@ -898,7 +894,7 @@ private struct DictionaryPane: View {
       if item.transcriptForms != [item.text] {
         Text("转写里写作：\(item.transcriptForms.joined(separator: "、"))")
           .font(Tokens.V1.Text.meta.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
+          .foregroundStyle(Tokens.V1.Color.quietInk)
           .fixedSize(horizontal: false, vertical: true)
           .runtimeAccessibilityIdentifier(
             "settings.dictionary.harvest.transcript.\(item.text).\(item.transcriptForms.joined(separator: "、"))"
@@ -906,7 +902,7 @@ private struct DictionaryPane: View {
       }
     }
     // 没有勾选框，左边留出它的位置，字和候选行对齐。
-    .padding(.leading, Tokens.V1.Size.checkBox + Tokens.V1.Space.xs)
+    .padding(.leading, Tokens.V1.Size.checkBox + Tokens.V1.Space.sm)
     .modifier(DictionaryHarvestRowFrame())
     .runtimeAccessibilityIdentifier("settings.dictionary.harvest.row.\(item.text)")
   }
@@ -947,12 +943,12 @@ private struct DictionaryPane: View {
 private struct DictionaryHarvestRowFrame: ViewModifier {
   func body(content: Content) -> some View {
     content
-      .padding(.vertical, Tokens.V1.Space.xs)
+      .padding(.vertical, Tokens.V1.Space.sm)
       .frame(maxWidth: .infinity, alignment: .leading)
       .overlay(alignment: .bottom) {
         Rectangle().fill(Tokens.V1.Color.rule).frame(height: Tokens.V1.Size.controlRuleWidth)
       }
-      .padding(.horizontal, Tokens.V1.Space.md)
+      .padding(.horizontal, Tokens.V1.Space.lg)
   }
 }
 
@@ -1505,7 +1501,7 @@ final class DictionaryPaneModel: ObservableObject {
             receipt = (value, text)
           }
         }
-      } catch let error as RosterMergeConsent.Changed {
+      } catch let error as TermDecision.Changed {
         writeErrorMessage = error.localizedDescription
       } catch {
         if dictionaryOnly && !(error is RosterStore.Failure) {
@@ -1669,7 +1665,7 @@ private struct DictionarySelectionCheckbox: View {
             }
           if isSelected || isMixed {
             Image(systemName: isMixed ? "minus" : "checkmark")
-              .font(.system(size: Tokens.V1.Space.sm - Tokens.V1.Space.s3xs, weight: .bold))
+              .font(.system(size: Tokens.V1.Size.checkGlyph, weight: .bold))
               .foregroundStyle(Tokens.V1.Color.accentInk)
           }
         }

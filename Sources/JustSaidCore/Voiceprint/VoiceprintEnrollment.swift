@@ -90,7 +90,8 @@ package func stopAndWait() async {
       let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)
     else { throw VoiceprintFailure.unavailable }
     snapshot = state
-    let converter = PCMBufferConverter(outputFormat: format, primeMethod: .none, downmix: true)
+    let converter = PCMBufferConverter(
+      outputFormat: format, primeMethod: .none, downmix: .average)
     let limit = Self.limitSeconds * 16_000
     do {
       verificationBeforeCapture?()

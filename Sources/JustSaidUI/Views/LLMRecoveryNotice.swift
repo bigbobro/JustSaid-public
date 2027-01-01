@@ -223,8 +223,7 @@ private struct RecoveryNoticeContents: View {
           .runtimeAccessibilityIdentifier("recovery.export.running")
         }
         if let result = diagnostics.result {
-          Text("已导出到 \(result.url.path)。请将此诊断包发送给 JustSaid 开发者。")
-            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          Text("已导出")
           ForEach(result.notes, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) }
           Button("在 Finder 中显示") { diagnostics.reveal() }.buttonStyle(.v1Quiet)
             .runtimeAccessibilityIdentifier("recovery.export.reveal")

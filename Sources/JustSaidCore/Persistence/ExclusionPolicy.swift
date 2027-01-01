@@ -394,13 +394,15 @@ public struct ExclusionPolicy: Equatable, Sendable {
     return MinutesFingerprint.hex(of: Data(keys.sorted().joined(separator: "\n").utf8))
   }
 
-  /// 哪几句当「我」发出去。排除的句子没有发，不算。
+  /// 哪几句当「我」发出去。排除的句子没有发，不算。只有几个字是「我」的，带上从哪到哪。
   func selfLines(in snapshot: MeetingTranscriptSnapshot) -> [String] {
-    TranscriptSpeakerNaming.rows(in: snapshot.transcript ?? "").compactMap { row in
-      guard case .speech(let line) = row, !isExcluded(line: line),
-        (snapshot.modelLabelsByLine[line.overrideKey] ?? line.originalSpeaker) == TranscriptSpeakerNaming.selfSpeakerLabel
-      else { return nil }
-      return line.overrideKey
+    let me = TranscriptSpeakerNaming.selfSpeakerLabel
+    return TranscriptSpeakerNaming.rows(in: snapshot.transcript ?? "").flatMap { row -> [String] in
+      guard case .speech(let line) = row, !isExcluded(line: line) else { return [] }
+      let key = line.overrideKey
+      guard let segments = snapshot.modelAttribution.segments[key] else { return line.originalSpeaker == me ? [key] : [] }
+      guard segments.count > 1 else { return segments.first?.label == me ? [key] : [] }
+      return segments.filter { $0.label == me }.map { "\(key)@\($0.range.lowerBound)-\($0.range.upperBound)" }
     }
   }
 
@@ -499,30 +501,35 @@ public struct ExclusionPolicy: Equatable, Sendable {
   public func filterTranscriptApplyingNames(
     _ content: String,
     names: [String: String],
-    overrides: [String: String]
+    overrides: [String: String],
+    attributions: [String: LineAttribution] = [:]
   ) -> String {
     let filtered = filterTranscriptWithLineIndices(content)
     var remapped: [String: String] = [:]
-    if !overrides.isEmpty {
+    var remappedAttributions: [String: LineAttribution] = [:]
+    if !overrides.isEmpty || !attributions.isEmpty {
       let originalRows = TranscriptSpeakerNaming.rows(in: content)
       for (index, originalIndex) in filtered.originalLineIndices.enumerated() {
-        guard let originalIndex, case .speech(let line) = originalRows[originalIndex],
-          let name = overrides[line.overrideKey]
-        else { continue }
-        remapped[TranscriptSpeakerNaming.overrideKey(timestamp: line.timestamp, index: index)] = name
+        guard let originalIndex, case .speech(let line) = originalRows[originalIndex] else { continue }
+        let key = TranscriptSpeakerNaming.overrideKey(timestamp: line.timestamp, index: index)
+        remapped[key] = overrides[line.overrideKey]
+        remappedAttributions[key] = attributions[line.overrideKey]
       }
     }
-    return TranscriptSpeakerNaming.applyingNames(names, overrides: remapped, to: filtered.text)
+    return TranscriptSpeakerNaming.applyingNames(names, overrides: remapped, attributions: remappedAttributions, to: filtered.text)
   }
 
-  /// 发给模型的转写(local-voiceprint-naming 票 01):先删排除段,不套称呼;
-  /// 单段更正换成 `TranscriptSpeakerNaming.modelOverrideLabels` 给的会内编号。
-  package func filterTranscriptForModel(_ content: String, labelsByLine: [String: String]) -> String {
-    filterTranscriptApplyingNames(
-      content,
-      names: [:],
-      overrides: labelsByLine
-    )
+  /// 发给模型的转写：先按原来的编号、原句和时间删掉排除的，再照归属写会内编号，不套称呼。
+  /// 一句里有几个人的逐段写，共用原来的时间。已经排除的句子不因为改了人又发出去。
+  package func filterTranscriptForModel(_ snapshot: MeetingTranscriptSnapshot) -> String {
+    let content = snapshot.transcript ?? "", segments = snapshot.modelAttribution.segments
+    let filtered = filterTranscriptWithLineIndices(content)
+    guard !segments.isEmpty else { return filtered.text }
+    let rows = TranscriptSpeakerNaming.rows(in: content)
+    return zip(filtered.text.components(separatedBy: "\n"), filtered.originalLineIndices).map { raw, index in
+      guard let index, case .speech(let line) = rows[index], let segments = segments[line.overrideKey] else { return raw }
+      return segments.map { "[\(line.timestamp)] \($0.label)：\(line.text(in: $0.range))" }.joined(separator: "\n")
+    }.joined(separator: "\n")
   }
 
   // MARK: - 从闲聊写出来的内容（票 product-skeleton/02 表一）

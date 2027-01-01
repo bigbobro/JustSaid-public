@@ -127,6 +127,8 @@ extension MeetingStore {
       let corrections: [String: LocalSpeakerNames.Correction]
       let pickedLabels: [String: UUID]
       let pickedLines: [String: UUID]
+      /// 没有时不写这个键，原来的确认照旧算数。
+      let spans: [String: [SpeakerSpan]]?
       let exclusions: [String]
       let lostSystemAudio: Bool
     }
@@ -138,17 +140,19 @@ extension MeetingStore {
     for (line, correction) in edits.corrections {
       corrections[line] = correction == .cleared ? nil : correction
     }
+    let spans = edits.spans.filter { !$0.value.isEmpty }
     let value = Confirmed(
       meeting: metadata.id, source: metadata.transcriptSource, transcript: snapshot.transcriptFingerprint,
       audio: recording.identities, names: names, markedSelf: edits.selfLabels.sorted(), corrections: corrections,
       pickedLabels: edits.pickedLabels, pickedLines: edits.pickedLines,
+      spans: spans.isEmpty ? nil : spans,
       exclusions: Set(metadata.excludedSpeakers ?? []).sorted(), lostSystemAudio: metadata.lostSystemAudio)
     let encoder = JSONEncoder()
     encoder.outputFormatting = .sortedKeys
     return try LocalOfflineConfirmation(
       meetingID: metadata.id, recording: recording, confirmed: MinutesFingerprint.hex(of: encoder.encode(value)),
       source: snapshot.verifiedSource, names: Set(names.keys).union(edits.selfLabels).count,
-      corrections: corrections.count, exclusions: value.exclusions.count,
+      corrections: corrections.count + Set(spans.values.joined().map(\.edit)).count, exclusions: value.exclusions.count,
       preferred: preferred, lostSystemAudio: value.lostSystemAudio)
   }
 }

@@ -24,7 +24,7 @@ extension MeetingLibraryView {
         .help("收起筛选").accessibilityLabel("收起筛选")
         .runtimeAccessibilityIdentifier("library.filters.collapse")
       }
-      .padding(.horizontal, Tokens.V1.Space.sm)
+      .padding(.horizontal, Tokens.V1.Space.xs)
       if model.meetings.isEmpty { Spacer(minLength: 0) } else { libraryFilterSections }
     }
     .modifier(V1SecondaryPanelSurface())
@@ -101,7 +101,7 @@ extension MeetingLibraryView {
                     .init("本月", "本月"), .init("全部", "全部")],
           fills: true
         )
-        .padding(.horizontal, Tokens.V1.Space.s2xs)
+        .padding(.horizontal, Tokens.V1.Space.xs)
         .runtimeAccessibilityIdentifier("library.filters.period")
         filterSectionTitle("来源")
         filterCheckRow(
@@ -119,7 +119,7 @@ extension MeetingLibraryView {
             set: { model.filterSelection.source = $0 ? true : nil })
         )
       }
-      .padding(.horizontal, Tokens.V1.Space.sm)
+      .padding(.horizontal, Tokens.V1.Space.xs)
       .padding(.bottom, Tokens.V1.Space.md)
     }
   }
@@ -146,11 +146,11 @@ extension MeetingLibraryView {
       .map { .project(name, client: $0) }
   }
 
-  /// 组名与数量用同一档辅助文字。
+  /// 组名与数量同字号，稍加重，左缘对齐筛选框。
   private func filterSectionTitle(_ text: String) -> some View {
     Text(text)
-      .font(Tokens.V1.Text.meta.font)
-      .foregroundStyle(Tokens.V1.Color.ink3)
+      .font(Tokens.V1.Text.meta.font.weight(.semibold))
+      .foregroundStyle(Tokens.V1.Color.quietInk)
       .padding(.top, Tokens.V1.Space.md)
       .padding(.bottom, Tokens.V1.Space.s2xs)
       .padding(.horizontal, Tokens.V1.Space.xs)
@@ -168,7 +168,6 @@ extension MeetingLibraryView {
     } label: {
       HStack(spacing: Tokens.V1.Space.xs) {
         V1CheckboxMark(isOn: isOn.wrappedValue)
-          .opacity(isEmpty ? Tokens.V1.Feedback.disabledOpacity : 1)
         Group {
           Text(title)
             .lineLimit(1)
@@ -180,7 +179,7 @@ extension MeetingLibraryView {
         .modifier(DisabledInk())
       }
     }
-    .buttonStyle(V1SecondaryPanelRowStyle(selected: isOn.wrappedValue))
+    .buttonStyle(V1SecondaryPanelRowStyle(selected: isOn.wrappedValue, height: Tokens.V1.Size.control))
     .disabled(isEmpty)
     .accessibilityAddTraits(isOn.wrappedValue ? [.isSelected] : [])
   }

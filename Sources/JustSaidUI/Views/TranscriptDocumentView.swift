@@ -35,6 +35,10 @@ public struct TranscriptDocumentView: View {
   /// 缺口发生处的分隔行(capture-source-exit 票 04 第二轮),和暂停接缝同样插入、同样排版。
   var captureGapNotes: [TranscriptGapNote] = []
   private var rosterChoices: [RosterCandidate] = []
+  private var unusableLines: Set<String> = []
+  private var words: TranscriptWordsEditing?
+  private var reviewed: ListenPick?
+  private var inspectedSpeaker: String?
   private var onChoosePerson: (TranscriptSpeechLine, Roster.Person) -> Void = { _, _ in }
   var onExcludeLine: ((TranscriptSpeechLine) -> Void)? = nil
   var onRemoveExclusion: ((UUID) -> Void)? = nil
@@ -129,6 +133,22 @@ public struct TranscriptDocumentView: View {
     self.notice = notice
   }
 
+  /// 选中几个字改人。`unusable` 是发言人记录坏了的段。
+  func editingWords(_ words: TranscriptWordsEditing?, unusable: Set<String>) -> Self {
+    var copy = self
+    copy.words = words
+    copy.unusableLines = unusable
+    return copy
+  }
+
+  /// 核对栏选中的那句，一直亮着。
+  func reviewing(_ pick: ListenPick, speaker: String? = nil) -> Self {
+    var copy = self
+    copy.reviewed = pick
+    copy.inspectedSpeaker = speaker
+    return copy
+  }
+
   /// 名册里的人，排在单句改人的菜单后面。
   func offering(
     _ people: [RosterCandidate], onChoose: @escaping (TranscriptSpeechLine, Roster.Person) -> Void
@@ -154,9 +174,9 @@ public struct TranscriptDocumentView: View {
           MeetingHeaderScrollContent {
             VStack(alignment: .leading, spacing: .zero) {
               if let notice { notice.leadingReadingColumn() }
-              Text("当前过滤组合没有找到包含「\(normalizedSearchQuery)」的转写。")
-                .font(Tokens.V1.Text.body.font)
-                .foregroundStyle(Tokens.V1.Color.ink3)
+              Text("没找到「\(normalizedSearchQuery)」")
+                .readingText(Tokens.V1.Text.body)
+                .foregroundStyle(Tokens.V1.Color.quietInk)
                 .fixedSize(horizontal: false, vertical: true)
                 .runtimeAccessibilityIdentifier("transcript.search.empty")
                 .padding(.top, Tokens.V1.Space.lg)
@@ -173,12 +193,17 @@ public struct TranscriptDocumentView: View {
           recognitionFlagIndexes: recognitionFlagIndexes,
           speakers: speakers,
           nameableLabels: nameableLabels,
-          isSpeakerFiltered: !speakerFilters.isEmpty,
-          bodyFontSize: textScale.size(Tokens.V1.Text.body.size),
+          unusableLines: unusableLines,
+          words: words,
+          readingSpeakers: speakerFilters,
+          bodyFontSize: textScale.size(Tokens.V1.Text.stageBody.size),
+          hasReview: reviewed != nil,
+          inspectedSpeaker: inspectedSpeaker,
           excludedRanges: excludedRanges,
           excludedSpeakers: Set(excludedSpeakers),
           highlightedSpeaker: highlightedSpeaker,
           selectedLineIndexes: selectedIndexes,
+          reviewedKey: reviewed?.shown,
           selectionAnchorIndex: selection?.wrappedValue?.anchorIndex,
           selectionEnabled: selection != nil,
           reduceMotion: reduceMotion,
@@ -307,7 +332,7 @@ public struct TranscriptDocumentView: View {
     guard !selected.isEmpty || !normalizedQuery.isEmpty else { return rows }
     return rows.filter { row in
       guard case .speech(let line) = row else { return false }
-      let matchesSpeaker = selected.isEmpty || selected.contains(line.speaker)
+      let matchesSpeaker = selected.isEmpty || selected.contains(where: line.isSpoken)
       let matchesSearch =
         normalizedQuery.isEmpty
         || line.text.localizedCaseInsensitiveContains(normalizedQuery)
@@ -362,7 +387,7 @@ public struct TranscriptDocumentView: View {
     of speaker: String
   ) -> [TimeInterval] {
     rows.compactMap { row in
-      guard case .speech(let line) = row, line.speaker == speaker else { return nil }
+      guard case .speech(let line) = row, line.isSpoken(by: speaker) else { return nil }
       return TranscriptAnchor(timecode: line.timestamp).seconds
     }
   }
@@ -380,23 +405,16 @@ struct TranscriptSelectionBar: View {
   var body: some View {
     if count != nil || isBatchSelecting {
       HStack(spacing: Tokens.V1.Space.md) {
-        VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+        VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
           Text(count == nil ? "点一段设起点，滚动后点另一段设终点" : "已选原文连续 \(count ?? 0) 段")
-            .font(Tokens.V1.Text.meta.font)
-            .foregroundStyle(Tokens.V1.Color.ink2)
+            .font(Tokens.V1.Text.strong.font)
+            .foregroundStyle(Tokens.V1.Color.readInk)
           if hiddenCount > 0 {
-            Text("包含当前筛选隐藏的 \(hiddenCount) 段，也会不进纪要")
+            Text("含隐藏的 \(hiddenCount) 段")
               .font(Tokens.V1.Text.meta.font)
               .foregroundStyle(Tokens.V1.Color.warn)
               .runtimeAccessibilityIdentifier("transcript.selection-bar.hidden-count")
           }
-          Text(
-            isBatchSelecting
-              ? "↑ ↓ 移动候选，空格设首尾，Tab 到操作，Esc 取消。原文保留。"
-              : "只影响之后生成的纪要，原文保留；Esc 取消"
-          )
-          .font(Tokens.V1.Text.micro.font)
-          .foregroundStyle(Tokens.V1.Color.ink3)
         }
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -404,7 +422,6 @@ struct TranscriptSelectionBar: View {
           Button("不进纪要（\(count ?? 0) 段）", action: onApply)
             .buttonStyle(.v1Primary)
             .disabled(count == nil)
-            .help("保存一条排除记录；撤销时恢复该记录涉及的整个范围")
             .runtimeAccessibilityIdentifier("transcript.selection-bar.apply")
           if isBatchSelecting {
             Button("重选") { onReselect?() }
@@ -424,11 +441,12 @@ struct TranscriptSelectionBar: View {
       }
       .padding(.horizontal, Tokens.V1.Space.sm)
       .padding(.vertical, Tokens.V1.Space.xs)
-      .background(Tokens.V1.Color.raised, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
-      .overlay(
+      .background(Tokens.V1.Color.fieldTint, in: RoundedRectangle(cornerRadius: Tokens.V1.Radius.md))
+      .overlay {
         RoundedRectangle(cornerRadius: Tokens.V1.Radius.md)
-          .stroke(Tokens.V1.Color.rule, lineWidth: Tokens.V1.Size.controlRuleWidth)
-      )
+          .strokeBorder(Tokens.V1.Color.matrix, lineWidth: Tokens.V1.Size.controlRuleWidth)
+          .allowsHitTesting(false)
+      }
       .runtimeAccessibilityIdentifier("transcript.selection-bar")
     }
   }
@@ -444,10 +462,7 @@ public enum SpeakerAccents {
       .firstIndex(of: speaker)
   }
 
-  /// 彩虹说话人色退役(批2 早就在 `Tokens.Color.speakerAccents` 上标了「v1:第 2 批退役」,
-  /// 只是没执行)。六个人六种高饱和色,既没有图例解释,又和上面筛选行里的灰字对不上,
-  /// 一屏读下来全是彩字(owner 2026-09-20 走查完整转写)。
-  /// 现在只区分「我」和其他人:我用 `color-me`,其余走正文墨色,靠字重分辨。
+  /// 「我」用本人色，其他发言人的名字用正文墨色加重。
   public static func color(for speaker: String, in speakers: [String]) -> Color {
     speaker == TranscriptSpeakerNaming.selfSpeakerLabel
       ? Tokens.V1.Color.me

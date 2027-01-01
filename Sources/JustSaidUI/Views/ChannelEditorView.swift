@@ -316,7 +316,7 @@ public struct ChannelEditorView: View {
         }
 
         if !isChatGPTAccount {
-          credentialSection
+          if !isLocalEngine { credentialSection }
           capabilitySection
         }
       }
@@ -426,12 +426,7 @@ public struct ChannelEditorView: View {
         groupTitle("当前分配")
         ForEach(uses, id: \.self) { slot in
           HStack {
-            VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
-              Text(slot.displayName).font(Tokens.V1.Text.label.font)
-              if choices[slot] == nil, let source = settingsStore.follows(slot) {
-                Text(source).font(Tokens.V1.Text.micro.font).foregroundStyle(Tokens.V1.Color.ink3)
-              }
-            }
+            Text(slot.displayName).font(Tokens.V1.Text.label.font)
             Spacer()
             ChannelAssignmentPicker(channel: probeChannel, slot: slot, registry: registry,
               store: settingsStore, draft: Binding(
@@ -553,14 +548,10 @@ public struct ChannelEditorView: View {
       {
         ChatGPTAccountSection(channel: channel, settingsStore: settingsStore, service: service)
       } else {
-        Text("先点右下「保存」，再在这里用 ChatGPT 登录。")
+        Text("先保存，再登录")
           .font(Tokens.V1.Text.meta.font)
           .foregroundStyle(Tokens.V1.Color.ink3)
       }
-    } else if isLocalEngine {
-      Label("本地引擎无需 API 密钥", systemImage: "lock.shield")
-        .font(Tokens.V1.Text.label.font)
-        .foregroundStyle(Tokens.V1.Color.ink3)
     } else if usesDraftSecretFields {
       // 新建或改了目标:密钥是草稿,按右下「保存」时和配置一起写进钥匙串;没有单独的「保存」。
       VStack(alignment: .leading, spacing: Tokens.V1.Space.sm) {
@@ -876,11 +867,11 @@ private struct ChannelCheckboxStyle: ToggleStyle {
     } label: {
       HStack(spacing: Tokens.V1.Space.xs) {
         V1CheckboxMark(isOn: configuration.isOn)
-        configuration.label.foregroundStyle(Tokens.V1.Color.ink)
+        configuration.label.foregroundStyle(.control(Tokens.V1.Color.ink))
       }
       .contentShape(Rectangle())
     }
-    .buttonStyle(.plain)
+    .buttonStyle(V1PlainButtonStyle())
     .accessibilityRepresentation {
       Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.checkbox)
     }

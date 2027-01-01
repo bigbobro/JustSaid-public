@@ -53,6 +53,7 @@ public struct MeetingQAExchange: Equatable, Sendable {
   public let question: String
   public let answer: String
   public let hasWebCitations: Bool
+  var directImage = false
   /// 回答的来源点到的本场时刻，整秒。
   public let citedTimes: [TimeInterval]
   var pastVersions: Set<String>?
@@ -63,6 +64,7 @@ public struct MeetingQAExchange: Equatable, Sendable {
       citedTimes: answer.sources.compactMap { source in
         if case .thisMeeting(let seconds) = source { seconds } else { nil }
       })
+    directImage = answer.image != nil
     pastVersions = answer.pastVersions
   }
 
@@ -157,11 +159,14 @@ public struct MeetingQALogEntry: Codable, Equatable, Sendable {
   /// 来源行里有认不出的,或根本没有完整的来源行。旧行没有,会后按「有」处理,只写编号。
   public let hasUnresolvedSources: Bool?
   public let recordedAt: Date
+  var image: QAImageReference?
   public var afterMeeting: Bool?
   public var transcriptFingerprint: String?
   public var exclusionFingerprint: String?
   /// 提问时哪几句当「我」发出去，只有指纹。
   public var selfLinesFingerprint: String?
+  /// 提问时哪几个字归了谁，只有指纹。以前的没有这个键。
+  public var attributionFingerprint: String?
   /// nil 表示旧行无法证明来源，空集合表示确实没带往期。与来源栏里模型引用了哪些会议无关。
   var pastVersions: Set<String>?
 
@@ -201,9 +206,11 @@ extension MeetingQALogEntry {
   public init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     pastVersions = try? container.decode(Set<String>.self, forKey: .pastVersions)
+    image = try? container.decode(QAImageReference.self, forKey: .image)
     afterMeeting = try container.decodeIfPresent(Bool.self, forKey: .afterMeeting)
     exclusionFingerprint = try container.decodeIfPresent(String.self, forKey: .exclusionFingerprint)
     selfLinesFingerprint = try container.decodeIfPresent(String.self, forKey: .selfLinesFingerprint)
+    attributionFingerprint = try container.decodeIfPresent(String.self, forKey: .attributionFingerprint)
     transcriptFingerprint = try container.decodeIfPresent(String.self, forKey: .transcriptFingerprint)
     kind = try container.decode(String.self, forKey: .kind)
     askedAt = try container.decodeIfPresent(TimeInterval.self, forKey: .askedAt)
@@ -269,7 +276,7 @@ public enum MeetingQALog {
 
   static func history(
     _ paths: MeetingPaths, fingerprint: String, exclusionFingerprint: String, selfLinesFingerprint: String,
-    pastVersions: Set<String>
+    attribution: ModelAttribution, pastVersions: Set<String>
   ) throws -> [MeetingQAExchange] {
     guard FileManager.default.fileExists(atPath: paths.meetingQALog.path) else { return [] }
     let decoder = decoder()
@@ -278,13 +285,16 @@ public enum MeetingQALog {
     for line in lines.reversed() {
       guard let entry = try? decoder.decode(MeetingQALogEntry.self, from: line),
         entry.kind != MeetingQALogEntry.resetKind, entry.transcriptFingerprint == fingerprint else { break }
-      // 排除或「我」变化时略过这一轮，继续找撤销后重新匹配的历史。旧记录缺指纹，只供回看。
+      // 排除、「我」或发言人变化时略过这一轮，继续找撤销后重新匹配的历史。旧记录缺指纹，只供回看。
       guard entry.exclusionFingerprint == exclusionFingerprint,
         entry.selfLinesFingerprint == selfLinesFingerprint,
+        attribution.continues(entry.attributionFingerprint),
         entry.pastVersions?.isSubset(of: pastVersions) == true,
         let record = MeetingQARecord(id: 0, entry), let answer = entry.answer else { continue }
-      recent.append(MeetingQAExchange(
-        question: record.question, answer: answer, hasWebCitations: entry.web?.citations.isEmpty == false))
+      var exchange = MeetingQAExchange(
+        question: record.question, answer: answer, hasWebCitations: entry.web?.citations.isEmpty == false)
+      exchange.directImage = entry.image != nil
+      recent.append(exchange)
       if recent.count == MeetingQASession.historyWindow { break }
     }
     return recent.reversed()
@@ -325,7 +335,11 @@ package struct MeetingQARecord: Identifiable, Equatable, Sendable {
   private let entry: MeetingQALogEntry
   package var afterMeeting: Bool { entry.afterMeeting == true }
   package var recordedAt: Date { entry.recordedAt }
-  package var fingerprint: String? { entry.transcriptFingerprint }
+  package var referenceKey: String? {
+    entry.transcriptFingerprint.map {
+      MeetingTranscriptSnapshot.referenceKey($0, attribution: entry.attributionFingerprint)
+    }
+  }
 
   init?(id: Int, _ entry: MeetingQALogEntry) {
     guard entry.kind == MeetingQALogEntry.turnKind, entry.outcome == nil,
@@ -362,7 +376,9 @@ package struct MeetingQARecord: Identifiable, Equatable, Sendable {
       }
       for source in found where !sources.contains(source) { sources.append(source) }
     }
-    return MeetingQAAnswer(
+    var answer = MeetingQAAnswer(
       body: entry.answer ?? "", sources: sources, hasUnresolvedSource: unresolved)
+    answer.image = entry.image
+    return answer
   }
 }

@@ -23,6 +23,7 @@ final class NotesController: ObservableObject {
     var text: String
     var kind: Kind
     var suffixTag: String?
+    var image: NoteImage?
 
     init(
       id: UUID = UUID(),
@@ -55,6 +56,31 @@ final class NotesController: ObservableObject {
   /// 其余（拒绝新输入、按目录等完、不误清下一场）不变。
   static let keepsListWhileClosing = true
 
+  @Published private(set) var imageDraft: NoteImage.Snapshot?
+  @Published private(set) var savingImage = false
+  @Published private(set) var imageWarning: String?
+  /// 同一会议可以有多个副本。目录仍存在时固定路径，删除后不能重新解析它。
+  struct ImageOwner: Hashable {
+    let id: UUID
+    let path: String
+
+    init(_ id: UUID, directory: URL) {
+      self.id = id
+      // 会议库给出物理路径。只规范化父目录，末段暂缺时仍要得到与提交时一致的键。
+      path = directory.deletingLastPathComponent().standardizedFileURL
+        .appendingPathComponent(directory.lastPathComponent, isDirectory: true).path
+    }
+  }
+
+  private var attachedImageOwner: ImageOwner?
+  /// 只保留按过保存而没写成的草稿，按副本隔离。未发送的草稿不出现在会后。
+  @Published private(set) var failedImages: [ImageOwner: NoteImage.Snapshot] = [:]
+  @Published private(set) var retryingImages: Set<ImageOwner> = []
+
+  // 目录暂时不可用也要保留失败内容。明确删除或废弃时撤销登记，换场后迟到的失败不能复活。
+  private var submittingImages: [ImageOwner: UUID] = [:]
+
+  var imagePaths: MeetingPaths? { attachedDirectory.map { MeetingPaths(directory: $0) } }
   @Published private(set) var items: [NoteItem] = []
   @Published private(set) var persistenceWarning: String?
   @Published private(set) var availability: Availability = .none
@@ -119,8 +145,7 @@ final class NotesController: ObservableObject {
     }
   }
   private var pendingWorkWaiters: [UInt64: [CheckedContinuation<Void, Never>]] = [:]
-  /// 所有实例、所有会议代次上尚未结束的补充记录写入。应用更新的退出守卫只读它;
-  /// 与 `pendingWorkCounts` 同步增减,切换会议代次或关闭主窗都不会漏计仍在写的旧任务。
+  /// 所有实例、所有会议代次的待写总数，含没有会中代次的会后截图重试。
   private(set) static var pendingWriteTotal = 0
 
   private static func reason(_ error: Error) -> String {
@@ -147,8 +172,12 @@ final class NotesController: ObservableObject {
       return
     }
     deletion.dismiss()
+    imageDraft = nil
+    savingImage = false
+    imageWarning = nil
     attachedOwner = incoming
     attachedDirectory = directory
+    attachedImageOwner = directory.flatMap { dir in meetingID.map { ImageOwner($0, directory: dir) } }
     meetingGeneration &+= 1
     generationOwners = generationOwners.filter { pendingWorkCounts[$0.key] != nil }
     if let incoming {
@@ -166,6 +195,7 @@ final class NotesController: ObservableObject {
     }
     do {
       writer = try NotesWriter(fileURL: MeetingPaths(directory: directory).notes, meetingID: meetingID)
+      imageDraft = attachedImageOwner.flatMap { failedImages[$0] }
     } catch let error as NotesIdentityError {
       // 身份核对不成：拒绝接收，不是票 01 的例外（票 01 只管身份已确认、notes.md 读不出来）。
       writer = nil
@@ -242,6 +272,7 @@ final class NotesController: ObservableObject {
     guard let directory else { return }
     let discarded = Owner(meetingID: meetingID, directory: directory)
     conclusions[discarded] = .discarded
+    if let meetingID { forgetFailedImage(ImageOwner(meetingID, directory: directory)) }
     if attachedOwner == discarded {
       attachWriter(directory: nil)
     }
@@ -322,8 +353,139 @@ final class NotesController: ObservableObject {
     }
   }
 
+  func pasteImage(_ bytes: Data, caption: String, now: Date) {
+    guard canAcceptNotes, case .meeting(let id) = owner, !savingImage else { return }
+    guard let copy = attachedImageOwner, imageDraft == nil, failedImages[copy] == nil, submittingImages[copy] == nil else {
+      imageWarning = "请先保存或移除这张截图。"
+      return
+    }
+    do {
+      var draft = try NoteImage.Snapshot(
+        original: bytes, meetingID: id, elapsed: currentElapsed(now: now), pastedAt: now)
+      draft.record.caption = caption
+      imageDraft = draft
+      imageWarning = nil
+    } catch {
+      imageWarning = "无法读取截图，请重新复制。"
+    }
+  }
+
+  func updateCaption(_ text: String, id: UUID) {
+    guard canAcceptNotes, !savingImage, imageDraft?.record.id == id else { return }
+    imageDraft?.record.caption = text
+    if let draft = imageDraft, let copy = attachedImageOwner, failedImages[copy]?.record.id == id {
+      failedImages[copy] = draft
+    }
+  }
+
+  func removeDraftImage() {
+    guard canAcceptNotes, !savingImage else { return }
+    if let image = imageDraft?.record, let copy = attachedImageOwner, failedImages[copy]?.record.id == image.id {
+      forgetFailedImage(copy)
+    }
+    imageDraft = nil
+    imageWarning = nil
+  }
+
+  func forgetFailedImage(_ copy: ImageOwner) {
+    submittingImages[copy] = nil
+    failedImages[copy] = nil
+  }
+
+  func failedImage(for copy: ImageOwner) -> NoteImage.Snapshot? {
+    guard copy != attachedImageOwner else { return nil }
+    return failedImages[copy]
+  }
+
+  var recognizeImage: @Sendable (inout NoteImage.Snapshot) -> Void = { $0.recognize() }
+
+  private func persistImage(_ draft: NoteImage.Snapshot, at paths: MeetingPaths) async throws -> NoteImage {
+    try await Task.detached(priority: .userInitiated) { [recognizeImage] in
+      var snapshot = draft
+      recognizeImage(&snapshot)
+      let store = MeetingStore(rootDirectory: paths.directory.deletingLastPathComponent())
+      try store.saveNoteImage(snapshot, at: paths)
+      return snapshot.record
+    }.value
+  }
+
+  func retryImage(_ id: UUID, at paths: MeetingPaths) async -> Bool {
+    let copy = ImageOwner(id, directory: paths.directory)
+    guard let draft = failedImage(for: copy), retryingImages.insert(copy).inserted else { return false }
+    // 不挂到当前会的代次，也不把自己放进下面要等待的队列。
+    Self.pendingWriteTotal += 1
+    defer {
+      retryingImages.remove(copy)
+      Self.pendingWriteTotal -= 1
+    }
+    await flushPendingWrites(for: .meeting(id))
+    guard failedImages[copy]?.record.id == draft.record.id,
+      (try? await persistImage(draft, at: paths)) != nil,
+      failedImages[copy]?.record.id == draft.record.id else { return false }
+    forgetFailedImage(copy)
+    return true
+  }
+
+  func saveDraftImage() {
+    guard canAcceptNotes, !savingImage, let draft = imageDraft, let paths = imagePaths,
+      owner == .meeting(draft.record.meetingID) else { return }
+    guard let copy = attachedImageOwner, submittingImages[copy] == nil, !retryingImages.contains(copy) else { return }
+    submittingImages[copy] = draft.record.id
+    let generation = meetingGeneration
+    savingImage = true
+    imageWarning = nil
+    beginPendingWork(for: generation)
+    Task {
+      defer {
+        if submittingImages[copy] == draft.record.id { submittingImages[copy] = nil }
+        if meetingGeneration == generation { savingImage = false }
+        finishPendingWork(for: generation)
+      }
+      do {
+        let image = try await persistImage(draft, at: paths)
+        guard submittingImages[copy] == image.id else { return }
+        if failedImages[copy]?.record.id == image.id { failedImages[copy] = nil }
+        guard meetingGeneration == generation else { return }
+        var item = NoteItem(id: image.id, elapsed: image.elapsed, text: image.caption, kind: .normal)
+        item.image = image
+        items.append(item)
+        imageDraft = nil
+      } catch {
+        guard submittingImages[copy] == draft.record.id else { return }
+        failedImages[copy] = draft
+        guard meetingGeneration == generation else { return }
+        imageWarning = "没存上：\(Self.savingReason(error))"
+      }
+    }
+  }
+
+  private func deleteImage(_ image: NoteImage, item: NoteItem, index: Int) {
+    guard let paths = imagePaths, owner == .meeting(image.meetingID) else { return }
+    let generation = meetingGeneration
+    let store = MeetingStore(rootDirectory: paths.directory.deletingLastPathComponent())
+    deletion.remove(id: item.id, text: "") { [self] in
+      guard canAcceptNotes, generation == meetingGeneration else { throw NoteChanged() }
+      beginPendingWork(for: generation)
+      defer { finishPendingWork(for: generation) }
+      let removed = try await Task.detached(priority: .userInitiated) {
+        try store.noteImage(image, at: paths, removing: true)
+      }.value
+      guard generation == meetingGeneration else { throw NoteChanged() }
+      items.removeAll { $0.id == item.id }
+      return { [weak self] in
+        guard let self, self.canAcceptNotes, self.meetingGeneration == generation else { throw NoteChanged() }
+        self.beginPendingWork(for: generation)
+        defer { self.finishPendingWork(for: generation) }
+        try await Task.detached(priority: .userInitiated) { try store.saveNoteImage(removed, at: paths) }.value
+        guard self.meetingGeneration == generation else { return }
+        self.items.insert(item, at: min(index, self.items.count))
+      }
+    }
+  }
+
   func delete(_ item: NoteItem) {
     guard canAcceptNotes, item.kind != .markPending, let index = items.firstIndex(of: item) else { return }
+    if let image = item.image { return deleteImage(image, item: item, index: index) }
     let generation = meetingGeneration
     let line = NotesWriter.line(elapsed: item.elapsed, text: item.text, suffix: item.suffixTag)
     deletion.remove(id: item.id, text: line) { [self] in

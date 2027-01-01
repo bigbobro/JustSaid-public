@@ -100,7 +100,6 @@ final class MeetingTagRenameSession {
   var form: Form?
   var merge: Merge?
   var pairing: Pairing?
-  var spellingMerge: Pairing?
   var removal: Removal?
   /// 正在扫描或正在写。同时只做一件。
   private(set) var isBusy = false
@@ -137,15 +136,11 @@ final class MeetingTagRenameSession {
   }
 
   func beginMerge(_ tag: MeetingTag, into name: String) {
-    survey { self.present(Merge(batch: $0.batch(renaming: tag, to: name), survey: $0)) }
+    survey { self.merge = Merge(batch: $0.batch(renaming: tag, to: name), survey: $0) }
   }
 
   func beginPairing(_ first: MeetingTag, with second: MeetingTag) {
-    survey {
-      let pair = Pairing(first: first, second: second, survey: $0)
-      if $0.batch(renaming: second, to: first.name).additionalNames.isEmpty { self.pairing = pair }
-      else { self.spellingMerge = pair }
-    }
+    survey { self.pairing = Pairing(first: first, second: second, survey: $0) }
   }
 
   func beginRemoval(_ tag: MeetingTag) {
@@ -164,25 +159,14 @@ final class MeetingTagRenameSession {
   }
 
   func formDismissed() {
-    if let mergeAfterForm { present(mergeAfterForm) }
+    if let mergeAfterForm { merge = mergeAfterForm }
     mergeAfterForm = nil
-  }
-
-  private func present(_ request: Merge) {
-    if !request.batch.additionalNames.isEmpty, let name = request.batch.newName {
-      let source = request.batch.tag
-      spellingMerge = Pairing(first: source.renamed(to: name), second: source, survey: request.survey)
-    } else {
-      merge = request
-    }
   }
 
   func confirm(_ merge: Merge) { write(merge.batch) }
   func confirm(_ removal: Removal) { write(removal.batch) }
-  func confirm(_ pairing: Pairing, keeping kept: MeetingTag, sendMerged: Bool? = nil) {
-    var batch = pairing.survey.batch(renaming: kept == pairing.first ? pairing.second : pairing.first, to: kept.name)
-    batch.sendMerged = sendMerged
-    write(batch)
+  func confirm(_ pairing: Pairing, keeping kept: MeetingTag) {
+    write(pairing.survey.batch(renaming: kept == pairing.first ? pairing.second : pairing.first, to: kept.name))
   }
 
   func resume() {
@@ -331,13 +315,13 @@ enum MeetingTagRenameText {
     "把「\(pairing.first.name)」和「\(pairing.second.name)」合成一条？"
   }
 
-  static func pairingNote(_ pairing: MeetingTagRenameSession.Pairing, includeActions: Bool = true) -> String {
+  static func pairingNote(_ pairing: MeetingTagRenameSession.Pairing) -> String {
     let (survey, tags) = (pairing.survey, [pairing.first, pairing.second])
     let used = tags.map { survey.isInUse($0) ? "「\($0.name)」用在 \(usage(survey.usage(of: $0)))" : "「\($0.name)」还没用过" }
     return lines(
-      includeActions ? "选留下哪个名字，另一个会成为它的叫法。" : nil, used.joined(separator: "，") + "。",
+      "选留下哪个名字，另一个会成为它的叫法。", used.joined(separator: "，") + "。",
       pastMinutes(survey.batch(renaming: pairing.first, to: pairing.second.name), survey), unreadable(survey), "已写好的纪要不变。",
-      includeActions ? "合成后，列表上方的提示还在时可以撤销。" : nil)
+      "合成后，列表上方的提示还在时可以撤销。")
   }
 
   /// `canMerge`：有别的可以合过去，没有时不提合并。`projects`、`people` 是写着属于它的。
@@ -522,18 +506,6 @@ struct MeetingTagRenameDialogs: ViewModifier {
     content
       .sheet(item: $session.form, onDismiss: session.formDismissed) {
         MeetingTagRenameForm(form: $0, session: session)
-      }
-      .sheet(item: $session.spellingMerge) { pair in
-        let batch = pair.survey.batch(renaming: pair.second, to: pair.first.name)
-        RosterMergeSheet(
-          first: pair.first.name, second: pair.second.name, additionalNames: batch.additionalNames,
-          summary: { _ in MeetingTagRenameText.pairingNote(pair, includeActions: false) },
-          cancel: { session.spellingMerge = nil },
-          merge: { first, off in
-            session.spellingMerge = nil
-            session.confirm(pair, keeping: first ? pair.first : pair.second, sendMerged: !off)
-          }
-        ) { EmptyView() }
       }
       .confirmationDialog(
         session.merge.map { MeetingTagRenameText.mergeTitle($0.batch) } ?? "",

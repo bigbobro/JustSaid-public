@@ -49,9 +49,9 @@ extension MeetingLibraryModel {
     excludeTranscriptRange(from: first, to: last, of: captured)
   }
 
-  /// Opening from the body preserves reading filters; selecting a roster row explicitly follows it.
+  /// 正文点名字定位编辑；右栏主动展开编辑时保留阅读位置。
   public func beginSpeakerReview(
-    _ label: String, at line: TranscriptSpeechLine? = nil, of item: MeetingLibraryItem
+    _ label: String, at line: TranscriptSpeechLine? = nil, of item: MeetingLibraryItem, editingOnly: Bool = false
   ) {
     guard label != TranscriptSpeakerNaming.selfSpeakerLabel,
       speakerLabels(for: item).contains(label), item.transcriptFingerprint != nil
@@ -60,11 +60,12 @@ extension MeetingLibraryModel {
     if line == nil, speakerReviewLabel != label {
       speakerReviewLineKey = transcriptViewportLineKey
     }
+    if speakerReviewLabel != label, speakerNameError == Self.textAdoptionFailure { speakerNameError = nil }
     speakerReviewItem = item
     speakerReviewLabel = label
     if let line { speakerReviewLineKey = line.overrideKey }
-    speakerReviewFocusRequest = UUID()
-    if line == nil { showSpeakerReviewContext(of: item) }
+    speakerReviewFocusRequest = editingOnly ? nil : UUID()
+    if line == nil && !editingOnly { showSpeakerReviewContext(of: item) }
   }
 
   public func showSpeakerReviewContext(of item: MeetingLibraryItem) {
@@ -129,6 +130,10 @@ extension MeetingLibraryModel {
       return
     }
     speakerReviewItem = speakerReviewLabel == nil ? nil : item
+    // 只在同稿重读且正在编辑的昵称有草稿时归还光标。单纯选人不聚焦。
+    if let label = speakerReviewLabel, speakerReviewDrafts[label] != nil {
+      speakerReviewFocusRequest = UUID()
+    }
     speakerReviewLineKey = suspended.lineKey
     transcriptViewportSeconds = suspended.seconds
     speakerHighlight = suspended.highlight
@@ -193,7 +198,7 @@ extension MeetingLibraryModel {
   private func highlightedLines(for item: MeetingLibraryItem) -> [TranscriptSpeechLine] {
     guard let speakerHighlight else { return [] }
     return transcriptRows(for: item).compactMap { row in
-      guard case .speech(let line) = row, line.speaker == speakerHighlight else { return nil }
+      guard case .speech(let line) = row, line.isSpoken(by: speakerHighlight) else { return nil }
       return line
     }
   }
@@ -247,10 +252,16 @@ extension MeetingLibraryModel {
     saveSpeakerOverride(person.name, person: person.id, for: line, of: item, selectedLabel: false)
   }
 
+  /// 菜单里这个编号写的名字。
+  private func speakerTitle(_ label: String, for line: TranscriptSpeechLine, of item: MeetingLibraryItem) -> String {
+    SpeakerLineChoices.choices(for: line, in: transcriptRows(for: item)).first { $0.label == label }?.title ?? label
+  }
+
   private func saveSpeakerOverride(
     _ name: String?, person: UUID?, for line: TranscriptSpeechLine, of item: MeetingLibraryItem, selectedLabel: Bool
   ) {
     guard let index = meetings.firstIndex(where: { $0.id == item.id }) else { return }
+    let shown = name.map { selectedLabel ? speakerTitle($0, for: line, of: item) : $0 } ?? line.speakerWithoutOverride
     do {
       let fingerprint = try requireTranscriptEditContext(for: item)
       let metadata = try meetingStore.setSpeakerOverride(
@@ -262,28 +273,37 @@ extension MeetingLibraryModel {
         person: person
       )
       if let person { RosterPeople.shared.note(person) }
-      meetings[index].speakerOverrides = metadata.speakerOverrides ?? [:]
-      updateTranscriptMetadata(metadata, for: item, namingChanged: true)
-      invalidateTranscriptPresentation(forMeetingID: item.id)
-      speakerNameError = nil
-      alignSpeakerHighlight(of: detailItem(for: item), jump: false)
-      if !speakerFilters.isEmpty { restoreReviewAnchor(of: detailItem(for: item)) }
-      pendingSpeakerOverride = nil
+      applyLineNaming(metadata, at: index, of: item)
+      announceSpeakerChange("已改成「\(shown)」")
       // 刻意不让筛选跟着改后的人跑:典型动作是「只看张三 → 挑出不是他的那几段改掉」,
       // 每改一段就把视图甩到另一个人身上,等于每次都把人从复核队列里踢出去。
     } catch {
-      speakerNameError = "这一段的更正没能保存：\(FailureReason.speakerNames(error))"
+      speakerNameError = "没能改成「\(shown)」：\(FailureReason.speakerNames(error))"
     }
   }
 
+  /// 改了一句或几个字以后的界面同步。
+  func applyLineNaming(_ metadata: MeetingMetadata, at index: Int, of item: MeetingLibraryItem) {
+    meetings[index].speakerOverrides = metadata.speakerOverrides ?? [:]
+    updateTranscriptMetadata(metadata, for: item, namingChanged: true)
+    invalidateTranscriptPresentation(forMeetingID: item.id)
+    speakerNameError = nil
+    alignSpeakerHighlight(of: detailItem(for: item), jump: false)
+    if !speakerFilters.isEmpty { restoreReviewAnchor(of: detailItem(for: item)) }
+    pendingSpeakerOverride = nil
+  }
+
   /// A delayed context-menu action must retain the item from the menu that created it.
-  public func requestSpeakerOverride(for line: TranscriptSpeechLine, of item: MeetingLibraryItem) {
+  @discardableResult
+  public func requestSpeakerOverride(for line: TranscriptSpeechLine, of item: MeetingLibraryItem) -> Bool {
     do {
       _ = try requireTranscriptEditContext(for: item)
       pendingSpeakerOverride = PendingSpeakerOverride(line: line, item: item)
       speakerNameError = nil
+      return true
     } catch {
       speakerNameError = error.localizedDescription
+      return false
     }
   }
 
@@ -427,6 +447,12 @@ extension MeetingLibraryModel {
   /// 已是最后一条时兜底 +30 秒(与会中 bullet 排除同一口径)。
   /// 只写 `meeting.json` 的排除记录,`transcript.md` 一个字节都不碰。
   public func excludeTranscriptLine(_ line: TranscriptSpeechLine, of item: MeetingLibraryItem) {
+    excludeTranscriptLine(line, of: item) { "这段排除没能保存：\($0)" }
+  }
+
+  func excludeTranscriptLine(
+    _ line: TranscriptSpeechLine, of item: MeetingLibraryItem, failure: (_ reason: String) -> String
+  ) {
     guard
       let index = meetings.firstIndex(where: { $0.id == item.id }),
       let start = TranscriptAnchor(timecode: line.timestamp).seconds
@@ -455,7 +481,7 @@ extension MeetingLibraryModel {
       appendDetailExcludedRange(range, for: item)
       exclusionError = nil
     } catch {
-      exclusionError = "这段排除没能保存：\(FailureReason.meetingInfo(error, what: "排除"))"
+      exclusionError = failure(FailureReason.meetingInfo(error, what: "排除"))
     }
   }
 
@@ -597,7 +623,7 @@ extension MeetingLibraryModel {
     case .minutes:
       let snapshot = artifactCache[item.id]?.transcript
       let references = minutesRevisionID == nil && minutesFreshnessNotice(for: item) == nil
-        ? artifactCache[item.id]?.transcript.referenceNames ?? [:] : [:]
+        ? artifactCache[item.id]?.speakerNames(in: minutesVariant == .english ? \.english : \.displayedChinese) ?? [:] : [:]
       func render(_ text: String) -> String {
         snapshot?.renderMinutes(text, names: references)
           ?? MeetingTranscriptSnapshot.renderSpeakerReferences(text, names: references)
@@ -659,12 +685,8 @@ extension MeetingLibraryModel {
     case .transcript:
       return MeetingDocument(
         // 呈现层套真名;落盘的 transcript.md 一个字都没动。
-        body: artifacts.transcript.map {
-          TranscriptSpeakerNaming.applyingNames(
-            artifactCache[item.id]?.transcript.metadata.speakerNames ?? [:],
-            overrides: artifactCache[item.id]?.transcript.metadata.speakerOverrides ?? [:],
-            to: $0
-          )
+        body: artifacts.transcript.flatMap { _ in
+          artifactCache[item.id]?.transcript.transcriptText(includingExcluded: true)
         },
         emptyHint: transcriptEmptyHint(for: item, showsAction: showsTranscriptionAction)
       )
@@ -681,7 +703,8 @@ extension MeetingLibraryModel {
         parts.append(
           MeetingTranscriptSnapshot.renderSpeakerReferences(history, names: liveTopicReferences(for: item)))
       }
-      if let notes = artifacts.notes.map({ exclusions.filterNotes($0, forModel: false) }), !notes.isEmpty {
+      if let notes = NoteImage.text(artifacts.notes.map({ exclusions.filterNotes($0, forModel: false) }),
+        images: images(for: item)), !notes.isEmpty {
         parts.append(notes)
       }
       return MeetingDocument(
@@ -694,7 +717,7 @@ extension MeetingLibraryModel {
   /// 中英文纪要落盘时各自检查定稿状态，缺少正文的原因也分版本说明。
   private func chineseMinutesEmptyHint(for item: MeetingLibraryItem) -> String {
     if item.finalized {
-      return "这场会议已定稿，中文版纪要不会再被自动生成覆盖；当前目录里没有中文版正文。"
+      return "已定稿，没有中文版"
     }
     if item.status == .failed {
       return failedMinutesHint(for: item)
@@ -902,14 +925,14 @@ extension MeetingLibraryModel {
 
   private func englishMinutesEmptyHint(for item: MeetingLibraryItem) -> String {
     if item.finalized {
-      return "这场会议已定稿，英文版纪要(minutes-en.md)不会再被自动生成覆盖。"
+      return "已定稿，没有英文版"
     }
     if item.englishMinutesPartialFailure != nil {
       return retriesEnglishInline(for: item) ? "单独重试英文版不会重新精转。" : ""
     }
     return item.status == .failed
       ? failedMinutesHint(for: item)
-      : "英文版纪要还没生成。它由完整版纪要阶段独立从转写产出，不是中文版的译文。"
+      : "英文版还没生成"
   }
 
   func englishMinutesRetryStage(for item: MeetingLibraryItem) -> PostMeetingStage {

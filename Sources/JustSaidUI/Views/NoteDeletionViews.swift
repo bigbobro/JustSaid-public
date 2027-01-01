@@ -14,7 +14,7 @@ struct NoteDeleteAction: ViewModifier {
 
   func body(content: Content) -> some View {
     let available = enabled && !deletion.busy
-    VStack(alignment: .leading, spacing: Tokens.V1.Space.s3xs) {
+    VStack(alignment: .leading, spacing: Tokens.V1.Space.s2xs) {
       HStack(alignment: .bottom, spacing: Tokens.V1.Space.s2xs) {
         content
           .frame(maxWidth: .infinity, alignment: .leading)

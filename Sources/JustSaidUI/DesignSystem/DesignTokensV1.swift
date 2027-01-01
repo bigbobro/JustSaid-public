@@ -3,7 +3,6 @@ import SwiftUI
 
 extension Tokens {
   /// Design language v1. The maintained source is docs/design-system/tokens.json.
-  /// Existing geometry remains in the unversioned families until each region is rebuilt.
   enum V1 {
     enum Color {
       static let brandStart = SwiftUI.Color(light: 0x127873, dark: 0x127873)
@@ -12,41 +11,42 @@ extension Tokens {
       static let brandCenterBar = SwiftUI.Color(light: 0xfdfdfd, dark: 0xfdfdfd)
       static let brandLine = SwiftUI.Color(light: 0xfdfdfd, dark: 0xfdfdfd)
 
-      static let paper = SwiftUI.Color(light: 0xffffff, dark: 0x1c1c1f)
-      static let panel = SwiftUI.Color(light: 0xeff4f9, dark: 0x252528)
+      static let paper = SwiftUI.Color(light: 0xffffff, dark: 0x191f20)
+      static let panel = SwiftUI.Color(light: 0xf3f7f6, dark: 0x20292a)
       static let paper2 = SwiftUI.Color(light: 0xf1f1f4, dark: 0x29292e)
       static let paper3 = SwiftUI.Color(light: 0xe6e7eb, dark: 0x39393e)
-      /// 纸面和图标轨上一行的悬停底。`panel` 底的栏里用 `scrim`，这个色在栏底上看不出。
-      static let rowHover = SwiftUI.Color(light: 0xeff3f7, dark: 0x2c2c31)
+      /// 纸面上一行的悬停底。`panel` 底的栏里用 `scrim`，这个色在栏底上看不出。
+      static let rowHover = SwiftUI.Color(light: 0xeff5f3, dark: 0x293332)
       /// 分段控件选中格底：浅色同 raised；深色比 paper-3 轨道亮一档（ui-polish D-08）。
       static let segmentSelected = SwiftUI.Color(light: 0xffffff, dark: 0x4a4a50)
       /// 整组置灰时选中格的底：比轨道亮、比能点时暗，不能看着像凹下去。
       static let segmentSelectedDisabled = SwiftUI.Color(light: 0xf1f1f4, dark: 0x414147)
-      /// 「这场会」中性类型标签底；深色比浅底再亮一档。
-      static let recapTag = SwiftUI.Color(light: 0xe6e7eb, dark: 0x39393e)
-      /// 读过的议题序号描边在深色下单独提亮。
-      static let recapTopicReadRule = SwiftUI.Color(light: 0xdedfe3, dark: 0x83848a)
+      /// 「实验」「我」「当前」等紧凑标记共用。
+      static let recapTag = paper3
+      static let tagRule = SwiftUI.Color(lightRGBA: 0x006b_6073, darkRGBA: 0x76dc_c773)
+      static let hoverRule = SwiftUI.Color(lightRGBA: 0x8283_8980, darkRGBA: 0x8788_8e80)
+      static let shimmer = SwiftUI.Color(light: 0xffffff, dark: 0x39393e)
       static let figureFrom = SwiftUI.Color(light: 0xf0f9f6, dark: 0x1f2a29)
       static let figureTo = SwiftUI.Color(light: 0xeef5fc, dark: 0x20262f)
       static let figureBand = SwiftUI.Color(lightRGBA: 0xffff_ffb3, darkRGBA: 0xffff_ff0a)
       static let figureRule = SwiftUI.Color(light: 0xd5e2e6, dark: 0x38474a)
       static let raised = SwiftUI.Color(light: 0xffffff, dark: 0x2d2d31)
       static let rail = SwiftUI.Color(light: 0xffffff, dark: 0x151518)
-      /// 图标轨底色，收起和展开都用。轨和内容之间不画线，靠它分开。
+      /// 浅色辅助区域的底色，图标轨使用 wing。
       static let railTint = SwiftUI.Color(light: 0xf8f9fb, dark: 0x19191c)
-      static let rule = SwiftUI.Color(light: 0xe6e6e8, dark: 0x323236)
+      static let rule = SwiftUI.Color(light: 0xdde6e3, dark: 0x394543)
       static let controlRule = SwiftUI.Color(light: 0x818288, dark: 0x898a91)
       static let ink = SwiftUI.Color(light: 0x1b1c1e, dark: 0xf0f0f3)
       static let content = SwiftUI.Color(light: 0x2e3033, dark: 0xdddddf)
       static let ink2 = SwiftUI.Color(light: 0x47494f, dark: 0xc5c6ca)
       static let ink3 = SwiftUI.Color(light: 0x62636a, dark: 0xabacb4)
       static let ink4 = SwiftUI.Color(light: 0x828389, dark: 0x87888e)
-      static let accent = SwiftUI.Color(light: 0x006e65, dark: 0x69d4c0)
-      static let accentSoft = SwiftUI.Color(light: 0xdfefeb, dark: 0x1b3b37)
+      static let accent = SwiftUI.Color(light: 0x006b60, dark: 0x76dcc7)
+      static let accentSoft = SwiftUI.Color(light: 0xddf1eb, dark: 0x21423c)
       static let accentInk = SwiftUI.Color(light: 0xffffff, dark: 0x121c1a)
-      static let focus = SwiftUI.Color(light: 0x006e65, dark: 0x69d4c0)
-      static let call = accent
-      static let callSoft = accentSoft
+      static let focus = SwiftUI.Color(light: 0x006b60, dark: 0x76dcc7)
+      static let call = SwiftUI.Color(light: 0x006e65, dark: 0x69d4c0)
+      static let callSoft = SwiftUI.Color(light: 0xdfefeb, dark: 0x1b3b37)
       static let rec = SwiftUI.Color(light: 0xc22823, dark: 0xef675a)
       static let recSoft = SwiftUI.Color(light: 0xffe8e4, dark: 0x3a1d1a)
       static let warn = SwiftUI.Color(light: 0x87530c, dark: 0xf1c176)
@@ -83,10 +83,37 @@ extension Tokens {
       /// 第三方品牌例外:「Continue with ChatGPT」按 OpenAI 批准格式,浅色黑底白字、深色白底黑字。
       static let chatGPTButton = SwiftUI.Color(light: 0x000000, dark: 0xffffff)
       static let chatGPTButtonInk = SwiftUI.Color(light: 0xffffff, dark: 0x000000)
+
+      static let primaryHover = SwiftUI.Color(light: 0x00615a, dark: 0x7adfcc)
+      static let primaryPressed = SwiftUI.Color(light: 0x00524b, dark: 0x51b8a6)
+      static let tabEmpty = ink3
+      static let rowPressed = SwiftUI.Color(light: 0xe2ede9, dark: 0x303d3a)
+      static let panelHover = scrim
+      static let warmPaper = SwiftUI.Color(light: 0xfafbf9, dark: 0x1f2626)
+      static let fieldTint = SwiftUI.Color(light: 0xf3f7f6, dark: 0x262f30)
+      static let readInk = SwiftUI.Color(light: 0x142f2d, dark: 0xf2f9f8)
+      static let quietInk = SwiftUI.Color(light: 0x4e625d, dark: 0xabc0bb)
+      static let matrix = SwiftUI.Color(light: 0xcaded9, dark: 0x415550)
+      static let wing = SwiftUI.Color(light: 0x133936, dark: 0x102927)
+      static let wingText = SwiftUI.Color(light: 0xe3f5f0, dark: 0xdaeee9)
+      static let wingMuted = SwiftUI.Color(light: 0xc2dcd5, dark: 0xb7d4cf)
+      static let wingWarning = SwiftUI.Color(light: 0xffd097, dark: 0xffd097)
+      static let wingHover = SwiftUI.Color(light: 0x204740, dark: 0x1c3c38)
+      static let wingPressed = SwiftUI.Color(light: 0x27534b, dark: 0x274b44)
+      static let wingTimer = SwiftUI.Color(light: 0xffb0a7, dark: 0xffb0a7)
+      static let hot = SwiftUI.Color(light: 0xabf1e2, dark: 0x9de9d8)
+      static let onHot = SwiftUI.Color(light: 0x133936, dark: 0x102c28)
+      static let now = SwiftUI.Color(light: 0x113d39, dark: 0x0d3532)
+      static let nowInk = SwiftUI.Color(light: 0xf6fffd, dark: 0xf6fffd)
+      static let nowQuiet = wingMuted
+      static let nowLink = SwiftUI.Color(light: 0x91efdb, dark: 0x91efdb)
+      static let start = SwiftUI.Color(light: 0x07594f, dark: 0xa0f1dd)
+      static let onStart = SwiftUI.Color(light: 0xffffff, dark: 0x073b33)
+      static let startHover = SwiftUI.Color(light: 0x064c44, dark: 0x86e6cf)
+      static let startPressed = SwiftUI.Color(light: 0x043e38, dark: 0x66d1b9)
     }
 
     enum Space {
-      static let s3xs: CGFloat = 2
       static let s2xs: CGFloat = 4
       static let xs: CGFloat = 8
       static let sm: CGFloat = 12
@@ -98,61 +125,75 @@ extension Tokens {
 
     enum Radius {
       static let xs: CGFloat = 4
-      static let sm: CGFloat = 6
+      static let sm: CGFloat = 8
       static let md: CGFloat = 8
-      static let lg: CGFloat = 10
-      static let panel: CGFloat = 20
+      static let lg: CGFloat = 12
+      static let panel: CGFloat = 12
       static let pill: CGFloat = 999
     }
 
     struct TextStyle {
-      enum Family { case display, body, mono }
+      enum Family { case display, body, mono, lead }
       let size: CGFloat
       let lineHeight: CGFloat
       let weight: Font.Weight
       let family: Family
       var tracking: CGFloat = 0
 
-      var font: Font {
+      var font: Font { font(at: size) }
+
+      func font(at points: CGFloat) -> Font {
         switch family {
-        case .display:
-          // 原来是 .custom("SF Pro Display"):本机没有装这个字族,一直静默回落到系统字体,
-          // 每次渲染还打一条「Unable to update Font Descriptor's weight」。系统字体本身在
-          // 20pt 起自动换 Display 光学尺寸,所以直接用 .system,画面不变,令牌说的就是实际画出来的。
-          return .system(size: size, weight: weight)
-        case .body:
-          return .system(size: size, weight: weight)
-        case .mono:
-          return .system(size: size, weight: weight, design: .monospaced)
+        case .display, .body: return .system(size: points, weight: weight)
+        case .mono: return .system(size: points, weight: weight, design: .monospaced)
+        case .lead: return Font(nativeFont(at: points))
         }
+      }
+
+      func nativeFont(at points: CGFloat) -> NSFont {
+        if family == .lead {
+          return NSFont(name: "Songti SC Bold", size: points)
+            ?? NSFont.systemFont(ofSize: points, weight: .semibold)
+        }
+        return NSFont.systemFont(ofSize: points)
       }
     }
 
     enum Text {
-      /// 会后章题和节题，独立正文的一级标题。
-      static let chapter = TextStyle(
-        size: 22, lineHeight: 30, weight: .semibold, family: .display, tracking: -0.012 * 22)
-      /// 「这场会」正文里的议题标题。
-      static let topic = TextStyle(
-        size: 20, lineHeight: 28, weight: .semibold, family: .display, tracking: -0.012 * 20)
-      static let title = TextStyle(
-        size: 18, lineHeight: 24, weight: .semibold, family: .display, tracking: -0.012 * 18)
-      static let barTitle = TextStyle(
-        size: 15, lineHeight: 20, weight: .semibold, family: .display, tracking: -0.012 * 15)
-      /// 主标题用于首页会名、实时小结主题和会后会名。
       static let hero = TextStyle(
-        size: 26, lineHeight: 34, weight: .semibold, family: .display, tracking: -0.012 * 26)
+        size: 24, lineHeight: 32, weight: .semibold, family: .display)
+      static let chapter = TextStyle(
+        size: 20, lineHeight: 28, weight: .semibold, family: .display)
+      static let topic = TextStyle(
+        size: 20, lineHeight: 28, weight: .semibold, family: .display)
+      static let title = TextStyle(
+        size: 18, lineHeight: 24, weight: .semibold, family: .display)
+      static let barTitle = TextStyle(
+        size: 18, lineHeight: 24, weight: .semibold, family: .display)
       static let heading = TextStyle(
-        size: 16, lineHeight: 22, weight: .semibold, family: .display, tracking: -0.012 * 16)
-      static let strong = TextStyle(size: 14, lineHeight: 20, weight: .semibold, family: .body)
-      static let body = TextStyle(size: 15, lineHeight: 24, weight: .regular, family: .body)
-      static let stageBody = TextStyle(size: 16, lineHeight: 26, weight: .regular, family: .body)
-      /// 行动清单事项、三列表。
-      static let action = TextStyle(size: 14, lineHeight: 22, weight: .regular, family: .body)
-      static let label = TextStyle(size: 14, lineHeight: 20, weight: .medium, family: .body)
-      static let meta = TextStyle(size: 13, lineHeight: 18, weight: .regular, family: .body)
-      static let micro = TextStyle(size: 12, lineHeight: 16, weight: .semibold, family: .body)
-      static let timecode = TextStyle(size: 13, lineHeight: 18, weight: .regular, family: .mono)
+        size: 16, lineHeight: 24, weight: .semibold, family: .display)
+      static let homeName = TextStyle(
+        size: 32, lineHeight: 44, weight: .semibold, family: .display)
+      static let now = TextStyle(
+        size: 28, lineHeight: 40, weight: .semibold, family: .display)
+      static let strong = TextStyle(
+        size: 14, lineHeight: 20, weight: .semibold, family: .body)
+      static let body = TextStyle(
+        size: 15, lineHeight: 24, weight: .regular, family: .body)
+      static let stageBody = TextStyle(
+        size: 16, lineHeight: 24, weight: .regular, family: .body)
+      static let action = TextStyle(
+        size: 15, lineHeight: 24, weight: .medium, family: .body)
+      static let label = TextStyle(
+        size: 14, lineHeight: 20, weight: .medium, family: .body)
+      static let meta = TextStyle(
+        size: 13, lineHeight: 20, weight: .regular, family: .body)
+      static let micro = TextStyle(
+        size: 12, lineHeight: 16, weight: .semibold, family: .body)
+      static let timecode = TextStyle(
+        size: 13, lineHeight: 20, weight: .regular, family: .mono)
+      static let lead = TextStyle(
+        size: 22, lineHeight: 32, weight: .bold, family: .lead)
     }
 
     /// 32pt 品牌标志，几何与 docs/design-system/tokens.json 的 brand-mark 镜像。
@@ -167,20 +208,63 @@ extension Tokens {
     }
 
     enum Size {
+      static let windowMinWidth: CGFloat = 1_040
+      static let windowMinHeight: CGFloat = 640
+      static let cockpitMinWidth: CGFloat = 920
+      static let chapterDirectoryWidth: CGFloat = 300
+      static let chapterReservedHeight: CGFloat = 42
+      static let noticeChevron: CGFloat = 8
+      static let statusIcon: CGFloat = 16
+      static let actionTitleMinWidth: CGFloat = 200
+      static let actionRevealWidth: CGFloat = 84
+      static let actionToolsWidth: CGFloat = 64
+      static let actionDeadlineWidth: CGFloat = 68
+      static let actionOwnerWidth: CGFloat = 80
+      static let librarySearchWidth: CGFloat = 288
+      static let transcriptReviewName: CGFloat = 88
+      static let transcriptReviewTime: CGFloat = 56
+      static let rosterPeopleTableMinWidth: CGFloat = 520
+      static let homeTagsInline: CGFloat = 1440
+      static let libraryColTime: CGFloat = 56
+      static let homeWideLayout: CGFloat = 1200
+      static let homeInlineField: CGFloat = 208
+      static let topRegularHeight: CGFloat = 64
+      static let shortWindowHeight: CGFloat = 720
+      static let selectionEdge: CGFloat = 3
+      static let checkGlyph: CGFloat = 10
+      static let switchKnob: CGFloat = 20
+      static let homeEntryTightWidth: CGFloat = 248
+      static let homeEntryTightHeight: CGFloat = 56
+      static let homeColTimeTight: CGFloat = 96
+      static let settingsWideWidth: CGFloat = 992
+      static let settingsIntroWidth: CGFloat = 256
+      static let voiceScriptHeight: CGFloat = 144
+      static let voiceScriptTightHeight: CGFloat = 132
+      static let voiceActionWidth: CGFloat = 88
+      static let liveNoteCompactHeight: CGFloat = 64
+
       /// Dimensionless native Todo drag-preview scale; Reduce Motion uses identity.
       static let dragPreviewScale: CGFloat = 1.02
+      static let callSweepFraction: CGFloat = 0.44
+      static let callSweepPeak: Double = 0.18
+      static let liveBarInkInset: CGFloat = 1
+      static let liveBarTitleLift: CGFloat = 0.5
+      static let meetingTitleMinWidth: CGFloat = 120
       static let meetingTitleMaxWidth: CGFloat = 520
       static let meetingAnchorWidth: CGFloat = 64
-      static let libraryColClient: CGFloat = 48
-      static let libraryColDuration: CGFloat = 60
-      static let libraryColProject: CGFloat = 84
+      static let libraryColClient: CGFloat = 56
+      static let libraryColDuration: CGFloat = 48
+      static let libraryColProject: CGFloat = 112
       static let checkBox: CGFloat = 14
       static let searchFieldWidth: CGFloat = 320
+      static let findPanelWidth: CGFloat = 568
+      static let findPanelMaxHeight: CGFloat = 640
+      static let findInputHeight: CGFloat = 56
       /// 名册搜索框最窄。窗口放不下时先缩它，「新增…」不缩。
       static let dictionarySearchMinWidth: CGFloat = 200
       /// 名册的表：不足这个宽时一人排两行。
       static let rosterTableMinWidth: CGFloat = 700
-      static let rosterRow: CGFloat = 44
+      static let rosterRow: CGFloat = 48
       static let rosterColVoice: CGFloat = 108
       static let rosterColUsage: CGFloat = 168
       static let rosterColProjects: CGFloat = 72
@@ -191,31 +275,39 @@ extension Tokens {
       /// 会议库宽窗的项目列。
       static let libraryColProjectWide: CGFloat = 136
       /// 首页和会议库的「状态和下一步」列，不随内容变宽。
-      static let listColState: CGFloat = 148
+      static let listColState: CGFloat = 152
       /// 首页设置格和「导入录音」的高，不随窗口高度变。
       static let homeField: CGFloat = 40
       /// 首页起会卡左右内边距。
-      static let cardPadX: CGFloat = 28
-      /// 首页客户、项目、麦克风每格的最大宽；三格合计多宽才排成两层，不含格间距。
+      static let cardPadX: CGFloat = 48
+      /// 首页客户、项目、麦克风每格的最大宽。
       static let homeSettingMaxWidth: CGFloat = 320
-      static let homeFieldsMinWidth: CGFloat = 580
-      /// 首页语言和点名提醒两组并排的宽，提醒按打开时算。
-      static let homeOptionsWidth: CGFloat = 516
       /// 首页动作列两颗按钮的间隔。
-      static let homeActionGap: CGFloat = 10
-      static let homeEntryWidth: CGFloat = 248
-      static let homeEntryButton: CGFloat = 52
-      static let homeColTime: CGFloat = 56
+      static let homeActionGap: CGFloat = 8
+      static let homeEntryWidth: CGFloat = 288
+      static let homeEntryButton: CGFloat = 72
+      static let homeColTime: CGFloat = 104
       static let railIcon: CGFloat = 20
       static let railLabelIcon: CGFloat = 16
       static let railCompactIcon: CGFloat = 18
       static let railMark: CGFloat = 24
+      /// 侧栏的独立品牌图形和纵向档位。
+      static let railWaveWidth: CGFloat = 32
+      static let railWaveStroke: CGFloat = 4
+      static let railWavePeak: CGFloat = 22
+      static let railWaveInner: CGFloat = 16
+      static let railWaveOuter: CGFloat = 8
+      static let railWaveGap: CGFloat = 3
+      static let railWaveLine: CGFloat = 3
+      static let railLooseHeight: CGFloat = 896
+      static let railNormalHeight: CGFloat = 832
+      static let railAwayHeight: CGFloat = 700
       /// 「Continue with ChatGPT」按钮里官方标识的边长。
       static let chatGPTLogo: CGFloat = 16
       /// BrandMark 的绘图坐标系，轨顶品牌按 railMark 等比缩放。
       static let railBrand: CGFloat = 32
 
-      static let controlSm: CGFloat = 26
+      static let controlSm: CGFloat = 28
       static let control: CGFloat = 32
       static let controlLg: CGFloat = 36
       /// 顶带、各栏标题行、弹窗和表单的头尾，全 App 一个高。
@@ -235,24 +327,19 @@ extension Tokens {
       static let popoverCompactWidth: CGFloat = 232
       static let datePopoverWidth: CGFloat = 300
       static let meetingPlaybackListMaxHeight: CGFloat = 200
-      /// 成段正文最大宽，从类型标签列左缘算起。
+      /// 成段正文最大宽，从主句左缘算起。
       static let readingMeasure: CGFloat = 688
       static let meetingReadingMeasure: CGFloat = readingMeasure
       /// 阅读字号 130% 起的正文最大宽，只给会后和单列阅读页。
       static let readingMeasureLarge: CGFloat = 792
       /// 内容离轨或左侧辅助栏的距离，右边距同值。
-      static let pagePad: CGFloat = 40
+      static let pagePad: CGFloat = 32
       /// 页面级分页：行高、下划线、每格左右加出的点击区。
       static let tabRowHeight: CGFloat = 44
       static let tabUnderline: CGFloat = 2
-      static let tabPadX: CGFloat = 14
+      static let tabPadX: CGFloat = 12
       /// 提示条最小高，文字折行时变高。
       static let noticeMinHeight: CGFloat = 44
-      /// 「这场会」行首类型标签列宽；没有类型的行留同宽空列。
-      static let meetingRecapTagWidth: CGFloat = 56
-      /// 议题序号圆圈：目录里与正文标题前的直径。
-      static let meetingTopicNumberSmall: CGFloat = 18
-      static let meetingTopicNumber: CGFloat = 24
       /// 条目行宽右侧放「原话」的边距宽。
       static let meetingRecapQuoteWidth: CGFloat = 40
       /// 条目正文的最小可读宽；行尾处理按钮放不下时挪到下一行。
@@ -285,12 +372,19 @@ extension Tokens {
       static let livePinnedFraction: CGFloat = 0.6
       static let liveTranscriptMaxHeight: CGFloat = 360
       static let liveNotesMinHeight: CGFloat = 144
+      static let noteViewerWidth: CGFloat = 720
+      static let noteViewerHeight: CGFloat = 480
+      static let noteImageWidth: CGFloat = 64
+      static let noteImageHeight: CGFloat = 44
       static let liveNoteFieldHeight: CGFloat = 88
       /// 会中主列到这个宽才左右分。
       static let liveSplitMin: CGFloat = 1160
       static let liveTranscriptMinWidth: CGFloat = 520
       static let transcriptColTime: CGFloat = 64
       static let transcriptColName: CGFloat = 72
+      static let chapterRingDiameter: CGFloat = 8
+      static let chapterRingWidth: CGFloat = 1.5
+      static let overlayHighlightWidth: CGFloat = 2
       static let handleRimWidth: CGFloat = 0.75
       static let handleInnerRimWidth: CGFloat = 0.85
       static let handleAlertRimWidth: CGFloat = 1.35
@@ -298,6 +392,15 @@ extension Tokens {
       static let handleGlintTailWidth: CGFloat = 1.6
       static let handleGlintHeadWidth: CGFloat = 1.8
       static let handleGlintGlowRadius: CGFloat = 3
+      // 点名把手的字形几何，以及两种会中进度的绘制尺寸。
+      static let handleWaveWidth: CGFloat = 1.6
+      static let handleWaveShort: CGFloat = 3.5
+      static let handleWaveLong: CGFloat = 7.5
+      static let handleWavePitch: CGFloat = 3
+      static let handleIndicator: CGFloat = 4.2
+      static let skeletonLineHeight: CGFloat = 10
+      static let breathDotDiameter: CGFloat = 3.5
+      static let breathRise: CGFloat = 2.5
       /// 待办详情属性行的标签列宽（ui-polish C-12）。
       static let todoPropertyLabelWidth: CGFloat = 64
       static let todoPopoverWidth: CGFloat = 360
@@ -316,7 +419,7 @@ extension Tokens {
       static let controlRuleWidth: CGFloat = 1
     }
 
-    /// 按窗口可用高度分三档的尺寸：720 以下、900、1080 以上，中间按高度线性取整，拖窗口时不跳。
+    /// 离散取值，缩放窗口时布局间距仍落在同一套刻度上。
     struct HeightTiers: Equatable {
       let short: CGFloat
       let regular: CGFloat
@@ -329,25 +432,18 @@ extension Tokens {
       }
 
       func value(at height: CGFloat) -> CGFloat {
-        func between(_ from: CGFloat, _ to: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
-          (from + (to - from) * min(max((height - low) / (high - low), 0), 1)).rounded()
-        }
-        return height <= 900 ? between(short, regular, 720, 900) : between(regular, tall, 900, 1_080)
+        if height <= Size.shortWindowHeight { return short }
+        return height >= 1_080 ? tall : regular
       }
     }
 
-    /// 首页的纵向间距。带 `Wide` 的给起会卡两层时的列表：卡片矮了，行距放松一点。
     enum HomeRhythm {
       static let pagePadY = HeightTiers(16, 24, 32)
-      static let cardPadY = HeightTiers(16, 28, 36)
-      static let cardGap = HeightTiers(12, 20, 28)
-      static let blockGap = HeightTiers(20, 32, 40)
-      static let listGap = HeightTiers(8, 10, 14)
-      static let dayPadTop = HeightTiers(8, 14, 20)
-      static let dayPadTopWide = HeightTiers(8, 16, 22)
-      static let dayPadBottom = HeightTiers(2, 4, 6)
-      static let row = HeightTiers(38, 44, 51)
-      static let rowWide = HeightTiers(39, 46, 54)
+      static let cardPadY = HeightTiers(16, 32, 32)
+      static let cardGap = HeightTiers(12, 16, 16)
+      static let blockGap = HeightTiers(16, 24, 32)
+      static let listGap = HeightTiers(8, 12, 16)
+      static let row = HeightTiers(44, 64, 72)
     }
 
     enum Feedback {
@@ -361,27 +457,15 @@ extension Tokens {
       static let glassEdge: Double = 0.9
     }
 
-    /// Mirrors shadow-pop and shadow-float: two light layers; dark has no shadow.
+    /// Shadow only separates floating surfaces in light appearance.
     enum Shadow {
-      static let control = (
-        color: SwiftUI.Color(lightRGBA: 0x1316_1c1a, darkRGBA: 0x1316_1c00),
-        radius: CGFloat(1), y: CGFloat(1)
+      static let pop = (
+        color: SwiftUI.Color(lightRGBA: 0x1316_1c1f, darkRGBA: 0x1316_1c00),
+        radius: CGFloat(16), y: CGFloat(4)
       )
-      static let popNear = (
-        color: SwiftUI.Color(lightRGBA: 0x1316_1c1a, darkRGBA: 0x1316_1c00),
-        radius: CGFloat(2), y: CGFloat(1)
-      )
-      static let popFar = (
+      static let floating = (
         color: SwiftUI.Color(lightRGBA: 0x1316_1c29, darkRGBA: 0x1316_1c00),
         radius: CGFloat(24), y: CGFloat(8)
-      )
-      static let floatNear = (
-        color: SwiftUI.Color(lightRGBA: 0x1316_1c14, darkRGBA: 0x1316_1c00),
-        radius: CGFloat(2), y: CGFloat(1)
-      )
-      static let floatFar = (
-        color: SwiftUI.Color(lightRGBA: 0x1316_1c2e, darkRGBA: 0x1316_1c00),
-        radius: CGFloat(32), y: CGFloat(12)
       )
     }
 
@@ -392,6 +476,17 @@ extension Tokens {
       static let fast: Double = 0.12
       static let base: Double = 0.2
       static let slow: Double = 0.36
+      static let listShift: Double = 0.16
+      static let breath: Double = 1.15
+      static let breathStagger: Double = 0.16
+      static let brandLaunch: Double = 1.15
+      static let brandReturn: Double = 1.1
+      static let callSweep: Double = 0.9
+      static let shimmer: Double = 1.5
+      static let pulse: Double = 1.8
+      static let presenceTransition: Double = 0.4
+      static let presenceReducedFade: Double = 0.15
+      static let presenceHighlight: Double = 6
     }
   }
 }
@@ -434,9 +529,9 @@ extension View {
     -> some View
   {
     let points = size ?? style.size
-    let metrics = NSFont.systemFont(ofSize: points)
+    let metrics = style.nativeFont(at: points)
     let naturalHeight = ceil(metrics.ascender - metrics.descender + metrics.leading)
     let leading = max(0, style.lineHeight * points / style.size - naturalHeight)
-    return font(.system(size: points, weight: style.weight)).lineSpacing(leading)
+    return font(style.font(at: points)).lineSpacing(leading)
   }
 }

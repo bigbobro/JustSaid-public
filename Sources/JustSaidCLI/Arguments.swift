@@ -47,7 +47,7 @@ enum Arguments {
           --untagged 只列没填客户或项目的。默认列 10 场，--all 列全部。
       justsaid get <会议>… --transcript|--live|--minutes|--notes --out <位置>
           取内容，存成文件，返回文件地址。会议写 find 列出的编号，前 8 位就够。可以一次取几场、几样。
-          --transcript 完整转写，--live 会中转写，--minutes 纪要，--notes 补充记录。
+          --transcript 完整转写，--live 会中转写，--minutes 纪要，--notes 补充记录（含本机截图地址）。
           默认略去标成闲聊的和整个排除的发言人，加 --include-excluded 取全文。
       justsaid get --dictionary --out <位置>
           取词典。

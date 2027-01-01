@@ -347,6 +347,7 @@ package enum LocalOfflineRoute {
       guard transcript == task.replacing else { return .stopped }
       guard metadata == publishing.metadataAfter else { return .stopped }
       if let staged {
+        store.noteReturnedEdits(meetingID: current.id, fingerprint: publishing.transcript)
         try staged.content.write(to: paths.transcript, options: .atomic)
         try finish(task, at: paths, store: store, ledger: ledger, sidecars: staged.sidecars)
         return .finished
@@ -524,8 +525,10 @@ final class LocalOfflineQueue {
     return job
   }
 
-  func cancel(_ identity: String) {
-    guard let job = jobs.first(where: { $0.identity == identity }) else { return }
+  func cancel(_ identity: String, meetingID: UUID? = nil) {
+    guard let job = jobs.first(where: { $0.identity == identity }),
+      meetingID == nil || job.request.task.meetingID == meetingID
+    else { return }
     job.cancelled = true
     job.attempt?.cancel()
     job.signal()
